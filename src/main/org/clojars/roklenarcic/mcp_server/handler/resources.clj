@@ -39,7 +39,10 @@
   (if-let [res (resources' rpc-session)]
     (do
       (log/trace "Delegating to resources handler for listing")
-      (res/list-resources res (common/create-req-session rpc-session req-meta params) cursor))
+      (let [result (res/list-resources res (common/create-req-session rpc-session req-meta params) cursor)]
+        (if (instance? JSONRPCError result)
+          result
+          (?assoc {:resources (:resources result)} :nextCursor (:nextCursor result)))))
     (do
       (log/info "Resources list requested but resources not supported")
       (c/invalid-params "Resources are not supported"))))
@@ -174,7 +177,7 @@
             sorted    (sort-by :name templates)
             {:keys [items nextCursor]} (pagination/paginate sorted :name cursor page-size)]
         (?assoc {:resourceTemplates items} :nextCursor nextCursor))
-      {:resourceTemplates nil})))
+      {:resourceTemplates []})))
 
 (defn ->resource-template [all]
   (-> all

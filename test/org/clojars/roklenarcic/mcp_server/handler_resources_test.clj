@@ -21,22 +21,17 @@
   (testing "List resources with some resources"
     (let [resource-map (lookup/lookup-map false)
           session (atom {::mcp/handlers {:resources resource-map}})]
-      (is (= {:nextCursor nil
-              :resources []}
+      (is (= {:resources []}
              (resources/resources-list session {} {})))
       (lookup/add-resource session
                            (c/resource-desc "file:///test.txt" "Test File" "A test" "text/plain" nil)
                            (fn [exchange uri] "file content"))
-      (is (= {:nextCursor nil
-              :resources [{:annotations nil
-                           :description "A test"
+      (is (= {:resources [{:description "A test"
                            :mimeType "text/plain"
                            :name "Test File"
                            :uri "file:///test.txt"}]}
              (resources/resources-list session {} {})))
-      (is (= {:nextCursor nil
-              :resources [{:annotations nil
-                           :description "A test"
+      (is (= {:resources [{:description "A test"
                            :mimeType "text/plain"
                            :name "Test File"
                            :uri "file:///test.txt"}]}
@@ -108,7 +103,7 @@
   (testing "List templates when none exist"
     (let [session (atom {::mcp/handlers {}})
           result (resources/templates-list session {} {})]
-      (is (match? {:resourceTemplates nil} result))))
+      (is (match? {:resourceTemplates []} result))))
 
   (testing "List templates with some templates"
     (let [template {:uriTemplate "file:///{name}.txt"

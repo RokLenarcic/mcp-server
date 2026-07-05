@@ -141,13 +141,11 @@
                   (json/read-json (first (line-seq stdout)))))))
   (testing "List resources when some are available"
     (is (match? {"jsonrpc" "2.0"
-                 "result" {"nextCursor" nil,
-                           "resources"
-                           [{"uri" "http://resource.txt",
-                             "mimeType" "text/plain",
-                             "name" "My Resource",
-                             "annotations" nil,
-                             "description" "A big file of works"}]}
+                  "result" {"resources"
+                            [{"uri" "http://resource.txt",
+                              "mimeType" "text/plain",
+                              "name" "My Resource",
+                              "description" "A big file of works"}]}
                  "id" int?}
                 (request-and-read "resources/list" {} true)))))
 
@@ -224,8 +222,7 @@
       (test-in/print-req stdin "resources/list" {})
       (.close stdin)
       (is (match? {"result"
-                   {"nextCursor" nil
-                    "resources" [{"uri" "file:///doc.txt"
+                   {"resources" [{"uri" "file:///doc.txt"
                                   "name" "doc"
                                   "title" "Friendly Docs"
                                   "description" "Documentation"

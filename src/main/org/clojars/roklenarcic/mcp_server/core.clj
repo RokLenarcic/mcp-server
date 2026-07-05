@@ -154,8 +154,8 @@
    - :icons - vector of icon maps for display in user interfaces. Each map
      has :src (required), and optionally :mime-type, :sizes, :theme."
   [uri name description mime-type annotations & {:keys [title _meta icons]}]
-  (-> (map-of uri name description mime-type annotations)
-      (?assoc :title title :_meta _meta :icons icons)))
+  (-> (map-of uri name description mime-type)
+      (?assoc :annotations annotations :title title :_meta _meta :icons icons)))
 
 (defn audio-content
   "Create audio content for Tools and Prompts.

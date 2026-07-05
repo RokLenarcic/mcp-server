@@ -10,8 +10,7 @@
 
 (deftest resource-desc-test
   (testing "Basic resource description creation"
-    (is (= {:annotations nil
-            :description "A test file"
+    (is (= {:description "A test file"
             :mime-type "text/plain"
             :name "Test File"
             :uri "file:///test.txt"}
@@ -28,8 +27,7 @@
            (c/resource-desc "http://example.com" "Web Resource" nil "application/json" [{:audience [:user :assistant] :priority 1.0}]))))
 
   (testing "Resource description with :title (MCP 2025-06-18)"
-    (is (= {:annotations nil
-            :description "A test file"
+    (is (= {:description "A test file"
             :mime-type "text/plain"
             :name "test_file"
             :title "Friendly Test File"

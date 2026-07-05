@@ -124,8 +124,8 @@
    (add-resource-template session uri-template name description mime-type nil))
   ([session uri-template name description mime-type annotations & {:keys [title _meta icons]}]
    (log/info "Adding resource template:" name "for URI template:" uri-template)
-   (let [spec (-> (map-of uri-template name description mime-type annotations)
-                  (?assoc :title title :_meta _meta :icons icons))]
+    (let [spec (-> (map-of uri-template name description mime-type)
+                   (?assoc :annotations annotations :title title :_meta _meta :icons icons))]
      (swap! session update-in
             [::mcp/handlers :resource-templates]
             (fn [templates] (conj (or templates []) (h.resources/->resource-template spec)))))
