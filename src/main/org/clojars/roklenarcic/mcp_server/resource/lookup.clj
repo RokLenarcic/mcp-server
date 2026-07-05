@@ -12,7 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.resources :as h.res]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :as util]))
+             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]]))
 
 (defrecord LookupMapResources [support-subscriptions?]
   res/Resources
@@ -25,7 +25,7 @@
                         (mapv #(util/camelcase-keys (dissoc % :handler))
                               (vals (::mcp/resource-list session-val))))
           {:keys [items nextCursor]} (pagination/paginate resources :uri cursor page-size)]
-      {:nextCursor nextCursor :resources items}))
+      (?assoc {:resources items} :nextCursor nextCursor)))
   (get-resource [this exchange uri]
     (get-in @(c/get-session exchange) [::mcp/resource-list uri]))
   (subscribe [this exchange uri]

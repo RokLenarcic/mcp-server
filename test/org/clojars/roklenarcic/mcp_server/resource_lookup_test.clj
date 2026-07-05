@@ -95,8 +95,7 @@
     (let [lookup-impl (lookup/lookup-map false)
           exchange (server/exchange (atom {}))
           result (res/list-resources lookup-impl exchange nil)]
-      (is (match? {:resources []
-                   :nextCursor nil}
+      (is (match? {:resources []}
                   result))))
 
   (testing "List resources with some resources"
@@ -114,8 +113,7 @@
                                {:uri "file:///test2.txt"
                                 :name "Test File 2"
                                 :description "Second"
-                                :mimeType "text/plain"}]
-                   :nextCursor nil}
+                                :mimeType "text/plain"}]}
                   result))))
 
   (testing "Get existing resource"
