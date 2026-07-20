@@ -8,7 +8,7 @@ The library is currently in alpha stage with features being added incrementally.
 
 ```clojure
 ;; deps.edn
-org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.57"}
+org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.59"}
 ```
 
 ## Table of Contents
