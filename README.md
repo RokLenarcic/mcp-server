@@ -326,6 +326,8 @@ Tools can be added or removed from both template sessions and live sessions. Whe
 `server/tool` accepts the following optional keyword arguments (MCP 2025-06-18):
 
 - `:title` — human-readable display name; clients SHOULD prefer it over `name`.
+- `:annotations` — tool behavior hints, such as `:readOnlyHint`,
+  `:destructiveHint`, `:idempotentHint`, and `:openWorldHint`.
 - `:output-schema` — JSON Schema describing the structure of `:structuredContent`
   the tool returns. See [Structured Tool Output](#structured-tool-output) below.
 - `:_meta` — map of arbitrary metadata to attach to the tool. Keys under
@@ -339,8 +341,12 @@ Tools can be added or removed from both template sessions and live sessions. Whe
   schema
   get-weather
   :title "Current Weather"
+  :annotations {:readOnlyHint true}
   :_meta {"com.example/cost-tier" "premium"})
 ```
+
+`readOnlyHint` indicates that a tool does not modify its environment. It is an
+advisory hint for clients and does not enforce read-only behavior on the server.
 
 ### Tool Schemas
 

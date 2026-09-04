@@ -108,7 +108,7 @@
    - mime-type: MIME type of resources created from this template
    - annotations: (optional) additional metadata annotations
 
-   Optional keyword arguments (MCP 2025-06-18):
+    Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
    - :_meta - map of arbitrary metadata to attach to this template. Keys
@@ -521,9 +521,11 @@
    - input-schema: object JSON schema describing the tool's input parameters
    - handler: tool handler function (fn [exchange params] ...)
 
-    Optional keyword arguments (MCP 2025-06-18):
+   Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
+   - :annotations - optional tool behavior hints such as :readOnlyHint,
+     :destructiveHint, :idempotentHint, and :openWorldHint
    - :output-schema - object JSON Schema describing the structure of
      :structuredContent the tool returns. When provided, handlers should
      return values built with core/tool-result so the wire response carries
@@ -573,9 +575,10 @@
    - required: Specify required properties
    - additionalProperties: Control extra properties
    - patternProperties: Properties matching patterns"
-  [name description input-schema handler & {:keys [title output-schema _meta icons]}]
-  (?assoc {:name name :description description :inputSchema input-schema :handler handler}
-          :title title
-          :outputSchema output-schema
-          :_meta _meta
-          :icons icons))
+   [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
+   (?assoc {:name name :description description :inputSchema input-schema :handler handler}
+           :title title
+           :annotations annotations
+           :outputSchema output-schema
+           :_meta _meta
+           :icons icons))
