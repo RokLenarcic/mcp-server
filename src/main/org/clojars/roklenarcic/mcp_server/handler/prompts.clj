@@ -3,12 +3,14 @@
   Prompts are reusable message templates that can be parameterized and
   invoked by clients. This handler manages prompt registration, listing, and execution."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
+            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]]
-            [org.clojars.roklenarcic.mcp-server.handler.common :as common :refer [wrap-check-init]]
-            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn ->prompt
@@ -50,7 +52,7 @@
    Returns a map in MCP prompt response format with :description, :messages,
    and optional :_meta keys."
   [resp]
-  (if (instance? JSONRPCError resp)
+  (if (or (instance? JSONRPCError resp) (m/input-required? resp))
     resp
     (let [is-prompt-resp? (satisfies? p/PromptResponse resp)
           description (when is-prompt-resp? (p/-prompt-desc resp))
@@ -58,7 +60,7 @@
           messages (->messages resp)]
       (log/trace "Creating prompt result with" (count messages) "messages")
       (-> {:description description
-           :messages (mapv common/proto->message messages)}
+           :messages (mapv content/proto->message messages)}
           (?assoc :_meta _meta)))))
 
 (defn prompts-list
@@ -75,12 +77,12 @@
   (let [page-size (::mcp/page-size @rpc-session)
         prompts (sort-by :name (or (-> @rpc-session ::mcp/handlers :prompts vals) []))
         {:keys [items nextCursor]} (pagination/paginate
-                                     (mapv #(dissoc % :handler) prompts)
-                                     :name cursor page-size)]
+                                    (mapv #(dissoc % :handler) prompts)
+                                    :name cursor page-size)]
     (log/debug "Returning" (count items) "prompts")
     (?assoc {:prompts items} :nextCursor nextCursor)))
 
-(defn prompts-get 
+(defn prompts-get
   "Handles prompts/get requests from the client.
    
    Parameters:
@@ -91,16 +93,16 @@
   [rpc-session req-meta {:keys [name arguments] :as params}]
   (log/debug "Client requested prompt execution - name:" name)
   (log/trace "Prompt arguments:" arguments)
-  
+
   (if-let [prompt-handler (get-in @rpc-session [::mcp/handlers :prompts name :handler])]
     (do
       (log/trace "Found prompt handler, executing prompt:" name)
-      (-> (prompt-handler (common/create-req-session rpc-session req-meta params) arguments)
+      (-> (common/invoke rpc-session req-meta params #(prompt-handler % arguments))
           (papply get-prompt-result)))
     (do (log/info "Prompt not found:" name)
         (log/trace "Available prompts:" (keys (get-in @rpc-session [::mcp/handlers :prompts])))
         (c/invalid-params (format "Prompt %s not found" name)))))
 
 (defn add-prompt-handlers [m]
-  (assoc m "prompts/list" (wrap-check-init prompts-list)
-           "prompts/get" (wrap-check-init prompts-get)))
+  (assoc m "prompts/list" prompts-list
+         "prompts/get" prompts-get))

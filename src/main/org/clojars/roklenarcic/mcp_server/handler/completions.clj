@@ -3,9 +3,10 @@
   Completions provide auto-completion suggestions for various MCP entities
   such as resource URIs, prompt arguments, tool parameters, etc."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -14,9 +15,13 @@
 
    MCP requires the result to be shaped as {:completion {...}}.
    JSONRPCError values are passed through unchanged so the caller
-   receives a proper error response."
+   receives a proper error response. InputRequired is rejected because
+   completion/complete does not support multi round-trip requests."
   [resp]
-  (if (instance? JSONRPCError resp) resp {:completion resp}))
+  (cond
+    (instance? JSONRPCError resp) resp
+    (m/input-required? resp) (c/internal-error nil "completion/complete does not support input-required")
+    :else {:completion resp}))
 
 (defn do-completion
   "Processes a completion request by routing to the appropriate completion handler.
@@ -43,17 +48,17 @@
   ;; Try specific completion handler first
   (if-let [handler (get-in @rpc-session [::mcp/handlers :completions [type name]])]
     (do (log/trace "Found specific completion handler for" type "/" name)
-        (-> (handler (common/create-req-session rpc-session req-meta params)
-                     (:name argument) (:value argument) context)
+        (-> (common/invoke rpc-session req-meta params
+                           #(handler % (:name argument) (:value argument) context))
             (papply completion-result)))
     (if-let [handler (get-in @rpc-session [::mcp/handlers :def-completion])]
       (do (log/trace "Using general completion handler for" type "/" name)
-          (-> (handler (common/create-req-session rpc-session req-meta params)
-                       type name (:name argument) (:value argument) context)
+          (-> (common/invoke rpc-session req-meta params
+                             #(handler % type name (:name argument) (:value argument) context))
               (papply completion-result)))
       (do (log/info "No completion handler found for" type "/" name)
           (log/trace "Available specific completions:" (keys (get-in @rpc-session [::mcp/handlers :completions])))
           (log/trace "General completion handler available:" (some? (get-in @rpc-session [::mcp/handlers :def-completion])))
           (c/invalid-params (format "Completion %s/%s not found" type name))))))
 
-(def handler (common/wrap-check-init do-completion))
+(def handler do-completion)

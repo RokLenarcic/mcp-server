@@ -1,17 +1,17 @@
 (ns org.clojars.roklenarcic.mcp-server.core-test
   (:require [clojure.test :refer :all]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [matcher-combinators.matchers :as m])
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.protocol :as p])
   (:import (java.io ByteArrayInputStream)
            (java.util.concurrent CompletableFuture)))
 
 (deftest resource-desc-test
   (testing "Basic resource description creation"
     (is (= {:description "A test file"
-            :mime-type "text/plain"
+            :mimeType "text/plain"
             :name "Test File"
             :uri "file:///test.txt"}
            (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil))))
@@ -21,14 +21,14 @@
                                       :assistant]
                            :priority 1.0}]
             :description nil
-            :mime-type "application/json"
+            :mimeType "application/json"
             :name "Web Resource"
             :uri "http://example.com"}
            (c/resource-desc "http://example.com" "Web Resource" nil "application/json" [{:audience [:user :assistant] :priority 1.0}]))))
 
   (testing "Resource description with :title (MCP 2025-06-18)"
     (is (= {:description "A test file"
-            :mime-type "text/plain"
+            :mimeType "text/plain"
             :name "test_file"
             :title "Friendly Test File"
             :uri "file:///test.txt"}

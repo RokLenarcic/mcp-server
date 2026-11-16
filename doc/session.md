@@ -1,8 +1,35 @@
 # Session Management
 
-Sessions are the core abstraction in the MCP server - they represent client connections and contain all the state needed to handle requests.
+`server/make-session` creates a mutable server context atom containing configuration,
+handlers, and application data. Its scope depends on the protocol era and transport.
 
-## Template vs Live Sessions
+## Modern Server Context
+
+Modern MCP (2026-07-28) has no protocol-level client sessions. All modern requests
+served by an instance share the atom supplied to its transport. Handlers access
+that exact atom with `modern/context`, so mutations persist across calls:
+
+```clojure
+(defn my-tool-handler [request arguments]
+  (let [context (modern/context request)
+        db-pool (:db-pool @context)]
+    (swap! context update :calls (fnil inc 0))
+    ...))
+```
+
+On HTTP, this context is shared across clients. Applications manage per-user or
+per-workflow state, for example through a session store in the context keyed by
+authenticated identity or an explicit application handle. On stdio the supplied
+atom belongs to the running server/stream and naturally persists across calls.
+
+Dispatch and handlers receive the live server context atom and can dereference it
+to read current configuration. Request-specific client info, capabilities,
+input responses, and state are exposed through `modern/client-spec`,
+`modern/request-meta`, `modern/input-responses`, and `modern/request-state`.
+HTTP middleware data is available through `modern/transport-meta`. These values
+are not written into the shared context.
+
+## Legacy Template vs Live Sessions
 
 Understanding the difference between template and live sessions is crucial for proper server configuration.
 
@@ -16,12 +43,14 @@ A template session is created by calling `server/make-session`. This session:
 ### Live Sessions
 
 Live sessions are created when clients connect:
-- **Stream transport**: Creates one live session by copying the template
-- **HTTP transport**: Creates a new live session for each connection by copying the template
+- **Stream transport**: Uses the supplied atom directly; callers can explicitly copy the template
+- **HTTP transport**: Creates a new atom for each initialized MCP session by copying the template
 
 ### Important Implications
 
-When you modify a template session, the changes only affect future live sessions created from that template. Existing live sessions remain unchanged.
+On legacy HTTP, modifying the template affects future sessions. Existing live
+sessions retain their own maps. Copies are shallow: embedded mutable objects such
+as atoms and database pools remain shared.
 
 When you modify a live session, the changes only affect that specific client connection.
 
@@ -92,17 +121,18 @@ update resources, inspect state — at any time while `run` is blocking:
 If you want to preserve `session-template` unchanged for future connections,
 pass a fresh copy: `(atom @session-template)`.
 
-### HTTP Transport — Accessing Live Sessions
+### Legacy HTTP Transport — Accessing Live Sessions
 
-For the HTTP transport, every connected client has its own session atom.
-The `Sessions` protocol (returned as `:sessions` from `http/ring-handler`)
-provides access to all of them:
+For legacy HTTP, every initialized MCP session has its own session atom.
+Create and retain a store implementing the `Sessions` protocol to access all
+of them. `http/ring-handler` takes this store and returns the Ring handler:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.server.http :as http])
 
-(let [{:keys [handler sessions]} (http/ring-handler session-template opts)]
-  ;; Broadcast a notification to every connected client:
+(let [sessions (http/memory-sessions-store)
+      handler (http/ring-handler session-template sessions opts)]
+  ;; Add the tool to every connected legacy session:
   (doseq [ss (http/all-sessions sessions)]
     (server/add-tool (:session ss) new-tool)))
 ```
@@ -119,9 +149,9 @@ Monitor when the client's filesystem roots change:
     ;; Update available resources based on new roots
     ))
 ```
-## Session Isolation
+## Legacy Session Isolation
 
-Each session operates independently:
+Each legacy HTTP session operates independently:
 
 ```clojure
 ;; This affects only session-1
@@ -166,8 +196,12 @@ add user-specific tools before starting, then hold the atom for ongoing access:
     session))
 ```
 
-For the HTTP transport, customise sessions from within the `initialize` handler
+For legacy HTTP, customise sessions from within the `initialize` handler
 using the exchange object, or iterate `http/all-sessions` externally.
+
+Modern HTTP has no initialize handshake or per-client protocol session. Its
+server context is shared across clients; use authenticated identity in
+`modern/transport-meta` to select application-managed user state and permissions.
 
 This pattern allows you to create personalised MCP servers for different users
 while sharing common infrastructure.

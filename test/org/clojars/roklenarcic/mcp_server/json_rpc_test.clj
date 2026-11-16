@@ -1,13 +1,15 @@
 (ns org.clojars.roklenarcic.mcp-server.json-rpc-test
   (:require [clojure.test :refer :all]
+            [matcher-combinators.matchers :as m]
+            [matcher-combinators.test]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [matcher-combinators.test]
-            [matcher-combinators.matchers :as m])
-  (:import (java.util.concurrent CompletableFuture)))
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
+  (:import (java.util.concurrent CompletableFuture Executor ExecutionException)))
 
 (def test-serde (charred/serde {}))
 
@@ -156,14 +158,14 @@
 (deftest json-serialization-test
   (testing "Object serialization"
     (let [obj {:test "value" :number 42}
-          serialized (rpc/json-serialize test-serde obj)]
+          serialized (ser/serialize test-serde obj)]
       (is (string? serialized))
       (is (.contains serialized "test"))
       (is (.contains serialized "value"))))
 
   (testing "Vector serialization"
     (let [vec [{:id 1} {:id 2}]
-          serialized (rpc/json-serialize test-serde vec)]
+          serialized (ser/serialize test-serde vec)]
       (is (string? serialized))
       (is (.startsWith serialized "["))
       (is (.endsWith serialized "]")))))
@@ -243,36 +245,103 @@
       (is (= -32600 (get-in response [:error :code])))
       (is (= 123 (:id response))))))
 
+(deftest cancelled-before-dispatch-test
+  (let [cancelled (doto (CompletableFuture.) (.complete "disconnected"))
+        inflight (atom {::mcp/in-flight {1 cancelled}})
+        context inflight
+        called (atom false)
+        response (rpc/handle-parsed (parse/->request "mutate" {} 1)
+                                    {"mutate" (fn [& _] (reset! called true))} context {})]
+    (is (= {:called? false :response nil :inflight {}}
+           {:called? @called :response response :inflight (rpc/inflight-map context)}))))
+
+(deftest cancelled-while-queued-test
+  (let [task (atom nil)
+        executor (reify Executor (execute [_ runnable] (reset! task runnable)))
+        cancelled (CompletableFuture.)
+        context (atom {::mcp/in-flight {1 cancelled}})
+        called (atom false)
+        handler (rpc/wrap-executor (fn [& _] (reset! called true)) executor)
+        response (rpc/handle-parsed (parse/->request "mutate" {} 1) {"mutate" handler} context {})]
+    (.complete cancelled "disconnected")
+    ;; Stdio cancellation removes the entry; queued work must retain its future.
+    (rpc/update-inflight context dissoc 1)
+    (.run ^Runnable @task)
+    (is (= {:called? false :response nil :inflight {}}
+           {:called? @called :response @response :inflight (rpc/inflight-map context)}))))
+
+(deftest legacy-immediate-response-test
+  (let [session (atom {::mcp/serde test-serde})
+        sent-id (atom nil)]
+    (swap! session assoc ::mcp/send-to-client
+           (fn [text]
+             (let [id (:id (rpc/json-deserialize test-serde text))]
+               (reset! sent-id id)
+               (l.rpc/handle-client-response session nil {:id id :result {:immediate true}}))))
+    (let [result (l.rpc/send-request session "test" {} identity)]
+      (is (= {:result {:immediate true} :pending? false}
+             {:result (deref result 1000 ::timeout)
+              :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session @sent-id))})))))
+
+(deftest legacy-send-failure-cleanup-test
+  (doseq [failure-point [:serialize :send]]
+    (let [error (ex-info "failed" {:at failure-point})
+          serde (reify rpc/JSONSerialization
+                  (json-serialize [_ value]
+                    (if (= :serialize failure-point) (throw error) (rpc/json-serialize test-serde value))))
+          session (atom {::mcp/serde serde ::mcp/send-to-client (fn [_] (throw error))})
+          pending-before (set (.keySet l.rpc/client-req-pending))
+          queued-before (set l.rpc/client-req-queue)]
+      (is (= {:error error :pending pending-before :queued queued-before}
+             {:error (try (l.rpc/send-request session "test" {} identity)
+                          (catch Exception e e))
+              :pending (set (.keySet l.rpc/client-req-pending))
+              :queued (set l.rpc/client-req-queue)})))))
+
+(deftest legacy-error-data-test
+  (doseq [data ["detail" 42 [1 2] {:detail true} nil]]
+    (let [session (atom {})
+          id 987654
+          key (l.rpc/client-req-key session id)
+          result (CompletableFuture.)]
+      (.put l.rpc/client-req-pending key result)
+      (l.rpc/handle-client-response session nil {:id id :error {:code -1 :message "oops" :data data}})
+      (is (= {:message "oops" :data {:code -1 :type :jsonrpc-client-error :data data} :pending? false}
+             (merge (try (.get result 1 java.util.concurrent.TimeUnit/SECONDS)
+                         (catch ExecutionException e
+                           {:message (ex-message (.getCause e)) :data (ex-data (.getCause e))}))
+                    {:pending? (.containsKey l.rpc/client-req-pending key)}))))))
+
 (deftest client-request-management-test
   (testing "Client request cleanup expires composite-keyed pending futures"
     ;; Isolate from other tests that may have populated the global queue with
     ;; unexpired entries — cleanup bails on the first non-expired head entry.
-    (.clear @#'rpc/client-req-queue)
-    (.clear @#'rpc/client-req-pending)
+    (.clear @#'l.rpc/client-req-queue)
+    (.clear @#'l.rpc/client-req-pending)
     (let [session-key "test-session-cleanup"
           composite-key [999 session-key]
           fut (CompletableFuture.)]
       ;; Manually add an expired entry to both the queue and the pending map.
-      (.put @#'rpc/client-req-pending composite-key fut)
-      (.offer @#'rpc/client-req-queue
+      (.put @#'l.rpc/client-req-pending composite-key fut)
+      (.offer @#'l.rpc/client-req-queue
               [(- (System/currentTimeMillis) 200000) 999 session-key])
       ;; Bypass the 500ms throttle so cleanup actually runs.
-      (reset! @#'rpc/last-cleanup 0)
-      (rpc/cleanup-requests 100000)
+      (reset! @#'l.rpc/last-cleanup 0)
+      (l.rpc/cleanup-requests 100000)
       ;; Entry is removed from the pending map and the future completes
       ;; exceptionally with a TimeoutException.
-      (is (nil? (.get @#'rpc/client-req-pending composite-key)))
+      (is (nil? (.get @#'l.rpc/client-req-pending composite-key)))
       (is (.isDone fut))
       (is (.isCompletedExceptionally fut))))
 
   (testing "client-req-key uses session id when present, atom identity otherwise"
     (let [http-session (atom {::mcp/id "abc"})
           stream-session (atom {})]
-      (is (= [42 "abc"] (rpc/client-req-key http-session 42)))
-      (is (= [42 stream-session] (rpc/client-req-key stream-session 42)))
+      (is (= [42 "abc"] (l.rpc/client-req-key http-session 42)))
+      (is (= [42 stream-session] (l.rpc/client-req-key stream-session 42)))
       ;; Two separate stream sessions get distinct keys via atom identity.
-      (is (not= (rpc/client-req-key (atom {}) 42)
-                (rpc/client-req-key (atom {}) 42))))))
+      (is (not= (l.rpc/client-req-key (atom {}) 42)
+                (l.rpc/client-req-key (atom {}) 42))))))
 
 (deftest middleware-test
   (testing "Apply single middleware"
@@ -301,6 +370,28 @@
           middleware-fn (fn [handler prefix] (fn [ctx req-meta params] (str prefix "-" (handler ctx req-meta params))))
           wrapped (rpc/apply-middleware handler [[middleware-fn "test"]])]
       (is (= "test-original" (wrapped {} {} {}))))))
+
+(deftest era-specific-middleware-test
+  (let [handler (fn [& _] "original")
+        middleware (fn [handler]
+                     (fn [& args] (str "wrapped-" (apply handler args))))
+        legacy {"test" handler}
+        modern {"test" handler}
+        dispatch (rpc/->Dispatch legacy modern)
+        results (fn [dispatch]
+                  (mapv #((get (rpc/dispatch-for dispatch %) "test") nil nil nil) [false true]))]
+    (are [actual expected] (= expected (results actual))
+      (rpc/with-middleware dispatch [middleware]) ["wrapped-original" "wrapped-original"]
+      (rpc/with-middleware dispatch [middleware] :legacy) ["wrapped-original" "original"]
+      (rpc/with-middleware dispatch [middleware] :modern) ["original" "wrapped-original"])
+    (is (= [true true]
+           [(identical? modern (:modern (rpc/with-middleware dispatch [middleware] :legacy)))
+            (identical? legacy (:legacy (rpc/with-middleware dispatch [middleware] :modern)))]))
+    (is (= "wrapped-original" ((get (rpc/with-middleware legacy [middleware] :legacy) "test") nil nil nil)))
+    (are [table era] (thrown? clojure.lang.ExceptionInfo (rpc/with-middleware table [middleware] era))
+      legacy :modern
+      dispatch :unknown
+      legacy :unknown)))
 
 (deftest error-middleware-test
   (testing "Wrap handler with error handling"
@@ -334,48 +425,48 @@
 (deftest handle-client-response-test
   (testing "Response for an id with no matching pending future is silently ignored"
     (let [session (atom {::mcp/id "no-such-pending"})]
-      (is (nil? (rpc/handle-client-response session nil {:result {:success true} :id 9999})))
-      (is (nil? (rpc/handle-client-response session nil {:error {:code -1 :message "oops"} :id 9999})))))
+      (is (nil? (l.rpc/handle-client-response session nil {:result {:success true} :id 9999})))
+      (is (nil? (l.rpc/handle-client-response session nil {:error {:code -1 :message "oops"} :id 9999})))))
 
   (testing "Response with missing :id is silently ignored"
     (let [session (atom {::mcp/id "session-A"})]
-      (is (nil? (rpc/handle-client-response session nil {:result {:success true}})))
-      (is (nil? (rpc/handle-client-response session nil nil)))))
+      (is (nil? (l.rpc/handle-client-response session nil {:result {:success true}})))
+      (is (nil? (l.rpc/handle-client-response session nil nil)))))
 
   (testing "Unknown-id response does not disturb other pending entries on the same session"
-    (.clear @#'rpc/client-req-pending)
+    (.clear @#'l.rpc/client-req-pending)
     (let [session (atom {::mcp/id "session-A"})
           fut (CompletableFuture.)
-          live-key (rpc/client-req-key session 1)]
-      (.put @#'rpc/client-req-pending live-key fut)
-      (is (nil? (rpc/handle-client-response session nil {:result {:success true} :id 99})))
+          live-key (l.rpc/client-req-key session 1)]
+      (.put @#'l.rpc/client-req-pending live-key fut)
+      (is (nil? (l.rpc/handle-client-response session nil {:result {:success true} :id 99})))
       (is (not (.isDone fut)))
-      (is (some? (.get @#'rpc/client-req-pending live-key)))
+      (is (some? (.get @#'l.rpc/client-req-pending live-key)))
       ;; Cleanup
-      (.remove @#'rpc/client-req-pending live-key)))
+      (.remove @#'l.rpc/client-req-pending live-key)))
 
   (testing "Response for the originating session completes the pending future"
     (let [session (atom {::mcp/id "session-A"})
           fut (CompletableFuture.)
-          composite-key (rpc/client-req-key session 4242)]
-      (.put @#'rpc/client-req-pending composite-key fut)
-      (rpc/handle-client-response session nil {:result {:value 99} :id 4242})
+          composite-key (l.rpc/client-req-key session 4242)]
+      (.put @#'l.rpc/client-req-pending composite-key fut)
+      (l.rpc/handle-client-response session nil {:result {:value 99} :id 4242})
       (is (.isDone fut))
       (is (= {:value 99} (.get fut)))
-      (is (nil? (.get @#'rpc/client-req-pending composite-key)))))
+      (is (nil? (.get @#'l.rpc/client-req-pending composite-key)))))
 
   (testing "Response delivered on a different session does not complete the future"
     (let [session-a (atom {::mcp/id "session-A"})
           session-b (atom {::mcp/id "session-B"})
           fut (CompletableFuture.)
-          key-a (rpc/client-req-key session-a 7777)]
-      (.put @#'rpc/client-req-pending key-a fut)
+          key-a (l.rpc/client-req-key session-a 7777)]
+      (.put @#'l.rpc/client-req-pending key-a fut)
       ;; Response arrives on session B with the same id — must be ignored.
-      (is (nil? (rpc/handle-client-response session-b nil {:result {:hijacked true} :id 7777})))
+      (is (nil? (l.rpc/handle-client-response session-b nil {:result {:hijacked true} :id 7777})))
       (is (not (.isDone fut)))
-      (is (some? (.get @#'rpc/client-req-pending key-a)))
+      (is (some? (.get @#'l.rpc/client-req-pending key-a)))
       ;; Now the legitimate session A response completes it.
-      (rpc/handle-client-response session-a nil {:result {:legit true} :id 7777})
+      (l.rpc/handle-client-response session-a nil {:result {:legit true} :id 7777})
       (is (.isDone fut))
       (is (= {:legit true} (.get fut))))))
 
@@ -401,7 +492,7 @@
       (rpc/send-notification session "test/notification" {:data "test"})
       (is (= 1 (count @notifications)))
       (let [sent-json (first @notifications)
-            parsed (rpc/json-deserialize test-serde sent-json)]
+            parsed (ser/deserialize test-serde sent-json)]
         (is (= "2.0" (:jsonrpc parsed)))
         (is (= "test/notification" (:method parsed)))
         (is (= {:data "test"} (:params parsed)))
@@ -412,11 +503,11 @@
           send-fn (fn [json-str] (swap! requests conj json-str))
           session (atom {::mcp/send-to-client send-fn
                          ::mcp/serde test-serde})
-          future-result (rpc/send-request session "test/request" {:param "value"} identity)]
+          future-result (l.rpc/send-request session "test/request" {:param "value"} identity)]
       (is (instance? CompletableFuture future-result))
       (is (= 1 (count @requests)))
       (let [sent-json (first @requests)
-            parsed (rpc/json-deserialize test-serde sent-json)]
+            parsed (ser/deserialize test-serde sent-json)]
         (is (= "2.0" (:jsonrpc parsed)))
         (is (= "test/request" (:method parsed)))
         (is (= {:param "value"} (:params parsed)))

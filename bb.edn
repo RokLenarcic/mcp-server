@@ -1,0 +1,20 @@
+{:min-bb-version "1.3.181"
+ :tasks
+ {cljfmt
+  {:doc "Run cljfmt on changed and untracked Clojure files. Usage: bb cljfmt <check|fix>"
+   :requires ([clojure.string :as str])
+   :task
+   (let [mode (case (first *command-line-args*)
+                "fix" "fix"
+                "check" "check"
+                (throw (ex-info "Usage: bb cljfmt <check|fix>" {})))
+         tracked (:out (shell {:out :string} "git" "diff" "HEAD" "--name-only" "--diff-filter=d" "-z"))
+         untracked (:out (shell {:out :string} "git" "ls-files" "--others" "--exclude-standard" "-z"))
+         files (->> (concat (str/split tracked (re-pattern "\u0000"))
+                            (str/split untracked (re-pattern "\u0000")))
+                    (filter (fn [file] (re-find (re-pattern "\\.(clj|cljs|cljc|edn)$") file)))
+                    distinct
+                    sort)]
+     (when (seq files)
+       (println (str "Running cljfmt " mode " on " (count files) " file(s)..."))
+       (apply shell "cljfmt" mode files)))}}}

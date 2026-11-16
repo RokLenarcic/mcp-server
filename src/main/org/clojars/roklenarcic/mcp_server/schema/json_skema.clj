@@ -2,7 +2,7 @@
   "Adapter for com.github.erosb/json-sKema.
 
   Add to your deps.edn:
-    com.github.erosb/json-sKema {:mvn/version \"0.18.0\"}
+    com.github.erosb/json-sKema {:mvn/version \"0.32.0\"}
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])

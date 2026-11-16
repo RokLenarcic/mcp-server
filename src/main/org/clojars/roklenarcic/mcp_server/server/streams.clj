@@ -17,12 +17,30 @@
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]])
-   (:import (java.io BufferedReader InputStream OutputStream)
-            (java.nio.channels ClosedByInterruptException)
-            (java.util.concurrent CompletableFuture Phaser)))
+  (:import (java.io BufferedReader InputStream OutputStream)
+           (java.nio.channels ClosedByInterruptException)
+           (java.util.concurrent CompletableFuture Phaser)))
+
+(defn modern?
+  "Decides whether a parsed message on a stdio connection is served with modern
+   (2026-07-28) or legacy semantics.
+
+   - client responses are legacy (only legacy servers send requests)
+   - server/discover, subscriptions/listen and messages with modern _meta are modern
+   - other notifications are modern unless a legacy session was initialized
+   - everything else (initialize, legacy requests) is legacy"
+  [session-map parsed]
+  (cond
+    (= :client-resp (:method parsed)) false
+    (era/modern-message? parsed) true
+    (= :notification (:item-type parsed)) (nil? (::mcp/initialized? session-map))
+    :else false))
 
 (defn process
   "Processes a single JSON-RPC message string.
@@ -34,9 +52,11 @@
    Returns a JSON-RPC response object or CompletableFuture, or nil for notifications."
   [session str-msg]
   (try
-    (let [{::mcp/keys [dispatch-table serde]} @session]
-      (log/trace "Processing message of length:" (count str-msg))
-      (pcatch (rpc/handle-parsed (rpc/parse-string str-msg serde) dispatch-table session nil)
+    (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
+          parsed (rpc/parse-string str-msg serde)
+          modern (modern? session-map parsed)]
+      (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
+      (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil)
               (fn [e]
                 (log/error e "Error during message processing")
                 (rpc/make-response (c/internal-error nil (ex-message e)) nil))))
@@ -70,13 +90,15 @@
    The function blocks until the server stops."
   [session-atom ^InputStream is ^OutputStream os {:keys [client-req-timeout-ms]}]
   (let [mutex (Object.)
+        writer (io/writer os)
         write-string-fn (fn [json-str]
                           (log/trace "Writing response to stream:" json-str)
                           (locking mutex
-                            (doto (io/writer os)
+                            (doto writer
                               (.write ^String json-str)
                               (.write (int \newline))
-                              (.flush))))
+                              (.flush))
+                            nil))
         ^BufferedReader r (io/reader is)
         timeout-ms (or client-req-timeout-ms 120000)
         ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
@@ -88,18 +110,18 @@
         ;; even if all in-flight write futures finish before the loop exits.
         ^Phaser phaser (Phaser. 1)]
     (swap! session-atom assoc ::mcp/send-to-client write-string-fn)
-    (add-watch session-atom ::watcher handler/change-watcher)
+    (add-watch session-atom ::watcher l.client/change-watcher)
     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
     (try
       (loop []
         (if-let [msg (.readLine r)]
-          (do (rpc/cleanup-requests timeout-ms)
+          (do (l.rpc/cleanup-requests timeout-ms)
               (let [write-fut (papply (process session-atom msg)
-                                     (fn [response]
-                                       (when response
-                                         (let [json-response (rpc/json-serialize (::mcp/serde @session-atom) response)]
-                                           (log/trace "Sending response of length:" (count json-response))
-                                           ((::mcp/send-to-client @session-atom) json-response)))))]
+                                      (fn [response]
+                                        (when response
+                                          (let [json-response (rpc/json-serialize (::mcp/serde @session-atom) response)]
+                                            (log/trace "Sending response of length:" (count json-response))
+                                            (write-string-fn json-response)))))]
                 (when (instance? CompletableFuture write-fut)
                   ;; Register before attaching the callback so the party count
                   ;; is incremented before the future can complete and decrement it.
@@ -115,6 +137,13 @@
         (log/info "Stream server interrupted (channel closed), stopping..."))
       (finally
         (remove-watch session-atom ::watcher)
+        ;; Prevent queued listen handlers from opening after close-all. They
+        ;; resolve the sender while holding this same registry lock.
+        (if-let [registry (::mcp/subscriptions @session-atom)]
+          (locking registry (swap! session-atom dissoc ::mcp/send-to-client))
+          (swap! session-atom dissoc ::mcp/send-to-client))
+        ;; End open subscriptions/listen streams, so they don't hold up the drain.
+        (some-> (::mcp/subscriptions @session-atom) h.subscriptions/close-all)
         ;; Release the sentinel party. If all write futures have already
         ;; completed this causes the phaser to terminate; otherwise
         ;; awaitAdvance blocks until the last write future deregisters.

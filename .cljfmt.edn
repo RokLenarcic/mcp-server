@@ -1,0 +1,6 @@
+{:sort-ns-references? true
+ :extra-indents
+ {clojure.core/assoc [[:block 1]]
+  org.clojars.roklenarcic.mcp-server.mrtr/defn [[:inner 0]]
+  org.clojars.roklenarcic.mcp-server.mrtr/=> [[:block 1]]
+  org.clojars.roklenarcic.mcp-server.mrtr/=>! [[:block 1]]}}

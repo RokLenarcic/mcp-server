@@ -2,13 +2,19 @@
   "Integration tests for the three built-in SchemaValidator adapters.
   Each adapter is exercised against a real JSON Schema and a real JSON serializer."
   (:require [clojure.test :refer :all]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]))
 
-(def ^:private json-impl (charred/serde {}))
+(def ^:private json-impl
+  ;; Custom wire serializers need only implement the explicit JSON protocol.
+  (let [delegate (charred/serde {})]
+    (reify rpc/JSONSerialization
+      (json-serialize [_ value] (rpc/json-serialize delegate value))
+      (json-deserialize [_ text] (rpc/json-deserialize delegate text)))))
 
 (def ^:private string-schema {:type "string"})
 (def ^:private number-schema {:type "number"})
@@ -23,6 +29,12 @@
 
 (defn- errors-are-strings? [errs]
   (and (seq errs) (every? string? errs)))
+
+(deftest nil-validator-test
+  (are [schema data] (nil? (p/-validate nil nil schema data))
+    string-schema 42
+    obj-schema {}
+    nil nil))
 
 ;;; ──────────────────────────────────────────────────────────────
 ;;; com.networknt/json-schema-validator

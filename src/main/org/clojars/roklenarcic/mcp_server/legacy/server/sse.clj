@@ -1,4 +1,4 @@
-(ns org.clojars.roklenarcic.mcp-server.server.sse
+(ns org.clojars.roklenarcic.mcp-server.legacy.server.sse
   "Server-Sent Events streaming primitives for the MCP Streamable HTTP
   transport.
 
@@ -118,6 +118,7 @@
     sends remain available for resumption."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
@@ -127,9 +128,7 @@
 
 (def streaming-headers
   "Ring headers for an SSE response."
-  {"Content-Type" "text/event-stream"
-   "Cache-Control" "no-cache"
-   "Transfer-Encoding" "chunked"})
+  (assoc http-util/sse-headers "Transfer-Encoding" "chunked"))
 
 (def ^:dynamic *post-stream*
   "When bound to an OutputStream of an in-flight POST-SSE response, the
@@ -149,12 +148,12 @@
   nil)
 
 (defrecord StreamableSession
-  [session            ;; atom — core protocol state + id, creation-time, timeout-ms, q, send-to-client
-   send-mutex         ;; Object — serialises all SSE writes
-   sse-next-event-id  ;; AtomicLong — monotonic event id counter
-   replay-buffer      ;; LinkedBlockingDeque — replay buffer for Last-Event-ID reconnects
-   os                 ;; atom<OutputStream|nil> — the active GET-SSE stream
-   post-streams])     ;; atom<#{OutputStream}> — in-flight POST-response streams
+           [session            ;; atom — core protocol state + id, creation-time, timeout-ms, q, send-to-client
+            send-mutex         ;; Object — serialises all SSE writes
+            sse-next-event-id  ;; AtomicLong — monotonic event id counter
+            replay-buffer      ;; LinkedBlockingDeque — replay buffer for Last-Event-ID reconnects
+            os                 ;; atom<OutputStream|nil> — the active GET-SSE stream
+            post-streams])     ;; atom<#{OutputStream}> — in-flight POST-response streams
 
 (defn cleanup-buffer
   "Drops events older than `expire-ms` from the head of the buffer.
@@ -461,12 +460,12 @@
   `replay-cap` is the capacity of the replay buffer."
   [session replay-cap]
   (let [ss (->StreamableSession
-             session
-             (Object.)
-             (AtomicLong. 0)
-             (LinkedBlockingDeque. (int replay-cap))
-             (atom nil)
-             (atom #{}))]
+            session
+            (Object.)
+            (AtomicLong. 0)
+            (LinkedBlockingDeque. (int replay-cap))
+            (atom nil)
+            (atom #{}))]
     (swap! session assoc ::mcp/send-to-client (send-to-client-fn ss))
     ss))
 

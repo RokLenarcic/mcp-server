@@ -1,5 +1,89 @@
 # MCP Server
 
+> [!WARNING]
+> **Breaking Clojure API changes in the upcoming release** (protocol eras split,
+> request context, dispatch tables, serialization, namespaces). Read the
+> [version migration guide](#version-migration-guide) before upgrading.
+
+## Version Migration Guide
+
+### Key naming
+
+**Functions take idiomatic kebab-case arguments. MCP data maps use the
+protocol's own field names, unconverted, in both directions.**
+
+```clojure
+;; Function arguments: kebab-case
+(server/tool "lookup" "Lookup" schema handler
+             :output-schema out-schema
+             :annotations (server/tool-annotations :read-only-hint true))
+(core/resource-desc "file:///a.txt" "a" "A" "text/plain" nil :title "A")
+
+;; Data maps: MCP field names, exactly as on the wire
+{:name "lookup" :inputSchema schema :outputSchema out-schema
+ :annotations {:readOnlyHint true}}
+(:stopReason sampling-result)
+(get-in (modern/client-spec request) [:capabilities :roots :listChanged])
+```
+
+Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
+`core/resource-desc`, `server/add-resource-template`, `core/completion-resp`, ...)
+return wire-shaped maps. Data received from the client (client info and
+capabilities, roots, sampling and elicitation results, `modern/input-responses`,
+progress notifications, request `:_meta`) is returned exactly as sent. Application
+payloads (arguments, structured content, JSON Schema, `:_meta`) are never
+rewritten.
+
+Changes from the previous release:
+
+- Resource providers and `resource.lookup` no longer camelCase resource
+  descriptions or resource templates. Hand-built maps must use `:mimeType`,
+  `:uriTemplate`, etc.; `core/resource-desc` and `server/add-resource-template`
+  already do.
+- Resource provider pagination envelopes use `:nextCursor`.
+- `server/tool-annotations` builds tool annotation maps from kebab-case options.
+
+### Protocol eras
+
+- Requests are served under the legacy (2025-11-25, 2025-06-18) or modern
+  (2026-07-28) era; see [Protocol Version Support](#protocol-version-support).
+  Legacy handlers receive a `core/RequestExchange`, modern handlers a
+  `modern/Request`. Use `core/legacy-exchange?` to support both.
+- `modern/context` returns the server context atom shared by all modern
+  requests. Request-local data is read via `modern/request-meta`,
+  `modern/transport-meta` and `modern/client-spec`.
+- Under the modern era handlers get client input by returning
+  `modern/input-required` (see [Multi Round-Trip Requests](#multi-round-trip-requests));
+  the server cannot send requests to the client.
+
+### Dispatch and middleware
+
+- `::mcp/dispatch-table` holds a `json-rpc/Dispatch` record with separate
+  `:legacy` and `:modern` tables instead of a plain map. Build it with
+  `server/make-dispatch`, change it with `server/assoc-method`.
+- `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
+  `:modern`) to wrap only one table.
+- Dispatch handlers receive `(context req-meta params)`; `params`, results and
+  `req-meta` stay wire-shaped.
+
+### Serialization
+
+- JSON adapters implement both `json-rpc/JSONSerialization`
+  (`json-serialize`/`json-deserialize`) and the generic
+  `serialization/Serialization` protocol. Custom JSON serializers need only
+  `JSONSerialization`; `serialization/Serialization` is used for request state
+  and other non-JSON-RPC payloads.
+
+### Namespaces
+
+- Legacy-only code moved under `legacy.*`: `server.sse` is now
+  `legacy.server.sse`; the initialize handshake, client requests (roots,
+  sampling, elicitation) and logging now live in `legacy.handler.*`.
+  `handler.init` was removed and `handler.common` no longer re-exports content
+  conversion or client request functions.
+- `server.http` keeps `ring-handler` and re-exports the session store functions
+  (`memory-sessions-store`, `get-session`, ...) from `legacy.server.http`.
+
 A lightweight Clojure library for building MCP (Model Context Protocol) servers. This library prioritizes flexibility and minimal dependencies, allowing you to integrate with your existing technology stack.
 
 The library is currently in alpha stage with features being added incrementally.
@@ -14,6 +98,7 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 ## Table of Contents
 
 - [Why Use This Library?](#why-use-this-library)
+- [Version Migration Guide](#version-migration-guide)
 - [Current Alpha Limitations](#current-alpha-limitations)
 - [Protocol Version Support](#protocol-version-support)
 - [Quick Start](#quick-start)
@@ -22,6 +107,7 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 - [JSON Serializers](#json-serializers)
 - [Key Namespaces](#key-namespaces)
 - [Session Management](#session-management)
+- [Dispatch Table and Application Handlers](#dispatch-table-and-application-handlers)
 - [Execution Models](#execution-models)
 - [Handler Functions](#handler-functions)
 - [Error Handling](#error-handling)
@@ -35,6 +121,9 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 - [Titles and Metadata](#titles-and-metadata)
 - [Client Communication](#client-communication)
 - [Elicitation](#elicitation)
+- [Multi Round-Trip Requests](#multi-round-trip-requests)
+- [Subscriptions](#subscriptions)
+- [Customizing the dispatch](#customizing-the-dispatch)
 - [Request Metadata](#request-metadata)
 - [Logging](#logging)
 - [Middleware](#middleware)
@@ -66,14 +155,62 @@ The complexity didn't match the value. If you want to build a simple STDIO MCP s
 
 ## Protocol Version Support
 
-The server advertises protocol version **2025-11-25** and accepts clients using either:
+The server supports both MCP protocol eras on the same endpoint / process:
 
-| Version | Status |
-|---------|--------|
-| `2025-11-25` | Fully supported (advertised) |
-| `2025-06-18` | Accepted for backwards compatibility |
+| Version | Era | Status |
+|---------|-----|--------|
+| `2026-07-28` | modern (stateless, per-request `_meta`) | Supported |
+| `2025-11-25` | legacy (`initialize` handshake, sessions) | Supported |
+| `2025-06-18` | legacy | Supported |
 
-Clients requesting any other version will receive an `Invalid Request` error.
+The era is decided per request:
+
+- An `initialize` request (or, on HTTP, a request carrying `Mcp-Session-Id`)
+  starts/uses a legacy session, served exactly like before.
+- A request carrying `io.modelcontextprotocol/protocolVersion` in `params._meta`
+  (and `server/discover`) is served statelessly per MCP 2026-07-28.
+
+Requests asking for an unsupported version get an `UnsupportedProtocolVersion`
+(`-32022`) error listing the supported versions.
+
+## Shutdown
+
+This it outside the scope of this library, but keep in mind the semantics of MCP Server shutdown
+with some of the clients such as [Claude Code](https://code.claude.com/docs/en/mcp#how-claude-code-stops-a-stdio-server).
+
+### MCP 2026-07-28
+
+Implemented:
+
+- Per-request `_meta` (protocol version, client capabilities, client info, log level);
+  `server/discover`
+- `resultType` and `io.modelcontextprotocol/serverInfo` on every result; `ttlMs` /
+  `cacheScope` on list, read and discover results (configure defaults with
+  `server/server-info-ext :cache {:ttl-ms .. :scope ..}`)
+- Multi Round-Trip Requests: return `modern/input-required` from tool, prompt and
+  resource handlers (see [Multi Round-Trip Requests](#multi-round-trip-requests))
+- `subscriptions/listen` for list-changed and resource-updated notifications
+- Per-request log level (`notifications/message` is only sent when the request
+  asked for it)
+- Streamable HTTP without sessions: `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`
+  and `Mcp-Param-*` (`x-mcp-header`) header validation, cancellation on stream close
+- Error codes `-32020` HeaderMismatch, `-32021` MissingRequiredClientCapability,
+  `-32022` UnsupportedProtocolVersion; resource not found is `-32602`
+- `extensions` in capabilities (`server/server-info-ext :extensions {...}`)
+
+Under 2026-07-28 there are no protocol-level client sessions and the server cannot
+send requests to the client. Handlers receive a `modern/Request` (namespace
+`org.clojars.roklenarcic.mcp-server.modern`) instead of a `core/RequestExchange`.
+`modern/context` returns the mutable server context atom shared by all requests
+served by that instance. Applications manage any per-user or per-workflow state,
+for example in a store held in the context. To get input from the client return
+`modern/input-required`. See
+[Supporting Both Eras](#supporting-both-eras).
+
+Not implemented: the Tasks extension, authorization (OAuth), JSON Schema
+dialect enforcement.
+
+### Legacy versions (2025-11-25, 2025-06-18)
 
 Features supported from the **2025-11-25** specification:
 
@@ -83,12 +220,8 @@ Features supported from the **2025-11-25** specification:
 - `notifications/elicitation/complete` notification
 - Audio content type
 
-The following features from the **2025-11-25** specification are **not yet implemented**:
-
-- **Tasks** — The task state machine for long-running operations (`tasks/get`, `tasks/result`, `tasks/list`, `tasks/cancel`, task-augmented requests) is not supported. This includes the `execution.taskSupport` field on tool definitions.
-- **Authorization** — The OAuth-based authorization framework for HTTP transports is not built-in. You can implement your own auth middleware around the Ring handler.
-- **URLElicitationRequiredError** — The `-32042` error code that signals a URL-mode elicitation is required before a request can be processed is not emitted automatically. Handlers can return it manually via `core/->JSONRPCError`.
-- **JSON Schema dialect enforcement** — The spec requires validating schemas according to their declared `$schema` dialect and rejecting unsupported dialects. The library passes schemas through as-is without dialect-level validation.
+Not implemented: Tasks, authorization, `URLElicitationRequiredError` (`-32042`)
+emission (handlers can return it manually via `core/->JSONRPCError`).
 
 ## Quick Start
 
@@ -173,19 +306,24 @@ Since sessions are just maps, you can build them manually instead of using the h
                       {"get_current_weather" 
                        {:name "get_current_weather"
                         :description "Reports current weather based on the location"
-                        :input-schema {:properties {:location {:type "string" 
-                                                              :description "Location of interest"}}
-                                       :required ["location"]
-                                       :type "object"}
+                        :inputSchema {:properties {:location {:type "string"
+                                                             :description "Location of interest"}}
+                                      :required ["location"]
+                                      :type "object"}
                         :handler get-weather}}}}]
     (server/start-server-on-streams (atom session-map) System/in System/out {})))
 ```
 
-The dispatch table is a lookup map that routes JSON-RPC calls to their handlers.
+The dispatch is a `json-rpc/Dispatch` record containing separate legacy and modern
+method tables that route JSON-RPC calls to their handlers.
 
 ## Streamable HTTP Transport
 
-For HTTP-based communication, use `ring-handler` from the HTTP transport namespace. This implements the MCP Streamable HTTP transport on a single endpoint that handles three methods: `POST` for client to server JSON-RPC, `GET` for a server to client SSE stream, and `DELETE` to terminate a session. The result is a standard Ring handler that you can mount in any Ring-compatible HTTP server:
+For HTTP-based communication, use `ring-handler` from the HTTP transport namespace.
+It serves both protocol eras on a single endpoint. Modern clients use `POST` for
+JSON-RPC, with JSON or request-scoped SSE responses. Legacy clients additionally
+use `GET` for a server-to-client SSE stream and `DELETE` to terminate a session.
+The result is a standard Ring handler that you can mount in any Ring-compatible HTTP server:
 
 ```clojure
 (ns example.http-server
@@ -212,13 +350,17 @@ The `ring-handler` supports both synchronous and asynchronous Ring operation. Th
 
 Options:
 - `:allowed-origins` — collection of allowed Origin headers (`nil` permits all origins)
-- `:client-req-timeout-ms` — timeout for client requests in milliseconds (default: 120000)
-- `:sse-queue-capacity` — bounded buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
-- `:sse-replay-capacity` — bounded replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
+- `:client-req-timeout-ms` — legacy client request timeout in milliseconds (default: 120000)
+- `:prefer-sse?` — when true, use a request-scoped SSE response for every valid modern request instead of JSON (default: false)
+- `:sse-queue-capacity` — legacy per-session buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
+- `:sse-replay-capacity` — legacy per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
+- `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
+- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses; calling it after completion is a no-op. It can also be configured as `::mcp/register-cancel` in the server context.
 
 ### Synchronous vs asynchronous Ring
 
-The GET SSE channel behaves differently depending on which Ring arity your adapter invokes:
+For legacy clients, the GET SSE channel behaves differently depending on which
+Ring arity your adapter invokes:
 
 - **Synchronous (1-arity)**: the GET delivers any pending messages and detaches. Subsequent server-initiated requests/notifications are queued and delivered on the next `GET /mcp`.
 - **Asynchronous (3-arity)**: the SSE stream stays open and live server-initiated messages are written to it immediately, until the client disconnects or `DELETE /mcp` is called.
@@ -227,17 +369,54 @@ Use an async Ring adapter for live server-to-client streaming over a long-lived 
 
 ### Protocol headers
 
-After the initialize handshake the server returns a `Mcp-Session-Id` header. Clients **must** include that header on every subsequent `POST`, `GET`, and `DELETE` request, and **should** include `MCP-Protocol-Version: 2025-06-18` on non-initialize requests. `POST` requests must declare `Content-Type: application/json` and `Accept: application/json, text/event-stream`; `GET` requests must declare `Accept: text/event-stream`. Requests carrying an unknown session id receive `404 Not Found`; mismatched headers return `400 Bad Request` or `406 Not Acceptable`.
+**MCP 2026-07-28 clients** send every request as a `POST` without a session. Each
+request must carry `MCP-Protocol-Version` and `Mcp-Method` headers (plus `Mcp-Name`
+for `tools/call`, `resources/read`, `prompts/get`, and `Mcp-Param-*` for tool
+arguments annotated with `x-mcp-header`) matching the body; mismatches return
+`400` with a `-32020` HeaderMismatch error. Unknown methods return `404`. The
+response is a JSON object, or an SSE stream when the request asked for progress
+or log notifications, for `subscriptions/listen`, or when `:prefer-sse?` is true. Closing the stream cancels
+the request. `GET`/`DELETE` from modern clients return `405`.
+
+Annotate a tool argument for `Mcp-Param-*` mirroring with `server/mcp-header`. It
+accepts string, integer and boolean schemas (optionally nullable, e.g.
+`:type ["string" "null"]`) and throws on other types or an invalid header name:
+
+```clojure
+(server/obj-schema nil
+  {:region (server/mcp-header (server/str-schema "Region" nil) "Region") ; → Mcp-Param-Region
+   :query  (server/str-schema "SQL to run" nil)}
+  ["region" "query"])
+```
+
+Header names must be case-insensitively unique and annotated properties must be
+reachable from the schema root via `properties` only; `add-tool` checks this.
+
+**Legacy clients**: after the initialize handshake the server returns a `Mcp-Session-Id` header. Clients **must** include that header on every subsequent `POST`, `GET`, and `DELETE` request, and **should** include `MCP-Protocol-Version` on non-initialize requests. `POST` requests must declare `Content-Type: application/json` and `Accept: application/json, text/event-stream`; `GET` requests must declare `Accept: text/event-stream`. Requests carrying an unknown session id receive `404 Not Found`; mismatched headers return `400 Bad Request` or `406 Not Acceptable`.
 
 ## JSON Serializers
 
-You can write your own integration, by extending the `org.clojars.roklenarcic.mcp-server.json-rpc/JSONSerialization` protocol, but there are many available already:
+You can write your own integration by implementing
+`org.clojars.roklenarcic.mcp-server.json-rpc/JSONSerialization`, with
+`json-serialize` and `json-deserialize` methods. The provided adapters are:
 
 - org.clojars.roklenarcic.mcp-server.json.babashka/serde
 - org.clojars.roklenarcic.mcp-server.json.charred/serde
 - org.clojars.roklenarcic.mcp-server.json.cheshire/serde
 - org.clojars.roklenarcic.mcp-server.json.clj-data/serde
 - org.clojars.roklenarcic.mcp-server.json.jsonista/serde
+
+Each JSON adapter implements both `json-rpc/JSONSerialization` and the generic
+`serialization/Serialization` protocol on the same object. JSON-RPC transports
+and schema validators use the explicit JSON protocol; state providers use the
+generic `serialize` and `deserialize` methods.
+
+Non-JSON adapters implement only the generic protocol, e.g. for
+[request state](#multi-round-trip-requests); these cannot be used for JSON-RPC:
+
+- org.clojars.roklenarcic.mcp-server.serialization.edn/serde (no extra dependency)
+- org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde (io.github.tonsky/fast-edn)
+- org.clojars.roklenarcic.mcp-server.serialization.nippy/serde (com.taoensso/nippy, base64url encoded)
 
 Each requires its own dependency on the classpath. Some guidance on choosing:
 
@@ -251,19 +430,89 @@ Each requires its own dependency on the classpath. Some guidance on choosing:
 
 ```clojure
 [org.clojars.roklenarcic.mcp-server.server :as server]
-[org.clojars.roklenarcic.mcp-server.core :as core]
+[org.clojars.roklenarcic.mcp-server.core :as core]     ; legacy handler API + constructors
+[org.clojars.roklenarcic.mcp-server.modern :as modern] ; modern (2026-07-28) handler API, re-exports constructors
 [org.clojars.roklenarcic.mcp-server :as-alias mcp]
 ```
 
 ## Session Management
 
-The session is the central abstraction - it's a map stored in an atom that represents a client connection. Sessions allow you to:
+`server/make-session` creates the mutable server context atom. It holds server
+configuration, tools, prompts, resources, and application data such as database
+pools or a session store.
 
-- Store connection-specific data (database pools, authentication info)
-- Modify internal behavior (change RPC handlers)
-- Manage available tools, prompts, and resources
+- **Modern:** all requests served by an instance share this atom, exposed through
+  `modern/context`. On HTTP this includes different clients. Mutations persist
+  across requests; handlers dereference it to read current server state. Client
+  capabilities, client info, and transport metadata stay request-local.
+- **Legacy HTTP:** each initialized MCP session gets its own atom, copied from the
+  current server template. Later mutations of the template affect new sessions;
+  mutations of a live session affect that session's subsequent requests.
+- **Stdio:** the running stream uses the supplied atom, so its state naturally
+  persists across requests in either era.
+
+Modern MCP does not provide client session IDs. Applications can partition shared
+state by authenticated identity or explicit workflow handles as needed.
+
+```clojure
+(defn count-call [request _arguments]
+  (str (:calls (swap! (modern/context request) update :calls (fnil inc 0)))))
+```
 
 See the [Session Guide](doc/session.md) for detailed information (**essential reading**).
+
+## Dispatch Table and Application Handlers
+
+The context atom holds two registries with different responsibilities:
+
+| Context key | Purpose | Configuration API |
+|---|---|---|
+| `::mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/make-session` |
+| `::mcp/handlers` | Holds application tools, prompts, resource providers/templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/set-resources-handler`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
+
+For example, a tool call follows this path:
+
+```text
+JSON-RPC "tools/call" with params.name = "weather"
+  → transport selects the legacy or modern dispatch table
+  → built-in tools-call handler validates and routes the operation
+  → looks up "weather" under [::mcp/handlers :tools]
+  → calls its application :handler with the era-specific request and arguments
+```
+
+The application registry has roughly this shape (entries are absent until configured):
+
+```clojure
+{:tools {"weather" {:name "weather"
+                    :description "Get weather"
+                    :inputSchema weather-schema
+                    :handler weather-handler}}
+ :prompts {"summarize" {:name "summarize"
+                        :arguments []
+                        :handler summarize-handler}}
+ :resources resources-provider       ; implements the Resources protocol
+ :resource-templates [{:name "document" :uriTemplate "file:///{name}"}]
+ :completions {["ref/prompt" "summarize"] completion-handler}
+ :def-completion fallback-completion-handler}
+```
+
+Use the registration APIs to manage this registry. Adding a tool registers an
+application callback under a name; adding a dispatch method defines a JSON-RPC
+endpoint. Dispatch middleware receives `(context req-meta params)` and surrounds
+the protocol handler; application callbacks receive a `core/RequestExchange`
+(legacy) or `modern/Request` followed by their operation-specific arguments.
+
+Discovery derives advertised capabilities from the registered application
+features. Watches on the context/session atom automatically deliver list-change
+notifications when tools, prompts, or resource templates change. Modern delivery
+uses active `subscriptions/listen` requests with matching filters; legacy delivery
+uses the initialized session's sender. Resource-provider contents can change
+outside the atom, so call `server/notify-resources-list-changed` or
+`server/notify-resource-changed` for those changes.
+
+Both registries follow the [state scope described above](#session-management):
+modern requests share the server atom, while legacy HTTP sessions copy the
+template's current map into their own atoms at initialization.
 
 ## Execution Models
 
@@ -275,11 +524,56 @@ See the [Sync/Async Guide](doc/async.md) for different approaches.
 
 ## Handler Functions
 
-Most handlers receive an `exchange` parameter first. This is a `RequestExchange` object that contains the session and provides access to client communication functions.
+Most handlers receive an `exchange` parameter first. What it is depends on the
+protocol era of the request:
 
-Use `core/get-session` to extract the session from an exchange. Functions like `log-msg`, `list-roots`, and `sampling` send requests to the client and return CompletableFuture objects.
+- **Legacy** (2025-11-25 and earlier): a `core/RequestExchange`. Use the `core`
+  functions (`core/get-session`, `core/log-msg`, `core/report-progress`,
+  `core/list-roots`, `core/sampling`, `core/elicitation`, ...). Server to client
+  requests return CompletableFuture objects.
+- **Modern** (2026-07-28): a `modern/Request`. Use the `modern` functions
+  (`modern/context`, `modern/transport-meta`, `modern/request-meta`, `modern/report-progress`,
+  `modern/input-required`, ...).
 
-Outside of handlers, create an exchange from a session using `server/exchange`.
+The two are deliberately not unified: the eras differ too much in what they
+support and how.
+
+For background legacy client communication outside a handler, use
+`server/exchange` with the running stdio session atom or an actual live legacy
+HTTP client session. It supports session-level services such as logging,
+roots, sampling, and elicitation through that session's transport sender.
+The HTTP server template does not identify a client. This constructed exchange
+has no inbound request params or progress token; cancellation tracking requires
+request metadata identifying an in-flight request. Inside handlers, use the
+exchange supplied to you.
+
+For modern background resource notifications, call
+`server/notify-resource-changed` or `server/notify-resources-list-changed` with
+the server context atom. They deliver to matching active subscriptions.
+Tool, prompt, and resource-template registration changes also notify subscribers
+automatically. `server/exchange` always constructs a legacy exchange.
+
+### Supporting Both Eras
+
+Check what the handler received with `core/legacy-exchange?`:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.core :as core])
+
+(defn confirm-schema []
+  (server/obj-schema nil {:ok (server/bool-schema "Confirm")} ["ok"]))
+
+(defn delete-files [exchange {:keys [paths]}]
+  (if (core/legacy-exchange? exchange)
+    ;; legacy: ask the client directly
+    (some-> (core/elicitation exchange "Delete these files?" (confirm-schema))
+            (.thenApply (fn [{:keys [action]}]
+                          (if (= "accept" action) (do (delete! paths) "Deleted") "Cancelled"))))
+    ;; modern: multi round-trip request
+    (if-let [{:keys [confirm]} (modern/input-responses exchange)]
+      (if (= "accept" (:action confirm)) (do (delete! paths) "Deleted") "Cancelled")
+      (modern/input-required {"confirm" (modern/elicitation-input "Delete these files?" (confirm-schema))}))))
+```
 
 ## Error Handling
 
@@ -326,13 +620,12 @@ Tools can be added or removed from both template sessions and live sessions. Whe
 `server/tool` accepts the following optional keyword arguments (MCP 2025-06-18):
 
 - `:title` — human-readable display name; clients SHOULD prefer it over `name`.
-- `:annotations` — tool behavior hints, such as `:readOnlyHint`,
-  `:destructiveHint`, `:idempotentHint`, and `:openWorldHint`.
+- `:annotations` — tool behavior hints map (`:readOnlyHint`, `:destructiveHint`,
+  `:idempotentHint`, `:openWorldHint`); build it with `server/tool-annotations`.
 - `:output-schema` — JSON Schema describing the structure of `:structuredContent`
   the tool returns. See [Structured Tool Output](#structured-tool-output) below.
 - `:_meta` — map of arbitrary metadata to attach to the tool. Keys under
-  `:_meta` are preserved verbatim on the wire (no kebab→camelCase
-  transformation). See [Titles and Metadata](#titles-and-metadata).
+  `:_meta` are preserved verbatim on the wire. See [Titles and Metadata](#titles-and-metadata).
 
 ```clojure
 (server/tool
@@ -341,7 +634,7 @@ Tools can be added or removed from both template sessions and live sessions. Whe
   schema
   get-weather
   :title "Current Weather"
-  :annotations {:readOnlyHint true}
+  :annotations (server/tool-annotations :read-only-hint true)
   :_meta {"com.example/cost-tier" "premium"})
 ```
 
@@ -375,7 +668,7 @@ You can provide schemas as plain maps instead of using helper functions:
  :type "object"}
 ```
 
-Keywords are automatically converted to camelCase (e.g., `:exclusive-minimum` becomes `:exclusiveMinimum`).
+Schema maps are sent as written, so use JSON Schema keyword spelling (`:exclusiveMinimum`, `:additionalProperties`).
 </details>
 
 ### Tool Return Values
@@ -703,7 +996,7 @@ To remove the validator at runtime, pass `nil`:
 
 ### Custom validators
 
-Any object satisfying the `SchemaValidator` protocol works. The `json-impl` parameter is the session's `JSONSerialization` instance — use it to serialise to JSON strings if needed, or inspect the Clojure data directly:
+Any object satisfying the `SchemaValidator` protocol works. The `json-impl` parameter is the session's `JSONSerialization` instance — use `json-rpc/json-serialize` to serialise to JSON strings if needed, or inspect the Clojure data directly:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.protocol :as p])
@@ -781,10 +1074,8 @@ prompts, resources, resource templates, and a few result envelopes:
 
 ### Verbatim wire encoding for `:_meta`
 
-Most spec keys go through a kebab→camelCase rewrite when written to the
-wire (e.g. `:exclusive-minimum` becomes `:exclusiveMinimum`). The
-contents of `:_meta` are deliberately **not** rewritten — the
-serializer copies them through untouched. This lets you put reverse-DNS
+No keys are rewritten on the way to the wire, and `:_meta` is copied
+through untouched. This lets you put reverse-DNS
 identifiers, snake_case keys, or any other custom-formatted keys into
 `:_meta` and have them appear exactly as written:
 
@@ -800,6 +1091,11 @@ verbatim.
 
 ## Client Communication
 
+Examples below use `core` (legacy exchange). Logging, progress, request
+metadata and cancellation work the same under the modern era with the
+same-named functions in `modern`. Roots, sampling and elicitation requests are
+legacy only; the modern era uses [Multi Round-Trip Requests](#multi-round-trip-requests).
+
 ### Logging
 
 Send log messages to the client:
@@ -808,6 +1104,11 @@ Send log messages to the client:
 (core/log-msg exchange :info "tool.weather" "Fetching weather data from weather.com" 
               {:credits-left 20000})
 ```
+
+Under the modern era (`modern/log-msg`) log messages are only sent if the
+request asked for them (log level in `_meta`). Logging is deprecated in MCP 2026-07-28 (SEP-2577):
+`modern/log-msg` still works but logs a warning on first use. Log to stderr
+(stdio) or use OpenTelemetry instead.
 
 ### Progress Reporting
 
@@ -826,11 +1127,11 @@ Report progress updates during long-running operations:
                                 :message "Almost finished processing..."})
 ```
 
-Progress reporting returns `true` if the progress was sent to the client, or `false` if there's no progress token available (which means the client didn't request progress updates).
+Progress reporting returns `true` if the progress was sent to the client, or `false` if there's no progress token available (which means the client didn't request progress updates) or no channel to send it on.
 
 ### Listing Roots
 
-Roots can be listed via `exchange`, returning a CompletableFuture. If client declares the ability to notify on root list
+*Legacy only.* Roots can be listed via `exchange`, returning a CompletableFuture. If client declares the ability to notify on root list
 changes, then the roots are cached, with cached being cleared based on client's notification.
 
 ```clojure
@@ -859,7 +1160,7 @@ Register callbacks for when client roots change:
 
 ### Sampling
 
-Request text generation from the client:
+*Legacy only.* Request text generation from the client:
 
 ```clojure
 ;; Simple sampling request
@@ -902,6 +1203,10 @@ Request text generation from the client:
 
 ### Elicitation
 
+> Server-to-client elicitation, sampling and roots requests are only available
+> to legacy (2025-11-25 and earlier) clients. Under the modern era use
+> `modern/input-required` (see [Multi Round-Trip Requests](#multi-round-trip-requests)).
+
 Elicitation lets a server ask the user (via the client) for structured
 input mid-flight. Unlike sampling, the client doesn't generate the
 response with an LLM — it presents the request to the user and returns
@@ -937,10 +1242,156 @@ The result envelope contains `:action` (one of `"accept"`, `"decline"`,
 `"cancel"`) and, when accepted, `:content` carrying the user's response
 matching the requested schema.
 
+### Multi Round-Trip Requests
+
+MCP 2026-07-28 replaces server-to-client requests with Multi Round-Trip Requests:
+a tool, prompt or resource handler returns `modern/input-required` with the input
+it needs; the client gathers it and retries the request, and the handler is
+called again with the responses. This is **modern only**: a legacy handler
+returning `input-required` gets an internal error. Legacy handlers use
+`core/elicitation`, `core/sampling` and `core/list-roots` instead.
+
+```clojure
+(server/tool "delete-files" "Deletes files" schema
+  (fn [exchange {:keys [paths]}]
+    (if-let [{:keys [confirm]} (modern/input-responses exchange)]
+      (if (= "accept" (:action confirm))
+        (do (delete! paths) "Deleted")
+        "Cancelled")
+      (modern/input-required
+        {"confirm" (modern/elicitation-input
+                     "Delete these files?"
+                     (server/obj-schema nil {:ok (server/bool-schema "Confirm")} ["ok"]))}))))
+```
+
+Input request constructors: `modern/elicitation-input`, `modern/elicitation-url-input`,
+`modern/sampling-input`, `modern/roots-input`. `sampling-input` and `roots-input` are
+deprecated in MCP 2026-07-28 ([SEP-2577](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging.md));
+they still work but log a warning on first use. `modern/input-responses` returns a map of
+the request keys (as parsed by the configured JSON adapter) to the client's results,
+exactly as the client sent them. The continuation-style `mrtr/=>` API preserves
+the string or keyword keys declared in its input map.
+
+An optional opaque `request-state` string (second argument to `input-required`)
+is echoed back by the client and available via `modern/request-state`. It is
+attacker-controlled. The `org.clojars.roklenarcic.mcp-server.request-state`
+namespace provides state providers that turn a value into such a string and
+verify it on the way back in:
+
+| Provider | requestState | Client can read the value |
+|---|---|---|
+| `hmac-provider` | serialized value + HMAC-SHA256 | yes |
+| `ed25519-provider` | serialized value + Ed25519 signature | yes |
+| `aes-gcm-provider` | AES-128-GCM encrypted value | no |
+| `kv-provider` | random 256-bit handle, value kept in a `KVStore` (`memory-store` provided) | no |
+
+Every state has an expiry (`:ttl-ms`, default 15 minutes) and a binding that
+must be equal on emit and recall, e.g. the authenticated principal and the
+operation. Signed and encrypted providers take a `:serializer` (see
+[Serializers](#json-serializers)); EDN or Nippy preserve Clojure types.
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.request-state :as rs]
+         '[org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
+
+(def states (rs/aes-gcm-provider (rs/aes-key key-bytes) {:serializer (edn/serde) :ttl-ms 600000}))
+
+(fn [request {:keys [paths]}]
+  (let [binding {:principal (current-user request) :operation ["tools/call" "delete-files"]}]
+    (if-let [token (modern/request-state request)]
+      (let [{:keys [step]} (rs/recall-state states binding token)]
+        ...)
+      (modern/input-required {"confirm" (modern/elicitation-input "Delete?" schema)}
+                             (rs/emit-state states binding {:step 1})))))
+```
+
+`recall-state` throws `ex-info` with `:type ::rs/invalid-state` and a `:reason`
+(`:missing`, `:malformed`, `:verification-failed`, `:expired`,
+`:binding-mismatch`, `:not-found`). States can be recalled repeatedly until they
+expire; neither signing nor encryption prevents replay within that window.
+`memory-store` does not start a thread: call `rs/cleanup!` periodically.
+
+If the client did not declare the needed capability (e.g. `elicitation`), the
+request fails with `-32021` MissingRequiredClientCapability.
+
+#### Continuation-style MRTR
+
+The `mrtr` namespace uses `org.clojure/tools.analyzer.jvm` 1.3.2 for compile-time
+analysis. It is included as a library dependency.
+
+Define suspending functions with `mrtr/defn` and use `mrtr/=>` with automatic
+lexical capture. `(mrtr/wrap-mrtr handler)` supplies a process-local memory
+store and secure random handles, supporting arbitrary captured objects.
+For serialization-backed storage, `mrtr/=*>` checks captures for plain data and
+leaves direct global references (including higher-order function arguments)
+late-bound on resume. `mrtr/=>` retains unrestricted value-capture semantics.
+See [Storage and portability](doc/mrtr.md#storage-and-portability).
+
+```clojure
+(mrtr/defn confirm [_request {:keys [amount]}]
+  (let [{:keys [answer]} (mrtr/=> {:answer (modern/elicitation-input "Proceed?" schema)})]
+    (process-answer amount answer)))
+
+(def handler (mrtr/wrap-mrtr confirm))
+```
+
+For requests distributed across server processes, use the same macros with
+an explicitly configured shared KV or serialization-backed state provider.
+Captured values must be supported by that provider. `=>` evaluates to the client
+answer map on retry, preserving locals and evaluation order. Lexical suspension
+supports expressions, branches and loops; suspension inside callbacks or
+try/finally and thread-bound scopes is rejected at compile time.
+
+Continuation tokens are automatically bound to the RPC method and tool/prompt
+name or resource URI. Use `(mrtr/wrap-mrtr provider binding-fn handler)` to
+add application context checks, for example a binding function returning
+`{:principal (current-user request)}`. The function receives the handler's
+arguments and runs on every invocation; its result must remain equal on retries.
+
+See the [MRTR Continuations Guide](doc/mrtr.md) for setup, multi-stage flows,
+capture rules, missing responses, and state-provider choices.
+
+### Subscriptions
+
+`modern/notification-sender` returns a sender `(fn [method params] ...)`. The
+library builds and serializes the JSON-RPC notification envelope. It returns `nil` when no channel is
+available (for example, an HTTP request answered with plain JSON). On HTTP it
+writes only to the originating request's SSE response stream while that stream
+is open; on stdio it writes to the output stream. Use it for notifications
+associated with that request; client input is requested through MRTR. Sending
+failures propagate as exceptions; the sender's return value is not a delivery
+acknowledgement.
+
+Modern clients open `subscriptions/listen` streams to receive list-changed and
+resource-updated notifications. Changes to the session template (adding or
+removing tools, prompts, resource templates) are delivered automatically; call
+`server/notify-resource-changed` / `server/notify-resources-list-changed` for
+resource changes, and `server/stop-subscriptions` to end all streams gracefully
+on shutdown.
+
+### Customizing the dispatch
+
+See [Dispatch Table and Application Handlers](#dispatch-table-and-application-handlers)
+for the distinction between protocol endpoints and registered application callbacks.
+
+`server/make-dispatch` returns a dispatch with a legacy and a modern table;
+middleware passed to it is applied to both. Add custom methods with
+`server/assoc-method`, which applies the era specific middleware (initialization
+check for legacy, `_meta` validation and result decoration for modern):
+
+```clojure
+(-> (server/make-dispatch)
+    (server/assoc-method "x/hello" (fn [rpc-session req-meta params] {:hi true}))
+    (server/add-async-to-dispatch))
+```
+
+A plain map dispatch (the pre 2026-07-28 API) is still accepted and used as the
+legacy table.
+
 ### Request Metadata
 
 Every MCP request can carry a top-level `:_meta` map (MCP 2025-06-18).
-Handlers can read it with `core/request-_meta`:
+Handlers can read it with `core/request-_meta` (legacy) or `modern/request-meta` (modern):
 
 ```clojure
 (defn my-tool [exchange args]
@@ -955,11 +1406,11 @@ The map is exposed verbatim — keys are not transformed. Use it to read
 correlation IDs, feature flags, or any other request-scoped metadata the
 client decides to attach.
 
-`request-_meta` returns `nil` when the client did not include `:_meta`.
+`request-_meta` (`request-meta` in `modern`) returns `nil` when the client did not include `:_meta`.
 
 ### Cancelling Server Requests to Client
 
-When your server makes requests to the client (`list-roots`, `sampling`), you can cancel them using the `CompletableFuture` cancel method. When cancelled with `mayInterruptIfRunning=true`, the client is automatically notified:
+*Legacy only.* When your server makes requests to the client (`list-roots`, `sampling`), you can cancel them using the `CompletableFuture` cancel method. When cancelled with `mayInterruptIfRunning=true`, the client is automatically notified:
 
 ```clojure
 ;; Start a request to the client
@@ -976,6 +1427,12 @@ If future is derefed it will throw an Exception (as per usual Future contract).
 ### Handling Client Cancellation Requests
 
 When the client cancels a request to your server (like a tool call), your handlers can detect this and respond appropriately:
+
+Use `core/req-cancelled-future` for legacy exchanges or
+`modern/req-cancelled-future` for modern requests. Legacy clients and modern
+stdio clients cancel with `notifications/cancelled`. Modern HTTP clients cancel
+by closing the response stream; keep-alive writes or the `:register-cancel`
+integration detect the disconnect. Modern HTTP rejects `notifications/cancelled`.
 
 ```clojure
 (defn long-running-tool [exchange arguments]
@@ -1021,14 +1478,15 @@ The handlers in the dispatch table will be changed to:
 
 Note that this is how Reitit works, `middleware1` is outer-most.
 
-Here's an example middleware:
+Here's an HTTP credential middleware example using identity attached by your
+authentication middleware to the Ring request map:
 
 ```
 (defn wrap-check-credentials
   "Checks credentials"
   [handler]
   (fn check-credentials [rpc-session req-meta params]
-    (if (:user-id @rpc-session)
+    (if (:user-id req-meta)
       (handler rpc-session req-meta params)
       (c/invalid-params "Wrong access."))))
 ```
@@ -1064,8 +1522,10 @@ For HTTP transports, `req-meta` starts as the Ring request map, so transport-lev
 application-specific data to that map before JSON-RPC dispatch. For stream transports, `req-meta` starts as `nil`.
 
 The JSON-RPC layer also adds namespaced metadata to `req-meta`, such as `::mcp/request-id` when a request id is present.
-When a `RequestExchange` is created for a tool, prompt, resource, or completion handler, request `params._meta` is exposed
-as `::mcp/request-_meta` and can be read with `core/request-_meta`.
+Handlers read this transport metadata with `core/req-meta` (legacy) or
+`modern/transport-meta` (modern). It is never stored in the shared modern context.
+Request `params._meta` is read with `core/request-_meta` (legacy, stored in `req-meta` as `::mcp/request-_meta`) or
+`modern/request-meta` (modern). Modern transport metadata contains no request params.
 
 ## License
 

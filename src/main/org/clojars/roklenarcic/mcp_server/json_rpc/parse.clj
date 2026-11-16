@@ -6,26 +6,40 @@
   "JSON-RPC 2.0 error code for parse errors."
   -32700)
 
-(def ^:const INVALID_REQUEST 
+(def ^:const INVALID_REQUEST
   "JSON-RPC 2.0 error code for invalid requests."
   -32600)
 
-(def ^:const METHOD_NOT_FOUND 
+(def ^:const METHOD_NOT_FOUND
   "JSON-RPC 2.0 error code for method not found."
   -32601)
 
-(def ^:const INVALID_PARAMS 
+(def ^:const INVALID_PARAMS
   "JSON-RPC 2.0 error code for invalid parameters."
   -32602)
 
-(def ^:const INTERNAL_ERROR 
+(def ^:const INTERNAL_ERROR
   "JSON-RPC 2.0 error code for internal errors."
   -32603)
 
 ;; MCP-specific error codes
-(def ^:const RESOURCE_NOT_FOUND 
+(def ^:const RESOURCE_NOT_FOUND
   "MCP-specific error code for resource not found."
   -32002)
+
+(def ^:const HEADER_MISMATCH
+  "MCP 2026-07-28 error code: HTTP headers do not match the request body, or
+  required headers are missing/malformed."
+  -32020)
+
+(def ^:const MISSING_REQUIRED_CLIENT_CAPABILITY
+  "MCP 2026-07-28 error code: processing the request requires a client
+  capability the client did not declare."
+  -32021)
+
+(def ^:const UNSUPPORTED_PROTOCOL_VERSION
+  "MCP 2026-07-28 error code: the requested protocol version is not supported."
+  -32022)
 
 (defrecord Parsed [id result error method params item-type])
 
@@ -103,7 +117,7 @@
    Returns a Parsed record or nil if the message is invalid."
   [{:keys [jsonrpc method id params result error] :as msg}]
   (log/trace "Parsing JSON-RPC message - method:" method "id:" id "has-result:" (some? result) "has-error:" (some? error))
-  
+
   (cond
     (not= "2.0" jsonrpc)
     (do

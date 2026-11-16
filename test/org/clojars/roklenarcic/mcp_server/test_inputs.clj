@@ -1,13 +1,13 @@
 (ns org.clojars.roklenarcic.mcp-server.test-inputs
-  (:require [clojure.java.io :as io]
+  (:require #_[org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+   [charred.api :as json]
+            [clojure.java.io :as io]
             [clojure.test :refer :all]
-            [charred.api :as json]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.handler.init :as init]
-    #_[org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (clojure.lang IFn)
@@ -61,10 +61,10 @@
         os2 (PipedOutputStream.)
         out (PipedInputStream. os2)
         session (server/make-session
-                  (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" true)
+                 (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" true)
                   ;(charred/serde {})
-                  (cheshire/serde {})
-                  {})
+                 (cheshire/serde {})
+                 {})
         stdin (io/writer os)
         ^BufferedReader stdout (io/reader out)]
     (future (try (streams/run session is os2 {})

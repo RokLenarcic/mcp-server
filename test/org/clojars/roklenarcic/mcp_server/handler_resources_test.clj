@@ -1,11 +1,12 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-resources-test
   (:require [clojure.test :refer :all]
-            [org.clojars.roklenarcic.mcp-server.handler.resources :as resources]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [matcher-combinators.test]
             [matcher-combinators.matchers :as m]
+            [matcher-combinators.test]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
+            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server])
   (:import (clojure.lang ExceptionInfo)))
 
@@ -87,16 +88,16 @@
     (let [exchange (atom {})
           resource-obj {:uri "file:///error.txt"
                         :handler (fn [exchange uri] (throw (ex-info "Resource error" {})))}]
-      (is (thrown? ExceptionInfo (resources/resources-read exchange resource-obj))))))
+      (is (thrown? ExceptionInfo (resources/resources-read nil resource-obj))))))
 
 (deftest resources-subscribe-test
   (testing "Subscribe to resource"
     (let [session (atom {::mcp/handlers {:resources (lookup/lookup-map true)}})
           exchange (server/exchange session)
           resource-obj {:uri "file:///test.txt"}]
-      (is (= {} (resources/subscribe exchange resource-obj)))
+      (is (= {} (l.resources/subscribe exchange resource-obj)))
       (is (= #{"file:///test.txt"} (::mcp/resource-subscriptions @session)))
-      (is (= {} (resources/unsubscribe exchange resource-obj)))
+      (is (= {} (l.resources/unsubscribe exchange resource-obj)))
       (is (= #{} (::mcp/resource-subscriptions @session))))))
 
 (deftest resources-templates-list-test
@@ -190,7 +191,7 @@
           session (atom {::mcp/send-to-client send-fn
                          ::mcp/initialized? true
                          ::mcp/handlers {:resources (lookup/lookup-map true)}})
-          _ (resources/notify-changed session "file:///test.txt")]
+          _ (l.resources/notify-changed session "file:///test.txt")]
       ;; Should not send notification since not subscribed - depends on implementation
       (is (vector? @notifications))))
 
@@ -199,7 +200,7 @@
           send-fn (fn [session method params] (swap! notifications conj {:method method :params params}))
           session (atom {::mcp/initialized? true})
           _ (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification send-fn]
-              (resources/notify-changed-list session))]
+              (l.resources/notify-changed-list session))]
       (is (match? [{:method "notifications/resources/list_changed" :params nil}]
                   @notifications)))))
 
@@ -252,9 +253,9 @@
 
   (testing "ResourceReadResult wrapper attaches :_meta verbatim (single ResourceResponse)"
     (let [wrapped (c/resource-read-result
-                    (c/resource "Hello, World!" "text/plain" nil)
-                    :_meta {:com.example/cache-id "abc-123"
-                            :other-key "v"})
+                   (c/resource "Hello, World!" "text/plain" nil)
+                   :_meta {:com.example/cache-id "abc-123"
+                           :other-key "v"})
           result (#'resources/get-resource-result wrapped "file:///test.txt")]
       (is (= {:contents [{:uri "file:///test.txt"
                           :text "Hello, World!"
@@ -265,9 +266,9 @@
 
   (testing "ResourceReadResult wrapper accepts a collection"
     (let [wrapped (c/resource-read-result
-                    [(c/resource "A" "text/plain" nil)
-                     (c/resource "B" "text/plain" nil)]
-                    :_meta {:trace "x"})
+                   [(c/resource "A" "text/plain" nil)
+                    (c/resource "B" "text/plain" nil)]
+                   :_meta {:trace "x"})
           result (#'resources/get-resource-result wrapped "file:///test.txt")]
       (is (= {:contents [{:uri "file:///test.txt"
                           :text "A"
@@ -280,7 +281,7 @@
 
   (testing "ResourceReadResult wrapper without :_meta omits the key"
     (let [wrapped (c/resource-read-result
-                    (c/resource "X" "text/plain" nil))
+                   (c/resource "X" "text/plain" nil))
           result (#'resources/get-resource-result wrapped "file:///test.txt")]
       (is (= {:contents [{:uri "file:///test.txt"
                           :text "X"
@@ -302,7 +303,9 @@
 (deftest add-resources-handlers-test
   (testing "Add resource handlers to dispatch table"
     (let [initial-handlers {"ping" (fn [session params] {})}
-          enhanced-handlers (resources/add-resources-handlers initial-handlers)]
+          enhanced-handlers (-> initial-handlers
+                                resources/add-resources-handlers
+                                l.resources/add-subscription-handlers)]
       (is (contains? enhanced-handlers "ping"))
       (is (contains? enhanced-handlers "resources/list"))
       (is (contains? enhanced-handlers "resources/read"))
@@ -317,12 +320,11 @@
           resource-obj {:uri "file:///error.txt"
                         :handler (fn [exchange uri] (throw (RuntimeException. "Handler error")))}]
       ;; Should be handled gracefully by papply
-      (is (thrown? Exception (resources/resources-read exchange resource-obj)))))
+      (is (thrown? Exception (resources/resources-read nil resource-obj)))))
 
   (testing "Invalid resource object structure"
     (let [exchange (atom {})
           invalid-resource {:uri "file:///test.txt"
                             ;; Missing :handler key
                             }]
-      (is (thrown? Exception (resources/resources-read exchange invalid-resource))))))
-
+      (is (thrown? Exception (resources/resources-read nil invalid-resource))))))

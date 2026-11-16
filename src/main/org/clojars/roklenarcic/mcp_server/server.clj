@@ -1,33 +1,39 @@
 (ns org.clojars.roklenarcic.mcp-server.server
   "This namespace provides the main server implementation for MCP (Model Context Protocol).
    It includes session management, handler registration, and server lifecycle management."
-  (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
-            [org.clojars.roklenarcic.mcp-server.handler.init :as h.init]
             [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
-            [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as h.completions]
+            [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
+            [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.handler.prompts :as h.prompts]
             [org.clojars.roklenarcic.mcp-server.handler.resources :as h.resources]
+            [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as h.tools]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
+            [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [map-of ?assoc]])
   (:import (java.util.concurrent Executors)))
 
+(def shared-functions
+  "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
+  (-> {"notifications/cancelled" handler/handle-request-cancelled
+       "completion/complete" h.completions/handler}
+      h.resources/add-resources-handlers
+      h.prompts/add-prompt-handlers
+      h.tools/add-tool-handlers))
+
 (def mcp-functions
-  "Core MCP function dispatch table mapping method names to handlers."
-  (-> {"ping" (fn [_ _ _] {})  ; Basic ping handler for connectivity testing
-       :client-resp rpc/handle-client-response  ; Handle responses from client
-       "logging/setLevel" h.logging/logging-set-level  ; Set logging level
-       "notifications/roots/list_changed" handler/handle-changed-root  ; Handle root changes
-       "notifications/cancelled" handler/handle-request-cancelled
-       "notifications/progress" handler/handle-progress  ; Handle progress notification
-       "completion/complete" h.completions/handler}  ; Handle completion requests
-      h.init/add-init-handlers      ; Add initialization handlers
-      h.resources/add-resources-handlers  ; Add resource management handlers
-      h.prompts/add-prompt-handlers       ; Add prompt handlers
-      h.tools/add-tool-handlers))         ; Add tool handlers
+  "Core MCP dispatch: a Dispatch record with a :legacy table (initialize
+   handshake, protocol versions 2025-11-25 and earlier) and a :modern table
+   (per-request _meta, protocol version 2026-07-28)."
+  (rpc/->Dispatch (l.dispatch/legacy-table shared-functions)
+                  (h.modern/modern-table shared-functions)))
 
 (defn add-tool
   "Adds a tool to a session and notifies the client.
@@ -39,6 +45,7 @@
    Returns the session atom."
   [session tool-spec]
   (log/info "Adding tool:" (:name tool-spec))
+  (mcp-headers/validate-tool! tool-spec)
   (swap! session update-in [::mcp/handlers :tools] assoc (:name tool-spec) tool-spec)
   session)
 
@@ -112,20 +119,19 @@
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
    - :_meta - map of arbitrary metadata to attach to this template. Keys
-     under :_meta are preserved verbatim on the wire (no kebab→camelCase
-     transformation).
+     under :_meta are preserved verbatim on the wire.
 
    Optional keyword arguments (MCP 2025-11-25):
    - :icons - vector of icon maps for display in user interfaces. Each map
-     has :src (required), and optionally :mime-type, :sizes, :theme.
+     has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon).
 
    Returns the session atom."
   ([session uri-template name description mime-type]
    (add-resource-template session uri-template name description mime-type nil))
   ([session uri-template name description mime-type annotations & {:keys [title _meta icons]}]
    (log/info "Adding resource template:" name "for URI template:" uri-template)
-    (let [spec (-> (map-of uri-template name description mime-type)
-                   (?assoc :annotations annotations :title title :_meta _meta :icons icons))]
+   (let [spec (-> {:uriTemplate uri-template :name name :description description :mimeType mime-type}
+                  (?assoc :annotations annotations :title title :_meta _meta :icons icons))]
      (swap! session update-in
             [::mcp/handlers :resource-templates]
             (fn [templates] (conj (or templates []) (h.resources/->resource-template spec)))))
@@ -222,53 +228,96 @@
   session)
 
 (defn make-dispatch
-  "Creates a dispatch table for JSON-RPC calls with the specified middleware.
-   
+  "Creates a dispatch for JSON-RPC calls with the specified middleware.
+
    Parameters:
    - middleware: (optional) middleware stack to apply
-   
-   This applies middleware to all endpoints in the dispatch table.
-   See documentation on customizing this dispatch.
-   
-   Returns a configured dispatch table."
+
+   The dispatch has a legacy table and a modern table; the middleware is
+   applied to all endpoints in both. See documentation on customizing this
+   dispatch.
+
+   Returns a configured Dispatch."
   ([] (make-dispatch []))
   ([middleware] (rpc/with-middleware mcp-functions middleware)))
 
+(defn assoc-method
+  "Adds a custom method handler to a dispatch.
+
+   The handler is (fn [rpc-session req-meta params] result). Era specific
+   middleware is applied automatically: legacy handlers require an initialized
+   session, modern handlers get _meta validation, the shared server context atom
+   and result decoration.
+
+   Parameters:
+   - dispatch: Dispatch created with make-dispatch
+   - method: method name string
+   - handler: handler function
+   - era: (optional) :legacy or :modern to add to one table only, default both
+
+   Note that middleware given to make-dispatch is not applied to handlers added
+   with this function; apply it with rpc/with-middleware if needed.
+
+   Returns the updated Dispatch."
+  ([dispatch method handler]
+   (-> dispatch
+       (assoc-method method handler :legacy)
+       (assoc-method method handler :modern)))
+  ([dispatch method handler era]
+   (let [dispatch (if (rpc/dispatch? dispatch) dispatch (rpc/->Dispatch dispatch (:modern mcp-functions)))]
+     (case era
+       :legacy (assoc-in dispatch [:legacy method] (l.client/wrap-check-init handler))
+       :modern (assoc-in dispatch [:modern method] (h.modern/wrap-modern-request handler))))))
+
 (defn add-async-to-dispatch
   "Makes every function in the dispatch table run asynchronously with the provided executor.
-   
+
    Parameters:
    - dispatch: the dispatch table to modify
    - executor: (optional) executor to use, defaults to virtual threads if available or cached thread pool
-   
+
    Effectively wraps the dispatch table with wrap-executor middleware.
-   
+
    Returns the modified dispatch table."
   ([dispatch]
    (add-async-to-dispatch
-     dispatch
-     (if (util/runtime-vthreads?)
-       (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-           (.invoke nil (make-array Class 0)))
-       (Executors/newCachedThreadPool))))
+    dispatch
+    (if (util/runtime-vthreads?)
+      (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+          (.invoke nil (make-array Class 0)))
+      (Executors/newCachedThreadPool))))
   ([dispatch executor]
    (rpc/with-middleware dispatch [[rpc/wrap-executor executor]])))
 
+(defn- normalize-dispatch
+  "A plain map dispatch (pre 2026-07-28 API) is used as the legacy table; the
+   default modern table is used alongside it."
+  [dispatch]
+  (cond
+    (nil? dispatch) (make-dispatch)
+    (rpc/dispatch? dispatch) dispatch
+    :else (do (log/warn "Plain map dispatch table is treated as the legacy table; the default modern (2026-07-28) table is used alongside it. Use make-dispatch and assoc-method to customize both.")
+              (rpc/->Dispatch dispatch (:modern mcp-functions)))))
+
 (defn make-session
-  "Make a primordial session:
+  "Creates a mutable server context atom. Modern requests share this atom;
+   HTTP legacy sessions copy its current map into their own atoms at initialization.
+   Request-specific modern client metadata is kept separate from this context.
    
    Mandatory parameters:
    - server-info: map with :name, :version, :instructions, and optional :logging keys
-   - json-serialization: JSONSerialization instance (see json package namespaces for implementations)
+   - json-serialization: json-rpc/JSONSerialization instance (see json package namespaces for implementations)
 
    Optional params (they have defaults):
    - context is a map of anything you want available to handlers
    - dispatch is RPC dispatch table, use make-dispatch to make your own"
   ([server-info json-serialization context]
    (make-session server-info json-serialization context nil))
-   ([server-info json-serialization context dispatch]
-    (-> (rpc/base-session context server-info json-serialization (or dispatch (make-dispatch)))
-        (atom))))
+  ([server-info json-serialization context dispatch]
+   (doto (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
+             (assoc ::mcp/subscriptions (h.subscriptions/registry))
+             (atom))
+     (add-watch ::subscriptions h.subscriptions/template-watcher))))
 
 (defn set-page-size
   "Enables cursor-based pagination for list operations (tools/list, prompts/list,
@@ -334,17 +383,37 @@
   (streams/run session-template input-stream output-stream opts))
 
 (defn notify-resource-changed
-  "Notifies the client that a resource has changed, if subscriptions are enabled
-   and the client has subscribed to this URI.
-   
+  "Notifies clients that a resource has changed.
+
+   Modern (2026-07-28) clients receive notifications/resources/updated on their
+   subscriptions/listen streams if they subscribed to the URI. For a legacy
+   session, the client is notified if subscriptions are enabled and the client
+   has subscribed to this URI.
+
    Parameters:
-   - session: the session atom
+   - session: the session atom (session template, or a legacy session)
    - uri: URI of the resource that changed"
-  [session uri] 
-  (h.resources/notify-changed session uri))
+  [session uri]
+  (notify/resource-updated session uri))
+
+(defn notify-resources-list-changed
+  "Notifies clients that the list of resources has changed (for resource
+   providers that support list changed notifications).
+
+   Parameters:
+   - session: the session atom (session template, or a legacy session)"
+  [session]
+  (notify/resources-list-changed session))
+
+(defn stop-subscriptions
+  "Gracefully ends all modern subscriptions/listen streams of the session
+   template, e.g. on shutdown."
+  [session]
+  (some-> (::mcp/subscriptions @session) h.subscriptions/close-all))
 
 (defn notify-elicitation-complete
-  "Sends notifications/elicitation/complete to the client (MCP 2025-11-25).
+  "Sends notifications/elicitation/complete to the client (MCP 2025-11-25,
+   legacy sessions only; removed in 2026-07-28).
 
    Call this when an out-of-band URL-mode elicitation interaction completes on the
    server side, to inform the client that it may retry the original request.
@@ -357,9 +426,22 @@
                          {:elicitationId elicitation-id}))
 
 (defn exchange
-  "Converts a session atom to a RequestExchange object."
+  "Creates a legacy session-level RequestExchange for background client
+   communication (logging, roots, sampling, elicitation) outside a handler.
+
+   For stdio, supply the running server's session atom. For legacy HTTP,
+   supply the actual live client session, not the server template. The session
+   must have a transport sender installed for client communication.
+
+   This does not represent an inbound request: it has no request params or
+   progress token. Cancellation tracking is available only when req-meta
+   identifies an in-flight request. Inside handlers, use the supplied exchange.
+
+   It always creates a legacy exchange. For modern background resource
+   notifications use notify-resource-changed or notify-resources-list-changed
+   with the server context atom; these deliver through subscriptions."
   ([session] (exchange session nil))
-  ([session req-meta] (handler/create-req-session session req-meta {})))
+  ([session req-meta] (l.client/create-req-session session req-meta {})))
 
 (defn server-info
   "Creates server information and capabilities configuration.
@@ -389,10 +471,18 @@
    - :title - human-readable display name for the server/client implementation
    - :description - description of the server
    - :icons - vector of icon maps, each with :src (required), and optionally
-     :mime-type, :sizes (vector of strings), and :theme (\"light\" or \"dark\")
-   - :website-url - URL of the server's website"
-  [info & {:keys [title description icons website-url]}]
-  (?assoc info :title title :description description :icons icons :websiteUrl website-url))
+     :mimeType, :sizes (vector of strings), and :theme (\"light\" or \"dark\")
+   - :website-url - URL of the server's website
+
+   Optional keyword arguments (MCP 2026-07-28):
+   - :cache - map with :ttl-ms (freshness hint in milliseconds, default 0) and
+     :scope (\"public\" or \"private\", default \"private\") used for ttlMs and
+     cacheScope on list, read and discover results
+   - :extensions - map of extension identifiers to settings maps, advertised in
+     the capabilities"
+  [info & {:keys [title description icons website-url cache extensions]}]
+  (?assoc info :title title :description description :icons icons :websiteUrl website-url
+          :cache cache :extensions extensions))
 
 (defn icon
   "Creates an icon specification (MCP 2025-11-25) for use with tools, prompts,
@@ -418,12 +508,11 @@
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
    - :_meta - map of arbitrary metadata to attach to this prompt. Keys
-     under :_meta are preserved verbatim on the wire (no kebab→camelCase
-     transformation).
+     under :_meta are preserved verbatim on the wire.
 
    Optional keyword arguments (MCP 2025-11-25):
    - :icons - vector of icon maps for display in user interfaces. Each map
-     has :src (required), and optionally :mime-type, :sizes, :theme."
+     has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon)."
   [name description required-args optional-args handler & {:keys [title _meta icons]}]
   (-> (map-of name description required-args optional-args handler)
       (?assoc :title title :_meta _meta :icons icons)))
@@ -479,6 +568,25 @@
   [description]
   {:type "boolean" :description description})
 
+(defn mcp-header
+  "Marks a property schema to be mirrored by clients into the
+   Mcp-Param-{header-name} HTTP header (MCP 2026-07-28 x-mcp-header
+   annotation), e.g.
+
+     {:region (mcp-header (str-schema \"Region\" nil) \"Region\")}
+
+   The schema must be a string, integer or boolean schema, optionally nullable
+   (e.g. :type [\"string\" \"null\"]), and header-name a non-empty HTTP
+   field-name token. Throws otherwise. Uniqueness of header names and that the
+   property is reachable from the input schema root via `properties` only are
+   checked when the tool is added."
+  [schema header-name]
+  (let [errors (mcp-headers/property-errors header-name (or (:type schema) (get schema "type")))]
+    (when (seq errors)
+      (throw (ex-info (str "Invalid x-mcp-header " (pr-str header-name) ": " (str/join "; " errors))
+                      {:header header-name :schema schema :errors errors})))
+    (assoc schema :x-mcp-header header-name)))
+
 (defn arr-schema
   "Creates an array JSON schema.
    
@@ -510,6 +618,26 @@
            :description description :properties properties :required required :type "object"
            :additionalProperties additionalProperties :patternProperties patternProperties)))
 
+(defn tool-annotations
+  "Creates a ToolAnnotations map (MCP wire keys) for the :annotations option of
+   the tool function. All hints are optional; omitted hints are left out.
+
+   Optional keyword arguments:
+   - :title - human-readable title for the tool
+   - :read-only-hint - the tool does not modify its environment
+   - :destructive-hint - the tool may perform destructive updates
+   - :idempotent-hint - repeated calls with the same arguments have no
+     additional effect
+   - :open-world-hint - the tool interacts with an open world of external
+     entities"
+  [& {:keys [title read-only-hint destructive-hint idempotent-hint open-world-hint]}]
+  (?assoc {}
+          :title title
+          :readOnlyHint read-only-hint
+          :destructiveHint destructive-hint
+          :idempotentHint idempotent-hint
+          :openWorldHint open-world-hint))
+
 (defn tool
   "Creates a tool specification for registration with the server.
 
@@ -524,19 +652,19 @@
    Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
-   - :annotations - optional tool behavior hints such as :readOnlyHint,
-     :destructiveHint, :idempotentHint, and :openWorldHint
+   - :annotations - tool behavior hints map with wire keys (:readOnlyHint,
+     :destructiveHint, :idempotentHint, :openWorldHint, :title), see
+     tool-annotations
    - :output-schema - object JSON Schema describing the structure of
      :structuredContent the tool returns. When provided, handlers should
      return values built with core/tool-result so the wire response carries
      :structuredContent in addition to :content.
    - :_meta - map of arbitrary metadata to attach to this tool. Keys
-     under :_meta are preserved verbatim on the wire (no kebab→camelCase
-     transformation).
+     under :_meta are preserved verbatim on the wire.
 
    Optional keyword arguments (MCP 2025-11-25):
    - :icons - vector of icon maps for display in user interfaces. Each map
-     has :src (required), and optionally :mime-type, :sizes, :theme.
+     has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon).
 
    JSON Schema supports the following types and constraints:
 
@@ -575,10 +703,10 @@
    - required: Specify required properties
    - additionalProperties: Control extra properties
    - patternProperties: Properties matching patterns"
-   [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
-   (?assoc {:name name :description description :inputSchema input-schema :handler handler}
-           :title title
-           :annotations annotations
-           :outputSchema output-schema
-           :_meta _meta
-           :icons icons))
+  [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
+  (?assoc {:name name :description description :inputSchema input-schema :handler handler}
+          :title title
+          :annotations annotations
+          :outputSchema output-schema
+          :_meta _meta
+          :icons icons))

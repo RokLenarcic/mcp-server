@@ -79,6 +79,8 @@
 (defprotocol SchemaValidator
   "Protocol for validating tool arguments against a JSON Schema.
 
+   nil implements this protocol as a no-op validator, returning nil.
+
    Implementations live in the schema/* adapter namespaces (one per
    external JSON Schema library).  The user brings whichever library
    dependency they prefer and requires the matching adapter.
@@ -99,4 +101,8 @@
      - data:   the tool arguments map to validate
 
      Returns nil if valid, or a non-empty seq of human-readable error strings
-     if invalid."))
+      if invalid."))
+
+(extend-protocol SchemaValidator
+  nil
+  (-validate [_ _ _ _] nil))

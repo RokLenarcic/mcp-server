@@ -13,8 +13,8 @@
    - Handle resource lifecycle management
    
    Implementations should handle thread safety and proper error reporting."
-  
-  (supports-list-changed? [this] 
+
+  (supports-list-changed? [this]
     "Indicates whether this resource provider supports list change notifications.
      
      Returns true if the provider can notify clients when the list of available
@@ -22,8 +22,8 @@
      notifications instead of polling for resource list updates.
      
      Returns: boolean")
-  
-  (supports-subscriptions? [this] 
+
+  (supports-subscriptions? [this]
     "Indicates whether this resource provider supports individual resource subscriptions.
      
      Returns true if the provider can notify clients when individual resources
@@ -31,8 +31,8 @@
      to specific resources and receive notifications when they are modified.
      
      Returns: boolean")
-  
-  (list-resources [this exchange cursor] 
+
+  (list-resources [this exchange cursor]
     "Lists all available resources, with optional pagination support.
      
      Parameters:
@@ -45,9 +45,9 @@
      - :resources: vector of resource description maps
      
      Each resource description should be created using core/resource-desc
-     and contain: :uri, :name, :description, :mime-type, and optional :annotations")
-  
-  (get-resource [this exchange uri] 
+     and contain: :uri, :name, :description, :mimeType, and optional :annotations")
+
+  (get-resource [this exchange uri]
     "Retrieves a specific resource by URI for processing client requests.
      
      Parameters:
@@ -62,8 +62,8 @@
      
      The returned map should contain the same fields as resource descriptions
      plus the :handler function for content generation.")
-  
-  (subscribe [this exchange uri] 
+
+  (subscribe [this exchange uri]
     "Subscribes the client to receive notifications when a resource changes.
      
      Parameters:
@@ -75,8 +75,8 @@
      the client receives notifications when the specified resource changes.
 
      Returns this")
-  
-  (unsubscribe [this exchange uri] 
+
+  (unsubscribe [this exchange uri]
     "Removes a client's subscription to a resource.
      
      Parameters:
@@ -88,8 +88,8 @@
      notifications for the specified resource to this client.
 
      Returns this")
-  
-  (subscribed? [this exchange uri] 
+
+  (subscribed? [this exchange uri]
     "Checks whether the client is currently subscribed to a resource.
      
      Parameters:

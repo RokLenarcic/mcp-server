@@ -1,12 +1,12 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-tools-test
   (:require [clojure.test :refer :all]
-            [org.clojars.roklenarcic.mcp-server.handler.tools :as tools]
-            [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
+            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [matcher-combinators.matchers :as m]))
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.tools :as tools]
+            [org.clojars.roklenarcic.mcp-server.protocol :as p]
+            [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (def sample-tool
   (server/tool "calculator"
@@ -62,19 +62,19 @@
                             :title "Calculator (structured)"
                             :outputSchema out-schema}]}
                   (tools/tools-list session {} {}))))))
-  (testing "Listed tools include behavior annotations when provided"
-    (let [session (atom {})]
-      (server/add-tool session
-                       (server/tool "read-only"
-                                    "Reads data without changing it"
-                                    (server/obj-schema nil {} [])
-                                    (fn [_ _] nil)
-                                    :annotations {:readOnlyHint true
-                                                  :idempotentHint true}))
-      (is (match? {:tools [{:name "read-only"
-                            :annotations {:readOnlyHint true
-                                          :idempotentHint true}}]}
-                  (tools/tools-list session {} {})))))
+(testing "Listed tools include behavior annotations when provided"
+  (let [session (atom {})]
+    (server/add-tool session
+                     (server/tool "read-only"
+                                  "Reads data without changing it"
+                                  (server/obj-schema nil {} [])
+                                  (fn [_ _] nil)
+                                  :annotations (server/tool-annotations :read-only-hint true
+                                                                        :idempotent-hint true)))
+    (is (match? {:tools [{:name "read-only"
+                          :annotations {:readOnlyHint true
+                                        :idempotentHint true}}]}
+                (tools/tools-list session {} {})))))
 
 (deftest tools-list-pagination-test
   (testing "tools sorted and paginated when ::mcp/page-size is set"

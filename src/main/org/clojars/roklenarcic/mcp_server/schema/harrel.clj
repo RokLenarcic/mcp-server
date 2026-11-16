@@ -2,7 +2,7 @@
   "Adapter for dev.harrel/json-schema.
 
   Add to your deps.edn:
-    dev.harrel/json-schema {:mvn/version \"1.5.0\"}
+    dev.harrel/json-schema {:mvn/version \"1.9.1\"}
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel])

@@ -1,386 +1,334 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http
-  "Streamable HTTP transport for MCP 2025-06-18.
+  "Streamable HTTP transport.
 
-  A single endpoint exposes three HTTP methods:
-  - POST   - client to server JSON-RPC requests, notifications, and responses
-  - GET    - long-lived SSE stream for server to client messages
-  - DELETE - terminate the session
+  Serves both protocol eras on a single endpoint:
 
-  After the initialize handshake the server returns a Mcp-Session-Id header;
-  clients MUST include that header on every subsequent request and SHOULD
-  include MCP-Protocol-Version: 2025-06-18."
-  (:require [clojure.string :as str]
-            [clojure.tools.logging :as log]
+  - Modern (2026-07-28): stateless. Every request is a POST carrying
+    MCP-Protocol-Version, Mcp-Method (and Mcp-Name for tools/call,
+    resources/read and prompts/get) headers that must match the body. The
+    response is a single JSON object, or an SSE stream scoped to the request
+    when the request opted into progress or log notifications, for
+    subscriptions/listen, or when :prefer-sse? is enabled. There are no
+    sessions, no GET stream and no resumability. Closing the response stream
+    cancels the request: SSE responses get periodic keep-alive comments so a disconnect surfaces as a
+    write failure, and the :register-cancel option lets the HTTP server
+    integration signal disconnects it detects itself.
+
+  - Legacy (2025-06-18, 2025-11-25): session based, see legacy.server.http.
+
+  A request is routed to the legacy transport when it carries Mcp-Session-Id,
+  is an initialize request, or declares a legacy (or no) MCP-Protocol-Version
+  without modern _meta in the body."
+  (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
-            [org.clojars.roklenarcic.mcp-server.handler.init :as init]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.handler.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
-            [org.clojars.roklenarcic.mcp-server.server.sse :as sse]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header json-resp empty-resp parse-body]]
+            [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]]
             [ring.core.protocols :as ring])
-  (:import (java.io OutputStream)
-           (java.security SecureRandom)
-           (java.util Base64)
-           (java.util.concurrent CompletableFuture ConcurrentHashMap LinkedBlockingDeque)
-           (org.clojars.roklenarcic.mcp_server.server.sse StreamableSession)))
+  (:import (java.io IOException OutputStream)
+           (java.nio.charset StandardCharsets)
+           (java.util.concurrent CompletableFuture Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)))
 
-;; --- session id generation -------------------------------------------------
+;; --- legacy session store API (re-exported) --------------------------------
 
-(defn- new-session-id []
-  (let [buffer (byte-array 32)]
-    (.nextBytes (SecureRandom.) buffer)
-    (.encodeToString (Base64/getUrlEncoder) buffer)))
+(def Sessions
+  "Storage protocol for legacy HTTP transport sessions, see legacy.server.http/Sessions."
+  l.http/Sessions)
 
-;; --- Sessions protocol & in-memory implementation --------------------------
+(def get-session l.http/get-session)
+(def delete-session l.http/delete-session)
+(def add-session l.http/add-session)
+(def all-sessions l.http/all-sessions)
+(def memory-sessions-store l.http/memory-sessions-store)
+(def create-session l.http/create-session)
 
-(defprotocol Sessions
-  "Storage for HTTP transport sessions."
-  (get-session [this session-id]
-    "Returns the StreamableSession for `session-id`, or nil.")
-  (delete-session [this session-id]
-    "Removes the session and returns the removed StreamableSession, or nil.")
-  (add-session [this ss]
-    "Registers `ss` (a StreamableSession) in the store using ::mcp/id from
-    its session atom; returns `ss`. Callers must have set ::mcp/id beforehand
-    (typically via `create-session`).")
-  (all-sessions [this]
-    "Returns a seq of all active StreamableSessions."))
+;; --- era routing -------------------------------------------------------------
 
-(defrecord MemorySessionStore [^ConcurrentHashMap storage]
-  Sessions
-  (get-session [_ session-id] (.get storage session-id))
-  (delete-session [_ session-id]
-    (log/trace "Deleting session:" session-id)
-    (.remove storage session-id))
-  (add-session [_ ss]
-    (let [session-id (::mcp/id @(:session ss))]
-      (assert session-id "session must have ::mcp/id set before being added")
-      (.put storage session-id ss)
-      (log/debug "Session registered:" session-id)
-      ss))
-  (all-sessions [_]
-    (iterator-seq (.iterator (.values storage)))))
+(defn legacy-request?
+  "True when the POST should be served by the legacy session transport."
+  [req parsed]
+  (let [version (header req "mcp-protocol-version")]
+    (boolean
+     (or (header req "mcp-session-id")
+         (= "initialize" (:method parsed))
+         (= :client-resp (:method parsed))
+         (contains? era/legacy-versions version)
+         (and (nil? version) (not (era/modern-message? parsed)))))))
 
-(defn memory-sessions-store
-  "An in-memory Sessions store backed by ConcurrentHashMap."
-  []
-  (->MemorySessionStore (ConcurrentHashMap.)))
+;; --- modern SSE response -------------------------------------------------------
 
-;; --- header helpers --------------------------------------------------------
+(def keep-alive-ms
+  "Default interval of SSE keep-alive comments on modern SSE response streams.
+  Besides keeping intermediaries from closing idle connections, the periodic
+  write is what detects a client disconnect (write failure = cancellation)."
+  15000)
 
-(defn- header
-  "Lowercase header lookup."
-  [req name]
-  (get-in req [:headers name]))
+(def ^:private ^ScheduledExecutorService scheduler
+  (delay
+    (Executors/newSingleThreadScheduledExecutor
+     (reify ThreadFactory
+       (newThread [_ r]
+         (doto (Thread. ^Runnable r "mcp-sse-keepalive") (.setDaemon true)))))))
 
-(defn- accepts?
-  "True when `accept-header` lists `mime-type` or */*."
-  [accept-header mime-type]
-  (boolean
-    (when accept-header
-      (some (fn [^String part]
-              (let [media (-> part (str/split #";") first str/trim)]
-                (or (= media mime-type) (= media "*/*"))))
-            (str/split accept-header #",")))))
+(defn- sse-writer
+  "Returns a function that writes a string as an SSE data event, or nil as an
+   empty keep-alive comment. Returns nil on success. On IOException, signals
+   request cancellation and rethrows; subsequent calls still attempt a write."
+  [^OutputStream os on-fail]
+  (fn write [msg]
+    (locking os
+      (try
+        (.write os (.getBytes (if (nil? msg) ":\n\n" (str "data: " msg "\n\n")) StandardCharsets/UTF_8))
+        (.flush os)
+        nil
+        (catch IOException e
+          (try (on-fail)
+               (catch Exception cancellation-error
+                 (log/debug cancellation-error "SSE cancellation callback failed")))
+          (throw e))))))
 
-(defn- json-content-type?
-  "True when the request declares Content-Type: application/json."
-  [req]
-  (boolean
-    (when-let [ct (header req "content-type")]
-      (str/starts-with? (str/trim ct) "application/json"))))
+(defn- start-keep-alive!
+  [send! cancel interval-ms]
+  (when (and interval-ms (pos? interval-ms))
+    (.scheduleAtFixedRate ^ScheduledExecutorService @scheduler
+                          #(try (send! nil)
+                                (catch Exception e
+                                  (log/debug e "SSE keep-alive failed")
+                                  (cancel "SSE keep-alive failed")
+                                  ;; A failed scheduled execution suppresses
+                                  ;; subsequent executions of this task.
+                                  (throw e)))
+                          interval-ms interval-ms TimeUnit/MILLISECONDS)))
 
-(defn- protocol-version-ok?
-  "Accept the request when MCP-Protocol-Version is absent or matches a
-  supported version."
-  [req]
-  (let [hdr (header req "mcp-protocol-version")]
-    (or (nil? hdr) (boolean (init/allowed-protocol-versions hdr)))))
+(defn- finish-sse!
+  [os send! serde keep-alive id cancelled? response error]
+  (try
+    (when-not (cancelled?)
+      (let [response (if error (http-util/internal-error-response id error) response)]
+        (when response (send! (http-util/serialize-response serde response id)))))
+    (catch Throwable e
+      (log/error e "SSE response write failed"))
+    (finally
+      (some-> ^ScheduledFuture keep-alive (.cancel false))
+      (try (.close ^OutputStream os)
+           (catch Throwable e (log/debug e "SSE close failed"))))))
 
-;; --- response builders -----------------------------------------------------
-
-(defn json-resp
-  "Builds a Ring response with `body` serialized as JSON."
-  [status body serde]
-  {:status status
-   :body (rpc/json-serialize serde body)
-   :headers {"Content-Type" "application/json"}})
-
-(defn- empty-resp [status]
-  {:status status :body "" :headers {}})
-
-(defn- error-resp
-  "Builds a JSON Ring response carrying a JSON-RPC error object."
-  ([status code message data serde]
-   (error-resp status code message data nil serde))
-  ([status code message data id serde]
-   (json-resp status (rpc/make-error-response code message data id) serde)))
-
-;; --- session creation ------------------------------------------------------
-
-(defn create-session
-  "Builds a fresh StreamableSession from `session-map`, assigning a new
-  `::mcp/id`, wiring in the SSE send-to-client function, the bounded outbound
-  queue, and the change watcher. The session is NOT added to any store; the
-  caller decides when (and whether) to register it via `add-session`.
-
-  The outbound queue is bounded by `::mcp/sse-queue-capacity` (default 1024)
-  so a slow or disconnected client cannot grow memory without bound; when
-  the queue is full the oldest queued message is dropped to make room.
-
-  The replay buffer (held on the StreamableSession record, not in the atom)
-  is bounded by `::mcp/sse-replay-capacity` (default matches
-  `::mcp/sse-queue-capacity`) and holds events that were written successfully
-  so they can be re-sent on a GET reconnect that supplies a `Last-Event-ID`
-  header. When full the oldest entry is dropped."
-  [session-map]
-  (let [capacity (or (::mcp/sse-queue-capacity session-map) 1024)
-        replay-cap (or (::mcp/sse-replay-capacity session-map) capacity)
-        session (atom (-> session-map
-                          (assoc ::mcp/id (new-session-id)
-                                 ::mcp/session-creation-time (System/currentTimeMillis)
-                                 ::mcp/q (LinkedBlockingDeque. (int capacity)))
-                          (dissoc ::mcp/sse-queue-capacity ::mcp/sse-replay-capacity)))]
-    (add-watch session ::watcher handler/change-watcher)
-    (sse/make-streamable-session session replay-cap)))
-
-;; --- request body parsing --------------------------------------------------
-
-(defn- parse-body [req serde]
-  (let [msg (slurp (:body req))]
-    (log/debug "Received message length:" (count msg))
-    (rpc/parse-string msg serde)))
-
-;; --- per-method handlers ---------------------------------------------------
-
-(defn- post-response
-  "Maps a dispatched POST result to a Ring response, given the original
-  parsed item-type. Argument order matches `papply`: the dispatched value
-  arrives first."
-  [resp item-type serde]
-  (cond
-    ;; Parse / invalid-request errors -> 400 + JSON-RPC error body.
-    (= :error item-type)
-    (json-resp 400 resp serde)
-
-    ;; Notifications and client responses -> 202 no body.
-    (nil? resp)
-    (empty-resp 202)
-
-    ;; Regular request response -> 200 + JSON body.
-    :else
-    (json-resp 200 resp serde)))
-
-(defn- post-sse-resp
-  "Streamable response body for a POST whose parsed item is a JSON-RPC
-  request.
-
-  Per MCP 2025-06-18 Streamable HTTP, the server MAY (and this transport
-  does) return an SSE stream as the POST response so that server-initiated
-  messages produced during dispatch can piggyback on the same connection.
-  Concretely, the body:
-
-  1. Flushes the response so the client sees `200 + text/event-stream`
-     headers before any handler work begins.
-  2. Registers the response OutputStream as a request-scoped POST-SSE
-     stream and binds it to `sse/*post-stream*` for the duration of the
-     dispatch so that server-initiated messages produced by synchronous
-     handler code route deterministically to this exact stream first.
-  3. Invokes the supplied `dispatch` thunk (a zero-arg closure over
-     `rpc/handle-parsed`). Three outcomes:
-     - Non-future result: write + deregister + close inline.
-     - CompletableFuture in sync Ring mode: block on `@result`, write
-       + deregister + close, then return.
-     - CompletableFuture in async Ring mode: attach a `.thenApply`
-       callback that writes + deregisters + closes the OutputStream,
-       and return immediately.
-  4. Writes the JSON-RPC response as a single SSE event and atomically
-     deregisters the stream under `send-mutex` via
-     `sse/write-post-response-and-deregister`.
-  5. Closes the response OutputStream so the HTTP response finishes —
-     in async mode that close completes the underlying `AsyncContext`."
-  [^StreamableSession ss dispatch serde sync?]
+(defn- sse-resp-body
+  "Streams the response to a modern request as SSE. Notifications produced
+  while handling the request are written as events; the final response ends
+  the stream. A write failure (client disconnect) cancels the request."
+  [{:keys [dispatch cancel serde sync? keep-alive-ms id cancelled?]
+    :or {cancelled? (constantly false)}}]
   (reify ring/StreamableResponseBody
     (write-body-to-stream [_ _ os]
-      (.flush ^OutputStream os)
-      (sse/register-post-stream ss os)
-      (let [close-stream (fn []
-                           (try (.close ^OutputStream os)
-                                (catch Throwable e
-                                  (log/debug e "POST-SSE OS close failed"))))]
+      (let [send! (sse-writer os #(cancel "Response stream closed"))
+            keep-alive (atom nil)
+            finish! #(finish-sse! os send! serde @keep-alive id cancelled? %1 %2)]
         (try
-          (let [complete (fn [resp]
-                           (try
-                             (sse/write-post-response-and-deregister
-                               ss os (when resp (rpc/json-serialize serde resp)))
-                             (catch Throwable e
-                               (log/error e "POST-SSE write failed")
-                               (sse/deregister-post-stream ss os))
-                             (finally
-                               (close-stream))))
-                result (papply (binding [sse/*post-stream* os] (dispatch)) complete)]
-            (cond-> result (and sync? (instance? CompletableFuture result)) deref))
+          (.flush ^OutputStream os)
+          (reset! keep-alive (start-keep-alive! send! cancel keep-alive-ms))
+          (let [result (dispatch send!)]
+            (if (instance? CompletableFuture result)
+              (let [completion (.handle ^CompletableFuture result
+                                        (reify java.util.function.BiFunction
+                                          (apply [_ response error]
+                                            (finish! response error))))]
+                (when sync? @completion))
+              (finish! result nil)))
           (catch Throwable e
-            (log/error e "POST-SSE dispatch failed")
-            (sse/deregister-post-stream ss os)
-            (close-stream)))))))
+            (if (instance? IOException e)
+              (try (cancel "SSE response failed")
+                   (finally (finish! nil nil)))
+              (finish! nil e))))))))
 
-(defn- handle-init-post
-  "Handles a POST that arrived without an Mcp-Session-Id header; the only
-  acceptable payload is a valid initialize request.
+;; --- modern POST ----------------------------------------------------------------
 
-  The new session is created up front so the initialize handler can mutate
-  it, but it is only registered with the session store (and its
-  Mcp-Session-Id returned to the client) when the handler produces a success
-  response. A handler-level error (e.g. unsupported protocolVersion) leaves
-  the store untouched."
-  [req sessions session-map]
+(defn- error-status
+  "HTTP status for a JSON-RPC error response to a modern request."
+  [{:keys [code data]}]
+  (cond
+    (= code parse/METHOD_NOT_FOUND) 404
+    (#{parse/HEADER_MISMATCH parse/MISSING_REQUIRED_CLIENT_CAPABILITY
+       parse/UNSUPPORTED_PROTOCOL_VERSION parse/INVALID_REQUEST parse/PARSE_ERROR} code) 400
+    (and (= code parse/INVALID_PARAMS) (:missing data)) 400
+    :else 200))
+
+(defn- streaming?
+  "True when this transport should offer a notification channel by default: the request
+   has a progress token, opts into logging, or opens subscriptions/listen.
+   Other requests use JSON responses unless :prefer-sse? is enabled."
+  [{:keys [method params]}]
+  (let [_meta (:_meta params)]
+    (or (= "subscriptions/listen" method)
+        (some? (:progressToken _meta))
+        (some? (era/meta-get _meta era/meta-log-level)))))
+
+(defn- json-rpc-resp
+  "Ring response for a (non-streamed) modern JSON-RPC response."
+  [resp serde]
+  (cond
+    (nil? resp) (empty-resp 202)
+    :else {:status (if (:error resp) (error-status (:error resp)) 200)
+           :headers {"Content-Type" "application/json"}
+           :body (http-util/serialize-response serde resp)}))
+
+(defn- modern-dispatcher
+  "Returns :dispatch, :cancel and :cancelled? functions for a validated modern
+   message. Calling (dispatch send) runs rpc/handle-parsed against the modern
+   table and shared server context. Its return value is the JSON-RPC response
+   or a future of that response, independently of the notification sender.
+
+   `send` is a transport function accepting a serialized notification string.
+   Passing nil explicitly disables the outbound notification channel, including
+   any session-sender fallback. It does not disable responses or MRTR results.
+   Notifications on an ordinary response stream must relate to that request;
+   background changes belong on matching subscriptions/listen streams.
+
+  `cancel` completes the request's cancellation future. It is called when an
+  SSE write fails, and it is handed to the session's ::mcp/register-cancel
+  delegate (if any) so the HTTP server integration can signal a client
+  disconnect it detects itself (e.g. Servlet AsyncListener, http-kit on-close),
+  which also covers non-streamed JSON responses. Calls after the request has
+  finished are no-ops."
+  [req {:keys [id] :as parsed} session-map server-context]
+  (let [;; the cancellation future is created up front (handle-parsed keeps an
+        ;; existing one), so cancel works even before the handler starts
+        key (when id (Object.))
+        cancelled (when id (CompletableFuture.))
+        dispatch-table (rpc/dispatch-for (::mcp/dispatch-table session-map) true)
+        cancel (fn cancel
+                 ([] (cancel "Client disconnected"))
+                 ([reason]
+                  (when-let [^CompletableFuture fut (get (rpc/inflight-map server-context) key)]
+                    (when (.complete fut reason)
+                      (log/debugf "Request %s cancelled: %s" id reason)))
+                  nil))]
+    {:dispatch (fn [send]
+                 (rpc/update-inflight server-context assoc key cancelled)
+                 (when-let [register (and id (::mcp/register-cancel session-map))]
+                   (try (register req cancel)
+                        (catch Exception e (log/warn e "register-cancel delegate failed"))))
+                 (rpc/handle-parsed parsed dispatch-table
+                                    server-context
+                                    (assoc req ::mcp/send-to-client send
+                                           ::mcp/in-flight-key key)))
+     :cancel cancel
+     :cancelled? #(and cancelled (.isDone cancelled))}))
+
+(defn- modern-request-error
+  "Returns a pre-dispatch error for a modern request, or nil when it can run."
+  [parsed session-map]
+  (when (= :request (:item-type parsed))
+    (or (modern/validate-meta (get-in parsed [:params :_meta]))
+        (when-not (contains? (rpc/dispatch-for (::mcp/dispatch-table session-map) true)
+                             (:method parsed))
+          (c/->JSONRPCError parse/METHOD_NOT_FOUND
+                            (format "Method '%s' not found." (:method parsed))
+                            nil)))))
+
+(def ^:private sse-headers
+  (assoc http-util/sse-headers "X-Accel-Buffering" "no"))
+
+(defn- streaming-response
+  "Returns an SSE Ring response. Dispatch runs when Ring attaches the output
+   stream, using its sender directly. The transport does not schedule handler
+   execution; handlers may return plain values or CompletableFutures.
+
+   HTTP status is committed before dispatch. Later processing errors are sent
+   as JSON-RPC error events. sync? controls whether body consumption waits for
+   asynchronous completion; both modes close the stream after the final response."
+  [dispatch cancel cancelled? id serde sync? keep-alive]
+  {:status 200
+   :headers sse-headers
+   :body (sse-resp-body {:dispatch dispatch :cancel cancel :cancelled? cancelled?
+                         :id id :serde serde :sync? sync? :keep-alive-ms keep-alive})})
+
+(defn- handle-modern-post
+  "Validates and dispatches a modern POST, returning a Ring response or future.
+
+   Rejects HTTP notifications/cancelled: cancellation is signalled by closing
+   the response stream. Accepted inbound notifications get an empty 202 and no
+   outbound notification channel. Ordinary requests use a JSON response with
+   a nil sender unless streaming? selects them or :prefer-sse? is enabled.
+   A nil sender makes outbound progress/logging unavailable; final responses
+   and MRTR input requests still travel in the returned result.
+
+   Unlike legacy session streams, modern HTTP response streams cannot carry
+   unrelated notifications. List changes and resource updates are delivered
+   through active subscriptions/listen requests."
+  [req parsed session-map server-context sync?]
   (let [serde (::mcp/serde session-map)
-        parsed (parse-body req serde)]
+        err (or (mcp-headers/validate req parsed session-map)
+                (when (= "notifications/cancelled" (:method parsed))
+                  (c/invalid-request "HTTP cancellation is signalled by closing the response stream"))
+                (modern-request-error parsed session-map))
+        {:keys [dispatch cancel cancelled?]} (when-not err (modern-dispatcher req parsed session-map server-context))]
     (cond
-      (= :error (:item-type parsed))
-      (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
+      err
+      (json-resp (error-status err) (rpc/make-response err (:id parsed)) serde)
 
-      (and (= :request (:item-type parsed))
-           (= "initialize" (:method parsed)))
-      (let [ss (create-session session-map)
-            session (:session ss)]
-        (papply (rpc/handle-parsed parsed (::mcp/dispatch-table session-map) session req)
-                (fn [r]
-                  (if (and (map? r) (not (:error r)))
-                    (do (add-session sessions ss)
-                        (-> (json-resp 200 r serde)
-                            (assoc-in [:headers "Mcp-Session-Id"] (::mcp/id @session))))
-                    ;; Handler-level error: do not register the session and
-                    ;; do not send back an Mcp-Session-Id header.
-                    (json-resp 200 r serde)))))
+      (= :notification (:item-type parsed))
+      (papply (dispatch nil) (fn [_] (empty-resp 202)))
+
+      (or (::mcp/prefer-sse? session-map) (streaming? parsed))
+      (streaming-response dispatch cancel cancelled? (:id parsed) serde sync?
+                          (::mcp/sse-keep-alive-ms session-map keep-alive-ms))
 
       :else
-      (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                  "Mcp-Session-Id header required" (:id parsed) serde))))
+      (papply (dispatch nil) json-rpc-resp serde))))
 
-(defn- handle-session-post
-  "Handles a POST routed to an existing session: parse, dispatch, respond.
-
-  Request items return an SSE-streamed response (handled inside
-  `post-sse-resp` so that mid-dispatch server-initiated messages can
-  piggyback on the same connection per MCP 2025-06-18). Notifications
-  and client responses still return 202 with an empty body; parse and
-  invalid-request errors still return 400 with a JSON error body.
-
-  `sync?` flows through to `post-sse-resp` so it can decide whether to
-  block on a CompletableFuture result (sync adapter) or attach a callback
-  and return immediately (async adapter)."
-  [req ^StreamableSession ss sync?]
-  (let [session (:session ss)
-        {::mcp/keys [dispatch-table serde]} @session
-        parsed (parse-body req serde)
-        dispatch #(rpc/handle-parsed parsed dispatch-table session req)]
-    (if (= :request (:item-type parsed))
-      {:status 200
-       :headers sse/streaming-headers
-       :body (post-sse-resp ss dispatch serde sync?)}
-      (papply (dispatch) post-response (:item-type parsed) serde))))
-
-(defn- parse-event-id
-  "Parses a `Last-Event-ID` header value into a Long; returns nil if blank,
-  missing, or non-numeric."
-  [s]
-  (some-> s str/trim not-empty parse-long))
-
-(defn- handle-get
-  "Handles a GET routed to an existing session: open an SSE stream that
-  carries server-originated requests and notifications. Honors a
-  `Last-Event-ID` header by replaying buffered events with a higher
-  event-id before live delivery resumes."
-  [req ^StreamableSession ss sync?]
-  (.close ^java.io.Closeable (:body req))
-  (let [last-event-id (parse-event-id (header req "last-event-id"))]
-    {:status 200
-     :headers sse/streaming-headers
-     :body (sse/get-resp ss sync? last-event-id)}))
-
-;; --- routing ---------------------------------------------------------------
-
-(defn- post-headers-error
-  "Validates POST headers; returns a Ring error response if invalid, nil
-  otherwise."
-  [req serde]
-  (cond
-    (not (json-content-type? req))
-    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                "Content-Type must be application/json" serde)
-
-    (let [accept (header req "accept")]
-      (not (accepts? accept "text/event-stream")))
-    (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
-                "Accept must include text/event-stream"
-                serde)))
+;; --- routing -------------------------------------------------------------------
 
 (defn- route-post
-  [req sessions {::mcp/keys [serde] :as session-map} sync?]
-  (or (post-headers-error req serde)
-      (if-let [session-id (header req "mcp-session-id")]
-        (if-let [ss (get-session sessions session-id)]
-          (if (protocol-version-ok? req)
-            (handle-session-post req ss sync?)
-            (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                        (str "Unsupported MCP-Protocol-Version: "
-                             (header req "mcp-protocol-version"))
-                        serde))
-          (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                      "Session not found" serde))
-        (handle-init-post req sessions session-map))))
+  "Validates common HTTP headers, parses the body, and selects the protocol
+   era before dispatch. Parse errors produce JSON responses without dispatch."
+  [req sessions {::mcp/keys [serde] :as session-map} server-context sync?]
+  (or (http-util/post-headers-error req serde)
+      (let [parsed (parse-body req serde)]
+        (cond
+          (= :error (:item-type parsed))
+          (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
 
-(defn- route-get
-  [req sessions {::mcp/keys [serde]} sync?]
-  (if (accepts? (header req "accept") "text/event-stream")
-    (if-let [session-id (header req "mcp-session-id")]
-      (if-let [ss (get-session sessions session-id)]
-        (if (protocol-version-ok? req)
-          (handle-get req ss sync?)
-          (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                      (str "Unsupported MCP-Protocol-Version: "
-                           (header req "mcp-protocol-version"))
-                      serde))
-        (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                    "Session not found" serde))
-      (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                  "Mcp-Session-Id header required" serde))
-    (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
-                "Accept must include text/event-stream" serde)))
+          (legacy-request? req parsed)
+          (l.http/route-post req parsed sessions session-map sync?)
 
-(defn- route-delete
-  [req sessions {::mcp/keys [serde]}]
-  (if-let [session-id (header req "mcp-session-id")]
-    (if-let [^StreamableSession ss (delete-session sessions session-id)]
-      (do (sse/set-os! ss nil)
-          (empty-resp 200))
-      (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                  "Session not found" serde))
-    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                "Mcp-Session-Id header required" serde)))
+          :else
+          (handle-modern-post req parsed session-map server-context sync?)))))
+
+(defn- modern-get-or-delete?
+  "GET/DELETE without a legacy session from a modern client: 405."
+  [req]
+  (and (nil? (header req "mcp-session-id"))
+       (contains? era/modern-versions (header req "mcp-protocol-version"))))
 
 (defn handle-common
   "Dispatches an HTTP request to the appropriate route after the origin check."
-  [req origins sessions session-map sync?]
+  [req origins sessions session-map server-context sync?]
   (try
     (let [origin (header req "origin")
           method (:request-method req)]
       (log/debug "HTTP request - method:" method "origin:" origin "sync?:" sync?)
       (cond
         (not (origins origin))
-        {:status 403 :body "Forbidden" :headers {}}
+        (http-util/text-resp 403 "Forbidden")
 
-        (= :post method)   (route-post req sessions session-map sync?)
-        (= :get method)    (route-get req sessions session-map sync?)
-        (= :delete method) (route-delete req sessions session-map)
+        (= :post method) (route-post req sessions session-map server-context sync?)
+
+        (and (#{:get :delete} method) (modern-get-or-delete? req))
+        (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST"})
+
+        (= :get method) (l.http/route-get req sessions session-map sync?)
+        (= :delete method) (l.http/route-delete req sessions session-map)
 
         :else
-        {:status 405
-         :body "Method Not Allowed"
-         :headers {"Allow" "POST, GET, DELETE"}}))
+        (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST, GET, DELETE"})))
     (catch Exception e
       (log/error e "Error handling HTTP request")
       (throw e))))
@@ -388,43 +336,64 @@
 ;; --- public API ------------------------------------------------------------
 
 (defn ring-handler
-  "Creates a Ring handler implementing MCP 2025-06-18 Streamable HTTP transport.
+  "Creates a Ring handler implementing the MCP Streamable HTTP transport, for
+  both MCP 2026-07-28 (stateless) and legacy (session based) clients.
 
   Parameters:
-  - session-template: an atom holding a session map used as a template for
-    each new session
-  - sessions: a Sessions instance for storing live sessions
+   - session-template: mutable server context atom, shared by all modern
+     requests and used as the initial state for each new legacy session
+  - sessions: a Sessions instance for storing live legacy sessions
   - opts: option map
     - :allowed-origins - collection of allowed Origin headers (nil permits all)
-    - :client-req-timeout-ms - client request timeout in ms (default 120000)
-    - :sse-queue-capacity - max number of messages buffered per session while
-      no SSE stream is attached (default 1024). When full, the oldest queued
-      message is dropped to make room for the newest.
+    - :client-req-timeout-ms - client request timeout in ms (default 120000),
+      legacy only
+    - :sse-queue-capacity - max number of messages buffered per legacy session
+      while no SSE stream is attached (default 1024). When full, the oldest
+      queued message is dropped to make room for the newest.
     - :sse-replay-capacity - max number of successfully-written events
-      retained per session for `Last-Event-ID` replay on reconnect
+      retained per legacy session for `Last-Event-ID` replay on reconnect
       (default: same as :sse-queue-capacity). When full, the oldest
       replay entry is dropped first.
+     - :prefer-sse? - when true, return request-scoped SSE streams for every
+       valid modern request instead of JSON responses (default false)
+     - :sse-keep-alive-ms - interval of SSE keep-alive comments on modern SSE
+      response streams (default 15000, 0 or negative disables). The periodic
+      write also detects client disconnects, which cancel the request.
+    - :register-cancel - (fn [ring-request cancel]) called for every modern
+      request before its handler runs. `cancel` is a (fn ([]) ([reason]))
+      that cancels the request; call it from your HTTP server integration
+      when it detects that the client went away (e.g. Servlet AsyncListener,
+      http-kit on-close, Netty close future). This is the only way to detect
+      disconnects on non-streamed (JSON) responses. Calling it after the
+      request finished is a no-op. Can also be set in the session template
+      as ::mcp/register-cancel.
 
   Returns a Ring handler that supports both 1-arity (synchronous) and
   3-arity (asynchronous) Ring operation."
-  [session-template sessions {:keys [allowed-origins client-req-timeout-ms
-                                     sse-queue-capacity sse-replay-capacity]}]
+  [session-template sessions {:keys [allowed-origins client-req-timeout-ms prefer-sse?
+                                     sse-queue-capacity sse-replay-capacity
+                                     sse-keep-alive-ms register-cancel]}]
   (log/debug "Creating Ring handler for MCP Streamable HTTP")
   (let [origins (if allowed-origins (set allowed-origins) (constantly true))
         timeout (or client-req-timeout-ms 120000)
         capacity (or sse-queue-capacity 1024)
         replay-cap (or sse-replay-capacity capacity)
-        session-map-of #(assoc @session-template
-                               ::mcp/timeout-ms timeout
-                               ::mcp/sse-queue-capacity capacity
-                               ::mcp/sse-replay-capacity replay-cap)]
+        session-map-of #(cond-> (assoc @session-template
+                                       ::mcp/timeout-ms timeout
+                                       ::mcp/prefer-sse? (boolean prefer-sse?)
+                                       ::mcp/sse-queue-capacity capacity
+                                       ::mcp/sse-replay-capacity replay-cap)
+                          sse-keep-alive-ms (assoc ::mcp/sse-keep-alive-ms sse-keep-alive-ms)
+                          register-cancel (assoc ::mcp/register-cancel register-cancel))]
     (fn
       ([req]
-       (rpc/cleanup-requests timeout)
-       (let [resp (handle-common req origins sessions (session-map-of) true)]
+       (l.rpc/cleanup-requests timeout)
+       (let [resp (handle-common req origins sessions (session-map-of) session-template true)]
          (if (instance? CompletableFuture resp) @resp resp)))
       ([req respond raise]
-       (rpc/cleanup-requests timeout)
+       (l.rpc/cleanup-requests timeout)
        (try
-         (papply (handle-common req origins sessions (session-map-of) false) respond)
+         (-> (handle-common req origins sessions (session-map-of) session-template false)
+             (papply respond)
+             (pcatch raise))
          (catch Exception e (raise e)))))))

@@ -1,18 +1,19 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-integration-test
-  (:require [clojure.string :as str]
-            [clojure.test :refer :all]
-            [charred.api :as json]
+  (:require [charred.api :as json]
             [clj-http.client :as client]
-            [ring.adapter.jetty :as jetty]
-            [org.clojars.roklenarcic.mcp-server.server.http :as http]
-            [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.handler.init :as init]
+            [clojure.string :as str]
+            [clojure.test :refer :all]
+            [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
-            [matcher-combinators.test])
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [ring.adapter.jetty :as jetty])
   (:import (java.util.concurrent CompletableFuture CountDownLatch Executors TimeUnit)))
 
 (def test-port 8091)
@@ -24,9 +25,9 @@
 
 (defn create-test-session []
   (server/make-session
-    (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" true)
-    (charred/serde {})
-    {}))
+   (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" true)
+   (charred/serde {})
+   {}))
 
 (defn start-test-server
   ([session-template] (start-test-server session-template {}))
@@ -234,9 +235,9 @@
                                    (server/obj-schema "params" {} [])
                                    (fn [exchange _]
                                      (rpc/send-notification
-                                       (c/get-session exchange)
-                                       "notifications/message"
-                                       {:level "info" :data "piggyback"})
+                                      (c/get-session exchange)
+                                      "notifications/message"
+                                      {:level "info" :data "piggyback"})
                                      "ok"))
           _ (server/add-tool session-template notify-tool)
           server-info (start-test-server session-template)
@@ -287,9 +288,9 @@ notification is sent."
                                 (fn [exchange params]
                                   (let [tag (:tag params)]
                                     (rpc/send-notification
-                                      (c/get-session exchange)
-                                      "notifications/message"
-                                      {:level "info" :data tag})
+                                     (c/get-session exchange)
+                                     "notifications/message"
+                                     {:level "info" :data tag})
                                     (.countDown latch)
                                     (.await latch 5 TimeUnit/SECONDS)
                                     tag)))
@@ -386,13 +387,13 @@ before dispatch() is invoked."
           session-template (create-test-session)
           _ (server/add-tool session-template
                              (server/tool "slow-tool"
-                                         "blocks until released"
-                                         (server/obj-schema "params" {} [])
-                                         (fn [_ _]
-                                           (deliver handler-started true)
-                                           (deref handler-unblock 5000 nil)
-                                           (deliver handler-finished true)
-                                           "done")))
+                                          "blocks until released"
+                                          (server/obj-schema "params" {} [])
+                                          (fn [_ _]
+                                            (deliver handler-started true)
+                                            (deref handler-unblock 5000 nil)
+                                            (deliver handler-finished true)
+                                            "done")))
           server-info (start-test-server session-template {:async? true})
           session-id (initialize-session)]
       (try
@@ -401,9 +402,9 @@ before dispatch() is invoked."
           (let [sock-in  (.getInputStream sock)
                 sock-out (.getOutputStream sock)
                 body-json (json/write-json-str
-                            {:jsonrpc "2.0" :id 42
-                             :method "tools/call"
-                             :params {:name "slow-tool" :arguments {}}})
+                           {:jsonrpc "2.0" :id 42
+                            :method "tools/call"
+                            :params {:name "slow-tool" :arguments {}}})
                 body-bytes (.getBytes ^String body-json "UTF-8")
                 raw-req (str "POST / HTTP/1.1\r\n"
                              "Host: localhost:" test-port "\r\n"
@@ -422,10 +423,10 @@ before dispatch() is invoked."
                   lines (str/split-lines header-block)
                   status-line (first lines)
                   header-map (into {}
-                               (for [line (rest lines)
-                                     :when (str/includes? line ":")
-                                     :let [[k v] (str/split line #":\s+" 2)]]
-                                 [(str/lower-case (str/trim k)) (str/trim v)]))]
+                                   (for [line (rest lines)
+                                         :when (str/includes? line ":")
+                                         :let [[k v] (str/split line #":\s+" 2)]]
+                                     [(str/lower-case (str/trim k)) (str/trim v)]))]
               (is (str/starts-with? status-line "HTTP/1.1 200")
                   "Server responded 200 before handler finished")
               (is (str/starts-with? (get header-map "content-type" "") "text/event-stream")
@@ -467,21 +468,21 @@ the future still routes to the originating POST-SSE stream via the
                                     ;; POST-SSE stream via the *post-stream* binding
                                     ;; established by post-sse-resp.
                                     (rpc/send-notification
-                                      (c/get-session exchange)
-                                      "notifications/message"
-                                      {:level "info" :data (str "starting " (:msg params))})
+                                     (c/get-session exchange)
+                                     "notifications/message"
+                                     {:level "info" :data (str "starting " (:msg params))})
                                     ;; Return a CompletableFuture that completes
                                     ;; on the worker executor — exercises the
                                     ;; .thenAccept (non-blocking) branch in
                                     ;; post-sse-resp.
                                     (CompletableFuture/supplyAsync
-                                      (reify java.util.function.Supplier
-                                        (get [_]
-                                          (Thread/sleep 50)
-                                          (reset! completion-thread
-                                                  (.getName (Thread/currentThread)))
-                                          (:msg params)))
-                                      executor)))
+                                     (reify java.util.function.Supplier
+                                       (get [_]
+                                         (Thread/sleep 50)
+                                         (reset! completion-thread
+                                                 (.getName (Thread/currentThread)))
+                                         (:msg params)))
+                                     executor)))
           _ (server/add-tool session-template async-tool)
           server-info (start-test-server session-template {:async? true})
           session-id (initialize-session)]
@@ -520,9 +521,9 @@ the future still routes to the originating POST-SSE stream via the
     (let [session-template (create-test-session)
           _ (server/set-resources-handler session-template (lookup/lookup-map true))
           _ (lookup/add-resource
-              session-template
-              (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil)
-              (fn [_ _] "Hello from file!"))
+             session-template
+             (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil)
+             (fn [_ _] "Hello from file!"))
           server-info (start-test-server session-template)
           session-id (initialize-session)]
       (try
@@ -592,10 +593,10 @@ the future still routes to the originating POST-SSE stream via the
           session (http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue two notifications while no SSE stream is attached.
-         (rpc/send-notification (:session session) "notifications/message"
-                                {:level "info" :data "hello"})
-         (rpc/send-notification (:session session) "notifications/message"
-                                {:level "info" :data "world"})
+        (rpc/send-notification (:session session) "notifications/message"
+                               {:level "info" :data "hello"})
+        (rpc/send-notification (:session session) "notifications/message"
+                               {:level "info" :data "world"})
         (let [response (get-request base-url {"Mcp-Session-Id" session-id})
               messages (parse-sse-body (:body response))]
           (is (= 200 (:status response)))
@@ -618,8 +619,8 @@ the future still routes to the originating POST-SSE stream via the
           session-id (initialize-session)
           session (http/get-session (:sessions server-info) session-id)]
       (try
-         (let [fut (rpc/send-request (:session session) "sampling/createMessage"
-                                    {:question "hi"} (fn [_]))
+        (let [fut (l.rpc/send-request (:session session) "sampling/createMessage"
+                                      {:question "hi"} (fn [_]))
               get-response (get-request base-url {"Mcp-Session-Id" session-id})
               messages (parse-sse-body (:body get-response))
               server-req (first messages)
@@ -650,8 +651,8 @@ the future still routes to the originating POST-SSE stream via the
           session-b-id (initialize-session)
           session-a (http/get-session (:sessions server-info) session-a-id)]
       (try
-         (let [fut-a (rpc/send-request (:session session-a) "sampling/createMessage"
-                                      {:question "a"} (fn [_]))
+        (let [fut-a (l.rpc/send-request (:session session-a) "sampling/createMessage"
+                                        {:question "a"} (fn [_]))
               get-a (get-request base-url {"Mcp-Session-Id" session-a-id})
               messages-a (parse-sse-body (:body get-a))
               req-id (get (first messages-a) "id")
@@ -686,9 +687,9 @@ the future still routes to the originating POST-SSE stream via the
           session (http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue three notifications before any SSE stream is attached.
-         (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "a"})
-         (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "b"})
-         (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "c"})
+        (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "a"})
+        (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "b"})
+        (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "c"})
         (let [first-resp (get-request base-url {"Mcp-Session-Id" session-id})
               first-events (parse-sse-events (:body first-resp))]
           (is (= 200 (:status first-resp)))
@@ -696,7 +697,7 @@ the future still routes to the originating POST-SSE stream via the
           (is (= [1 2 3] (mapv :event-id first-events)))
           ;; In sync Ring mode the previous GET detaches its stream on
           ;; return, so the next notification is queued.
-           (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "d"})
+          (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "d"})
           (let [second-resp (get-request base-url {"Mcp-Session-Id" session-id
                                                    "Last-Event-ID" "2"})
                 second-events (parse-sse-events (:body second-resp))]
@@ -921,16 +922,16 @@ the future still routes to the originating POST-SSE stream via the
           os (java.io.ByteArrayOutputStream.)]
       (try
          ;; Pretend an SSE stream is attached.
-         (reset! (:os session) os)
-         (is (some? @(:os session)))
+        (reset! (:os session) os)
+        (is (some? @(:os session)))
 
         (let [response (delete-request base-url {"Mcp-Session-Id" session-id})]
           (is (= 200 (:status response))))
 
-         (is (nil? (http/get-session (:sessions server-info) session-id))
-             "Session removed from store")
-         (is (nil? @(:os session))
-             "Attached SSE stream is detached on DELETE")
+        (is (nil? (http/get-session (:sessions server-info) session-id))
+            "Session removed from store")
+        (is (nil? @(:os session))
+            "Attached SSE stream is detached on DELETE")
         (finally
           (stop-test-server server-info))))))
 

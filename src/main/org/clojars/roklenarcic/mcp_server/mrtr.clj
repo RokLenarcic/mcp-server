@@ -1,0 +1,100 @@
+(ns org.clojars.roklenarcic.mcp-server.mrtr
+  "Lexically scoped MRTR suspension with automatic lexical capture.
+   Define suspending functions with mrtr/defn and wrap the entry handler once
+   with wrap-mrtr. => returns client answers on retry without rerunning the
+   preceding code. Suspension does not cross ordinary function-call boundaries."
+  (:refer-clojure :exclude [defn])
+  (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
+            [org.clojars.roklenarcic.mcp-server.request-state :as state]))
+
+(clojure.core/defn wrap-mrtr
+  "Wraps a handler (fn [request & args] result) with continuation dispatch.
+   Construct once. With one argument, uses a process-local memory KV provider
+   (15-minute TTL, 10000 entries). Its store is ::store in function metadata;
+   call request-state/cleanup! periodically. Captures may be arbitrary objects.
+
+   With two arguments, uses the supplied StateProvider. Serialization-backed
+   providers require serializable captures and the same definitions on every
+   server that resumes tokens. Continuations are ephemeral, not durable workflows.
+
+   With three arguments, additional-binding receives the handler's arguments
+   once per invocation and returns a map that must remain equal across retries,
+   e.g. {:principal (current-user request)}. Tokens are always bound to the
+   dispatched operation (method and tool/prompt name or resource URI). Arguments
+   are not compared automatically; captures preserve the original values.
+
+   Retries invoke the continuation instead of the initial handler. Missing
+   input responses bind to nil; decline/cancel remain ordinary result maps.
+   No inputs are automatically reissued or accumulated. Invalid tokens fail
+   without restarting. Tokens are reusable until expiry. Plain values and
+   CompletableFuture results work on initial and resumed invocations."
+  ([handler]
+   (let [store (state/memory-store)]
+     (with-meta (wrap-mrtr (state/kv-provider store nil) handler) {::store store})))
+  ([provider handler] (wrap-mrtr provider nil handler))
+  ([provider additional-binding handler]
+   (analysis/wrap-handler provider additional-binding handler)))
+
+(defmacro =>
+  "Suspend for client input within mrtr/defn. Takes a map of string or keyword
+   keys to InputRequest objects. Keys must be unique when converted to strings.
+   On retry the expression evaluates to a map with those same keys and the
+   client's whole result maps. Missing answers are nil; unexpected response
+   keys are ignored. An empty map still suspends once: the client receives
+   only requestState and the expression evaluates to {} on retry.
+
+   Ordinary expressions, let, letfn bodies, do, if/case and loop/recur may
+   contain suspension. Locals and intermediate expression values are saved
+   automatically, including var values and callees evaluated before
+   suspension. Inline fn and #'var expressions are not saved; they are
+   evaluated after suspension, capturing their free locals instead. Captures
+   must round-trip through the chosen provider. Locals surrounding the
+   definition are captured too, preserving their values when the definition
+   is evaluated again.
+
+   Inferred type hints of saved values are kept, so interop on them does not
+   reflect. A provider must therefore preserve their classes: a lossy
+   serializer (e.g. JSON turning a Date into a string) fails on resume with a
+   ClassCastException.
+
+   Suspension inside nested fn, letfn bindings, try/finally, locking, binding
+   and other unsupported boundaries is rejected at compilation, as is recur to
+   the function after a suspension. Ordinary helper calls do not suspend their
+   callers."
+  [requests]
+  (analysis/expand-suspension requests false))
+
+(defmacro =*>
+  "Checked, data-only suspension within mrtr/defn, with the same map-in/map-out
+   interface as =>. Direct global Var reads in an enclosing expression are
+   deferred across this suspension, including global callees and function
+   arguments. Explicit locals and computed values retain their evaluated values.
+
+   Captures are checked at suspension time, even with memory storage. Allowed:
+   nil, booleans, strings, characters, keywords, symbols, standard Clojure numbers,
+   maps, vectors, lists and sets containing only these values. Records, functions,
+   lazy sequences and other objects are rejected with capture name and path.
+   Metadata and concrete collection identity are not part of this contract.
+   Choose a serializer that preserves the types you use; JSON is lossy.
+
+   A global reference spanning both => and =*> in one expression is rejected;
+   use let to separate the boundaries. Other control-flow restrictions match =>."
+  [requests]
+  (analysis/expand-suspension requests true))
+
+(defmacro ^{:clj-kondo/lint-as 'clojure.core/defn} defn
+  "Defines a function containing => or =*> continuations with automatic lexical capture.
+   Accepts core/defn declarations and arities, except primitive return hints.
+   Primitive parameter hints are supported. Generated continuations register
+   when the namespace loads, including AOT loading, so another process can resume
+   without executing the initial function. Fully macroexpanded step bodies,
+   capture layout and type hints determine their IDs, with locals compared up
+   to renaming; other changes can invalidate tokens.
+   The function can also be called directly; a suspension is then returned as
+   an input-required value that only wrap-mrtr can encode."
+  [name & declarations]
+  (when-not (simple-symbol? name)
+    (throw (ex-info "mrtr/defn requires a simple function name" {:name name})))
+  ;; Declare before analysis so recursive references resolve like core/defn.
+  (intern *ns* name)
+  (analysis/compile-definition name declarations (keys &env)))

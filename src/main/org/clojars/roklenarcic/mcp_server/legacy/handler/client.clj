@@ -1,0 +1,209 @@
+(ns org.clojars.roklenarcic.mcp-server.legacy.handler.client
+  "Legacy (2025-11-25 and earlier) session behavior: the session-bound
+  RequestExchange, server-to-client requests (roots, sampling, elicitation),
+  client notifications about roots and progress, and list-changed
+  notifications driven by session changes."
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc])
+  (:import (java.util UUID)
+           (java.util.concurrent CompletableFuture ConcurrentHashMap)))
+
+(defn- notify-progress
+  [rpc-session progress-token msg]
+  (if (and progress-token (::mcp/send-to-client @rpc-session))
+    (do (log/debugf "Notifying progress on token %s: %s" progress-token msg)
+        (rpc/send-notification rpc-session "notifications/progress" (assoc msg :progressToken progress-token))
+        true)
+    false))
+
+(def ^ConcurrentHashMap client-progress
+  "Map of progress tokens to callback function"
+  (ConcurrentHashMap.))
+
+(defn send-request
+  "Sends a request to the client and returns a CompletableFuture for the response.
+
+   This also handles progress callback, unlike the json-rpc version.
+
+   Parameters:
+   - rpc-session: the session atom
+   - method: request method name
+   - params: (optional) request parameters
+   - progress-callback: optional progress callback
+
+   Returns a CompletableFuture that will complete with the client's response."
+  [rpc-session method params progress-callback]
+  (let [token (when progress-callback (str (UUID/randomUUID)))
+        params (if token
+                 (do (.put client-progress token progress-callback)
+                     (assoc-in params [:_meta :progressToken] token))
+                 params)
+        cancel-handler #(rpc/send-notification rpc-session "notifications/cancelled" {:requestId %})]
+    (let [^CompletableFuture fut (l.rpc/send-request rpc-session method params cancel-handler)]
+      (cond-> fut
+        token (.whenComplete (fn [_ _] (.remove client-progress token)))))))
+
+(defn wrap-check-init
+  "Middleware that ensures the session is initialized."
+  [handler]
+  (fn check-params [rpc-session req-meta params]
+    (if (::mcp/initialized? @rpc-session)
+      (handler rpc-session req-meta params)
+      (c/invalid-params "Session not initialized."))))
+
+(declare create-req-session)
+
+(defn- list-roots-req
+  "Sends a request to the client to list its root directories.
+
+   Returns a CompletableFuture containing a vector of root objects."
+  [rpc-session progress-callback]
+  (log/trace "Requesting root list from client")
+  (.thenApply
+   ^CompletableFuture (send-request rpc-session "roots/list" nil progress-callback)
+   (fn [{:keys [roots]}]
+     (log/debug "Received roots response - count:" (if (map? roots) 1 (count roots)))
+     (vec (if (map? roots) [roots] roots)))))
+
+(def handle-changed-root
+  "Handler for root change notifications from the client."
+  (wrap-check-init
+   (fn [rpc-session req-meta params]
+     (log/debug "Client reported root directory changes")
+     (when-let [cb (-> @rpc-session ::mcp/handlers :roots-changed-callback)]
+       (cb (create-req-session rpc-session req-meta params)))
+     (swap! rpc-session dissoc ::mcp/roots)
+     nil)))
+
+(def handle-progress
+  "Handler for progress notification from the client."
+  (wrap-check-init
+   (fn [rpc-session req-meta params]
+     (log/debug "Client reported progress")
+     (when-let [token (:progressToken params)]
+       (when-let [cb (.get client-progress token)]
+         (cb params)))
+     nil)))
+
+(defn list-roots
+  "Lists the client's root directories, using caching when appropriate.
+
+   Returns a CompletableFuture containing a vector of root objects."
+  [rpc-session progress-callback]
+  (let [{::mcp/keys [client-capabilities]} @rpc-session]
+    (log/debug "Listing client roots - capabilities:" (keys client-capabilities))
+    (if (:roots client-capabilities)
+      (if (-> client-capabilities :roots :listChanged)
+        ;; Client supports list change notifications, use cached roots
+        ;; use a delay to not start a request immediately (what if swap fails and repeats?)
+        (let [state (swap! rpc-session update ::mcp/roots #(or % (delay (list-roots-req rpc-session progress-callback))))]
+          (log/trace "Using cached/delayed roots request")
+          @(::mcp/roots state))
+        (do
+          (log/trace "Client doesn't support list change notifications, requesting fresh roots")
+          (list-roots-req rpc-session progress-callback)))
+      (do
+        (log/trace "Client doesn't support roots capability, returning empty list")
+        (CompletableFuture/completedFuture [])))))
+
+(defn do-sampling
+  "Requests the client to perform LLM sampling/completion.
+
+   Returns a CompletableFuture containing the sampling result."
+  [rpc-session sampling-request progress-callback]
+  (log/trace "Requesting sampling from client - max-tokens:" (:max-tokens sampling-request))
+  (send-request rpc-session "sampling/createMessage"
+                (content/sampling-params sampling-request) progress-callback))
+
+(defn do-elicitation
+  "Requests structured input from the user via the client (MCP elicitation/create, form mode).
+
+   Returns a CompletableFuture containing the elicitation result."
+  [rpc-session message json-schema progress-callback]
+  (log/trace "Requesting elicitation from client - message length:" (count (str message)))
+  (send-request rpc-session
+                "elicitation/create"
+                {:message message
+                 :requestedSchema json-schema}
+                progress-callback))
+
+(defn do-elicitation-url
+  "Requests the client to open a URL for out-of-band interaction (MCP 2025-11-25 URL mode elicitation).
+
+   Returns a CompletableFuture containing the elicitation result."
+  [rpc-session message url elicitation-id progress-callback]
+  (log/trace "Requesting URL-mode elicitation from client - url:" url)
+  (send-request rpc-session
+                "elicitation/create"
+                {:mode "url"
+                 :message message
+                 :url url
+                 :elicitationId elicitation-id}
+                progress-callback))
+
+(defn change-watcher
+  "Watcher function that monitors session changes and sends notifications to client."
+  [k rpc-session o n]
+  (let [old-handlers (::mcp/handlers o)
+        new-handlers (::mcp/handlers n)
+        initialized? (::mcp/initialized? o)]
+    (when (and initialized? (not= (:tools old-handlers) (:tools new-handlers)))
+      (log/debug "Tools changed, notifying client")
+      (rpc/send-notification rpc-session "notifications/tools/list_changed" nil))
+    (when (and initialized? (not= (:prompts old-handlers) (:prompts new-handlers)))
+      (log/debug "Prompts changed, notifying client")
+      (rpc/send-notification rpc-session "notifications/prompts/list_changed" nil))
+    (when (and initialized? (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
+      (log/debug "Resource templates changed, notifying client")
+      (rpc/send-notification rpc-session "notifications/resources/list_changed" nil))))
+
+(defn create-req-session
+  "Creates a legacy RequestExchange object from a session atom.
+
+   Parameters:
+   - rpc-session: the session atom
+   - req-meta: request metadata, including at least ::mcp/request-id if available
+   - params: the parsed request params; :_meta is exposed through req-meta.
+
+   Returns a RequestExchange object that handlers can use to interact with the client."
+  [rpc-session req-meta params]
+  (let [req-meta (cond-> (or req-meta {})
+                   (:_meta params) (assoc ::mcp/request-_meta (:_meta params)))]
+    (reify c/RequestExchange
+      (req-meta [this] req-meta)
+      (client-spec [this]
+        (let [{::mcp/keys [client-info client-capabilities protocol-version]} @rpc-session]
+          {:info client-info :capabilities client-capabilities :protocol-version protocol-version}))
+      (get-session [this] rpc-session)
+      (log-msg [this level logger msg data]
+        (l.logging/do-log rpc-session level logger msg data))
+      (list-roots [this] (list-roots rpc-session nil))
+      (list-roots [this progress-callback] (list-roots rpc-session progress-callback))
+      (sampling [this req]
+        (when (-> @rpc-session ::mcp/client-capabilities :sampling)
+          (do-sampling rpc-session req nil)))
+      (sampling [this req progress-callback]
+        (when (-> @rpc-session ::mcp/client-capabilities :sampling)
+          (do-sampling rpc-session req progress-callback)))
+      (elicitation [this message json-schema]
+        (when (-> @rpc-session ::mcp/client-capabilities :elicitation)
+          (do-elicitation rpc-session message json-schema nil)))
+      (elicitation [this message json-schema progress-callback]
+        (when (-> @rpc-session ::mcp/client-capabilities :elicitation)
+          (do-elicitation rpc-session message json-schema progress-callback)))
+      (elicitation-url [this message url elicitation-id]
+        (when (-> @rpc-session ::mcp/client-capabilities :elicitation :url)
+          (do-elicitation-url rpc-session message url elicitation-id nil)))
+      (elicitation-url [this message url elicitation-id progress-callback]
+        (when (-> @rpc-session ::mcp/client-capabilities :elicitation :url)
+          (do-elicitation-url rpc-session message url elicitation-id progress-callback)))
+      (report-progress [this msg]
+        (notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))
+      (req-cancelled-future [this]
+        (or (rpc/cancelled-future rpc-session req-meta)
+            (CompletableFuture/completedFuture nil))))))

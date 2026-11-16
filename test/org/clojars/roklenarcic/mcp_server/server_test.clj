@@ -1,16 +1,16 @@
 (ns org.clojars.roklenarcic.mcp-server.server-test
-  (:require [clojure.test :refer :all]
-            [charred.api :as json]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.handler.init :as init]
-            [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
-            [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
-            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
-            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
+  (:require [charred.api :as json]
+            [clojure.test :refer :all]
+            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [matcher-combinators.matchers :as m])
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
+            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io ByteArrayInputStream PipedInputStream PipedOutputStream)
            (java.util.concurrent CompletableFuture)))
 
@@ -141,11 +141,11 @@
                   (json/read-json (first (line-seq stdout)))))))
   (testing "List resources when some are available"
     (is (match? {"jsonrpc" "2.0"
-                  "result" {"resources"
-                            [{"uri" "http://resource.txt",
-                              "mimeType" "text/plain",
-                              "name" "My Resource",
-                              "description" "A big file of works"}]}
+                 "result" {"resources"
+                           [{"uri" "http://resource.txt",
+                             "mimeType" "text/plain",
+                             "name" "My Resource",
+                             "description" "A big file of works"}]}
                  "id" int?}
                 (request-and-read "resources/list" {} true)))))
 
@@ -589,11 +589,11 @@
              "result" {"completion" {"hasMore" false
                                      "total" 2
                                      "values" ["AAAA" "CCC"]}}}
-             {"result" {"completion" {"hasMore" false
-                                      "total" 4
-                                      "values" ["ref/prompt" "unknown-prompt" "arg1" "test"]}}
-              "id" int?
-              "jsonrpc" "2.0"}] (mapv json/read-json (line-seq stdout))))))
+            {"result" {"completion" {"hasMore" false
+                                     "total" 4
+                                     "values" ["ref/prompt" "unknown-prompt" "arg1" "test"]}}
+             "id" int?
+             "jsonrpc" "2.0"}] (mapv json/read-json (line-seq stdout))))))
   (testing "Completion :context is passed to specific handler as trailing positional arg"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])]
@@ -991,7 +991,7 @@
                                  (fn [exchange arguments]
                                    (.thenApply (c/req-cancelled-future exchange)
                                                #(deliver reason %))))]
-      
+
       (server/add-tool server slow-tool)
       (test-in/initialize s)
 
@@ -1326,16 +1326,16 @@
           os2 (PipedOutputStream.)
           out (PipedInputStream. os2)
           session (server/make-session
-                    (server/server-info-ext
-                      (server/server-info "MyServer" "2.0.0" "Help text" true)
-                      :title "My Cool Server"
-                      :description "A server for testing"
-                      :icons [(server/icon "https://example.com/icon.png"
-                                           :mime-type "image/png"
-                                           :sizes ["48x48"])]
-                      :website-url "https://example.com")
-                    (cheshire/serde {})
-                    {})
+                   (server/server-info-ext
+                    (server/server-info "MyServer" "2.0.0" "Help text" true)
+                    :title "My Cool Server"
+                    :description "A server for testing"
+                    :icons [(server/icon "https://example.com/icon.png"
+                                         :mime-type "image/png"
+                                         :sizes ["48x48"])]
+                    :website-url "https://example.com")
+                   (cheshire/serde {})
+                   {})
           stdin (clojure.java.io/writer os)
           ^java.io.BufferedReader stdout (clojure.java.io/reader out)]
       (future (try (streams/run session pipe-in os2 {})
@@ -1372,9 +1372,9 @@
       (test-in/print-req stdin "tools/list" {})
       (.close stdin)
       (is (match? {"result" {"tools" [{"name" "my-tool"
-                                        "icons" [{"src" "https://example.com/tool.png"
-                                                  "mimeType" "image/png"
-                                                  "sizes" ["32x32"]}]}]}}
+                                       "icons" [{"src" "https://example.com/tool.png"
+                                                 "mimeType" "image/png"
+                                                 "sizes" ["32x32"]}]}]}}
                   (json/read-json (first (line-seq stdout))))))))
 
 (deftest icons-on-prompts-test
@@ -1390,9 +1390,9 @@
       (test-in/print-req stdin "prompts/list" {})
       (.close stdin)
       (is (match? {"result" {"prompts" [{"name" "my-prompt"
-                                          "icons" [{"src" "https://example.com/prompt.svg"
-                                                    "mimeType" "image/svg+xml"
-                                                    "sizes" ["any"]}]}]}}
+                                         "icons" [{"src" "https://example.com/prompt.svg"
+                                                   "mimeType" "image/svg+xml"
+                                                   "sizes" ["any"]}]}]}}
                   (json/read-json (first (line-seq stdout))))))))
 
 (deftest icons-on-resource-templates-test
@@ -1401,16 +1401,16 @@
       (server/set-resources-handler server (org.clojars.roklenarcic.mcp-server.resource.lookup/lookup-map true))
       (server/add-resource-template server "file:///{path}" "Files" "Project files" "application/octet-stream"
                                     nil :icons [(server/icon "https://example.com/folder.png"
-                                                            :mime-type "image/png"
-                                                            :sizes ["48x48"])])
+                                                             :mime-type "image/png"
+                                                             :sizes ["48x48"])])
       (test-in/initialize s)
       (test-in/print-req stdin "resources/templates/list" {})
       (.close stdin)
       (is (match? {"result" {"resourceTemplates"
-                              [{"name" "Files"
-                                "icons" [{"src" "https://example.com/folder.png"
-                                          "mimeType" "image/png"
-                                          "sizes" ["48x48"]}]}]}}
+                             [{"name" "Files"
+                               "icons" [{"src" "https://example.com/folder.png"
+                                         "mimeType" "image/png"
+                                         "sizes" ["48x48"]}]}]}}
                   (json/read-json (first (line-seq stdout))))))))
 
 (deftest elicitation-url-mode-test
@@ -1421,11 +1421,11 @@
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (c/elicitation-url exchange
-                                                    "Please authorize access"
-                                                    "https://auth.example.com/connect"
-                                                    "elicit-123")
+                                                     "Please authorize access"
+                                                     "https://auth.example.com/connect"
+                                                     "elicit-123")
                                   (.thenApply (fn [resp]
-                                               (str "Got " (:action resp)))))))]
+                                                (str "Got " (:action resp)))))))]
       (server/add-tool server tool)
       ;; Initialize with URL-mode elicitation support
       (test-in/print-req stdin "initialize"

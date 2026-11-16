@@ -2,7 +2,7 @@
   "Adapter for com.networknt/json-schema-validator.
 
   Add to your deps.edn:
-    com.networknt/json-schema-validator {:mvn/version \"1.5.1\"}
+    com.networknt/json-schema-validator {:mvn/version \"2.0.8\"}
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
@@ -13,15 +13,15 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.protocol :as p])
-  (:import (com.networknt.schema JsonSchema JsonSchemaFactory SpecVersion$VersionFlag ValidationMessage)
-           (com.fasterxml.jackson.databind JsonNode ObjectMapper)))
+  (:import (com.fasterxml.jackson.databind JsonNode ObjectMapper)
+           (com.networknt.schema Schema SchemaRegistry SpecificationVersion)))
 
 (def ^:private draft-map
-  {:draft-04 SpecVersion$VersionFlag/V4
-   :draft-06 SpecVersion$VersionFlag/V6
-   :draft-07 SpecVersion$VersionFlag/V7
-   :draft-2019-09 SpecVersion$VersionFlag/V201909
-   :draft-2020-12 SpecVersion$VersionFlag/V202012})
+  {:draft-04 SpecificationVersion/DRAFT_4
+   :draft-06 SpecificationVersion/DRAFT_6
+   :draft-07 SpecificationVersion/DRAFT_7
+   :draft-2019-09 SpecificationVersion/DRAFT_2019_09
+   :draft-2020-12 SpecificationVersion/DRAFT_2020_12})
 
 (def ^:private ^ObjectMapper default-om (ObjectMapper.))
 
@@ -41,16 +41,16 @@
                           (throw (ex-info "Unknown JSON Schema draft"
                                           {:draft draft
                                            :supported (keys draft-map)})))
-         factory (JsonSchemaFactory/getInstance version-flag)]
+         registry (SchemaRegistry/withDefaultDialect version-flag)]
      (reify p/SchemaValidator
        (-validate [_ json-impl schema data]
-          (try
-            (let [^JsonNode schema-node (.readTree default-om ^String (rpc/json-serialize json-impl schema))
-                  ^JsonNode data-node   (.readTree default-om ^String (rpc/json-serialize json-impl data))
-                  ^JsonSchema json-schema (.getSchema factory schema-node)
-                  errors      (.validate json-schema data-node)]
-              (when (seq errors)
-                (mapv #(.getMessage ^ValidationMessage %) errors)))
+         (try
+           (let [^JsonNode schema-node (.readTree default-om ^String (rpc/json-serialize json-impl schema))
+                 ^JsonNode data-node   (.readTree default-om ^String (rpc/json-serialize json-impl data))
+                 ^Schema json-schema (.getSchema registry schema-node)
+                 errors      (.validate json-schema data-node)]
+             (when (seq errors)
+               (mapv #(.getMessage ^com.networknt.schema.Error %) errors)))
            (catch Exception e
              (log/warn e "networknt schema validation threw an exception")
              [(str "Schema validation error: " (ex-message e))])))))))

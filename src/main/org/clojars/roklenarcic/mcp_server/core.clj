@@ -3,19 +3,24 @@
   It includes protocol definitions, helper functions for creating various MCP objects,
   and the main abstractions for request handling."
   (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as rpc]
+            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [map-of ?assoc]])
   (:import (java.io InputStream)
            (java.util.concurrent CompletableFuture)))
 
 (defprotocol RequestExchange
-  "An Exchange scoped to the request - the main interface for MCP handlers."
+  "An Exchange scoped to the request - the interface handlers receive under
+   legacy protocol versions (2025-11-25 and earlier, initialize handshake).
+
+   Under the modern era (2026-07-28) handlers receive a modern/Request
+    instead. Use legacy-exchange? to tell them apart."
   (req-meta [this] "Returns request metadata")
   (client-spec [this]
     "Returns data about client capabilities and information.
-     Returns a map with :info and :capabilities keys.")
-  (get-session [this] "Returns the session data atom.")
+     Returns a map with :info, :capabilities and :protocol-version keys.")
+  (get-session [this]
+    "Returns the session atom.")
   (log-msg [this level logger msg data]
     "Logs a message to the client if logging is enabled.
      
@@ -48,7 +53,7 @@
 
      If progress-callback is supplied, it will be called when client reports progress.")
   (^CompletableFuture elicitation-url [this message url elicitation-id]
-                                      [this message url elicitation-id progress-callback]
+    [this message url elicitation-id progress-callback]
     "Requests the client to open a URL for out-of-band interaction (MCP 2025-11-25 URL mode elicitation).
      Returns CompletableFuture with result, or nil if client doesn't support URL-mode elicitation.
 
@@ -61,6 +66,11 @@
   (report-progress [this msg]
     "Reports progress to the client, msg is a map with :progress :total :message keys")
   (^CompletableFuture req-cancelled-future [this] "Returns CompletableFuture that is completed with cancellation message if the request is cancelled"))
+
+(defn legacy-exchange?
+  "True if x is a legacy RequestExchange, false otherwise (e.g. a modern/Request)."
+  [x]
+  (instance? org.clojars.roklenarcic.mcp_server.core.RequestExchange x))
 
 (extend-protocol p/ResourceResponse
   String
@@ -116,6 +126,39 @@
   [uri]
   (->JSONRPCError rpc/RESOURCE_NOT_FOUND "Resource Not Found" uri))
 
+(defn header-mismatch
+  "Create a HeaderMismatch error (MCP 2026-07-28, code -32020)."
+  ([message] (header-mismatch message nil))
+  ([message data]
+   (->JSONRPCError rpc/HEADER_MISMATCH message data)))
+
+(defn missing-client-capability
+  "Create a MissingRequiredClientCapability error (MCP 2026-07-28, code -32021).
+
+   Parameters:
+   - required-capabilities: map of the client capabilities that are required
+     but missing, e.g. {:elicitation {}}"
+  [required-capabilities]
+  (->JSONRPCError rpc/MISSING_REQUIRED_CLIENT_CAPABILITY
+                  "Missing required client capability"
+                  {:requiredCapabilities required-capabilities}))
+
+(defn unsupported-protocol-version
+  "Create an UnsupportedProtocolVersion error (MCP 2026-07-28, code -32022).
+
+   Parameters:
+   - supported: collection of supported protocol versions
+   - requested: the protocol version the client requested"
+  [supported requested]
+  (->JSONRPCError rpc/UNSUPPORTED_PROTOCOL_VERSION
+                  "Unsupported protocol version"
+                  {:supported (vec supported) :requested requested}))
+
+(defn protocol-version
+  "Returns the protocol version in use for the request."
+  [exchange]
+  (:protocol-version (client-spec exchange)))
+
 (defn resource
   "Create a resource content for Get Resource response.
    
@@ -146,15 +189,14 @@
    - :title - human-readable display name; clients SHOULD prefer it over name
      when present
    - :_meta - map of arbitrary metadata to attach to this resource. Keys
-     under :_meta are preserved verbatim on the wire (no kebab→camelCase
-     transformation); use this to attach reverse-DNS or otherwise
+     under :_meta are preserved verbatim on the wire; use this to attach reverse-DNS or otherwise
      custom-formatted identifiers.
 
    Optional keyword arguments (MCP 2025-11-25):
    - :icons - vector of icon maps for display in user interfaces. Each map
-     has :src (required), and optionally :mime-type, :sizes, :theme."
+     has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon)."
   [uri name description mime-type annotations & {:keys [title _meta icons]}]
-  (-> (map-of uri name description mime-type)
+  (-> {:uri uri :name name :description description :mimeType mime-type}
       (?assoc :annotations annotations :title title :_meta _meta :icons icons)))
 
 (defn audio-content
@@ -279,8 +321,7 @@
 
    Optional keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the prompt result
-     envelope. Keys under :_meta are preserved verbatim on the wire (no
-     kebab→camelCase transformation); use this to attach reverse-DNS or
+     envelope. Keys under :_meta are preserved verbatim on the wire; use this to attach reverse-DNS or
      otherwise custom-formatted identifiers."
   [description messages & {:keys [_meta]}]
   (reify p/PromptResponse
@@ -309,8 +350,7 @@
    the client did not include one (MCP 2025-06-18).
 
    Per the MCP spec, every request can carry a top-level :_meta map. The
-   server preserves user-defined keys verbatim (no kebab→camelCase
-   transformation) so reverse-DNS or other custom-formatted identifiers
+   server preserves user-defined keys verbatim so reverse-DNS or other custom-formatted identifiers
    are exposed exactly as the client sent them.
 
    Note: this is the request-level :_meta, not a result envelope. Use
@@ -346,8 +386,7 @@
 
    Optional keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the tool result
-     envelope. Keys under :_meta are preserved verbatim on the wire (no
-     kebab→camelCase transformation); use this to attach reverse-DNS or
+     envelope. Keys under :_meta are preserved verbatim on the wire; use this to attach reverse-DNS or
      otherwise custom-formatted identifiers."
   [content structured-content & {:keys [_meta]}]
   (reify p/ToolResult
@@ -368,8 +407,7 @@
 
    Required keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the read-resource
-     envelope. Keys under :_meta are preserved verbatim on the wire (no
-     kebab→camelCase transformation)."
+     envelope. Keys under :_meta are preserved verbatim on the wire."
   [contents & {:keys [_meta]}]
   (reify p/ResourceReadResult
     (-read-contents [this] contents)

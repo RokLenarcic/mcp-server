@@ -1,12 +1,16 @@
 (ns org.clojars.roklenarcic.mcp-server.json.jsonista
-  (:require [jsonista.core :as json]
-            [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]))
+  (:require [clojure.tools.logging :as log]
+            [jsonista.core :as json]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]))
 
 (defn serde [object-mapper-opts]
   (let [om (json/object-mapper (merge {:encode-key-fn true, :decode-key-fn true}
                                       object-mapper-opts))]
-    (reify rpc/JSONSerialization
+    (reify ser/Serialization
+      (serialize [this o] (rpc/json-serialize this o))
+      (deserialize [this s] (rpc/json-deserialize this s))
+      rpc/JSONSerialization
       (json-serialize [this o]
         (json/write-value-as-string o om))
       (json-deserialize [this s]

@@ -1,7 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server.sse-test
   (:require [clojure.test :refer :all]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.server.sse :as sse])
+            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse])
   (:import (java.io ByteArrayOutputStream IOException OutputStream)
            (java.util.concurrent LinkedBlockingDeque)
            (java.util.concurrent.atomic AtomicLong)))

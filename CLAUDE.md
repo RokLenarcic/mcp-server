@@ -16,16 +16,32 @@ The library follows a layered architecture:
 - **JSON-RPC layer** (src/main/org/clojars/roklenarcic/mcp_server/json_rpc.clj) - JSON-RPC protocol implementation
 - **Transport layer** (src/main/org/clojars/roklenarcic/mcp_server/server/) - HTTP, SSE, and stream-based transports
 - **Handlers** (src/main/org/clojars/roklenarcic/mcp_server/handler/) - Built-in handlers for MCP operations
-- **JSON implementations** (src/main/org/clojars/roklenarcic/mcp_server/json/) - Pluggable JSON serialization adapters
+- **JSON implementations** (src/main/org/clojars/roklenarcic/mcp_server/json/) - Pluggable adapters implementing both `json-rpc/JSONSerialization` (wire JSON and schema validation) and `serialization/Serialization` (generic state serialization) on the same object; EDN, fast-edn and Nippy implement only the generic protocol in `serialization/`
+- **Request state** (src/main/org/clojars/roklenarcic/mcp_server/request_state.clj) - MRTR requestState providers (HMAC, Ed25519, AES-GCM, KV store)
+- **MRTR continuations** (src/main/org/clojars/roklenarcic/mcp_server/mrtr.clj) - Public `defn`, map-in/map-out `=>`, and `wrap-mrtr`; the CPS transformation (shared join steps for branches, trampolined loops, form-level lifting of callbacks with analyzer-computed captures) lives in `mrtr/analysis.clj`. Uses the regular dependency `org.clojure/tools.analyzer.jvm` for compile-time analysis. Unsupported callback/try/thread-bound scopes and recur-to-function after a suspension fail compilation. State providers handle token storage/encoding and operation/application binding checks. Tests in `mrtr_test.clj` are black-box: drive flows through `wrap-mrtr` with several providers.
+- **Legacy era** (src/main/org/clojars/roklenarcic/mcp_server/legacy/) - Code only used by legacy (initialize handshake, 2025-11-25 and earlier) protocol versions: init, session logging, server-to-client requests, resource subscribe, session-based HTTP/SSE transport
+
+## Protocol Eras
+
+Two eras are served side by side:
+- **Legacy** (2025-06-18, 2025-11-25): `initialize` handshake, long-lived session atom, server-to-client requests.
+- **Modern** (2026-07-28): stateless, every request carries version/client capabilities/client info in `params._meta`.
+
+The only era branching is at dispatch: `::mcp/dispatch-table` is a `json-rpc/Dispatch` record with `:legacy` and `:modern` tables (built by `legacy.handler.dispatch/legacy-table` and `handler.modern/modern-table` from the shared handlers in `server/shared-functions`). Transports decide the era per message (`server.streams/modern?`, `server.http/legacy-request?`) and pick the table with `rpc/dispatch-for`.
+
+Shared handlers stay era neutral: they create exchanges via `handler.common/exchange` and call user handlers via `handler.common/invoke`; era middleware puts the request constructor under `::mcp/exchange-fn` into req-meta (absent = legacy). `common/invoke` constructs the request, calls the application callback, and rejects input-required results when the request is a legacy exchange, including asynchronous results. Dispatch receives a context atom in both eras: the shared server atom for modern, the client session atom for legacy HTTP. In-flight tracking lives under ::mcp/in-flight; modern HTTP uses unique internal keys separate from wire IDs. Modern Request implementations capture client metadata, notification senders and cancellation futures in closures; modern/context exposes the server atom and modern/transport-meta exposes request-local transport data.
+
+User handlers receive era-specific objects that are deliberately NOT unified: legacy gets a `core/RequestExchange` (server-to-client requests, session atom), modern gets a `modern/Request` (namespace `mcp-server.modern`; MRTR via `modern/input-required`, no server-to-client requests). Handlers serving both eras branch on `core/legacy-exchange?`. There is no legacy MRTR emulation: legacy handlers returning input-required get an internal error. Progress reporting is implemented by each era's request object: legacy uses a private helper in `legacy.handler.client`, modern uses its captured request-local sender.
 
 ## Session Architecture
 
-Sessions are the central abstraction - they're maps stored in atoms that represent client connections. Sessions contain:
+Sessions are the central abstraction - they're maps stored in atoms that represent client connections (legacy) or session templates. Sessions contain:
 - Server info and capabilities
 - JSON serialization implementation
-- Dispatch table for RPC handlers
+- Dispatch (legacy + modern tables)
 - Tools, prompts, resources, and completion handlers
-- Connection-specific context data
+- Application context shared by modern requests; legacy HTTP sessions copy the template into their own atoms
+- `::mcp/subscriptions` registry for modern `subscriptions/listen` streams
 
 ## Development Commands
 
@@ -63,7 +79,8 @@ clj -X:examples
 
 ## Key Namespaces
 
-- `org.clojars.roklenarcic.mcp-server.core` - Main API for creating MCP objects and handling requests
+- `org.clojars.roklenarcic.mcp-server.core` - Main API for creating MCP objects and the legacy `RequestExchange`
+- `org.clojars.roklenarcic.mcp-server.modern` - Modern (2026-07-28) `Request` protocol, MRTR (`input-required`), re-exports core constructors
 - `org.clojars.roklenarcic.mcp-server.server` - Server lifecycle and session management
 - `org.clojars.roklenarcic.mcp-server.json-rpc` - JSON-RPC protocol implementation
 - `org.clojars.roklenarcic.mcp-server.handler.*` - Built-in handlers for different MCP operations
@@ -80,14 +97,19 @@ clj -X:examples
 
 ## Common Patterns
 
+- Function arguments are kebab-case; MCP data maps use protocol field names
+  (camelCase) unconverted in both directions. There is no key conversion layer.
+
 - Use `server/make-session` to create session templates
 - Add tools, prompts, and resources to sessions using server namespace functions
-- Handlers receive an `exchange` parameter for accessing session and client communication
+- Handlers receive an `exchange` parameter (`core/RequestExchange` for legacy, `modern/Request` for modern)
 - Content objects are created using helper functions in the core namespace
 - Resource handling is protocol-based with pluggable implementations
 
-## Known Issues
+## Authentication
 
-- Some test failures related to CompletableFuture method resolution
-- Build namespace loading issues in the current setup
-- Alpha stage library with some features not yet implemented (pagination, authentication, etc.)
+HTTP authentication is supplied by application Ring middleware. Attach verified
+identity to the Ring request map for dispatch middleware and handlers to read;
+modern handlers access it through `modern/transport-meta`. Modern HTTP shares its
+server context across clients, so request-specific identity belongs in transport
+metadata.

@@ -5,68 +5,13 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
   (:import (clojure.lang IAtom)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap ConcurrentLinkedQueue TimeoutException)
+           (java.util.concurrent CompletableFuture)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
-
-(def ^ConcurrentLinkedQueue client-req-queue
-  "Queue for tracking client request timestamps and IDs for timeout management."
-  (ConcurrentLinkedQueue.))
-
-(def client-req-cnt 
-  "Atomic counter for generating unique request IDs."
-  (atom 0))
-
-(def ^ConcurrentHashMap client-req-pending
-  "Map of pending client requests, keyed by [request-id session-key], where
-  session-key is the HTTP session id (string) for Streamable HTTP transports
-  or the session atom identity for stream/stdio transports.
-
-  Composite keys prevent a response delivered on session B from completing a
-  pending request that originated on session A."
-  (ConcurrentHashMap.))
-
-(def last-cleanup (atom 0))
-
-(defn client-req-key
-  "Builds the composite key used by `client-req-pending` for a request.
-
-  Uses the HTTP session id (`::mcp/id`) when present, otherwise falls back to
-  the session atom identity so non-HTTP transports (stdio, streams) still get
-  a stable per-session key."
-  [rpc-session id]
-  [(long id) (or (::mcp/id @rpc-session) rpc-session)])
-
-(defn cleanup-requests
-  "Removes expired client requests from the queue and completes them with timeout errors.
-
-  This function can be called by multiple threads and it still works correctly
-
-   Parameters:
-   - expire-ms: timeout in milliseconds after which requests are considered expired"
-  [expire-ms]
-  (let [t (System/currentTimeMillis)
-        iter (.iterator ^ConcurrentLinkedQueue client-req-queue)
-        expired-ts (- t expire-ms)
-        expired-key (fn [[created-ts id session-key]]
-                      (when (< created-ts expired-ts) [id session-key]))]
-    ;; throttle to once per 500ms
-    (when (= t (swap! last-cleanup #(if (= (quot % 500) (quot t 500)) % t)))
-      (log/trace "Cleaning up client requests older than" expire-ms "ms")
-      (loop [expired-count 0]
-        (if-let [key (and (.hasNext iter) (expired-key (.next iter)))]
-          (do
-            (.remove iter)
-            (when-let [fut (.remove client-req-pending key)]
-              (log/debug "Timing out client request with key:" key)
-              (.completeExceptionally ^CompletableFuture fut (TimeoutException. "Client Request Timed Out")))
-            (recur (inc expired-count)))
-          (when (> expired-count 0)
-            (log/info "Cleaned up" expired-count "expired client requests")))))))
 
 (defprotocol JSONSerialization
   "Protocol for JSON serialization implementations."
-  (json-serialize [this o] "Serializes an object to JSON string. Returns string representation.")
-  (json-deserialize [this s] "Deserializes a JSON string to Clojure data. Returns Exception instance on parse error."))
+  (json-serialize [this o] "Serializes an object to a JSON string.")
+  (json-deserialize [this s] "Deserializes JSON to Clojure data. Returns an Exception instance on parse error."))
 
 (defn base-session
   "Creates a base session with core configuration.
@@ -93,6 +38,42 @@
       (apply swap! context update ::mcp/in-flight (fnil f {}) id args)
       (apply update context ::mcp/in-flight (fnil f {}) id args)))
   nil)
+
+(defn inflight-map
+  "Returns the map of in-flight request keys to cancellation futures."
+  [context]
+  (::mcp/in-flight (if (instance? IAtom context) @context context)))
+
+(defn in-flight-key
+  "Returns the in-flight map key of a request: the transport-provided
+   ::mcp/in-flight-key (modern HTTP, where wire IDs can repeat), else the
+   JSON-RPC request ID."
+  [req-meta]
+  (get req-meta ::mcp/in-flight-key (::mcp/request-id req-meta)))
+
+(defn cancelled-future
+  "Returns the request's cancellation future from the in-flight map, or nil
+   when the request is not (or no longer) in flight."
+  ^CompletableFuture [context req-meta]
+  (when-let [key (in-flight-key req-meta)]
+    (get (inflight-map context) key)))
+
+;; --- Dispatch ---------------------------------------------------------------
+
+(defrecord Dispatch [legacy modern])
+
+(defn dispatch?
+  "True if x is a two-era Dispatch (as opposed to a plain dispatch table map)."
+  [x]
+  (instance? Dispatch x))
+
+(defn dispatch-for
+  "Returns the dispatch table for the era. `dispatch` is a Dispatch record or a
+  plain map (treated as a legacy-only table, with an empty modern table)."
+  [dispatch modern?]
+  (if (dispatch? dispatch)
+    (if modern? (:modern dispatch) (:legacy dispatch))
+    (when-not modern? dispatch)))
 
 (defn make-error-response
   "Creates a JSON-RPC error response map.
@@ -167,12 +148,16 @@
    Returns a wrapped handler that returns a CompletableFuture."
   [handler executor]
   (fn executor-middleware [context req-meta params]
-    (-> #(handler context req-meta params)
-        (CompletableFuture/supplyAsync executor)
-        (.thenCompose (fn [ret]
-                        (if (instance? CompletableFuture ret) 
-                          ret 
-                          (CompletableFuture/completedFuture ret)))))))
+    ;; Capture before queuing: cancellation may remove the tracking entry while
+    ;; this task waits for an executor thread.
+    (let [^CompletableFuture cancelled (cancelled-future context req-meta)]
+      (-> #(when-not (and cancelled (.isDone cancelled))
+             (handler context req-meta params))
+          (CompletableFuture/supplyAsync executor)
+          (.thenCompose (fn [ret]
+                          (if (instance? CompletableFuture ret)
+                            ret
+                            (CompletableFuture/completedFuture ret))))))))
 
 (defn method-not-found-handler
   "Creates a handler that always reports that a method hasn't been found.
@@ -184,45 +169,9 @@
   [method]
   (fn [_ _ _] (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil)))
 
-(defn handle-client-response
-  "Handles responses from the client to our requests.
-
-   Parameters:
-   - context: the session atom — used to derive the composite pending-key
-   - _req-meta: unused
-   - params: response parameters containing :error, :result, and :id
-
-   The pending future is looked up by `[id session-key]`. The following cases
-   are tolerated and ignored (returning nil, which the HTTP transport maps to
-   202 No Content):
-   - missing or non-numeric `:id` (malformed client response)
-   - `:id` that does not correspond to any pending server-initiated request
-   - `:id` that corresponds to a request issued on a different session
-
-   In each of those cases a debug-level message is logged so operators can
-   diagnose mis-routed or stale client responses without surfacing an error
-   to the misbehaving client.
-
-   Returns nil (this is a notification-shaped handler)."
-  [context _ {:keys [error result id] :as params}]
-  (if
-    (or (nil? params) (nil? id))
-    (log/debug "Ignoring client response with missing id")
-    (if-let [^CompletableFuture cb (.remove client-req-pending (client-req-key context id))]
-      (do
-        (log/debug "Handling client response for id:" id "error:" (some? error))
-        (if-let [{:keys [code message data]} error]
-          (do (log/debug "Client responded with error - code:" code "message:" message)
-              (.completeExceptionally cb (ex-info message (merge data {:code code :type :jsonrpc-client-error}))))
-          (do (log/debug "Client responded with success result")
-              (.complete cb result)))
-        nil)
-      (log/debug "Ignoring client response for unknown or wrong-session id:" id
-                 "(no pending request for this session)"))))
-
 (defn obj->jrpc-resp
   [context resp id]
-  (when-let [^CompletableFuture fut (get (::mcp/in-flight (if (instance? IAtom context) @context context)) id)]
+  (when-let [^CompletableFuture fut (get (inflight-map context) id)]
     (update-inflight context dissoc id)
     (if (.isDone fut)
       (log/debugf "Request %s cancelled, response ignored" id)
@@ -236,28 +185,50 @@
    Parameters:
    - parsed: parsed message object
    - dispatch-table: function dispatch table
-   - context: handler context, typically the session atom
-   - req-meta: request-specific metadata passed to dispatch handlers
+   - context: server context atom (legacy HTTP uses its client session atom)
+   - req-meta: request-specific metadata passed to dispatch handlers. Transports
+     may provide ::mcp/in-flight-key (and register its cancellation future under
+     it) to track a request independently of its wire ID (modern HTTP clients
+     can reuse the same ID).
    
    Returns a JSON-RPC response object or CompletableFuture."
   [parsed dispatch-table context req-meta]
   (let [{:keys [id error method params item-type]} parsed
+        req-meta (-> req-meta
+                     (?assoc ::mcp/request-id id)
+                     (assoc ::mcp/operation
+                            (case method
+                              ("tools/call" "prompts/get") {:method method :name (:name params)}
+                              "resources/read" {:method method :uri (:uri params)}
+                              {:method method})))
+        key (when id (in-flight-key req-meta))
         handle-ex (fn [e]
                     (log/error e "Error handling request ID" id)
                     (make-error-response p/INTERNAL_ERROR (ex-message e) id))]
     (log/debug "Handling parsed message - method:" method "type:" item-type "id:" id)
     (case item-type
       :error {:jsonrpc "2.0" :error error :id id}
-      (try
-        (update-inflight context assoc id (CompletableFuture.))
+      (do
+        ;; keep a cancellation future the transport may have registered up front
+        (update-inflight context (fn [m k] (update m k #(or % (CompletableFuture.)))) key)
         (let [handler (get dispatch-table method (method-not-found-handler method))
-              result (handler context (?assoc req-meta ::mcp/request-id id) params)]
-          (if (instance? CompletableFuture result)
-            (-> ^CompletableFuture result
-                (.exceptionally handle-ex)
-                (.thenApply (fn [resp] (obj->jrpc-resp context resp id))))
-            (obj->jrpc-resp context result id)))
-        (catch Exception e (obj->jrpc-resp context (handle-ex e) id))))))
+              ^CompletableFuture cancelled (cancelled-future context req-meta)
+              recover (fn [e]
+                        (update-inflight context dissoc key)
+                        (when (and id (not (and cancelled (.isDone cancelled))))
+                          (handle-ex e)))
+              finish (fn [resp]
+                       (when-let [response (obj->jrpc-resp context resp key)]
+                         (assoc response :id id)))]
+          (try
+            (let [result (when-not (and cancelled (.isDone cancelled))
+                           (handler context req-meta params))]
+              (if (instance? CompletableFuture result)
+                (-> ^CompletableFuture result
+                    (.thenApply finish)
+                    (.exceptionally recover))
+                (finish result)))
+            (catch Exception e (recover e))))))))
 
 (defn parse-string [msg serde] (-> serde (json-deserialize msg) p/object->requests))
 
@@ -272,9 +243,26 @@
           (reverse middleware-stack)))
 
 (defn with-middleware
-  "Applies same middleware to all handlers in a dispatch table. Middleware is Reitit style vectors."
-  [dispatch-table middleware-stack]
-  (update-vals dispatch-table #(apply-middleware % middleware-stack)))
+  "Applies same middleware to all handlers in a dispatch table. Middleware is Reitit style vectors.
+
+  The two-argument form applies middleware to both tables of a Dispatch record.
+  Pass :legacy or :modern as the third argument to wrap only that era's table.
+  Plain maps are legacy-only: :legacy is accepted, :modern throws."
+  ([dispatch-table middleware-stack]
+   (if (dispatch? dispatch-table)
+     (-> dispatch-table
+         (with-middleware middleware-stack :legacy)
+         (with-middleware middleware-stack :modern))
+     (update-vals dispatch-table #(apply-middleware % middleware-stack))))
+  ([dispatch-table middleware-stack era]
+   (when-not (#{:legacy :modern} era)
+     (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))
+   (if (dispatch? dispatch-table)
+     (update dispatch-table era with-middleware middleware-stack)
+     (if (= era :legacy)
+       (with-middleware dispatch-table middleware-stack)
+       (throw (ex-info "Cannot apply modern middleware to a legacy-only plain dispatch map"
+                       {:era era}))))))
 
 (defn send-notification
   "Sends notification to the client."
@@ -283,29 +271,3 @@
     (log/debug "Sending notification:" method "with params:" (some? params))
     (send-to-client (json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
     nil))
-
-(defn send-request
-  "Sends a request to the client and returns a CompletableFuture for the response.
-   
-   Parameters:
-   - rpc-session: the session atom
-   - method: request method name
-   - params: (optional) request parameters
-   - cancel-handler: handler function when cancel method is called on returned future
-   
-   Returns a CompletableFuture that will complete with the client's response."
-  [rpc-session method params cancel-handler]
-  (let [{::mcp/keys [send-to-client serde]} @rpc-session
-        id (swap! client-req-cnt inc)
-        fut (proxy [CompletableFuture] []
-              (cancel [interrupt-if-running]
-                (when interrupt-if-running (cancel-handler id))
-                (.completeExceptionally ^CompletableFuture this (CancellationException.))))
-        req (?assoc {:jsonrpc "2.0" :id id :method method} :params params)
-        [_ session-key :as pending-key] (client-req-key rpc-session id)]
-    (log/debug "Sending request:" method "with id:" id "params:" (some? params))
-    (send-to-client (json-serialize serde req))
-    (.offer client-req-queue [(System/currentTimeMillis) id session-key])
-    (.put client-req-pending pending-key fut)
-    (log/debug "Request" id "queued, pending responses:" (.size client-req-pending))
-    fut))

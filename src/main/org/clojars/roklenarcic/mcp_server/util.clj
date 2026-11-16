@@ -23,6 +23,15 @@
               (map? form) (mapcat identity form)
               :else form)))
 
+(defmacro ^{:clj-kondo/lint-as 'clojure.core/def} defalias
+  "Defines `sym` in the current namespace as an alias of the var `target`,
+   copying its docstring and arglists. Used to keep public API stable when an
+   implementation moves to another namespace."
+  [sym target]
+  `(do (def ~sym ~target)
+       (alter-meta! (var ~sym) merge (select-keys (meta (var ~target)) [:doc :arglists]))
+       (var ~sym)))
+
 (defmacro map-of
   "Creates map with symbol names as keywords as keys and
    symbol values as values.
@@ -39,7 +48,7 @@
        (if (next kvs)
          (recur ret (first kvs) (second kvs) (nnext kvs))
          (throw (IllegalArgumentException.
-                  "?assoc expects even number of arguments after map/vector, found odd number")))
+                 "?assoc expects even number of arguments after map/vector, found odd number")))
        ret))))
 
 (defn papply
@@ -58,13 +67,13 @@
 
 (def runtime-vthreads?
   (memoize
-    (fn []
-      (and (not clojure.core/*compile-files*)
-           (try
-             (Class/forName "java.lang.Thread$Builder$OfVirtual")
-             true
-             (catch ClassNotFoundException _
-               false))))))
+   (fn []
+     (and (not clojure.core/*compile-files*)
+          (try
+            (Class/forName "java.lang.Thread$Builder$OfVirtual")
+            true
+            (catch ClassNotFoundException _
+              false))))))
 
 (defn camelCaseKey
   "Converts a kebab-case keyword to camelCase keyword.
@@ -118,11 +127,11 @@
   [m]
   (cond
     (map? m) (reduce-kv
-               (fn [acc k v]
-                 (let [k' (camelCaseKey k)]
-                   (assoc acc k' (if (= :_meta k') v (camelcase-keys v)))))
-               {}
-               m)
+              (fn [acc k v]
+                (let [k' (camelCaseKey k)]
+                  (assoc acc k' (if (= :_meta k') v (camelcase-keys v)))))
+              {}
+              m)
     (vector? m) (mapv camelcase-keys m)
     (sequential? m) (doall (map camelcase-keys m))
     :else m))
