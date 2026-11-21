@@ -11,6 +11,13 @@
    - Serve individual resource content
    - Support subscriptions for change notifications
    - Handle resource lifecycle management
+
+   Listing and lookup receive a legacy RequestExchange or a modern Request.
+   The subscribe, unsubscribe and subscribed? methods are currently used only
+   for legacy subscriptions. Modern subscriptions/listen uses
+   supports-subscriptions? to advertise support and tracks accepted URIs in the
+   server's stream registry. Provider-specific listing and lookup rules do not
+   automatically apply to modern subscriptions.
    
    Implementations should handle thread safety and proper error reporting."
 
@@ -37,7 +44,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: RequestExchange object for accessing client context
+     - exchange: legacy RequestExchange or modern Request for accessing client context
      - cursor: optional pagination cursor (string or nil)
      
      Returns a map containing:
@@ -52,7 +59,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: RequestExchange object for accessing client context
+     - exchange: legacy RequestExchange or modern Request for accessing client context
      - uri: string URI of the requested resource
      
      Returns a resource description map with an additional :handler key,

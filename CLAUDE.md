@@ -43,6 +43,13 @@ Sessions are the central abstraction - they're maps stored in atoms that represe
 - Application context shared by modern requests; legacy HTTP sessions copy the template into their own atoms
 - `::mcp/subscriptions` registry for modern `subscriptions/listen` streams
 
+Each modern HTTP subscription has its own SSE response. The registry currently
+manages stream lifetime, list-change filters, and per-URI resource update
+matching. In the [proposed provider-owned design](doc/resource-lookup.md#proposed-provider-owned-delivery),
+the library would still manage the stream and list-change notifications, while
+the resource provider would own individual URI registrations, select recipients
+for content updates, and clean up its registrations when a stream ends.
+
 ## Development Commands
 
 ### Testing

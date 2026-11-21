@@ -60,12 +60,15 @@
      JSON-RPC notification envelope. Sending failures propagate as exceptions;
      the return value is not a delivery acknowledgement.
 
-     On HTTP the sender writes only to this request's SSE response stream and
+      On HTTP the sender writes only to this request's SSE response stream and
       is usable while that stream is open. Dispatch starts after stream attachment,
       so sends write directly without a pre-attachment notification buffer.
       On stdio it writes to the output stream.
-     Notifications must be associated with the request or subscription they concern.
-     Client input requests use input-required (MRTR), not this channel.")
+      Notifications must be associated with the request or subscription they concern.
+      Client input requests use input-required (MRTR), not this channel.
+      The built-in subscriptions/listen handler manages its stream and adds
+      subscription IDs separately; it does not expose a subscription-aware
+      Request to the resource provider.")
   (request-meta [this]
     "Returns the inbound params._meta map verbatim (keys are not transformed),
      or nil. See client-spec for the protocol defined keys.")
@@ -98,7 +101,8 @@
      Returns true if the notification was sent (the request carried a
      progressToken and the transport can stream notifications).")
   (^CompletableFuture req-cancelled-future [this]
-    "Returns CompletableFuture that is completed with cancellation message if the request is cancelled"))
+    "Returns a CompletableFuture completed with the cancellation message if the
+      request is cancelled. Successful completion does not signal cancellation."))
 
 ;; --- Multi Round-Trip Requests (MRTR) ------------------------------------
 

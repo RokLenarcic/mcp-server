@@ -1,88 +1,7 @@
 # MCP Server
 
-> [!WARNING]
-> **Breaking Clojure API changes in the upcoming release** (protocol eras split,
-> request context, dispatch tables, serialization, namespaces). Read the
-> [version migration guide](#version-migration-guide) before upgrading.
-
-## Version Migration Guide
-
-### Key naming
-
-**Functions take idiomatic kebab-case arguments. MCP data maps use the
-protocol's own field names, unconverted, in both directions.**
-
-```clojure
-;; Function arguments: kebab-case
-(server/tool "lookup" "Lookup" schema handler
-             :output-schema out-schema
-             :annotations (server/tool-annotations :read-only-hint true))
-(core/resource-desc "file:///a.txt" "a" "A" "text/plain" nil :title "A")
-
-;; Data maps: MCP field names, exactly as on the wire
-{:name "lookup" :inputSchema schema :outputSchema out-schema
- :annotations {:readOnlyHint true}}
-(:stopReason sampling-result)
-(get-in (modern/client-spec request) [:capabilities :roots :listChanged])
-```
-
-Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
-`core/resource-desc`, `server/add-resource-template`, `core/completion-resp`, ...)
-return wire-shaped maps. Data received from the client (client info and
-capabilities, roots, sampling and elicitation results, `modern/input-responses`,
-progress notifications, request `:_meta`) is returned exactly as sent. Application
-payloads (arguments, structured content, JSON Schema, `:_meta`) are never
-rewritten.
-
-Changes from the previous release:
-
-- Resource providers and `resource.lookup` no longer camelCase resource
-  descriptions or resource templates. Hand-built maps must use `:mimeType`,
-  `:uriTemplate`, etc.; `core/resource-desc` and `server/add-resource-template`
-  already do.
-- Resource provider pagination envelopes use `:nextCursor`.
-- `server/tool-annotations` builds tool annotation maps from kebab-case options.
-
-### Protocol eras
-
-- Requests are served under the legacy (2025-11-25, 2025-06-18) or modern
-  (2026-07-28) era; see [Protocol Version Support](#protocol-version-support).
-  Legacy handlers receive a `core/RequestExchange`, modern handlers a
-  `modern/Request`. Use `core/legacy-exchange?` to support both.
-- `modern/context` returns the server context atom shared by all modern
-  requests. Request-local data is read via `modern/request-meta`,
-  `modern/transport-meta` and `modern/client-spec`.
-- Under the modern era handlers get client input by returning
-  `modern/input-required` (see [Multi Round-Trip Requests](#multi-round-trip-requests));
-  the server cannot send requests to the client.
-
-### Dispatch and middleware
-
-- `::mcp/dispatch-table` holds a `json-rpc/Dispatch` record with separate
-  `:legacy` and `:modern` tables instead of a plain map. Build it with
-  `server/make-dispatch`, change it with `server/assoc-method`.
-- `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
-  `:modern`) to wrap only one table.
-- Dispatch handlers receive `(context req-meta params)`; `params`, results and
-  `req-meta` stay wire-shaped.
-
-### Serialization
-
-- JSON adapters implement both `json-rpc/JSONSerialization`
-  (`json-serialize`/`json-deserialize`) and the generic
-  `serialization/Serialization` protocol. Custom JSON serializers need only
-  `JSONSerialization`; `serialization/Serialization` is used for request state
-  and other non-JSON-RPC payloads.
-
-### Namespaces
-
-- Legacy-only code moved under `legacy.*`: `server.sse` is now
-  `legacy.server.sse`; the initialize handshake, client requests (roots,
-  sampling, elicitation) and logging now live in `legacy.handler.*`.
-  `handler.init` was removed and `handler.common` no longer re-exports content
-  conversion or client request functions.
-- `server.http` keeps `ring-handler` and re-exports the session store functions
-  (`memory-sessions-store`, `get-session`, ...) from `legacy.server.http`.
+Version 1.0 contains breaking Clojure API changes compared with previous versions.
+See the [version migration guide](doc/version-migration.md) for upgrade details.
 
 A lightweight Clojure library for building MCP (Model Context Protocol) servers. This library prioritizes flexibility and minimal dependencies, allowing you to integrate with your existing technology stack.
 
@@ -98,9 +17,13 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 ## Table of Contents
 
 - [Why Use This Library?](#why-use-this-library)
-- [Version Migration Guide](#version-migration-guide)
-- [Current Alpha Limitations](#current-alpha-limitations)
-- [Protocol Version Support](#protocol-version-support)
+- [Version Migration Guide](doc/version-migration.md)
+- [Eras](#eras)
+  - [Supported versions](#supported-versions)
+  - [How the library handles both eras](#how-the-library-handles-both-eras)
+  - [Unsupported features](#unsupported-features)
+  - [Extensions](#extensions)
+- [Shutdown](#shutdown)
 - [Quick Start](#quick-start)
 - [Alternative: Manual Configuration](#alternative-manual-configuration)
 - [Streamable HTTP Transport](#streamable-http-transport)
@@ -153,75 +76,74 @@ The complexity didn't match the value. If you want to build a simple STDIO MCP s
 </details>
 
 
-## Protocol Version Support
+## Eras
 
-The server supports both MCP protocol eras on the same endpoint / process:
+MCP `2026-07-28` changed how clients and servers communicate. Earlier versions
+start with an `initialize` handshake, keep client context in a session, and let
+the server send requests back to the client. In `2026-07-28`, each request
+carries its own protocol metadata and capabilities. There is no MCP client
+session, and a server that needs client input returns an
+[`input_required` result](#multi-round-trip-requests) instead of initiating a
+request. The library calls these the **legacy** and **modern** eras.
 
-| Version | Era | Status |
-|---------|-----|--------|
-| `2026-07-28` | modern (stateless, per-request `_meta`) | Supported |
-| `2025-11-25` | legacy (`initialize` handshake, sessions) | Supported |
-| `2025-06-18` | legacy | Supported |
+### Supported versions
 
-The era is decided per request:
+| MCP version | Era |
+|-------------|-----|
+| [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28) | Modern |
+| [`2025-11-25`](https://modelcontextprotocol.io/specification/2025-11-25) | Legacy |
+| [`2025-06-18`](https://modelcontextprotocol.io/specification/2025-06-18) | Legacy |
 
-- An `initialize` request (or, on HTTP, a request carrying `Mcp-Session-Id`)
-  starts/uses a legacy session, served exactly like before.
-- A request carrying `io.modelcontextprotocol/protocolVersion` in `params._meta`
-  (and `server/discover`) is served statelessly per MCP 2026-07-28.
+### How the library handles both eras
 
-Requests asking for an unsupported version get an `UnsupportedProtocolVersion`
-(`-32022`) error listing the supported versions.
+Both eras can run on the same HTTP endpoint or in the same stdio process.
+The transport routes each message to the appropriate dispatch table: for
+example, `initialize` and HTTP requests carrying `Mcp-Session-Id` use the legacy
+path, while `server/discover`, `subscriptions/listen`, and requests with modern
+`params._meta` use the modern path when not routed as legacy. Modern requests
+declaring an unsupported protocol version receive `UnsupportedProtocolVersion`
+(`-32022`) with the supported versions.
+
+Tools, prompts, and resource providers can be registered once. Their handlers
+receive a different request object depending on the era:
+
+- **Legacy:** `core/RequestExchange`, from `org.clojars.roklenarcic.mcp-server.core`.
+  Use `core/get-session` to access the session and the `core` API for
+  server-to-client requests. Legacy transport and protocol internals live under
+  `org.clojars.roklenarcic.mcp-server.legacy.*`.
+- **Modern:** `modern/Request`, from `org.clojars.roklenarcic.mcp-server.modern`.
+  Use `modern/context` for shared server state, `modern/request-meta` and
+  `modern/transport-meta` for request-local data, and `modern/input-required`
+  to request client input. The `modern` namespace also re-exports shared content
+  and result constructors.
+
+See [Supporting Both Eras](#supporting-both-eras) for handlers that use both APIs
+and [Session Management](#session-management) for how state is scoped.
+
+### Unsupported features
+
+- **HTTP authorization (OAuth):** supplied by the application through
+  [Ring middleware](#authentication).
+- **JSON Schema dialect enforcement (modern):** the library delegates tool
+  argument validation to the [configured validator](#tool-parameter-validation)
+  and does not enforce dialects at the protocol layer.
+- **Tasks in `2025-11-25`:** the legacy Tasks feature is not implemented.
+- **Automatic URL elicitation errors in `2025-11-25`:** handlers can return
+  `URLElicitationRequiredError` (`-32042`) explicitly via `core/->JSONRPCError`.
+
+### Extensions
+
+In the modern era, advertise [MCP extensions](https://modelcontextprotocol.io/extensions/overview)
+your application implements by passing `:extensions` to `server/server-info-ext`.
+The value is a map of extension identifiers to settings maps, advertised in
+`server/discover` capabilities. Advertising a capability does not implement the
+extension's behavior. The library does not implement the Tasks extension.
 
 ## Shutdown
 
-This it outside the scope of this library, but keep in mind the semantics of MCP Server shutdown
-with some of the clients such as [Claude Code](https://code.claude.com/docs/en/mcp#how-claude-code-stops-a-stdio-server).
-
-### MCP 2026-07-28
-
-Implemented:
-
-- Per-request `_meta` (protocol version, client capabilities, client info, log level);
-  `server/discover`
-- `resultType` and `io.modelcontextprotocol/serverInfo` on every result; `ttlMs` /
-  `cacheScope` on list, read and discover results (configure defaults with
-  `server/server-info-ext :cache {:ttl-ms .. :scope ..}`)
-- Multi Round-Trip Requests: return `modern/input-required` from tool, prompt and
-  resource handlers (see [Multi Round-Trip Requests](#multi-round-trip-requests))
-- `subscriptions/listen` for list-changed and resource-updated notifications
-- Per-request log level (`notifications/message` is only sent when the request
-  asked for it)
-- Streamable HTTP without sessions: `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`
-  and `Mcp-Param-*` (`x-mcp-header`) header validation, cancellation on stream close
-- Error codes `-32020` HeaderMismatch, `-32021` MissingRequiredClientCapability,
-  `-32022` UnsupportedProtocolVersion; resource not found is `-32602`
-- `extensions` in capabilities (`server/server-info-ext :extensions {...}`)
-
-Under 2026-07-28 there are no protocol-level client sessions and the server cannot
-send requests to the client. Handlers receive a `modern/Request` (namespace
-`org.clojars.roklenarcic.mcp-server.modern`) instead of a `core/RequestExchange`.
-`modern/context` returns the mutable server context atom shared by all requests
-served by that instance. Applications manage any per-user or per-workflow state,
-for example in a store held in the context. To get input from the client return
-`modern/input-required`. See
-[Supporting Both Eras](#supporting-both-eras).
-
-Not implemented: the Tasks extension, authorization (OAuth), JSON Schema
-dialect enforcement.
-
-### Legacy versions (2025-11-25, 2025-06-18)
-
-Features supported from the **2025-11-25** specification:
-
-- Extended implementation metadata (title, description, icons, websiteUrl on serverInfo)
-- Icons on tools, prompts, resources, and resource templates
-- URL-mode elicitation (`elicitation/create` with `mode: "url"`)
-- `notifications/elicitation/complete` notification
-- Audio content type
-
-Not implemented: Tasks, authorization, `URLElicitationRequiredError` (`-32042`)
-emission (handlers can return it manually via `core/->JSONRPCError`).
+Your application manages server shutdown. Keep in mind how clients such as
+[Claude Code](https://code.claude.com/docs/en/mcp#how-claude-code-stops-a-stdio-server)
+stop a stdio server.
 
 ## Quick Start
 
@@ -435,6 +357,10 @@ Each requires its own dependency on the classpath. Some guidance on choosing:
 [org.clojars.roklenarcic.mcp-server :as-alias mcp]
 ```
 
+Optional JSON Schema validator adapters live under
+`org.clojars.roklenarcic.mcp-server.schema`: `networknt`, `json-skema`, and
+`harrel`. See [Tool Parameter Validation](#tool-parameter-validation) for setup.
+
 ## Session Management
 
 `server/make-session` creates the mutable server context atom. It holds server
@@ -506,9 +432,8 @@ Discovery derives advertised capabilities from the registered application
 features. Watches on the context/session atom automatically deliver list-change
 notifications when tools, prompts, or resource templates change. Modern delivery
 uses active `subscriptions/listen` requests with matching filters; legacy delivery
-uses the initialized session's sender. Resource-provider contents can change
-outside the atom, so call `server/notify-resources-list-changed` or
-`server/notify-resource-changed` for those changes.
+uses the initialized session's sender. For changes originating outside the atom,
+see [background resource notifications](#background-resource-notifications).
 
 Both registries follow the [state scope described above](#session-management):
 modern requests share the server atom, while legacy HTTP sessions copy the
@@ -547,11 +472,19 @@ has no inbound request params or progress token; cancellation tracking requires
 request metadata identifying an in-flight request. Inside handlers, use the
 exchange supplied to you.
 
-For modern background resource notifications, call
-`server/notify-resource-changed` or `server/notify-resources-list-changed` with
-the server context atom. They deliver to matching active subscriptions.
-Tool, prompt, and resource-template registration changes also notify subscribers
-automatically. `server/exchange` always constructs a legacy exchange.
+`server/exchange` always constructs a legacy exchange.
+
+#### Background resource notifications
+
+Background jobs and watchers do not need a request object to report resource
+changes. With the current API, pass the shared server context atom to
+`server/notify-resource-changed` for a content update or to
+`server/notify-resources-list-changed` for a list change.
+
+In the [proposed provider-owned design](doc/resource-lookup.md#proposed-provider-owned-delivery),
+background code would report content changes to the resource provider through
+its own API or event source. The provider would select subscribers and send
+through the notification targets it retained when they subscribed.
 
 ### Supporting Both Eras
 
@@ -1363,11 +1296,19 @@ failures propagate as exceptions; the sender's return value is not a delivery
 acknowledgement.
 
 Modern clients open `subscriptions/listen` streams to receive list-changed and
-resource-updated notifications. Changes to the session template (adding or
-removing tools, prompts, resource templates) are delivered automatically; call
-`server/notify-resource-changed` / `server/notify-resources-list-changed` for
-resource changes, and `server/stop-subscriptions` to end all streams gracefully
-on shutdown.
+resource-updated notifications. Each HTTP listen request has its own SSE
+response stream; on stdio, subscriptions share the output and are identified by
+their subscription IDs. Changes to the session template (adding or removing
+tools, prompts, or resource templates) are delivered automatically. See
+[background resource notifications](#background-resource-notifications) for
+changes originating in application code. Use `server/stop-subscriptions` to end
+the streams gracefully on shutdown.
+
+Currently, the server matches modern resource updates by URI across active
+subscriptions. A custom `Resources` provider can apply requester-specific rules
+to listing and reading resources, but its subscription methods are only called
+for legacy requests. See [Resource Subscriptions](doc/resource-lookup.md#resource-subscriptions)
+for the current behavior and the proposed provider-owned design.
 
 ### Customizing the dispatch
 
