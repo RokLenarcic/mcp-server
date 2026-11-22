@@ -251,7 +251,7 @@
                                :mimeType "text/plain"}]}
                   result))))
 
-  (testing "ResourceReadResult wrapper attaches :_meta verbatim (single ResourceResponse)"
+  (testing "ResourceReadResult wrapper attaches :_meta verbatim (single ResourceContents item)"
     (let [wrapped (c/resource-read-result
                    (c/resource "Hello, World!" "text/plain" nil)
                    :_meta {:com.example/cache-id "abc-123"
@@ -264,18 +264,19 @@
                       :other-key "v"}}
              result))))
 
-  (testing "ResourceReadResult wrapper accepts a collection"
+  (testing "ResourceReadResult wrapper keeps per-item metadata separate from envelope metadata"
     (let [wrapped (c/resource-read-result
                    [(c/resource "A" "text/plain" nil)
-                    (c/resource "B" "text/plain" nil)]
+                    (c/resource (byte-array [1]) nil nil :_meta {"com.example/source" "asset"})]
                    :_meta {:trace "x"})
           result (#'resources/get-resource-result wrapped "file:///test.txt")]
       (is (= {:contents [{:uri "file:///test.txt"
                           :text "A"
                           :mimeType "text/plain"}
                          {:uri "file:///test.txt"
-                          :text "B"
-                          :mimeType "text/plain"}]
+                          :blob "AQ=="
+                          :mimeType "application/octet-stream"
+                          :_meta {"com.example/source" "asset"}}]
               :_meta {:trace "x"}}
              result))))
 

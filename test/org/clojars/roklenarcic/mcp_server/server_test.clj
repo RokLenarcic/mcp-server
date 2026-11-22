@@ -4,6 +4,7 @@
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
@@ -283,22 +284,48 @@
                                                       "keep-as-is" true}}]}}])
                     responses)))))
 
-  (testing "Resource :_meta flows through resources/list verbatim"
-    (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
+  (testing "A resource descriptor has the same wire shape in resources/list and as a resource link"
+    (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
+          uri "file:///doc.txt"
+          descriptor (c/resource-desc uri "doc" "Documentation" "text/plain"
+                                      {:audience :user :lastModified "2026-08-01T00:00:00Z"}
+                                      :title "Docs" :size 5 :icons [{:src "https://example.com/doc.png"}]
+                                      :_meta {:com.example/source "wiki" :keep-as-is "v1"})]
       (server/set-resources-handler server (lookup/lookup-map true))
-      (lookup/add-resource server
-                           (c/resource-desc "file:///doc.txt" "doc" "Documentation" "text/plain" nil
-                                            :_meta {:com.example/source "wiki"
-                                                    :keep-as-is "v1"})
-                           (fn [_ _] "hello"))
+      (lookup/add-resource server descriptor (fn [_ _] "hello"))
+      (server/add-tool server (server/tool "link" "Link to the docs" (server/obj-schema nil {} [])
+                                           (fn [_ _] (c/resource-link descriptor))))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/list" {})
+      (test-in/print-req stdin "tools/call" {:name "link" :arguments {}})
       (.close stdin)
-      (is (match? {"result"
-                   {"resources" [{"uri" "file:///doc.txt"
-                                  "_meta" {"com.example/source" "wiki"
-                                           "keep-as-is" "v1"}}]}}
-                  (json/read-json (first (line-seq stdout)))))))
+      (let [[listing call] (mapv json/read-json (line-seq stdout))
+            expected {"uri" uri "name" "doc" "title" "Docs"
+                      "description" "Documentation" "mimeType" "text/plain" "size" 5
+                      "icons" [{"src" "https://example.com/doc.png"}]
+                      "annotations" {"audience" ["user"] "lastModified" "2026-08-01T00:00:00Z"}
+                      "_meta" {"com.example/source" "wiki" "keep-as-is" "v1"}}]
+        (is (= [{"resources" [expected]} {"content" [(assoc expected "type" "resource_link")] "isError" false}]
+               (mapv #(get % "result") [listing call]))))))
+
+  (testing "App CSP metadata is on the resource content item in resources/read"
+    (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
+          uri "ui://soundfonts/player.html"
+          mime-type "text/html;profile=mcp-app"
+          html "<html>Player</html>"
+          domains ["https://paulrosen.github.io"]]
+      (server/set-resources-handler server (lookup/lookup-map true))
+      (lookup/add-resource server
+                           (c/resource-desc uri "player" "Soundfont player" mime-type nil)
+                           (fn [_ _] (apps/html-resource uri html :connect-domains domains)))
+      (test-in/initialize s)
+      (test-in/print-req stdin "resources/read" {:uri uri})
+      (.close stdin)
+      (is (= {"contents" [{"uri" uri
+                           "mimeType" mime-type
+                           "text" html
+                           "_meta" {"ui" {"csp" {"connectDomains" domains}}}}]}
+             (get (json/read-json (first (line-seq stdout))) "result")))))
 
   (testing "Resource template :_meta flows through resources/templates/list verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
@@ -416,7 +443,9 @@
                            (c/resource (byte-array [1]) "application/octet-stream" nil)
                            (c/embedded-content "Text as resource")
                            (c/resource "Text as resource" "text/plain" nil)
-                           (c/embedded-content (c/resource "{\"a\": 1}" "text/json" "https://localhost/x.json"))])))
+                           (c/embedded-content (c/resource "{\"a\": 1}" "text/json" "https://localhost/x.json"
+                                                           :_meta {"com.example/source" "resource"})
+                                               {:_meta {"com.example/source" "block"}})])))
 
 (def tool5 (server/tool "Error return tool"
                         nil
@@ -531,7 +560,9 @@
                       {"resource"
                        {"uri" "https://localhost/x.json",
                         "text" "{\"a\": 1}",
-                        "mimeType" "text/json"},
+                        "mimeType" "text/json",
+                        "_meta" {"com.example/source" "resource"}},
+                       "_meta" {"com.example/source" "block"},
                        "type" "resource"}],
                      "isError" false}}
                    {"id" int?,

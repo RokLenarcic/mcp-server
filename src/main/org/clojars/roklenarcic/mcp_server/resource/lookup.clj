@@ -74,7 +74,8 @@
    Returns the updated session atom.
    
    The handler function will be called when clients request the resource content.
-   It should return content that satisfies the ResourceResponse protocol.
+   It can return a ResourceContents object, a collection of them, or a
+   ResourceReadResult wrapper.
    
    Example:
    (add-resource session

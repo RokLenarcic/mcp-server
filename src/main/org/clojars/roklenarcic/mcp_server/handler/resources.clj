@@ -12,7 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply to-role-list ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn resources'
@@ -90,8 +90,8 @@
 
    Parameters:
    - resp: resource read result. May be a JSONRPCError, a
-     ResourceReadResult wrapper (carries :_meta), a ResourceResponse, or
-     a collection of ResourceResponse objects.
+     ResourceReadResult wrapper (carries :_meta), a ResourceContents object,
+     or a collection of ResourceContents objects.
    - req-uri: the URI that was requested
 
    Returns a map in MCP resource response format with :contents and
@@ -102,13 +102,13 @@
 
     (satisfies? p/ResourceReadResult resp)
     (let [contents (p/-read-contents resp)
-          contents (if (satisfies? p/ResourceResponse contents) [contents] contents)]
+          contents (if (satisfies? p/ResourceContents contents) [contents] contents)]
       (-> {:contents (mapv #(content/proto->resource req-uri %) contents)}
           (?assoc :_meta (p/-read-meta resp))))
 
     :else
     {:contents (mapv #(content/proto->resource req-uri %)
-                     (if (satisfies? p/ResourceResponse resp) [resp] resp))}))
+                     (if (satisfies? p/ResourceContents resp) [resp] resp))}))
 
 (defn resources-read
   "Handles resources/read requests from the client.
@@ -138,7 +138,7 @@
       (update :annotations (fn [annotations]
                              (when annotations
                                (log/debug "Processing" (count annotations) "template annotations")
-                               (mapv #(update % :audience content/to-role-list) annotations))))))
+                               (mapv #(update % :audience to-role-list) annotations))))))
 
 (defn add-resources-handlers
   "Adds resource-related handlers to the dispatch table.

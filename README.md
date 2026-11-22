@@ -608,13 +608,25 @@ Schema maps are sent as written, so use JSON Schema keyword spelling (`:exclusiv
 
 Tools return one or more Content objects. You can return a single object or a collection:
 
+`text-content`, `image-content`, `audio-content`, and `embedded-content`
+accept an options map with `:annotations` and `:_meta`. Use
+`modern/content-annotations` (also available in `core`) to build the
+annotations map with `:audience`, `:priority`, or `:last-modified`.
+
+Custom `Content` implementations return these maps through
+`-con-annotations` and `-con-meta` (or return `nil` for either). A custom
+embedded block implements `EmbeddedResourceContent` and returns its
+`ResourceContents` payload through `-embedded-resource`.
+
 ```clojure
 ;; Simple text response
 "ABC"
 ["ABC"]
 
-;; Text with priority and audience metadata
-(core/text-content "ABC" 1.5 :user)
+;; Text with annotations and block metadata
+(modern/text-content "ABC"
+  {:annotations (modern/content-annotations :priority 0.8 :audience :user)
+   :_meta {"com.example/source" "generated"}})
 
 ;; Other content types
 (core/image-content (byte-array [1]) "image/jpeg" 1.5 [:user :assistant])
@@ -645,13 +657,14 @@ inline:
 ;; Minimal resource link
 (core/resource-link "file:///report.pdf" "report")
 
-;; With title, description, MIME type, priority and audience
-(core/resource-link "file:///report.pdf" "report"
-                    :title "Q4 Report"
-                    :description "Quarterly report for review"
-                    :mime-type "application/pdf"
-                    :priority 4.5
-                    :audience [:user])
+;; Reuse the same descriptor in resources/list and in a tool result
+(def report (core/resource-desc "file:///report.pdf" "report"
+                                "Quarterly report for review" "application/pdf"
+                                {:priority 0.8 :audience [:user]}
+                                :title "Q4 Report"
+                                :size 12000
+                                :_meta {"com.example/owner" "finance"}))
+(core/resource-link report)
 ```
 
 Tools can also return specific error objects:
@@ -770,6 +783,10 @@ two optional fields:
 - `:title` — human-readable display name; clients SHOULD prefer it over `name`.
 - `:_meta` — map of arbitrary metadata preserved verbatim on the wire.
 
+Pass an annotations map (or `nil`) as the fifth argument. You can also
+specify `:size` in bytes and `:icons`, and reuse the descriptor with
+`core/resource-link`.
+
 ```clojure
 (core/resource-desc "file:///report.pdf"
                     "report"
@@ -782,17 +799,34 @@ two optional fields:
 
 ### Resource Read Results
 
-A `resources/read` handler can return a `ResourceResponse` (or a
-collection of them) directly. If you also need to attach `:_meta` to the
-read-result envelope itself (MCP 2025-06-18), wrap the contents with
-`core/resource-read-result`:
+A `resources/read` handler can return a `ResourceContents` object (or a
+collection of them) directly. For an MCP App, `apps/html-resource` sets
+the HTML MIME type and puts CSP settings on the entry in `contents`:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.apps :as apps])
+
+(apps/html-resource "ui://soundfonts/player.html" html
+  :connect-domains ["https://paulrosen.github.io"])
+```
+
+The helper also accepts `:resource-domains`, `:frame-domains`, and
+`:base-uri-domains`. For arbitrary per-resource metadata, use
+`modern/resource` (or `core/resource`) with `:_meta`.
+
+When you embed a resource with `core/embedded-content`, the nested resource
+keeps its `:_meta`. The options map to `core/embedded-content` can attach a
+different `:_meta` to the outer block.
+
+To attach `:_meta` to the read-result envelope itself (MCP 2025-06-18),
+wrap the contents with `core/resource-read-result`:
 
 ```clojure
 (core/resource-read-result
   (core/resource "Hello" "text/plain" "file:///hello.txt")
   :_meta {"com.example/cache" "hit"})
 
-;; Or wrap a collection of ResourceResponses
+;; Or wrap a collection of ResourceContents objects
 (core/resource-read-result
   [(core/resource part-1 "text/plain" uri-1)
    (core/resource part-2 "text/plain" uri-2)]
@@ -1000,7 +1034,10 @@ prompts, resources, resource templates, and a few result envelopes:
 | Prompt definition                | `server/prompt`                     | yes      | yes      |
 | Resource description             | `core/resource-desc`                | yes      | yes      |
 | Resource template                | `server/add-resource-template`      | yes      | yes      |
-| Resource link content            | `core/resource-link`                | yes      | n/a      |
+| Resource link content            | `core/resource-link`                | yes      | yes      |
+| Text, image, audio content blocks  | `core/*-content`                    | n/a      | yes      |
+| Embedded resource block          | `core/embedded-content`             | n/a      | yes      |
+| Resource content item            | `core/resource`                     | n/a      | yes      |
 | Tool result envelope             | `core/tool-result`                  | n/a      | yes      |
 | Prompt result envelope           | `core/prompt-resp`                  | n/a      | yes      |
 | Resource read result envelope    | `core/resource-read-result`         | n/a      | yes      |

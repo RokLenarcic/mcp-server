@@ -5,7 +5,7 @@
   (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as rpc]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server.util :refer [map-of ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire map-of ?assoc]])
   (:import (java.io InputStream)
            (java.util.concurrent CompletableFuture)))
 
@@ -72,20 +72,23 @@
   [x]
   (instance? org.clojars.roklenarcic.mcp_server.core.RequestExchange x))
 
-(extend-protocol p/ResourceResponse
+(extend-protocol p/ResourceContents
   String
   (-res-body [this] this)
   (-res-mime [this] "text/plain")
   (-res-uri [this] nil)
+  (-res-meta [this] nil)
   InputStream
   (-res-body [this] this)
   (-res-mime [this] "application/octet-stream")
-  (-res-uri [this] nil))
+  (-res-uri [this] nil)
+  (-res-meta [this] nil))
 
-(extend-type (class (make-array Byte/TYPE 0)) p/ResourceResponse
+(extend-type (class (make-array Byte/TYPE 0)) p/ResourceContents
              (-res-body [this] this)
              (-res-mime [this] "application/octet-stream")
-             (-res-uri [this] nil))
+             (-res-uri [this] nil)
+             (-res-meta [this] nil))
 
 (defrecord JSONRPCError [code message data])
 
@@ -160,30 +163,40 @@
   (:protocol-version (client-spec exchange)))
 
 (defn resource
-  "Create a resource content for Get Resource response.
+  "Create a resource content item for a resources/read response or embedded content.
    
    Parameters:
    - body: the resource content (String, byte array, or InputStream)
    - mime-type: MIME type of the resource (optional, will be inferred if nil)
    - uri: URI of the resource (optional, request URI will be used if nil)
+
+   Optional keyword arguments:
+   - :_meta - metadata map on this content item, not on the read result
+     envelope. Keys under :_meta are preserved verbatim on the wire.
    
    If body is a String, a text resource will be generated.
    If body is a byte array or InputStream, a binary resource is created."
-  [body mime-type uri]
-  (reify p/ResourceResponse
-    (-res-body [this] (p/-res-body body))
-    (-res-mime [this] (or mime-type (p/-res-mime body)))
-    (-res-uri [this] uri)))
+  ([body mime-type uri]
+   (resource body mime-type uri :_meta nil))
+  ([body mime-type uri & {:keys [_meta]}]
+   (reify p/ResourceContents
+     (-res-body [this] (p/-res-body body))
+     (-res-mime [this] (or mime-type (p/-res-mime body)))
+     (-res-uri [this] uri)
+     (-res-meta [this] _meta))))
 
 (defn resource-desc
-  "Create a resource description for List Resources operation.
+  "Create a resource descriptor for resources/list or core/resource-link.
 
    Parameters:
    - uri: URI of the resource
    - name: programmatic name of the resource
    - description: description of the resource
    - mime-type: MIME type of the resource
-   - annotations: optional metadata annotations
+   - annotations: optional MCP annotations map (e.g., :audience, :priority, :lastModified)
+
+   Optional keyword arguments:
+   - :size - size of the raw resource content in bytes
 
    Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
@@ -195,109 +208,116 @@
    Optional keyword arguments (MCP 2025-11-25):
    - :icons - vector of icon maps for display in user interfaces. Each map
      has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon)."
-  [uri name description mime-type annotations & {:keys [title _meta icons]}]
-  (-> {:uri uri :name name :description description :mimeType mime-type}
-      (?assoc :annotations annotations :title title :_meta _meta :icons icons)))
+  [uri name description mime-type annotations & {:keys [title _meta icons size]}]
+  (?assoc {:uri uri :name name}
+          :description description :mimeType mime-type :annotations (annotations->wire annotations)
+          :title title :_meta _meta :icons icons :size size))
+
+(defn content-annotations
+  "Creates a wire-format :annotations map for content blocks and resource descriptors.
+
+   Optional keyword arguments:
+   - :audience - :user, :assistant, or a sequence of roles (a hint, not access control)
+   - :priority - importance from 0 to 1
+   - :last-modified - ISO 8601 date-time string
+
+   Omitted fields are left out."
+  [& {:keys [audience priority last-modified]}]
+  (annotations->wire (?assoc {} :audience audience :priority priority :lastModified last-modified)))
+
+(defn- priority-and-audience [priority audience]
+  (?assoc nil :priority priority :audience audience))
 
 (defn audio-content
   "Create audio content for Tools and Prompts.
    
-   Parameters:
-   - data: audio data (byte array or InputStream)
-   - mime-type: MIME type of the audio (e.g., 'audio/wav', 'audio/mp3')
-   - priority: optional priority value (double)
-   - audience: optional audience vector (:user, :assistant, or both)"
+   Takes audio data (byte array or InputStream), its MIME type, and an
+   optional map with :annotations and :_meta. Priority and audience may
+   also be passed as positional arguments instead of the options map."
   ([data mime-type]
-   (audio-content data mime-type nil nil))
-  ([data mime-type priority audience]
+   (audio-content data mime-type nil))
+  ([data mime-type {:keys [annotations _meta]}]
    (reify
      p/Content
-     (-con-priority [this] priority)
-     (-con-audience [this] audience)
+     (-con-annotations [this] annotations)
+     (-con-meta [this] _meta)
      p/AudioContent
      (-aud-mime-type [this] mime-type)
-     (-aud-data [this] data))))
+     (-aud-data [this] data)))
+  ([data mime-type priority audience]
+   (audio-content data mime-type {:annotations (priority-and-audience priority audience)})))
 
 (defn image-content
   "Create image content for Tools and Prompts.
    
-   Parameters:
-   - data: image data (byte array or InputStream)
-   - mime-type: MIME type of the image (e.g., 'image/png', 'image/jpeg')
-   - priority: optional priority value (double)
-   - audience: optional audience vector (:user, :assistant, or both)"
+   Takes image data (byte array or InputStream), its MIME type, and an
+   optional map with :annotations and :_meta. Priority and audience may
+   also be passed as positional arguments instead of the options map."
   ([data mime-type]
-   (image-content data mime-type nil nil))
-  ([data mime-type priority audience]
+   (image-content data mime-type nil))
+  ([data mime-type {:keys [annotations _meta]}]
    (reify
      p/Content
-     (-con-priority [this] priority)
-     (-con-audience [this] audience)
+     (-con-annotations [this] annotations)
+     (-con-meta [this] _meta)
      p/ImageContent
      (-con-mime-type [this] mime-type)
-     (-con-data [this] data))))
+     (-con-data [this] data)))
+  ([data mime-type priority audience]
+   (image-content data mime-type {:annotations (priority-and-audience priority audience)})))
 
 (defn embedded-content
   "Create embedded resource content for Tools and Prompts.
    
-   Parameters:
-   - resource: ResourceResponse protocol object (String, byte[], or InputStream)
-   - priority: optional priority value (double)
-   - audience: optional audience vector (:user, :assistant, or both)"
-  ([resource] (embedded-content resource nil nil))
-  ([resource priority audience]
+   Takes a ResourceContents object (including a string, byte array, or
+   InputStream) and an optional map with :annotations and :_meta for the
+   outer block. The nested resource keeps its own :_meta. Priority and
+   audience may also be passed instead of the options map."
+  ([resource] (embedded-content resource nil))
+  ([resource {:keys [annotations _meta]}]
    (reify
      p/Content
-     (-con-priority [this] priority)
-     (-con-audience [this] audience)
-     p/ResourceResponse
-     (-res-body [this] (p/-res-body resource))
-     (-res-mime [this] (p/-res-mime resource))
-     (-res-uri [this] (p/-res-uri resource)))))
+     (-con-annotations [this] annotations)
+     (-con-meta [this] _meta)
+     p/EmbeddedResourceContent
+     (-embedded-resource [this] resource)))
+  ([resource priority audience]
+   (embedded-content resource {:annotations (priority-and-audience priority audience)})))
 
 (defn resource-link
   "Create a resource link content piece for Tools and Prompts (MCP 2025-06-18).
 
-   A resource link is a lightweight pointer to a resource the client may
-   fetch separately, as opposed to embedded-content which carries the body.
-
-   Parameters:
-   - uri: resource URI (string, required)
-   - name: programmatic name of the resource (string, required)
-
-   Optional keyword arguments:
-   - :title - human-readable title
-   - :description - human-readable description
-   - :mime-type - MIME type of the linked resource
-   - :priority - priority value (double)
-   - :audience - audience keyword or vector of keywords (:user, :assistant)"
-  [uri name & {:keys [title description mime-type priority audience]}]
-  (reify
-    p/Content
-    (-con-priority [this] priority)
-    (-con-audience [this] audience)
-    p/ResourceLinkContent
-    (-link-uri [this] uri)
-    (-link-name [this] name)
-    (-link-title [this] title)
-    (-link-description [this] description)
-    (-link-mime-type [this] mime-type)))
+   Accepts a resource descriptor as returned by resource-desc. Alternatively,
+   pass a URI and name with optional :description, :mime-type, :title,
+   :annotations, :_meta, :icons, and :size. Legacy :priority and :audience
+   options are merged into :annotations, whose values take precedence."
+  ([descriptor]
+   (reify
+     p/Content
+     (-con-annotations [this] (:annotations descriptor))
+     (-con-meta [this] (:_meta descriptor))
+     p/ResourceLinkContent
+     (-link-resource [this] descriptor)))
+  ([uri name & {:keys [title description mime-type annotations _meta icons size priority audience]}]
+   (resource-link (resource-desc uri name description mime-type
+                                 (merge (priority-and-audience priority audience) annotations)
+                                 :title title :_meta _meta :icons icons :size size))))
 
 (defn text-content
   "Create text content for Tools and Prompts.
    
-   Parameters:
-   - text: the text content (string)
-   - priority: optional priority value (double)
-   - audience: optional audience vector (:user, :assistant, or both)"
-  ([text] (text-content text nil nil))
-  ([text priority audience]
+   Takes a string and an optional map with :annotations and :_meta. Priority
+   and audience may also be passed instead of the options map."
+  ([text] (text-content text nil))
+  ([text {:keys [annotations _meta]}]
    (reify
      p/Content
-     (-con-priority [this] priority)
-     (-con-audience [this] audience)
+     (-con-annotations [this] annotations)
+     (-con-meta [this] _meta)
      p/TextContent
-     (-con-text [this] text))))
+     (-con-text [this] text)))
+  ([text priority audience]
+   (text-content text {:annotations (priority-and-audience priority audience)})))
 
 (defn message
   "Create a message with role and content.
@@ -398,12 +418,12 @@
   "Create a resources/read result envelope that carries :_meta (MCP
    2025-06-18).
 
-   Most resource handlers can return a ResourceResponse (or a collection
+   Most resource handlers can return a ResourceContents object (or a collection
    of them) directly. Use this wrapper only when you need to attach
    metadata to the result envelope itself.
 
    Parameters:
-   - contents: one ResourceResponse or a collection of them
+   - contents: one ResourceContents object or a collection of them
 
    Required keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the read-resource

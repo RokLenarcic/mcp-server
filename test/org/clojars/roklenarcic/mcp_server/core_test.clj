@@ -4,6 +4,7 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.protocol :as p])
   (:import (java.io ByteArrayInputStream)
            (java.util.concurrent CompletableFuture)))
@@ -17,14 +18,12 @@
            (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil))))
 
   (testing "Resource description with annotations"
-    (is (= {:annotations [{:audience [:user
-                                      :assistant]
-                           :priority 1.0}]
-            :description nil
+    (is (= {:annotations {:audience ["user" "assistant"] :priority 1.0}
             :mimeType "application/json"
             :name "Web Resource"
             :uri "http://example.com"}
-           (c/resource-desc "http://example.com" "Web Resource" nil "application/json" [{:audience [:user :assistant] :priority 1.0}]))))
+           (c/resource-desc "http://example.com" "Web Resource" nil "application/json"
+                            {:audience [:user :assistant] :priority 1.0}))))
 
   (testing "Resource description with :title (MCP 2025-06-18)"
     (is (= {:description "A test file"
@@ -39,67 +38,49 @@
     (is (not (contains? (c/resource-desc "file:///test.txt" "test_file" "A test file" "text/plain" nil)
                         :title)))))
 
+(deftest content-annotations-test
+  (are [options expected] (= expected (apply modern/content-annotations options))
+    [] {}
+    [:audience :user] {:audience ["user"]}
+    [:audience [:user :assistant] :priority 0 :last-modified "2026-08-01T00:00:00Z"]
+    {:audience ["user" "assistant"] :priority 0 :lastModified "2026-08-01T00:00:00Z"}))
+
 (deftest content-creation-test
-  (testing "Text content creation"
-    (let [content (c/text-content "Hello world" 1.5 :user)]
-      (is (= "Hello world" (p/-con-text content)))
-      (is (= 1.5 (p/-con-priority content)))
-      (is (= :user (p/-con-audience content)))))
+  (let [opts {:annotations {:lastModified "2026-08-01T00:00:00Z"}
+              :_meta {"example.org/label" "block"}}
+        data (byte-array [1 2 3])
+        resource (c/resource "Embedded text" nil "file:///text.txt" :_meta {:label "resource"})]
+    (testing "Type-specific protocols expose payloads and Content exposes common fields"
+      (are [content payload expected]
+           (= [expected (:annotations opts) (:_meta opts)]
+              [(payload content) (p/-con-annotations content) (p/-con-meta content)])
+        (c/text-content "Hello world" opts) p/-con-text "Hello world"
+        (c/image-content data "image/png" opts) (juxt p/-con-data p/-con-mime-type) [data "image/png"]
+        (c/audio-content data "audio/mp3" opts) (juxt p/-aud-data p/-aud-mime-type) [data "audio/mp3"]
+        (c/embedded-content resource opts) p/-embedded-resource resource))
 
-  (testing "Text content with no annotations"
-    (let [content (c/text-content "Simple text")]
-      (is (= "Simple text" (p/-con-text content)))
-      (is (nil? (p/-con-priority content)))
-      (is (nil? (p/-con-audience content)))))
+    (testing "An embedded content block contains a resource but is not one"
+      (is (not (satisfies? p/ResourceContents (c/embedded-content resource opts))))
+      (is (= {:label "resource"} (p/-res-meta resource)))))
 
-  (testing "Image content creation"
-    (let [data (byte-array [1 2 3 4])
-          content (c/image-content data "image/png" 2.0 [:user :assistant])]
-      (is (= data (p/-con-data content)))
-      (is (= "image/png" (p/-con-mime-type content)))
-      (is (= 2.0 (p/-con-priority content)))
-      (is (= [:user :assistant] (p/-con-audience content)))))
-
-  (testing "Audio content creation"
-    (let [data (byte-array [5 6 7 8])
-          content (c/audio-content data "audio/mp3")]
-      (is (= data (p/-aud-data content)))
-      (is (= "audio/mp3" (p/-aud-mime-type content)))
-      (is (nil? (p/-con-priority content)))
-      (is (nil? (p/-con-audience content)))))
-
-  (testing "Embedded content creation"
-    (let [resource-data "Some text"
-          content (c/embedded-content resource-data 1.0 :user)]
-      (is (= "Some text" (p/-res-body content)))
-      (is (= "text/plain" (p/-res-mime content)))
-      (is (= 1.0 (p/-con-priority content)))
-      (is (= :user (p/-con-audience content)))))
-
-  (testing "Resource link content creation"
-    (let [link (c/resource-link "file:///tmp/foo.txt" "foo")]
-      (is (= "file:///tmp/foo.txt" (p/-link-uri link)))
-      (is (= "foo" (p/-link-name link)))
-      (is (nil? (p/-link-title link)))
-      (is (nil? (p/-link-description link)))
-      (is (nil? (p/-link-mime-type link)))
-      (is (nil? (p/-con-priority link)))
-      (is (nil? (p/-con-audience link)))))
-
-  (testing "Resource link content with all options"
-    (let [link (c/resource-link "file:///tmp/bar.json" "bar"
-                                :title "Bar Config"
-                                :description "Configuration file"
-                                :mime-type "application/json"
-                                :priority 0.5
-                                :audience [:user])]
-      (is (= "file:///tmp/bar.json" (p/-link-uri link)))
-      (is (= "bar" (p/-link-name link)))
-      (is (= "Bar Config" (p/-link-title link)))
-      (is (= "Configuration file" (p/-link-description link)))
-      (is (= "application/json" (p/-link-mime-type link)))
-      (is (= 0.5 (p/-con-priority link)))
-      (is (= [:user] (p/-con-audience link))))))
+  (testing "Resource link stores a descriptor and exposes its annotations and metadata"
+    (let [uri "file:///tmp/bar.json"
+          annotations {:priority 0.5 :audience ["user"] :lastModified "2026-08-01T00:00:00Z"}
+          metadata {"example.org/label" "link"}
+          icons [{:src "https://example.org/icon.png"}]
+          descriptor (c/resource-desc uri "bar" "Configuration file" "application/json" annotations
+                                      :title "Bar Config" :size 0 :icons icons :_meta metadata)
+          fields (juxt p/-link-resource p/-con-annotations p/-con-meta)]
+      (is (= {:uri uri :name "bar" :description "Configuration file" :mimeType "application/json"
+              :title "Bar Config" :size 0 :icons icons :annotations annotations :_meta metadata}
+             descriptor))
+      (is (= [descriptor annotations metadata]
+             (fields (c/resource-link descriptor))
+             (fields (c/resource-link uri "bar" :title "Bar Config" :description "Configuration file"
+                                      :mime-type "application/json" :size 0 :icons icons :_meta metadata
+                                      :priority 1.0 :audience :assistant :annotations annotations))))
+      (is (= [{:uri uri :name "bar"} nil nil]
+             (fields (c/resource-link uri "bar")))))))
 
 (deftest resource-test
   (testing "Resource with string content"
@@ -272,63 +253,14 @@
       (is (nil? (:max-tokens req))))))
 
 (deftest protocol-implementation-test
-  (testing "String implements ResourceResponse"
-    (let [text "Hello, World!"]
-      (is (= "Hello, World!" (p/-res-body text)))
-      (is (= "text/plain" (p/-res-mime text)))
-      (is (nil? (p/-res-uri text)))))
-
-  (testing "Byte array implements ResourceResponse"
-    (let [data (byte-array [1 2 3 4])]
-      (is (= data (p/-res-body data)))
-      (is (= "application/octet-stream" (p/-res-mime data)))
-      (is (nil? (p/-res-uri data)))))
-
-  (testing "InputStream implements ResourceResponse"
-    (let [data (byte-array [10 20 30])
-          stream (ByteArrayInputStream. data)]
-      (is (= stream (p/-res-body stream)))
-      (is (= "application/octet-stream" (p/-res-mime stream)))
-      (is (nil? (p/-res-uri stream))))))
-
-(deftest content-protocols-test
-  (testing "Text content implements protocols correctly"
-    (let [content (c/text-content "Test text" 2.0 [:user :assistant])]
-      (is (satisfies? p/Content content))
-      (is (satisfies? p/TextContent content))
-      (is (= "Test text" (p/-con-text content)))
-      (is (= 2.0 (p/-con-priority content)))
-      (is (= [:user :assistant] (p/-con-audience content)))))
-
-  (testing "Image content implements protocols correctly"
-    (let [data (byte-array [1 2 3])
-          content (c/image-content data "image/png" 1.5 :user)]
-      (is (satisfies? p/Content content))
-      (is (satisfies? p/ImageContent content))
-      (is (= data (p/-con-data content)))
-      (is (= "image/png" (p/-con-mime-type content)))
-      (is (= 1.5 (p/-con-priority content)))
-      (is (= :user (p/-con-audience content)))))
-
-  (testing "Audio content implements protocols correctly"
-    (let [data (byte-array [4 5 6])
-          content (c/audio-content data "audio/wav" 3.0 :assistant)]
-      (is (satisfies? p/Content content))
-      (is (satisfies? p/AudioContent content))
-      (is (= data (p/-aud-data content)))
-      (is (= "audio/wav" (p/-aud-mime-type content)))
-      (is (= 3.0 (p/-con-priority content)))
-      (is (= :assistant (p/-con-audience content)))))
-
-  (testing "Embedded content implements protocols correctly"
-    (let [resource-text "Embedded text"
-          content (c/embedded-content resource-text 1.0 :user)]
-      (is (satisfies? p/Content content))
-      (is (satisfies? p/ResourceResponse content))
-      (is (= "Embedded text" (p/-res-body content)))
-      (is (= "text/plain" (p/-res-mime content)))
-      (is (= 1.0 (p/-con-priority content)))
-      (is (= :user (p/-con-audience content))))))
+  (testing "Strings, byte arrays, and streams implement ResourceContents"
+    (are [body mime-type]
+         (let [resource body]
+           (= [resource mime-type nil nil]
+              ((juxt p/-res-body p/-res-mime p/-res-uri p/-res-meta) resource)))
+      "Hello, World!" "text/plain"
+      (byte-array [1 2 3 4]) "application/octet-stream"
+      (ByteArrayInputStream. (byte-array [10 20 30])) "application/octet-stream")))
 
 (deftest message-protocol-test
   (testing "Message implements protocol correctly"
@@ -442,13 +374,11 @@
       (is (= [] (:messages empty-sampling)))
       (is (nil? (:model-preferences empty-sampling)))))
 
-  (testing "Content with nil annotations"
-    (let [text-content (c/text-content "Text" nil nil)
-          image-content (c/image-content (byte-array [1]) "image/png" nil nil)]
-      (is (nil? (p/-con-priority text-content)))
-      (is (nil? (p/-con-audience text-content)))
-      (is (nil? (p/-con-priority image-content)))
-      (is (nil? (p/-con-audience image-content)))))
+  (testing "Content with no annotations or metadata"
+    (are [content] (= [nil nil] ((juxt p/-con-annotations p/-con-meta) content))
+      (c/text-content "Text")
+      (c/text-content "Text" nil nil)
+      (c/image-content (byte-array [1]) "image/png" nil nil)))
 
   (testing "Resource with all nil parameters"
     (let [res (c/resource "content" nil nil)]

@@ -51,6 +51,23 @@
                  "?assoc expects even number of arguments after map/vector, found odd number")))
        ret))))
 
+(defn to-role-list
+  "Converts a role or sequence of roles to a vector of wire strings, or nil."
+  [roles]
+  (when roles
+    (mapv #(case %
+             :user "user"
+             :assistant "assistant"
+             (str %))
+          (if (sequential? roles) roles [roles]))))
+
+(defn annotations->wire
+  "Normalizes :audience to wire role strings, preserving the rest of the annotations."
+  [annotations]
+  (if-some [audience (:audience annotations)]
+    (assoc annotations :audience (to-role-list audience))
+    annotations))
+
 (defn papply
   "Apply f to CompletableFuture or a non-future value"
   [p f & args]

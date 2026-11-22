@@ -212,6 +212,7 @@
 (defalias unsupported-protocol-version c/unsupported-protocol-version)
 
 ;; content
+(defalias content-annotations c/content-annotations)
 (defalias resource c/resource)
 (defalias resource-desc c/resource-desc)
 (defalias audio-content c/audio-content)

@@ -4,16 +4,17 @@
    of content and responses in the MCP system."
   (:refer-clojure :exclude [read-string]))
 
-(defprotocol ResourceResponse
-  "Protocol for objects that can be returned as resource content."
+(defprotocol ResourceContents
+  "Resource payload returned by resources/read or nested in an embedded resource block."
   (-res-body [this] "Returns the resource body content (String, byte array, or InputStream).")
   (-res-mime [this] "Returns the MIME type of the resource content.")
-  (-res-uri [this] "Returns the URI of the resource, or nil if not specified."))
+  (-res-uri [this] "Returns the URI of the resource, or nil if not specified.")
+  (-res-meta [this] "Returns the :_meta map for the resource content item, or nil."))
 
 (defprotocol Content
-  "Base protocol for all content types in MCP messages."
-  (-con-priority [this] "Returns the priority of this content (double), or nil if not specified.")
-  (-con-audience [this] "Returns the audience for this content (vector of :user/:assistant), or nil if not specified."))
+  "Base protocol for typed MCP content blocks."
+  (-con-annotations [this] "Returns the :annotations map with MCP field names, or nil.")
+  (-con-meta [this] "Returns the :_meta map for this content block, or nil."))
 
 (defprotocol TextContent
   "Protocol for text-based content in MCP messages."
@@ -29,17 +30,17 @@
   (-aud-mime-type [this] "Returns the MIME type of the audio (e.g., 'audio/wav', 'audio/mp3').")
   (-aud-data [this] "Returns the audio data as byte array or InputStream."))
 
+(defprotocol EmbeddedResourceContent
+  "A content block that embeds a resource payload."
+  (-embedded-resource [this] "Returns the nested ResourceContents object."))
+
 (defprotocol ResourceLinkContent
   "Protocol for resource link content in MCP messages.
 
    Unlike embedded resource content (which carries the body), a resource link
    is a lightweight pointer to a resource the client may fetch separately.
    Introduced in MCP protocol 2025-06-18."
-  (-link-uri [this] "Returns the resource URI (string).")
-  (-link-name [this] "Returns the programmatic name of the resource (string).")
-  (-link-title [this] "Returns the optional human-readable title, or nil.")
-  (-link-description [this] "Returns the optional description, or nil.")
-  (-link-mime-type [this] "Returns the optional MIME type, or nil."))
+  (-link-resource [this] "Returns the resource descriptor map, as in resources/list."))
 
 (defprotocol PromptResponse
   "Protocol for responses to prompt requests."
@@ -71,9 +72,9 @@
    (MCP 2025-06-18).
 
    Use this only when you need to attach :_meta to a resources/read
-   response. For the common case, return a ResourceResponse (or a
+   response. For the common case, return a ResourceContents object (or a
    collection of them) directly. Created via core/resource-read-result."
-  (-read-contents [this] "Returns the contents (one ResourceResponse or a collection of them).")
+  (-read-contents [this] "Returns the contents (one ResourceContents object or a collection of them).")
   (-read-meta [this] "Returns the :_meta map to attach to the read-resource result envelope."))
 
 (defprotocol SchemaValidator

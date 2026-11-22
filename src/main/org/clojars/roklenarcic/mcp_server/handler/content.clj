@@ -5,24 +5,9 @@
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire to-role-list ?assoc]])
   (:import (java.io ByteArrayOutputStream InputStream)
            (java.util Base64)))
-
-(defn to-role-list
-  "Converts role keywords to string vectors for MCP protocol.
-   
-   Parameters:
-   - roles: single role keyword or vector of role keywords (:user, :assistant)
-   
-   Returns a vector of role strings, or nil if roles is nil."
-  [roles]
-  (when roles
-    (mapv #(case %
-             :user "user"
-             :assistant "assistant"
-             (str %))
-          (if (sequential? roles) roles [roles]))))
 
 (defn base64-encode
   "Encodes binary content to base64 string.
@@ -44,72 +29,54 @@
    
    Parameters:
    - base-uri: base URI to use if resource doesn't specify one
-   - o: resource object implementing ResourceResponse protocol
+   - o: resource object implementing ResourceContents protocol
    
    Returns a map in MCP resource format."
   [base-uri o]
   (let [body (p/-res-body o)
-        mime-type (p/-res-mime o)
-        uri (p/-res-uri o)]
-    (if (string? body)
-      (?assoc {}
-              :uri (or uri base-uri)
-              :mimeType mime-type
-              :text body)
-      (if (or (bytes? body) (instance? InputStream body))
-        (?assoc {}
-                :uri (or uri base-uri)
-                :mimeType mime-type
-                :blob (base64-encode body))
-        (do
-          (log/error "Cannot convert resource body of type:" (class body))
-          (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {})))))))
+        resource (?assoc {}
+                         :uri (or (p/-res-uri o) base-uri)
+                         :mimeType (p/-res-mime o)
+                         :_meta (p/-res-meta o))]
+    (cond
+      (string? body) (assoc resource :text body)
+      (or (bytes? body) (instance? InputStream body)) (assoc resource :blob (base64-encode body))
+      :else (do
+              (log/error "Cannot convert resource body of type:" (class body))
+              (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {}))))))
+
+(defn- content-fields [o]
+  (cond
+    (satisfies? p/ImageContent o)
+    (?assoc {:type "image" :data (base64-encode (p/-con-data o))} :mimeType (p/-con-mime-type o))
+
+    (satisfies? p/AudioContent o)
+    (?assoc {:type "audio" :data (base64-encode (p/-aud-data o))} :mimeType (p/-aud-mime-type o))
+
+    (satisfies? p/TextContent o)
+    (?assoc {:type "text"} :text (p/-con-text o))
+
+    (satisfies? p/ResourceLinkContent o)
+    (assoc (p/-link-resource o) :type "resource_link")
+
+    (satisfies? p/EmbeddedResourceContent o)
+    {:type "resource" :resource (proto->resource nil (p/-embedded-resource o))}))
 
 (defn proto->content
   "Converts a protocol content object to MCP wire format.
    
    Parameters:
-   - o: content object (Content, ResourceResponse, or string)
+   - o: content object (Content, ResourceContents, or string)
    
    Returns a map in MCP content format."
   [o]
   (let [o (cond
             (satisfies? p/Content o) o
             (string? o) (c/text-content o)
-            (satisfies? p/ResourceResponse o) (c/embedded-content o)
-            :else (c/text-content (str o)))
-        priority (p/-con-priority o)
-        audience (p/-con-audience o)
-        annotations (?assoc nil
-                            :priority priority
-                            :audience (to-role-list audience))]
-    ;;			@JsonSubTypes.Type(value = EmbeddedResource.class, name = "resource"),
-    ;;			@JsonSubTypes.Type(value = ResourceLink.class, name = "resource_link") })
-    (cond
-      (satisfies? p/ImageContent o) (?assoc {:type "image"}
-                                            :annotations annotations
-                                            :data (base64-encode (p/-con-data o))
-                                            :mimeType (p/-con-mime-type o))
-      (satisfies? p/AudioContent o) (?assoc {:type "audio"}
-                                            :annotations annotations
-                                            :data (base64-encode (p/-aud-data o))
-                                            :mimeType (p/-aud-mime-type o))
-
-      (satisfies? p/TextContent o) (?assoc {:type "text"}
-                                           :annotations annotations
-                                           :text (p/-con-text o))
-
-      (satisfies? p/ResourceLinkContent o) (?assoc {:type "resource_link"
-                                                    :uri (p/-link-uri o)
-                                                    :name (p/-link-name o)}
-                                                   :annotations annotations
-                                                   :title (p/-link-title o)
-                                                   :description (p/-link-description o)
-                                                   :mimeType (p/-link-mime-type o))
-
-      (satisfies? p/ResourceResponse o) (?assoc {:type "resource"}
-                                                :annotations annotations
-                                                :resource (proto->resource nil o)))))
+            (satisfies? p/ResourceContents o) (c/embedded-content o)
+            :else (c/text-content (str o)))]
+    (when-let [block (content-fields o)]
+      (?assoc block :annotations (annotations->wire (p/-con-annotations o)) :_meta (p/-con-meta o)))))
 
 (defn ->content-vector
   "Converts content objects to a vector of MCP content format.

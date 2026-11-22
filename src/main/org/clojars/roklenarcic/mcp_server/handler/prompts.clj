@@ -31,7 +31,7 @@
   "Extracts messages from a prompt response.
    
    Parameters:
-   - resp: prompt response (PromptResponse, Message, Content, ResourceResponse, or collection)
+   - resp: prompt response (PromptResponse, Message, Content, ResourceContents, or collection)
    
    Returns a collection of message objects."
   [resp]
@@ -40,7 +40,7 @@
     (satisfies? p/PromptResponse resp) (->messages (p/-prompt-msgs resp))
     (or (satisfies? p/Message resp)
         (satisfies? p/Content resp)
-        (satisfies? p/ResourceResponse resp)) [resp]
+        (satisfies? p/ResourceContents resp)) [resp]
     :else resp))
 
 (defn get-prompt-result

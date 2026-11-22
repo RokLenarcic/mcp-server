@@ -112,18 +112,30 @@
                                             "Returns various content types"
                                             (server/obj-schema "No params" {} [])
                                             (fn [exchange params]
-                                              [(c/text-content "Text result" 1.0 :user)
-                                               (c/image-content (byte-array [1 2 3]) "image/png" 2.0 :assistant)
+                                              [(c/text-content "Text result" {:annotations {:priority 1.0
+                                                                                            :audience :user
+                                                                                            :lastModified "2026-08-01T00:00:00Z"}
+                                                                              :_meta {"example.org/source" "text"}})
+                                               (c/image-content (byte-array [1 2 3]) "image/png"
+                                                                {:annotations {:priority 2.0 :audience :assistant}
+                                                                 :_meta {"example.org/source" "image"}})
+                                               (c/audio-content (byte-array [1]) "audio/mpeg"
+                                                                {:_meta {"example.org/source" "audio"}})
                                                "Simple string"])))
       (is (= {:content [{:annotations {:audience ["user"]
-                                       :priority 1.0}
+                                       :priority 1.0
+                                       :lastModified "2026-08-01T00:00:00Z"}
+                         :_meta {"example.org/source" "text"}
                          :text "Text result"
                          :type "text"}
                         {:annotations {:audience ["assistant"]
                                        :priority 2.0}
                          :data "AQID"
                          :mimeType "image/png"
+                         :_meta {"example.org/source" "image"}
                          :type "image"}
+                        {:type "audio" :data "AQ==" :mimeType "audio/mpeg"
+                         :_meta {"example.org/source" "audio"}}
                         {:text "Simple string"
                          :type "text"}]
               :isError false}

@@ -67,13 +67,15 @@ Resource handlers can return different types of responses:
 
 ### Custom Response Objects
 
-For advanced use cases, implement the `ResourceResponse` protocol:
+For advanced use cases, implement `ResourceContents` (formerly
+`ResourceResponse`). Return `nil` from `-res-meta` to omit `:_meta`:
 
 ```clojure
-(reify org.clojars.roklenarcic.mcp-server.protocol/ResourceResponse
+(reify org.clojars.roklenarcic.mcp-server.protocol/ResourceContents
   (-res-body [this] "Response body")
   (-res-mime [this] "text/plain")
-  (-res-uri [this] "file:///custom-uri.txt"))
+  (-res-uri [this] "file:///custom-uri.txt")
+  (-res-meta [this] {"com.example/source" "custom"}))
 ```
 
 ## Resource Subscriptions
