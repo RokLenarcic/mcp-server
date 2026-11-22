@@ -105,6 +105,29 @@
       (meta* {} {"io.modelcontextprotocol/logLevel" "loud"})
       {:code -32602})))
 
+(deftest configured-versions-on-stdio-test
+  (let [older "2025-06-18"
+        newer "2025-11-25"
+        context #(hash-map :session (server/make-session
+                                     (server/server-info "Versions" "1" nil)
+                                     (charred/serde {})
+                                     {::mcp/supported-versions %}))
+        initialize #(call %1 {:id 1 :method "initialize" :params {:protocolVersion %2}})
+        discover #(call % {:id 2 :method "server/discover" :params {:_meta (meta*)}})]
+    (let [mixed (context [older version older])]
+      (is (= {:advertised [version older] :disabled [version older] :initialized older}
+             {:advertised (get-in (discover mixed) [:result :supportedVersions])
+              :disabled (get-in (initialize mixed newer) [:error :data :supported])
+              :initialized (get-in (initialize mixed older) [:result :protocolVersion])})))
+    (is (match? {:error {:code -32022 :data {:supported [older] :requested version}}}
+                (discover (context #{older}))))
+    (let [modern (context #{version})]
+      (is (= [-32600 -32600]
+             (mapv #(get-in % [:error :code])
+                   [(initialize modern older) (call modern {:id 3 :method "ping"})]))))
+    (are [versions] (thrown? clojure.lang.ExceptionInfo (context versions))
+      [] nil ["2099-01-01"] version)))
+
 (deftest legacy-only-methods-test
   (let [s (make-session)]
     (are [method] (match? {:error {:code -32601}}

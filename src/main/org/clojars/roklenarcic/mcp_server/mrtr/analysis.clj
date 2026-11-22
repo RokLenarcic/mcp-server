@@ -622,7 +622,7 @@
 
       :else result)))
 
-(defn wrap-handler [provider additional-binding handler]
+(defn wrap-handler [handler provider additional-binding]
   (fn [request & args]
     (let [binding {:operation (::mcp/operation (modern/transport-meta request))
                    :additional (when additional-binding (apply additional-binding request args))}

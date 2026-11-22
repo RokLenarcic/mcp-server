@@ -30,10 +30,10 @@
    CompletableFuture results work on initial and resumed invocations."
   ([handler]
    (let [store (state/memory-store)]
-     (with-meta (wrap-mrtr (state/kv-provider store nil) handler) {::store store})))
-  ([provider handler] (wrap-mrtr provider nil handler))
-  ([provider additional-binding handler]
-   (analysis/wrap-handler provider additional-binding handler)))
+     (with-meta (wrap-mrtr handler (state/kv-provider store nil)) {::store store})))
+  ([handler provider] (wrap-mrtr handler provider nil))
+  ([handler provider additional-binding]
+   (analysis/wrap-handler handler provider additional-binding)))
 
 (defmacro =>
   "Suspend for client input within mrtr/defn. Takes a map of string or keyword

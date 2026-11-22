@@ -157,8 +157,8 @@
       (c/header-mismatch (format "Header mismatch: MCP-Protocol-Version header value '%s' does not match body value '%s'"
                                  hdr-version meta-version))
 
-      (not (contains? era/modern-versions hdr-version))
-      (c/unsupported-protocol-version era/supported-versions hdr-version)
+      (not (and (era/modern-versions hdr-version) (era/version-enabled? session-map hdr-version)))
+      (c/unsupported-protocol-version (era/enabled-versions session-map) hdr-version)
 
       ;; header requirements for notifications are not defined by 2026-07-28
       (= :notification item-type)

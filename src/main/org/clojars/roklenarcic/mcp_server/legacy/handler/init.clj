@@ -13,9 +13,10 @@
 (def ->capabilities discover/->capabilities)
 
 (defn initialize-handler [rpc-session _req-meta {:keys [protocolVersion capabilities clientInfo]}]
-  (let [{::mcp/keys [server-info handlers] :as sess} @rpc-session]
+  (let [{::mcp/keys [server-info handlers] :as sess} @rpc-session
+        enabled (era/enabled-versions sess)]
     (cond
-      (allowed-protocol-versions protocolVersion)
+      (and (allowed-protocol-versions protocolVersion) (era/version-enabled? sess protocolVersion))
       (if (some? (::mcp/initialized? sess))
         (c/invalid-params "Session is initialized already")
         (do (swap! rpc-session
@@ -29,13 +30,18 @@
                      :capabilities (->capabilities server-info handlers)}
                     :instructions (:instructions server-info))))
 
-      (era/modern-versions protocolVersion)
-      (c/invalid-request {:supported era/supported-versions :requested protocolVersion}
+      (and (era/modern-versions protocolVersion) (era/version-enabled? sess protocolVersion))
+      (c/invalid-request {:supported enabled :requested protocolVersion}
                          (format "Protocol version %s does not use the initialize handshake; send requests with per-request _meta instead. Supported versions: %s"
-                                 protocolVersion era/supported-versions))
+                                 protocolVersion enabled))
+
+      (allowed-protocol-versions protocolVersion)
+      (c/invalid-request {:supported enabled :requested protocolVersion}
+                         "Unsupported protocol version")
 
       :else
-      (c/invalid-request (format "Invalid protocol version %s, supported version %s" protocolVersion allowed-protocol-versions)))))
+      (c/invalid-request (format "Invalid protocol version %s, supported versions %s"
+                                 protocolVersion (filterv allowed-protocol-versions enabled))))))
 
 (defn init-notify-handler [rpc-session _ _]
   (swap! rpc-session update ::mcp/initialized? #(if (false? %) true %))

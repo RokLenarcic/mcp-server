@@ -4,6 +4,7 @@
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as h.completions]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
@@ -310,11 +311,14 @@
 
    Optional params (they have defaults):
    - context is a map of anything you want available to handlers
+     ::mcp/supported-versions selects a non-empty subset of implemented MCP
+     versions for every transport using this context; defaults to all versions.
    - dispatch is RPC dispatch table, use make-dispatch to make your own"
   ([server-info json-serialization context]
    (make-session server-info json-serialization context nil))
   ([server-info json-serialization context dispatch]
    (doto (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
+             (assoc ::mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
              (assoc ::mcp/subscriptions (h.subscriptions/registry))
              (atom))
      (add-watch ::subscriptions h.subscriptions/template-watcher))))

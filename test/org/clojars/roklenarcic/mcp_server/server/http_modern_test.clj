@@ -69,6 +69,39 @@
 
 (defn body [resp] (json/read-json (:body resp) :key-fn keyword))
 
+(deftest configured-versions-on-http-test
+  (let [older "2025-06-18"
+        newer "2025-11-25"
+        setup (fn [versions sessions]
+                (http/ring-handler
+                 (server/make-session (server/server-info "Versions" "1" nil)
+                                      (charred/serde {}) {::mcp/supported-versions versions})
+                 sessions {}))
+        call (fn [handler method headers params]
+               (handler {:request-method :post
+                         :headers (merge {"content-type" "application/json"
+                                          "accept" "application/json, text/event-stream"} headers)
+                         :body (java.io.StringReader.
+                                (json/write-json-str {:jsonrpc "2.0" :id 1 :method method :params params}))}))
+        discover #(call % "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"}
+                        {:_meta (meta*)})
+        initialize #(call %1 "initialize" {} {:protocolVersion %2})
+        legacy (setup #{older} (http/memory-sessions-store))
+        modern (setup #{version} nil)
+        accepted (initialize legacy older)
+        session-id (get-in accepted [:headers "Mcp-Session-Id"])
+        disabled-header (call legacy "ping" {"mcp-session-id" session-id "mcp-protocol-version" newer} {})]
+    (is (= {:accepted older :disabled-init -32600 :disabled-header 400
+            :legacy-discover 400 :advertised [version] :modern-only-init 400}
+           {:accepted (get-in (body accepted) [:result :protocolVersion])
+            :disabled-init (get-in (body (initialize legacy newer)) [:error :code])
+            :disabled-header (:status disabled-header)
+            :legacy-discover (:status (discover legacy))
+            :advertised (get-in (body (discover modern)) [:result :supportedVersions])
+            :modern-only-init (:status (initialize modern older))}))
+    (is (match? {:error {:code -32022 :data {:supported [older] :requested version}}}
+                (body (discover legacy))))))
+
 (defn- b64 [s] (str "=?base64?" (.encodeToString (Base64/getEncoder) (.getBytes ^String s StandardCharsets/UTF_8)) "?="))
 
 (defn call-tool-req [args]

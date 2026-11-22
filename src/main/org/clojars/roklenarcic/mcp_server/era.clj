@@ -7,8 +7,9 @@
   - modern: protocol versions that carry version, client info and client
     capabilities on every request in `_meta` (2026-07-28 and later)
 
-  This namespace has no dependencies on the rest of the library so it can be
-  required from anywhere.")
+   This namespace has no dependencies on the rest of the library so it can be
+   required from anywhere."
+  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]))
 
 (def modern-versions
   "Supported modern (stateless, per-request _meta) protocol versions."
@@ -21,6 +22,23 @@
 (def supported-versions
   "All supported protocol versions, newest first."
   ["2026-07-28" "2025-11-25" "2025-06-18"])
+
+(defn normalize-supported-versions [versions]
+  (when-not (and (or (sequential? versions) (set? versions))
+                 (seq versions)
+                 (every? (set supported-versions) versions))
+    (throw (ex-info "Supported protocol versions must be a non-empty subset of the implemented versions"
+                    {:configured versions :supported supported-versions})))
+  (filterv (set versions) supported-versions))
+
+(defn enabled-versions [context]
+  (get context ::mcp/supported-versions supported-versions))
+
+(defn version-enabled? [context version]
+  (boolean (some #{version} (enabled-versions context))))
+
+(defn legacy-enabled? [context]
+  (boolean (some legacy-versions (enabled-versions context))))
 
 (def latest-legacy-version "2025-11-25")
 

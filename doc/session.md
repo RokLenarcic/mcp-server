@@ -29,6 +29,34 @@ input responses, and state are exposed through `modern/client-spec`,
 HTTP middleware data is available through `modern/transport-meta`. These values
 are not written into the shared context.
 
+## Manual Configuration
+
+Use `server/make-session` for most servers: it sets up the dispatch tables,
+request tracking, and subscription registry. For a minimal server that only
+serves tools, you can also supply a context atom directly:
+
+```clojure
+(ns example.manual-weather
+  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.json.charred :as json]
+            [org.clojars.roklenarcic.mcp-server.server :as server]))
+
+(defn start []
+  (let [tool (server/tool "get_current_weather" "Report the current weather"
+                          (server/obj-schema nil {} [])
+                          (fn [_ _] "Sunny"))
+        context (atom {::mcp/server-info (server/server-info "Weather Service" "1.0.0" nil)
+                       ::mcp/serde (json/serde {})
+                       ::mcp/dispatch-table (server/make-dispatch)
+                       ::mcp/handlers {:tools {(:name tool) tool}}})]
+    (server/start-server-on-streams context System/in System/out {})))
+```
+
+`server/make-dispatch` returns a `json-rpc/Dispatch` record with method tables
+for both eras. If you need subscriptions or want to customize the context without
+recreating the library's setup, pass your application data and optional dispatch
+table to `server/make-session` instead.
+
 ## Legacy Template vs Live Sessions
 
 Understanding the difference between template and live sessions is crucial for proper server configuration.

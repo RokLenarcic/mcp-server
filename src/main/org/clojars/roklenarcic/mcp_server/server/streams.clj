@@ -54,12 +54,24 @@
   (try
     (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
           parsed (rpc/parse-string str-msg serde)
-          modern (modern? session-map parsed)]
+          modern (modern? session-map parsed)
+          {:keys [item-type method id params]} parsed
+          version (era/meta-get (:_meta params) era/meta-protocol-version)
+          error (cond
+                  (and modern (some? version)
+                       (not (and (era/modern-versions version) (era/version-enabled? session-map version))))
+                  (c/unsupported-protocol-version (era/enabled-versions session-map) version)
+
+                  (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
+                  (c/invalid-request {:supported (era/enabled-versions session-map)}
+                                     "Legacy protocol versions are disabled"))]
       (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
-      (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil)
-              (fn [e]
-                (log/error e "Error during message processing")
-                (rpc/make-response (c/internal-error nil (ex-message e)) nil))))
+      (if (and error (not= :error item-type))
+        (when (= :request item-type) (rpc/make-response error id))
+        (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil)
+                (fn [e]
+                  (log/error e "Error during message processing")
+                  (rpc/make-response (c/internal-error nil (ex-message e)) nil)))))
     (catch Exception e
       (log/error e "Error during message processing")
       (rpc/make-response (c/internal-error nil (ex-message e)) nil))))

@@ -147,7 +147,7 @@ No background cleanup thread is started:
 
 (def store (rs/memory-store {:max-entries 1000}))
 (def booking-handler
-  (mrtr/wrap-mrtr (rs/kv-provider store {:ttl-ms 600000}) book-flight))
+  (mrtr/wrap-mrtr book-flight (rs/kv-provider store {:ttl-ms 600000})))
 ```
 
 For multiple processes, use a shared KV provider or a serialization-backed
@@ -157,7 +157,7 @@ provider with compatible serializers and shared keys:
 (require '[org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
 (def states (rs/aes-gcm-provider shared-aes-key
               {:serializer (edn/serde) :ttl-ms 600000}))
-(def booking-handler (mrtr/wrap-mrtr states book-flight))
+(def booking-handler (mrtr/wrap-mrtr book-flight states))
 ```
 
 HMAC and Ed25519 tokens are signed but readable; AES-GCM encrypts tokens. Captures
@@ -195,9 +195,8 @@ An optional binding function receives the handler's arguments once per invocatio
 
 ```clojure
 (def booking-handler
-  (mrtr/wrap-mrtr states
-    (fn [request _arguments] {:principal (current-user request)})
-    book-flight))
+  (mrtr/wrap-mrtr book-flight states
+    (fn [request _arguments] {:principal (current-user request)})))
 ```
 
 Its result must remain equal throughout the chain; mismatches throw invalid-state

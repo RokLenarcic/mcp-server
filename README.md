@@ -5,7 +5,7 @@ See the [version migration guide](doc/version-migration.md) for upgrade details.
 
 A lightweight Clojure library for building MCP (Model Context Protocol) servers. This library prioritizes flexibility and minimal dependencies, allowing you to integrate with your existing technology stack.
 
-The library is currently in alpha stage with features being added incrementally.
+The library is currently in beta stage with features being added incrementally.
 
 [![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 
@@ -18,15 +18,15 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 
 - [Why Use This Library?](#why-use-this-library)
 - [Version Migration Guide](doc/version-migration.md)
+- [Quick Start](#quick-start)
 - [Eras](#eras)
   - [Supported versions](#supported-versions)
   - [How the library handles both eras](#how-the-library-handles-both-eras)
   - [Unsupported features](#unsupported-features)
   - [Extensions](#extensions)
 - [Shutdown](#shutdown)
-- [Quick Start](#quick-start)
-- [Alternative: Manual Configuration](#alternative-manual-configuration)
 - [Streamable HTTP Transport](#streamable-http-transport)
+- [Authentication](#authentication)
 - [JSON Serializers](#json-serializers)
 - [Key Namespaces](#key-namespaces)
 - [Session Management](#session-management)
@@ -51,7 +51,6 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 - [Logging](#logging)
 - [Middleware](#middleware)
 - [Errors](#errors)
-- [Authentication](#authentication)
 - [License](#license)
 
 ## Why Use This Library?
@@ -75,75 +74,6 @@ The complexity didn't match the value. If you want to build a simple STDIO MCP s
 
 </details>
 
-
-## Eras
-
-MCP `2026-07-28` changed how clients and servers communicate. Earlier versions
-start with an `initialize` handshake, keep client context in a session, and let
-the server send requests back to the client. In `2026-07-28`, each request
-carries its own protocol metadata and capabilities. There is no MCP client
-session, and a server that needs client input returns an
-[`input_required` result](#multi-round-trip-requests) instead of initiating a
-request. The library calls these the **legacy** and **modern** eras.
-
-### Supported versions
-
-| MCP version | Era |
-|-------------|-----|
-| [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28) | Modern |
-| [`2025-11-25`](https://modelcontextprotocol.io/specification/2025-11-25) | Legacy |
-| [`2025-06-18`](https://modelcontextprotocol.io/specification/2025-06-18) | Legacy |
-
-### How the library handles both eras
-
-Both eras can run on the same HTTP endpoint or in the same stdio process.
-The transport routes each message to the appropriate dispatch table: for
-example, `initialize` and HTTP requests carrying `Mcp-Session-Id` use the legacy
-path, while `server/discover`, `subscriptions/listen`, and requests with modern
-`params._meta` use the modern path when not routed as legacy. Modern requests
-declaring an unsupported protocol version receive `UnsupportedProtocolVersion`
-(`-32022`) with the supported versions.
-
-Tools, prompts, and resource providers can be registered once. Their handlers
-receive a different request object depending on the era:
-
-- **Legacy:** `core/RequestExchange`, from `org.clojars.roklenarcic.mcp-server.core`.
-  Use `core/get-session` to access the session and the `core` API for
-  server-to-client requests. Legacy transport and protocol internals live under
-  `org.clojars.roklenarcic.mcp-server.legacy.*`.
-- **Modern:** `modern/Request`, from `org.clojars.roklenarcic.mcp-server.modern`.
-  Use `modern/context` for shared server state, `modern/request-meta` and
-  `modern/transport-meta` for request-local data, and `modern/input-required`
-  to request client input. The `modern` namespace also re-exports shared content
-  and result constructors.
-
-See [Supporting Both Eras](#supporting-both-eras) for handlers that use both APIs
-and [Session Management](#session-management) for how state is scoped.
-
-### Unsupported features
-
-- **HTTP authorization (OAuth):** supplied by the application through
-  [Ring middleware](#authentication).
-- **JSON Schema dialect enforcement (modern):** the library delegates tool
-  argument validation to the [configured validator](#tool-parameter-validation)
-  and does not enforce dialects at the protocol layer.
-- **Tasks in `2025-11-25`:** the legacy Tasks feature is not implemented.
-- **Automatic URL elicitation errors in `2025-11-25`:** handlers can return
-  `URLElicitationRequiredError` (`-32042`) explicitly via `core/->JSONRPCError`.
-
-### Extensions
-
-In the modern era, advertise [MCP extensions](https://modelcontextprotocol.io/extensions/overview)
-your application implements by passing `:extensions` to `server/server-info-ext`.
-The value is a map of extension identifiers to settings maps, advertised in
-`server/discover` capabilities. Advertising a capability does not implement the
-extension's behavior. The library does not implement the Tasks extension.
-
-## Shutdown
-
-Your application manages server shutdown. Keep in mind how clients such as
-[Claude Code](https://code.claude.com/docs/en/mcp#how-claude-code-stops-a-stdio-server)
-stop a stdio server.
 
 ## Quick Start
 
@@ -201,51 +131,84 @@ This creates a mock weather service that communicates over STDIO. The key compon
 - **Session creation**: Created a session and added our tool
 - **Transport**: Started a stream-based server on stdin/stdout
 
-## Alternative: Manual Configuration
+## Eras
 
-Since sessions are just maps, you can build them manually instead of using the helper functions:
+In [legacy MCP](https://modelcontextprotocol.io/specification/2025-11-25), clients
+initialize a session and servers can send requests back to them. Modern MCP
+(`2026-07-28`) carries client context on each request and uses
+[`input_required` results](#multi-round-trip-requests) to ask for client input.
+This difference matters when your handlers access client state or ask for input.
+
+### Supported versions
+
+| MCP version | Era |
+|-------------|-----|
+| [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28) | Modern |
+| [`2025-11-25`](https://modelcontextprotocol.io/specification/2025-11-25) | Legacy |
+| [`2025-06-18`](https://modelcontextprotocol.io/specification/2025-06-18) | Legacy |
+
+By default, all three versions are enabled. To restrict a server to specific
+versions, pass a non-empty subset of the table above in the server context:
 
 ```clojure
-(ns example.weather2
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.server :as server]))
+(require '[org.clojars.roklenarcic.mcp-server :as-alias mcp])
 
-(defn get-weather [exchange {:keys [location]}]
-  (format "Weather at location %s is %s, temperature is %s degrees"
-          location
-          (rand-nth ["sunny" "cloudy" "snowing" "rainy" "hailstorm"])
-          (- 20 (rand-int 60))))
-
-(defn start []
-  (let [session-map {::mcp/server-info {:name "Weather Service"
-                                        :version "1.0.0"
-                                        :instructions "This service provides various weather data"}
-                     ::mcp/serde (json/serde {})
-                     ::mcp/dispatch-table (server/make-dispatch)
-                     ::mcp/handlers
-                     {:tools
-                      {"get_current_weather" 
-                       {:name "get_current_weather"
-                        :description "Reports current weather based on the location"
-                        :inputSchema {:properties {:location {:type "string"
-                                                             :description "Location of interest"}}
-                                      :required ["location"]
-                                      :type "object"}
-                        :handler get-weather}}}}]
-    (server/start-server-on-streams (atom session-map) System/in System/out {})))
+(server/make-session info (json/serde {})
+                     {::mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
 ```
 
-The dispatch is a `json-rpc/Dispatch` record containing separate legacy and modern
-method tables that route JSON-RPC calls to their handlers.
+The selection applies to both HTTP and stdio, and `server/discover` advertises
+only the enabled versions, newest first. Unknown versions and empty selections
+are rejected when creating the context. For modern-only HTTP, enable only
+`"2026-07-28"` and pass `nil` as the legacy session store to `http/ring-handler`.
+
+### How the library handles both eras
+
+The same HTTP endpoint or stdio process can serve both eras. Register your
+tools, prompts, and resource providers once; the library selects the dispatch
+table and passes the appropriate request object to your handler:
+
+- **Legacy:** `core/RequestExchange`, from `org.clojars.roklenarcic.mcp-server.core`.
+  Use `core/get-session` to access the session and the `core` API for
+  server-to-client requests. Legacy transport and protocol internals live under
+  `org.clojars.roklenarcic.mcp-server.legacy.*`.
+- **Modern:** `modern/Request`, from `org.clojars.roklenarcic.mcp-server.modern`.
+  Use `modern/context` for shared server state, `modern/request-meta` and
+  `modern/transport-meta` for request-local data, and `modern/input-required`
+  to request client input. The `modern` namespace also re-exports shared content
+  and result constructors.
+
+See [Supporting Both Eras](#supporting-both-eras) for handlers that use both APIs
+and [Session Management](#session-management) for how state is scoped.
+
+### Unsupported features
+
+- **HTTP authorization (OAuth):** supplied by the application through
+  [Ring middleware](#authentication).
+- **JSON Schema dialect enforcement (modern):** the library delegates tool
+  argument validation to the [configured validator](#tool-parameter-validation)
+  and does not enforce dialects at the protocol layer.
+- **Tasks in `2025-11-25`:** the legacy Tasks feature is not implemented.
+- **Automatic URL elicitation errors in `2025-11-25`:** handlers can return
+  `URLElicitationRequiredError` (`-32042`) explicitly via `core/->JSONRPCError`.
+
+### Extensions
+
+In the modern era, advertise [MCP extensions](https://modelcontextprotocol.io/extensions/overview)
+your application implements by passing `:extensions` to `server/server-info-ext`.
+The value is a map of extension identifiers to settings maps, advertised in
+`server/discover` capabilities. Advertising a capability does not implement the
+extension's behavior. The library does not implement the Tasks extension.
+
+## Shutdown
+
+Your application manages server shutdown. Keep in mind how clients such as
+[Claude Code](https://code.claude.com/docs/en/mcp#how-claude-code-stops-a-stdio-server)
+stop a stdio server.
 
 ## Streamable HTTP Transport
 
-For HTTP-based communication, use `ring-handler` from the HTTP transport namespace.
-It serves both protocol eras on a single endpoint. Modern clients use `POST` for
-JSON-RPC, with JSON or request-scoped SSE responses. Legacy clients additionally
-use `GET` for a server-to-client SSE stream and `DELETE` to terminate a session.
-The result is a standard Ring handler that you can mount in any Ring-compatible HTTP server:
+To serve MCP over HTTP, mount `http/ring-handler` in your Ring-compatible server:
 
 ```clojure
 (ns example.http-server
@@ -261,14 +224,23 @@ The result is a standard Ring handler that you can mount in any Ring-compatible 
                     (server/add-tool my-tool))
         sessions (http/memory-sessions-store)
         handler (http/ring-handler session sessions
-                                   {:allowed-origins ["https://example.com"]
-                                    :client-req-timeout-ms 120000})]
+                                    {:allowed-origins ["https://example.com"]})]
     ;; Mount `handler` in your preferred Ring-compatible HTTP server
     ;; (ring-jetty, http-kit, etc.)
     handler))
 ```
 
-The `ring-handler` supports both synchronous and asynchronous Ring operation. The `memory-sessions-store` provides an in-memory session store backed by `ConcurrentHashMap`. You can implement the `Sessions` protocol for custom session storage (e.g., Redis-backed).
+Use `http/memory-sessions-store` if you serve legacy clients, or pass `nil` for a
+[modern-only server](#supported-versions). Use an async Ring adapter if legacy
+clients need live server-to-client messages over a long-lived SSE stream. With a
+sync adapter, legacy clients need to reconnect to receive queued messages.
+
+The library handles protocol headers and response formats. See the
+[Streamable HTTP spec](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+for wire details.
+
+<details>
+<summary>Ring handler options</summary>
 
 Options:
 - `:allowed-origins` — collection of allowed Origin headers (`nil` permits all origins)
@@ -279,42 +251,68 @@ Options:
 - `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
 - `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses; calling it after completion is a no-op. It can also be configured as `::mcp/register-cancel` in the server context.
 
-### Synchronous vs asynchronous Ring
+For custom legacy session storage, implement the `Sessions` protocol.
 
-For legacy clients, the GET SSE channel behaves differently depending on which
-Ring arity your adapter invokes:
+</details>
 
-- **Synchronous (1-arity)**: the GET delivers any pending messages and detaches. Subsequent server-initiated requests/notifications are queued and delivered on the next `GET /mcp`.
-- **Asynchronous (3-arity)**: the SSE stream stays open and live server-initiated messages are written to it immediately, until the client disconnects or `DELETE /mcp` is called.
+## Authentication
 
-Use an async Ring adapter for live server-to-client streaming over a long-lived SSE connection. Use the sync adapter only if your deployment polls `GET /mcp` or does not initiate server-side requests. Reconnecting clients may supply the standard `Last-Event-ID` header on `GET /mcp` to resume from the per-session replay buffer.
+Protect your MCP HTTP endpoint with your application's OAuth middleware. The
+library passes the Ring request through as transport metadata, so the middleware
+can attach the authenticated user's identity and roles for tool handlers to use.
 
-### Protocol headers
-
-**MCP 2026-07-28 clients** send every request as a `POST` without a session. Each
-request must carry `MCP-Protocol-Version` and `Mcp-Method` headers (plus `Mcp-Name`
-for `tools/call`, `resources/read`, `prompts/get`, and `Mcp-Param-*` for tool
-arguments annotated with `x-mcp-header`) matching the body; mismatches return
-`400` with a `-32020` HeaderMismatch error. Unknown methods return `404`. The
-response is a JSON object, or an SSE stream when the request asked for progress
-or log notifications, for `subscriptions/listen`, or when `:prefer-sse?` is true. Closing the stream cancels
-the request. `GET`/`DELETE` from modern clients return `405`.
-
-Annotate a tool argument for `Mcp-Param-*` mirroring with `server/mcp-header`. It
-accepts string, integer and boolean schemas (optionally nullable, e.g.
-`:type ["string" "null"]`) and throws on other types or an invalid header name:
+In this example, `authenticate` is supplied by your OAuth integration. It
+validates the bearer access token for this server and returns a principal such
+as `{:id "alice" :roles #{:admin}}`, or `nil` for missing or invalid credentials.
+The wrapper supports both Ring handler arities:
 
 ```clojure
-(server/obj-schema nil
-  {:region (server/mcp-header (server/str-schema "Region" nil) "Region") ; → Mcp-Param-Region
-   :query  (server/str-schema "SQL to run" nil)}
-  ["region" "query"])
+(defn wrap-oauth [handler authenticate]
+  (let [unauthorized {:status 401
+                      :headers {"WWW-Authenticate" "Bearer"}
+                      :body "Unauthorized"}]
+    (fn
+      ([request]
+       (if-let [principal (authenticate request)]
+         (handler (assoc request ::principal principal))
+         unauthorized))
+      ([request respond raise]
+       (if-let [principal (authenticate request)]
+         (handler (assoc request ::principal principal) respond raise)
+         (respond unauthorized))))))
+
+;; Mount this wrapped handler in your Ring server.
+(wrap-oauth (http/ring-handler session sessions {}) authenticate)
 ```
 
-Header names must be case-insensitively unique and annotated properties must be
-reachable from the schema root via `properties` only; `add-tool` checks this.
+To restrict a particular tool, wrap its handler before registering it. Use
+`modern/transport-meta` for modern requests and `core/req-meta` for legacy
+requests. Both expose the identity attached by the middleware. The identity is
+request-local; don't read it from client-supplied `params._meta` or store it in
+the shared server context.
 
-**Legacy clients**: after the initialize handshake the server returns a `Mcp-Session-Id` header. Clients **must** include that header on every subsequent `POST`, `GET`, and `DELETE` request, and **should** include `MCP-Protocol-Version` on non-initialize requests. `POST` requests must declare `Content-Type: application/json` and `Accept: application/json, text/event-stream`; `GET` requests must declare `Accept: text/event-stream`. Requests carrying an unknown session id receive `404 Not Found`; mismatched headers return `400 Bad Request` or `406 Not Acceptable`.
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[org.clojars.roklenarcic.mcp-server.modern :as modern])
+
+(defn wrap-admin [handler]
+  (fn [request arguments]
+    (let [transport (if (core/legacy-exchange? request)
+                      (core/req-meta request)
+                      (modern/transport-meta request))]
+      (if (contains? (get-in transport [::principal :roles]) :admin)
+        (handler request arguments)
+        (core/tool-error (core/text-content "Administrator access required"))))))
+
+(server/add-tool session
+  (server/tool "admin-status" "Show administrative status"
+               (server/obj-schema nil {} [])
+               (wrap-admin (fn [_ _] "Service is healthy"))))
+```
+
+Here `::principal` is an application-owned key; use the same namespaced key in
+both wrappers. Authentication failures return HTTP `401`; an authenticated
+non-admin receives a tool error without invoking the underlying handler.
 
 ## JSON Serializers
 
@@ -340,7 +338,7 @@ Non-JSON adapters implement only the generic protocol, e.g. for
 - org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde (io.github.tonsky/fast-edn)
 - org.clojars.roklenarcic.mcp-server.serialization.nippy/serde (com.taoensso/nippy, base64url encoded)
 
-Each requires its own dependency on the classpath. Some guidance on choosing:
+Each requires its own dependency on the classpath. Guidance:
 
 - **Charred** — fastest option, good default for JVM Clojure
 - **Cheshire** — most widely used in the Clojure ecosystem
@@ -385,7 +383,8 @@ state by authenticated identity or explicit workflow handles as needed.
   (str (:calls (swap! (modern/context request) update :calls (fnil inc 0)))))
 ```
 
-See the [Session Guide](doc/session.md) for detailed information (**essential reading**).
+See the [Session Guide](doc/session.md) for more on state and
+[manual configuration](doc/session.md#manual-configuration).
 
 ## Dispatch Table and Application Handlers
 
@@ -439,7 +438,7 @@ Both registries follow the [state scope described above](#session-management):
 modern requests share the server atom, while legacy HTTP sessions copy the
 template's current map into their own atoms at initialization.
 
-## Execution Models
+## Execution Model
 
 This library supports both synchronous and asynchronous execution patterns. **Your handlers can return plain values or CompletableFuture instances.**
 
@@ -603,6 +602,22 @@ You can provide schemas as plain maps instead of using helper functions:
 
 Schema maps are sent as written, so use JSON Schema keyword spelling (`:exclusiveMinimum`, `:additionalProperties`).
 </details>
+
+#### Mirroring a tool argument to an HTTP header
+
+For modern HTTP, use `server/mcp-header` if a tool argument also needs to appear
+in a `Mcp-Param-*` header, for example to route requests by region:
+
+```clojure
+(server/obj-schema nil
+  {:region (server/mcp-header (server/str-schema "Region" nil) "Region")}
+  ["region"])
+```
+
+This maps `region` to `Mcp-Param-Region`. The annotation supports string,
+integer, and boolean fields, including nullable variants. Header names must be
+unique regardless of case, and annotated fields must be reachable from the
+schema root through `properties` only. `server/add-tool` checks these rules.
 
 ### Tool Return Values
 
@@ -886,7 +901,7 @@ When `::mcp/page-size` is set, list responses include a `:nextCursor` field when
 
 ## Tool Parameter Validation
 
-The library can validate tool arguments against each tool's `:inputSchema` before the handler is invoked. Validation is **opt-in** and disabled by default.
+The library can validate tool arguments against `:inputSchema` before invoking the handler. Validation is **opt-in** and disabled by default.
 
 The schema is the third argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
 
@@ -1002,8 +1017,8 @@ You can also set a general completion handler for unmatched requests:
 
 ### Completion Context
 
-MCP 2025-06-18 lets clients send already-resolved arguments along with a
-completion request, so the server can produce context-aware suggestions.
+Clients can include previously resolved arguments in a completion request so
+the server can suggest values based on earlier choices.
 The trailing `context` argument carries that map (or `nil` when the
 client did not include one). It is shaped like
 `{:arguments {:arg-name "value" ...}}`:
@@ -1016,8 +1031,8 @@ client did not include one). It is shaped like
 
 ## Titles and Metadata
 
-MCP 2025-06-18 introduces two cross-cutting fields that appear on tools,
-prompts, resources, resource templates, and a few result envelopes:
+Tools, prompts, resources, and resource templates can carry a display title
+and additional metadata. Some results also support metadata:
 
 - `:title` — human-readable display name. Clients SHOULD prefer it over the
   programmatic `name` when rendering UI. The programmatic `name` remains
@@ -1305,21 +1320,8 @@ See [Storage and portability](doc/mrtr.md#storage-and-portability).
 (def handler (mrtr/wrap-mrtr confirm))
 ```
 
-For requests distributed across server processes, use the same macros with
-an explicitly configured shared KV or serialization-backed state provider.
-Captured values must be supported by that provider. `=>` evaluates to the client
-answer map on retry, preserving locals and evaluation order. Lexical suspension
-supports expressions, branches and loops; suspension inside callbacks or
-try/finally and thread-bound scopes is rejected at compile time.
-
-Continuation tokens are automatically bound to the RPC method and tool/prompt
-name or resource URI. Use `(mrtr/wrap-mrtr provider binding-fn handler)` to
-add application context checks, for example a binding function returning
-`{:principal (current-user request)}`. The function receives the handler's
-arguments and runs on every invocation; its result must remain equal on retries.
-
-See the [MRTR Continuations Guide](doc/mrtr.md) for setup, multi-stage flows,
-capture rules, missing responses, and state-provider choices.
+See the [MRTR Continuations Guide](doc/mrtr.md) for retry behavior, capture
+rules, shared storage, and continuation-token binding.
 
 ### Subscriptions
 
@@ -1485,25 +1487,6 @@ wrap the dispatch table handlers with middleware that performs your error handli
 ```clojure
 (server/make-dispatch [[wrap-error-strategy]])
 ```
-
-## Authentication
-
-MCP specification mandates use of OAuth2 authentication when used with HTTP transport. The server receives a token
-and uses the token to validate access. This process is very specific to each application so this library
-provides no tools for working with these tokens.
-
-The easiest way you can integrate your Authentication solution with this library is via request metadata.
-
-This library provides a Ring handler. You can wrap handler with middleware to block all unauthorized requests to it.
-
-For HTTP transports, `req-meta` starts as the Ring request map, so transport-level authentication middleware can attach
-application-specific data to that map before JSON-RPC dispatch. For stream transports, `req-meta` starts as `nil`.
-
-The JSON-RPC layer also adds namespaced metadata to `req-meta`, such as `::mcp/request-id` when a request id is present.
-Handlers read this transport metadata with `core/req-meta` (legacy) or
-`modern/transport-meta` (modern). It is never stored in the shared modern context.
-Request `params._meta` is read with `core/request-_meta` (legacy, stored in `req-meta` as `::mcp/request-_meta`) or
-`modern/request-meta` (modern). Modern transport metadata contains no request params.
 
 ## License
 

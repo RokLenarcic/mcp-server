@@ -37,7 +37,7 @@
 (defn discover
   "Handles server/discover requests (MCP 2026-07-28)."
   [rpc-session _req-meta _params]
-  (let [{::mcp/keys [server-info handlers]} @rpc-session]
-    (?assoc {:supportedVersions era/supported-versions
+  (let [{::mcp/keys [server-info handlers] :as context} @rpc-session]
+    (?assoc {:supportedVersions (era/enabled-versions context)
              :capabilities (->capabilities server-info handlers true)}
             :instructions (:instructions server-info))))

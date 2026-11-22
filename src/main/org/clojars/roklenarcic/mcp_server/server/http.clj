@@ -226,7 +226,7 @@
   "Returns a pre-dispatch error for a modern request, or nil when it can run."
   [parsed session-map]
   (when (= :request (:item-type parsed))
-    (or (modern/validate-meta (get-in parsed [:params :_meta]))
+    (or (modern/validate-meta (get-in parsed [:params :_meta]) session-map)
         (when-not (contains? (rpc/dispatch-for (::mcp/dispatch-table session-map) true)
                              (:method parsed))
           (c/->JSONRPCError parse/METHOD_NOT_FOUND
@@ -286,6 +286,19 @@
 
 ;; --- routing -------------------------------------------------------------------
 
+(defn- legacy-version-error [req parsed session-map]
+  (let [version (header req "mcp-protocol-version")
+        body-version (era/meta-get (get-in parsed [:params :_meta]) era/meta-protocol-version)
+        disabled (some #(when (and (some #{%} era/supported-versions)
+                                   (not (era/version-enabled? session-map %)))
+                          %)
+                       [version body-version])
+        requested (or disabled (get-in parsed [:params :protocolVersion]))]
+    (when (or disabled (not (era/legacy-enabled? session-map)))
+      (c/invalid-request (cond-> {:supported (era/enabled-versions session-map)}
+                           requested (assoc :requested requested))
+                         (if disabled "Unsupported protocol version" "Legacy protocol versions are disabled")))))
+
 (defn- route-post
   "Validates common HTTP headers, parses the body, and selects the protocol
    era before dispatch. Parse errors produce JSON responses without dispatch."
@@ -297,7 +310,11 @@
           (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
 
           (legacy-request? req parsed)
-          (l.http/route-post req parsed sessions session-map sync?)
+          (if-let [error (legacy-version-error req parsed session-map)]
+            (if (= :notification (:item-type parsed))
+              (empty-resp 202)
+              (json-resp 400 (rpc/make-response error (:id parsed)) serde))
+            (l.http/route-post req parsed sessions session-map sync?))
 
           :else
           (handle-modern-post req parsed session-map server-context sync?)))))
@@ -324,8 +341,12 @@
         (and (#{:get :delete} method) (modern-get-or-delete? req))
         (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST"})
 
-        (= :get method) (l.http/route-get req sessions session-map sync?)
-        (= :delete method) (l.http/route-delete req sessions session-map)
+        (#{:get :delete} method)
+        (if-let [error (legacy-version-error req nil session-map)]
+          (json-resp 400 (rpc/make-response error nil) (::mcp/serde session-map))
+          (if (= :get method)
+            (l.http/route-get req sessions session-map sync?)
+            (l.http/route-delete req sessions session-map)))
 
         :else
         (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST, GET, DELETE"})))
@@ -342,7 +363,8 @@
   Parameters:
    - session-template: mutable server context atom, shared by all modern
      requests and used as the initial state for each new legacy session
-  - sessions: a Sessions instance for storing live legacy sessions
+  - sessions: a Sessions instance for storing live legacy sessions, or nil
+    when the server context enables only modern protocol versions
   - opts: option map
     - :allowed-origins - collection of allowed Origin headers (nil permits all)
     - :client-req-timeout-ms - client request timeout in ms (default 120000),

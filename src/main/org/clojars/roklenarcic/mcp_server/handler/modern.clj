@@ -100,24 +100,25 @@
 
 (defn validate-meta
   "Validates the per-request _meta. Returns a JSONRPCError or nil if valid."
-  [_meta]
-  (let [version (era/meta-get _meta era/meta-protocol-version)
-        caps (era/meta-get _meta era/meta-client-capabilities)]
-    (cond
-      (nil? version)
-      (c/invalid-params {:missing [era/meta-protocol-version]}
-                        (str "Missing required _meta field " era/meta-protocol-version))
+  ([_meta] (validate-meta _meta nil))
+  ([_meta context]
+   (let [version (era/meta-get _meta era/meta-protocol-version)
+         caps (era/meta-get _meta era/meta-client-capabilities)]
+     (cond
+       (nil? version)
+       (c/invalid-params {:missing [era/meta-protocol-version]}
+                         (str "Missing required _meta field " era/meta-protocol-version))
 
-      (not (contains? era/modern-versions version))
-      (c/unsupported-protocol-version era/supported-versions version)
+       (not (and (era/modern-versions version) (era/version-enabled? context version)))
+       (c/unsupported-protocol-version (era/enabled-versions context) version)
 
-      (not (map? caps))
-      (c/invalid-params {:missing [era/meta-client-capabilities]}
-                        (str "Missing required _meta field " era/meta-client-capabilities))
+       (not (map? caps))
+       (c/invalid-params {:missing [era/meta-client-capabilities]}
+                         (str "Missing required _meta field " era/meta-client-capabilities))
 
-      (and (some? (era/meta-get _meta era/meta-log-level))
-           (nil? (h.logging/parse-level (era/meta-get _meta era/meta-log-level))))
-      (c/invalid-params (str "Invalid " era/meta-log-level " value")))))
+       (and (some? (era/meta-get _meta era/meta-log-level))
+            (nil? (h.logging/parse-level (era/meta-get _meta era/meta-log-level))))
+       (c/invalid-params (str "Invalid " era/meta-log-level " value"))))))
 
 (defn wrap-modern-request
   "Middleware for modern request handlers: validates _meta, installs the
@@ -126,7 +127,7 @@
   [handler]
   (fn modern-request [context req-meta params]
     (let [_meta (:_meta params)
-          error (validate-meta _meta)]
+          error (validate-meta _meta @context)]
       (if error
         error
         (let [req-meta (assoc req-meta
