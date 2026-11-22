@@ -815,18 +815,7 @@ specify `:size` in bytes and `:icons`, and reuse the descriptor with
 ### Resource Read Results
 
 A `resources/read` handler can return a `ResourceContents` object (or a
-collection of them) directly. For an MCP App, `apps/html-resource` sets
-the HTML MIME type and puts CSP settings on the entry in `contents`:
-
-```clojure
-(require '[org.clojars.roklenarcic.mcp-server.apps :as apps])
-
-(apps/html-resource "ui://soundfonts/player.html" html
-  :connect-domains ["https://paulrosen.github.io"])
-```
-
-The helper also accepts `:resource-domains`, `:frame-domains`, and
-`:base-uri-domains`. For arbitrary per-resource metadata, use
+collection of them) directly. For per-resource metadata, use
 `modern/resource` (or `core/resource`) with `:_meta`.
 
 When you embed a resource with `core/embedded-content`, the nested resource
@@ -847,6 +836,37 @@ wrap the contents with `core/resource-read-result`:
    (core/resource part-2 "text/plain" uri-2)]
   :_meta {"com.example/source" "db"})
 ```
+
+### MCP Apps
+
+Register a `ui://` resource with `apps/html-mime-type` in its descriptor
+and return `apps/html-resource` from the read handler. Link a server tool
+to that resource with `apps/meta`:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.apps :as apps])
+
+(def player-uri "ui://soundfonts/player.html")
+
+;; The read handler returns the HTML with per-resource CSP settings.
+(apps/html-resource player-uri html
+  :connect-domains ["https://paulrosen.github.io"])
+
+(server/tool "show_player" "Open the soundfont player"
+  (server/obj-schema nil {} [])
+  (fn [_ _] "Soundfont player") ; text fallback for clients without Apps
+  :_meta (apps/meta player-uri))
+```
+
+`html-resource` also accepts `:resource-domains`, `:frame-domains`, and
+`:base-uri-domains`. For a follow-up tool that does not open a UI, use
+`:_meta apps/app-only-meta` to expose it to the app but not the model.
+Visibility is a host-side rule, not server authorization. For other
+visibility settings, pass a custom `:_meta` map to `server/tool`.
+
+`(apps/client-supports-apps? request)` checks whether a modern request or
+legacy exchange advertises support for the MCP App HTML MIME type. Use it
+in a handler if the fallback needs different behavior, not for access control.
 
 ## Resource Templates
 

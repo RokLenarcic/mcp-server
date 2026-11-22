@@ -1,7 +1,36 @@
 (ns org.clojars.roklenarcic.mcp-server.apps-test
   (:require [clojure.test :refer [are deftest is]]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
-            [org.clojars.roklenarcic.mcp-server.handler.content :as content]))
+            [org.clojars.roklenarcic.mcp-server.core :as core]
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.modern :as modern]))
+
+(deftest meta-test
+  (let [uri "ui://example/app.html"]
+    (is (= {:ui {:resourceUri uri}} (apps/meta uri))))
+  (are [uri] (thrown? clojure.lang.ExceptionInfo (apps/meta uri))
+    "https://example.com/app"
+    nil))
+
+(defn- legacy-request [capabilities]
+  (reify core/RequestExchange
+    (client-spec [_] {:capabilities capabilities})))
+
+(defn- modern-request [capabilities]
+  (reify modern/Request
+    (request-meta [_] {"io.modelcontextprotocol/clientCapabilities" capabilities})))
+
+(deftest client-supports-apps-test
+  (are [capabilities expected]
+       (= expected
+          (apps/client-supports-apps? (legacy-request capabilities))
+          (apps/client-supports-apps? (modern-request capabilities)))
+    {:extensions {:io.modelcontextprotocol/ui {:mimeTypes ["text/html;profile=mcp-app"]}}} true
+    {"extensions" {"io.modelcontextprotocol/ui" {"mimeTypes" ["text/html;profile=mcp-app"]}}} true
+    {:extensions {:io.modelcontextprotocol/ui {:mimeTypes ["text/html"]}}} false
+    {:extensions {:io.modelcontextprotocol/ui {:mimeTypes "text/html;profile=mcp-app"}}} false
+    {:extensions {:io.modelcontextprotocol/ui {}}} false
+    {} false))
 
 (deftest html-resource-test
   (let [uri "ui://example/app.html"

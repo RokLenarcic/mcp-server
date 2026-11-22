@@ -308,24 +308,36 @@
         (is (= [{"resources" [expected]} {"content" [(assoc expected "type" "resource_link")] "isError" false}]
                (mapv #(get % "result") [listing call]))))))
 
-  (testing "App CSP metadata is on the resource content item in resources/read"
+  (testing "Apps tool metadata links to an HTML resource with CSP on the payload"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           uri "ui://soundfonts/player.html"
           mime-type "text/html;profile=mcp-app"
           html "<html>Player</html>"
-          domains ["https://paulrosen.github.io"]]
+          domains ["https://paulrosen.github.io"]
+          schema (server/obj-schema nil {} [])]
       (server/set-resources-handler server (lookup/lookup-map true))
       (lookup/add-resource server
-                           (c/resource-desc uri "player" "Soundfont player" mime-type nil)
+                           (c/resource-desc uri "player" "Soundfont player" apps/html-mime-type nil)
                            (fn [_ _] (apps/html-resource uri html :connect-domains domains)))
+      (server/add-tool server (server/tool "show-player" "Open the soundfont player" schema
+                                           (fn [_ _] "Soundfont player")
+                                           :_meta (apps/meta uri)))
+      (server/add-tool server (server/tool "refresh-player" "Refresh player data" schema
+                                           (fn [_ _] "Refreshed")
+                                           :_meta apps/app-only-meta))
       (test-in/initialize s)
+      (test-in/print-req stdin "tools/list" {})
       (test-in/print-req stdin "resources/read" {:uri uri})
       (.close stdin)
-      (is (= {"contents" [{"uri" uri
-                           "mimeType" mime-type
-                           "text" html
-                           "_meta" {"ui" {"csp" {"connectDomains" domains}}}}]}
-             (get (json/read-json (first (line-seq stdout))) "result")))))
+      (let [[listing read-result] (mapv json/read-json (line-seq stdout))]
+        (is (= [{"name" "refresh-player" "_meta" {"ui" {"visibility" ["app"]}}}
+                {"name" "show-player" "_meta" {"ui" {"resourceUri" uri}}}]
+               (mapv #(select-keys % ["name" "_meta"]) (get-in listing ["result" "tools"]))))
+        (is (= {"contents" [{"uri" uri
+                             "mimeType" mime-type
+                             "text" html
+                             "_meta" {"ui" {"csp" {"connectDomains" domains}}}}]}
+               (get read-result "result"))))))
 
   (testing "Resource template :_meta flows through resources/templates/list verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
