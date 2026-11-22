@@ -1,0 +1,13 @@
+{
+  "name": "mcp-server-apps-dev",
+  "private": true,
+  "scripts": {
+    "test:apps": "shadow-cljs compile apps-test && node target/apps-test.cjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4"
+  },
+  "devDependencies": {
+    "shadow-cljs": "3.5.14"
+  }
+}

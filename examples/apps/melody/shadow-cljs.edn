@@ -1,0 +1,5 @@
+{:source-paths ["../../../src/apps" "src"]
+ :dependencies [[funcool/promesa "11.0.678"]]
+ :builds {:melody {:target :browser
+                   :output-dir "../../../target/apps-example/js"
+                   :modules {:melody {:init-fn example.melody-ui/init}}}}}

@@ -1,0 +1,13 @@
+{
+  "name": "mcp-apps-melody-example",
+  "private": true,
+  "scripts": {
+    "build": "shadow-cljs release melody && node inline.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4"
+  },
+  "devDependencies": {
+    "shadow-cljs": "3.5.14"
+  }
+}

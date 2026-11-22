@@ -4,3 +4,5 @@ target/
 .claude/
 .lsp/
 .clj-kondo/
+node_modules/
+.shadow-cljs/

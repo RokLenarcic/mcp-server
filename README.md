@@ -131,6 +131,9 @@ This creates a mock weather service that communicates over STDIO. The key compon
 - **Session creation**: Created a session and added our tool
 - **Transport**: Started a stream-based server on stdin/stdout
 
+See the [runnable examples](examples/README.md) for legacy and modern
+Streamable HTTP and Multi Round-Trip Requests (MRTR).
+
 ## Eras
 
 In [legacy MCP](https://modelcontextprotocol.io/specification/2025-11-25), clients
@@ -867,6 +870,8 @@ visibility settings, pass a custom `:_meta` map to `server/tool`.
 `(apps/client-supports-apps? request)` checks whether a modern request or
 legacy exchange advertises support for the MCP App HTML MIME type. Use it
 in a handler if the fallback needs different behavior, not for access control.
+
+For the iframe side, see the [ClojureScript MCP Apps helpers](doc/apps-cljs.md).
 
 ## Resource Templates
 

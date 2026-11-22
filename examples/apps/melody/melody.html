@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Melody Practice</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 1rem; }
+    #notes { font-size: 1.25rem; letter-spacing: .05em; }
+    button { font: inherit; padding: .4rem .8rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Melody Practice</h1>
+    <h2 id="melody-title">Waiting for a phrase</h2>
+    <p id="notes" aria-live="polite"></p>
+    <button id="play" type="button" disabled>Play phrase</button>
+    <button id="next" type="button" disabled>Next phrase</button>
+    <p id="status" role="status"></p>
+  </main>
+  <!-- MELODY_JS -->
+</body>
+</html>

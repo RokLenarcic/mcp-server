@@ -1,0 +1,4 @@
+{:source-paths ["src/apps" "test-apps"]
+ :dependencies [[funcool/promesa "11.0.678"]]
+ :builds {:apps-test {:target :node-test
+                      :output-to "target/apps-test.cjs"}}}

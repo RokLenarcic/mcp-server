@@ -77,12 +77,13 @@ The build system uses tools.build:
 
 ### Examples
 ```bash
-# Run example server (needs tool argument)
-clj -X:examples
-
-# Examples are in examples/ directory
-# Shows weather service implementation
+clojure -X:examples :tool weather  # stdio
+clojure -X:examples :tool legacy   # HTTP on port 5556
+clojure -X:examples :tool modern   # HTTP on port 5557
+clojure -X:examples :tool mrtr     # HTTP on port 5558
 ```
+
+See [examples/README.md](examples/README.md) for client walkthroughs.
 
 ## Key Namespaces
 
