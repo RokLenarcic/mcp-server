@@ -11,25 +11,56 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.resources :as res]))
 
-(defn subscribe
+(defn- subscription-resources
+  "The session's resource provider when it supports subscriptions, else nil."
+  [rpc-session]
+  (let [resources (h.resources/resources' rpc-session)]
+    (when (and resources (res/supports-subscriptions? resources))
+      resources)))
+
+(defn subscribe-request
   "Handles resources/subscribe requests from the client.
 
-   Returns an empty result map per the MCP spec."
-  [exchange res]
-  (log/debug "Subscribing to resource:" (:uri res))
-  (let [resources (h.resources/resources' (c/get-session exchange))]
-    (res/subscribe resources exchange (:uri res))
-    {}))
+   Returns an empty result map per the MCP spec. Method not found when the
+   resource provider does not support subscriptions, invalid params when the
+   uri is not a string, and resource not found when the resource does not exist."
+  [rpc-session req-meta {:keys [uri] :as params}]
+  (let [resources (subscription-resources rpc-session)]
+    (cond
+      (nil? resources)
+      ((rpc/method-not-found-handler "resources/subscribe") rpc-session req-meta params)
 
-(defn unsubscribe
+      (not (string? uri))
+      (c/invalid-params "Param 'uri' needs to be a string.")
+
+      :else
+      (let [exchange (client/create-req-session rpc-session req-meta params)]
+        (if (res/get-resource resources exchange uri)
+          (do (log/debug "Subscribing to resource:" uri)
+              (res/subscribe resources exchange uri)
+              {})
+          (do (log/warn "Resource not found:" uri)
+              (c/resource-not-found uri)))))))
+
+(defn unsubscribe-request
   "Handles resources/unsubscribe requests from the client.
 
-   Returns an empty result map per the MCP spec."
-  [exchange res]
-  (log/debug "Unsubscribing from resource:" (:uri res))
-  (let [resources (h.resources/resources' (c/get-session exchange))]
-    (res/unsubscribe resources exchange (:uri res))
-    {}))
+   Returns an empty result map per the MCP spec. The resource is not looked up,
+   so a client can drop a subscription after the resource has been removed.
+   Method not found when the resource provider does not support subscriptions."
+  [rpc-session req-meta {:keys [uri] :as params}]
+  (let [resources (subscription-resources rpc-session)]
+    (cond
+      (nil? resources)
+      ((rpc/method-not-found-handler "resources/unsubscribe") rpc-session req-meta params)
+
+      (not (string? uri))
+      (c/invalid-params "Param 'uri' needs to be a string.")
+
+      :else
+      (do (log/debug "Unsubscribing from resource:" uri)
+          (res/unsubscribe resources (client/create-req-session rpc-session req-meta params) uri)
+          {}))))
 
 (defn notify-changed
   "Notifies the client that a resource has changed, if subscriptions are enabled
@@ -48,11 +79,15 @@
       (log/debug "Sending resource change notification for:" uri)
       (rpc/send-notification (c/get-session exchange) "notifications/resources/updated" {:uri uri}))))
 
-(defn notify-changed-list [rpc-session]
-  (when (::mcp/initialized? @rpc-session)
+(defn notify-changed-list
+  "Notifies the client that the resource list changed, when the session is
+   initialized and the resource provider supports list change notifications."
+  [rpc-session]
+  (when (and (::mcp/initialized? @rpc-session)
+             (some-> (h.resources/resources' rpc-session) res/supports-list-changed?))
     (rpc/send-notification rpc-session "notifications/resources/list_changed" nil)))
 
 (defn add-subscription-handlers [m]
   (assoc m
-         "resources/subscribe" (h.resources/wrap-resource subscribe)
-         "resources/unsubscribe" (h.resources/wrap-resource unsubscribe)))
+         "resources/subscribe" [subscribe-request :request]
+         "resources/unsubscribe" [unsubscribe-request :request]))

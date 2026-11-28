@@ -6,14 +6,17 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.io ByteArrayInputStream PipedInputStream PipedOutputStream)
-           (java.util.concurrent CompletableFuture)))
+  (:import (java.io ByteArrayInputStream ByteArrayOutputStream InputStream PipedInputStream PipedOutputStream)
+           (java.util.concurrent CompletableFuture ConcurrentHashMap ConcurrentLinkedQueue CountDownLatch
+                                 ExecutionException ExecutorService TimeUnit TimeoutException)))
 
 ;; Helper function to read multiple responses
 (defn read-responses
@@ -43,8 +46,8 @@
 
 (defn add-some-resource-templates [session]
   (server/add-resource-template session "file:///{temp}.txt" "General file" "General file template" "text/plain"
-                                [{:audience [:user :assistant]
-                                  :priority 3.4}]))
+                                {:audience [:user :assistant]
+                                 :priority 3.4}))
 
 ;; Helper function to perform a single request and read the response
 (defn request-and-read
@@ -183,9 +186,9 @@
 (deftest list-resource-templates-test
   (is (match? {"id" int?
                "jsonrpc" "2.0"
-               "result" {"resourceTemplates" [{"annotations" [{"audience" ["user"
-                                                                           "assistant"]
-                                                               "priority" 3.4}]
+               "result" {"resourceTemplates" [{"annotations" {"audience" ["user"
+                                                                          "assistant"]
+                                                              "priority" 3.4}
                                                "description" "General file template"
                                                "mimeType" "text/plain"
                                                "name" "General file"
@@ -465,6 +468,23 @@
                         (fn [exchange _] (c/tool-error "An error happened"))))
 
 ;; List tools test
+(deftest tool-builder-compatibility-test
+  (let [handler (fn [_ _] "done")
+        icons [{:src "https://example.com/tool.png"}]
+        schema (server/obj-schema nil {:ids (server/arr-schema nil (server/int-schema nil 0 nil nil nil nil) false 0 nil)}
+                                  ["ids"] false nil)]
+    (is (= {:name "ids"
+            :description nil
+            :inputSchema {:type "object" :required ["ids"] :additionalProperties false
+                          :properties {:ids {:type "array" :uniqueItems false :minItems 0
+                                             :items {:type "integer" :minimum 0}}}}
+            :handler handler
+            :annotations {:readOnlyHint false}
+            :icons icons}
+           (server/tool "ids" nil schema handler
+                        :annotations (server/tool-annotations :read-only-hint false)
+                        :icons icons)))))
+
 (deftest list-tools-test
   (testing "List tools"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
@@ -548,7 +568,7 @@
                        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Ojw=="}],
                      "isError" false}}
                    {"error" {"code" -32603
-                             "message" "A"}
+                             "message" "Internal server error"}
                     "id" int?
                     "jsonrpc" "2.0"}
                    {"id" int?,
@@ -704,7 +724,7 @@
                    {"id" int? "jsonrpc" "2.0"
                     "result" {"content" [{"type" "text" "text" "ok"}] "isError" false}}]
                   (mapv json/read-json (line-seq stdout))))
-      (is (= [{:com.example/trace-id "abc-123" :other-key "v"} nil] @captured)))))
+      (is (= [{"com.example/trace-id" "abc-123" :other-key "v"} nil] @captured)))))
 
 ;; List roots test
 (deftest list-roots-test
@@ -815,14 +835,14 @@
     (is (match? {"jsonrpc" "2.0"
                  "result" {}
                  "id" int?}
-                (request-and-read "logging/setLevel" {:level "debug"}))))
+                (request-and-read "logging/setLevel" {:level "debug"} true))))
 
   (testing "Invalid log level"
     (is (match? {"jsonrpc" "2.0"
                  "error" {"code" int?
                           "message" string?}
                  "id" int?}
-                (request-and-read "logging/setLevel" {:level "invalid-level"})))))
+                (request-and-read "logging/setLevel" {:level "invalid-level"} true)))))
 
 ;; Sampling test
 (deftest sampling-test
@@ -907,18 +927,8 @@
                                       (c/elicitation exchange "Please provide your name" {:type "object"}))
                               "done"))]
       (server/add-tool server tool)
-      ;; Initialize with capabilities that omit :elicitation
-      (test-in/print-req stdin "initialize"
-                         {:protocolVersion init/server-protocol-version
-                          :capabilities {:roots {} :sampling {}}
-                          :clientInfo {:name "Test Client" :version "1.0.0"}})
-      (.readLine stdout)
-      (test-in/print-notif stdin "notifications/initialized" nil)
-      (loop [i 0]
-        (when (and (not (::mcp/initialized? @server))
-                   (<= i 100))
-          (Thread/sleep 20)
-          (recur (inc i))))
+       ;; Initialize with capabilities that omit :elicitation
+      (test-in/initialize s {:roots {} :sampling {}})
       (test-in/print-req stdin "tools/call" {:name "AskName" :arguments {}})
       (.close stdin)
       ;; Tool should still complete (with nil from elicitation), no client request emitted
@@ -1021,7 +1031,20 @@
                  "error" {"code" int?
                           "message" string?}
                  "id" int?}
-                (request-and-read "logging/setLevel" {:level 123}))))) ; Should be string
+                (request-and-read "logging/setLevel" {:level 123} true))))) ; Should be string
+
+(deftest stream-processing-fallback-test
+  (let [session (server/make-session (server/server-info "Test" "1.0" nil) (cheshire/serde {})
+                                     {::mcp/expose-error-messages? true})
+        failure (ex-info "Transport failure detail" {:private true})
+        message "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        expected {:jsonrpc "2.0" :id nil :error {:code -32603 :message "Internal server error"}}]
+    (are [dispatch] (= expected
+                       (with-redefs [rpc/handle-parsed dispatch]
+                         (let [result (streams/process session message)]
+                           (if (instance? CompletableFuture result) @result result))))
+      (fn [& _] (throw failure))
+      (fn [& _] (CompletableFuture/failedFuture failure)))))
 
 ;; Cancelled request test
 (deftest cancelled-request-test
@@ -1278,7 +1301,8 @@
 ;; Log message notification test
 (deftest log-message-test
   (testing "Server can send log messages"
-    (let [{:keys [stdin stdout]} (test-in/create-server)]
+    (let [{:keys [stdin stdout] :as s} (test-in/create-server)]
+      (test-in/initialize s)
       ;; Set log level to debug to potentially trigger log messages
       (test-in/print-req stdin "logging/setLevel" {:level "debug"})
 
@@ -1304,26 +1328,110 @@
 
 ;; Test request timeout behavior
 (deftest request-timeout-test
-  (testing "Server handles incomplete requests gracefully"
-    (let [{:keys [stdin stdout]} (test-in/create-server)]
-      ;; Send partial JSON
-      (doto stdin
-        (.write "{\"jsonrpc\": \"2.0\", ")
-        (.flush))
+  (let [queue (ConcurrentLinkedQueue.)
+        pending (ConcurrentHashMap.)
+        session (server/make-session (server/server-info "Timeout" "1" nil) (cheshire/serde {}) {})
+        key (l.rpc/client-req-key session 99)
+        result (CompletableFuture.)
+        input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))]
+    ;; Seed an unanswered request older than the configured timeout but
+    ;; younger than the default. Processing the next message triggers cleanup.
+    (.offer queue [(- (System/currentTimeMillis) 1000) (first key) (second key)])
+    (.put pending key result)
+    (with-redefs [l.rpc/client-req-queue queue l.rpc/client-req-pending pending l.rpc/last-cleanup (atom 0)]
+      (streams/run session input (ByteArrayOutputStream.) {:client-req-timeout-ms 100}))
+    (is (= {:cause TimeoutException :pending? false}
+           {:cause (try (.get result 1 TimeUnit/SECONDS)
+                        (catch ExecutionException e (class (.getCause e))))
+            :pending? (.containsKey pending key)}))))
 
-      ;; Wait a bit
-      (Thread/sleep 100)
+(deftest roots-changed-callback-test
+  (let [{:keys [stdin server] :as s} (test-in/create-server)
+        seen (promise)]
+    (with-open [_ stdin]
+      (test-in/initialize s)
+      (swap! server assoc ::mcp/roots (delay []))
+      (server/set-roots-changed-callback
+       server (fn [exchange]
+                (deliver seen [(c/get-session exchange) (contains? @server ::mcp/roots)])))
+      (test-in/print-notif stdin "notifications/roots/list_changed" {})
+      (is (= [server false] (deref seen 5000 ::timeout))))))
 
-      ;; Complete the request
-      (doto stdin
-        (.write "\"method\": \"ping\", \"params\": {}, \"id\": 1}")
-        (.write "\n")
-        (.flush)
-        (.close))
+(deftest elicitation-complete-notification-test
+  (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
+    (with-open [_ stdin]
+      (test-in/initialize s)
+      (server/notify-elicitation-complete server "elicitation-123")
+      (.close stdin)
+      (is (= [{"jsonrpc" "2.0" "method" "notifications/elicitation/complete"
+               "params" {"elicitationId" "elicitation-123"}}]
+             (vec (read-responses stdout)))))))
 
-      ;; Should still get response
-      (is (match? {"jsonrpc" "2.0" "result" {} "id" 1}
-                  (json/read-json (first (line-seq stdout))))))))
+(deftest default-async-dispatch-test
+  (let [executor (volatile! nil)
+        handled-on (promise)
+        wrap-executor rpc/wrap-executor
+        caller (Thread/currentThread)
+        handler (fn [_ _ _] (deliver handled-on (Thread/currentThread)) {})
+        dispatch (server/assoc-method (server/make-dispatch) "test/async" handler :legacy)]
+    (try
+      (with-redefs [rpc/wrap-executor (fn [handler service]
+                                        (vreset! executor service)
+                                        (wrap-executor handler service))]
+        (let [session (server/make-session (server/server-info "Async" "1" nil)
+                                           (cheshire/serde {})
+                                           {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)})]
+          (swap! session assoc ::mcp/initialized? true)
+          (let [reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")]
+            (is (instance? CompletableFuture reply))
+            (is (= {:id 1 :result {}} (select-keys (.get ^CompletableFuture reply 5 TimeUnit/SECONDS) [:id :result])))
+            (is (not= caller @handled-on)))))
+      (finally (when-let [^ExecutorService service @executor] (.shutdownNow service))))))
+
+(deftest stream-shutdown-drains-in-flight-response-test
+  (doseq [interrupt? [false true]]
+    (testing (if interrupt? "Interruption" "EOF")
+      (let [read-blocked (CountDownLatch. 1)
+            release-read (CountDownLatch. 1)
+            stopped (promise)
+            draining (promise)
+            result (CompletableFuture.)
+            msg (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/pending\"}\n" "UTF-8"))
+            input (proxy [InputStream] []
+                    (read
+                      ([buf off len]
+                       (let [n (.read msg buf off len)]
+                         (if (neg? n)
+                           (do (.countDown read-blocked) (.await release-read) -1)
+                           n)))))
+            output (ByteArrayOutputStream.)
+            dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] result) :legacy)
+            session (server/make-session (server/server-info "Drain" "1" nil) (cheshire/serde {})
+                                         {::mcp/dispatch-table dispatch})
+            thread (Thread. (fn []
+                              (try (streams/run session input output {})
+                                   (deliver stopped (.toString output "UTF-8"))
+                                   (catch Throwable e (deliver stopped e)))))]
+        (swap! session assoc ::mcp/initialized? true)
+        (add-watch session ::draining (fn [_ _ old new]
+                                        (when (and (::mcp/send-to-client old) (not (::mcp/send-to-client new)))
+                                          (deliver draining true))))
+        (.setDaemon thread true)
+        (.start thread)
+        (try
+          (is (.await read-blocked 5 TimeUnit/SECONDS))
+          (if interrupt? (.interrupt thread) (.countDown release-read))
+          (is (= true (deref draining 5000 ::timeout)))
+          (is (not (realized? stopped)) "The server is still draining the pending response")
+          (.complete result {})
+          (let [written (deref stopped 5000 ::timeout)]
+            (is (= {"jsonrpc" "2.0" "id" 1 "result" {}}
+                   (if (string? written) (json/read-json written) written))))
+          (finally
+            (.countDown release-read)
+            (.complete result {})
+            (.join thread 5000)
+            (remove-watch session ::draining)))))))
 
 ;; Test notification handling
 (deftest notification-handling-test
@@ -1370,7 +1478,7 @@
           out (PipedInputStream. os2)
           session (server/make-session
                    (server/server-info-ext
-                    (server/server-info "MyServer" "2.0.0" "Help text" true)
+                    (server/server-info "MyServer" "2.0.0" "Help text" :debug)
                     :title "My Cool Server"
                     :description "A server for testing"
                     :icons [(server/icon "https://example.com/icon.png"
@@ -1470,18 +1578,8 @@
                                   (.thenApply (fn [resp]
                                                 (str "Got " (:action resp)))))))]
       (server/add-tool server tool)
-      ;; Initialize with URL-mode elicitation support
-      (test-in/print-req stdin "initialize"
-                         {:protocolVersion init/server-protocol-version
-                          :capabilities {:roots {} :sampling {} :elicitation {:form {} :url {}}}
-                          :clientInfo {:name "Test Client" :version "1.0.0"}})
-      (.readLine stdout)
-      (test-in/print-notif stdin "notifications/initialized" nil)
-      (loop [i 0]
-        (when (and (not (::mcp/initialized? @server))
-                   (<= i 100))
-          (Thread/sleep 20)
-          (recur (inc i))))
+       ;; Initialize with URL-mode elicitation support
+      (test-in/initialize s {:roots {} :sampling {} :elicitation {:form {} :url {}}})
 
       (test-in/print-req stdin "tools/call" {:name "ConnectAPI" :arguments {}})
       ;; Server should send elicitation/create with URL mode params
@@ -1511,18 +1609,8 @@
                                       (c/elicitation-url exchange "msg" "https://example.com" "id-1"))
                               "done"))]
       (server/add-tool server tool)
-      ;; Initialize with only form-mode elicitation (no :url sub-key)
-      (test-in/print-req stdin "initialize"
-                         {:protocolVersion init/server-protocol-version
-                          :capabilities {:roots {} :sampling {} :elicitation {:form {}}}
-                          :clientInfo {:name "Test Client" :version "1.0.0"}})
-      (.readLine stdout)
-      (test-in/print-notif stdin "notifications/initialized" nil)
-      (loop [i 0]
-        (when (and (not (::mcp/initialized? @server))
-                   (<= i 100))
-          (Thread/sleep 20)
-          (recur (inc i))))
+       ;; Initialize with only form-mode elicitation (no :url sub-key)
+      (test-in/initialize s {:roots {} :sampling {} :elicitation {:form {}}})
       (test-in/print-req stdin "tools/call" {:name "ConnectAPI" :arguments {}})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"

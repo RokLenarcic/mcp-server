@@ -15,7 +15,9 @@
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server-modern-test :as stream-test])
-  (:import (java.util.concurrent CompletableFuture Executors TimeUnit)
+  (:import (clojure.lang Compiler$CompilerException)
+           (java.io StringWriter)
+           (java.util.concurrent CompletableFuture Executors TimeUnit)
            (java.util.function Supplier)))
 
 ;; --- harness ---------------------------------------------------------------------
@@ -25,9 +27,11 @@
   ([] (input "Answer?"))
   ([message] (modern/elicitation-input message schema)))
 
+(def default-operation {:method "tools/call" :name "test"})
+
 (defn request
-  ([] (request nil nil {}))
-  ([token responses] (request token responses {}))
+  ([] (request nil nil {::mcp/operation default-operation}))
+  ([token responses] (request token responses {::mcp/operation default-operation}))
   ([token responses metadata]
    (handler/create-exchange (atom {}) metadata {:requestState token :inputResponses responses})))
 
@@ -160,18 +164,25 @@
 (deftest portable-capture-validation-test
   (testing "plain data captures round-trip through EDN"
     (let [value {:data [nil true false "text" \a :kw 'sym 1 1N 1/2 1.5 1M
-                        '(1 2) #{:a :b} {:nested []}]}]
+                        '() '(1 2) #{:a :b} {:nested []}]}]
       (check {:edn edn-provider} portable-capture value [{}]
              {:rounds [#{:x}] :result [value {:x nil}]})))
   (testing "capture errors identify nested values even with process-local storage"
-    (doseq [[value path] [[inc []] [#'inc []] [(Object.) []]
-                          [{:nested [inc]} [:nested 0]]
-                          [(map identity [1 2]) []]
-                          [(input) []]]]
-      (is (= {:type ::mrtr/non-portable-capture :capture 'value :path path}
-             (try ((mrtr/wrap-mrtr portable-capture) (request) value)
-                  (catch clojure.lang.ExceptionInfo e
-                    (select-keys (ex-data e) [:type :capture :path])))))))
+    (let [q (conj clojure.lang.PersistentQueue/EMPTY 1)]
+      (are [v path]
+           (= {:type ::mrtr/non-portable-capture :capture 'value :path path}
+              (try ((mrtr/wrap-mrtr portable-capture) (request) v)
+                   (catch clojure.lang.ExceptionInfo e
+                     (select-keys (ex-data e) [:type :capture :path]))))
+        inc []
+        #'inc []
+        (Object.) []
+        {:nested [inc]} [:nested 0]
+        (map identity [1 2]) []
+        (input) []
+        clojure.lang.PersistentQueue/EMPTY []
+        q []
+        {:nested [q]} [:nested 0])))
   (testing "computed callables are evaluated once and rejected as captures"
     (reset! events [])
     (is (= {:events [:selected] :type ::mrtr/non-portable-capture}
@@ -347,6 +358,62 @@
               :result (wrapped (request (:request-state r2) {:second 2}) nil)}))))
   (testing "two suspensions in one call"
     (check two-in-one-call nil [{:a 1} {:b 2}] {:rounds [#{:a} #{:b}] :result 3})))
+
+(mrtr/defn in-with-meta-vector [_ _]
+  (let [v ^{:m (event! :meta)} [(event! :before) (:x (mrtr/=> {:x (input)})) (event! :after)]]
+    [v (meta v)]))
+
+(mrtr/defn in-with-meta-map [_ _]
+  (let [m ^{:m (event! :meta)} {:k (:x (mrtr/=> {:x (input)}))}]
+    [m (meta m)]))
+
+(mrtr/defn in-with-meta-set [_ _]
+  (let [s ^{:m (event! :meta)} #{(:x (mrtr/=> {:x (input)}))}]
+    [s (meta s)]))
+
+(mrtr/defn in-nested-with-meta [_ _]
+  (let [v ^{:outer (event! :outer)} [^{:inner (event! :inner)} [(:x (mrtr/=> {:x (input)}))]]]
+    [v (meta v) (meta (first v))]))
+
+(mrtr/defn in-with-meta-call [_ _]
+  (let [v (with-meta [1 2] {:m (:x (mrtr/=*> {:x (input)}))})]
+    [v (meta v)]))
+
+(deftest with-meta-test
+  (testing "reader metadata on suspending collections runs once, after expr"
+    (are [f answer expected events-expected]
+         (every? (fn [[_ make]]
+                   (reset! events [])
+                   (= {:flow {:rounds [#{:x}] :result expected}
+                       :events events-expected}
+                      {:flow (drive (mrtr/wrap-mrtr f (make)) nil [{:x answer}])
+                       :events @events}))
+                 portable)
+      in-with-meta-vector :ans [[:before :ans :after] {:m :meta}] [:before :after :meta]
+      in-with-meta-map :ans [{:k :ans} {:m :meta}] [:meta]
+      in-with-meta-set :ans [#{:ans} {:m :meta}] [:meta]
+      in-nested-with-meta :ans [[[:ans]] {:outer :outer} {:inner :inner}] [:inner :outer]))
+  (testing "with-meta function call supports suspensions in metadata"
+    (check in-with-meta-call nil [{:x 7}] {:rounds [#{:x}] :result [[1 2] {:m 7}]}))
+  (testing "source-location metadata on suspending collections (e.g. tools.reader / Cloverage)"
+    (binding [*ns* (the-ns 'org.clojars.roklenarcic.mcp-server.mrtr-test)]
+      (let [loc {:line 42 :column 3 :end-line 42 :end-column 35}
+            form `(mrtr/defn ~'with-source-meta [~'_ ~'_]
+                    ~(with-meta '[1 (:x (mrtr/=> {:x (input)})) 3] loc))
+            expanded (macroexpand-1 form)
+            forms (tree-seq coll? seq expanded)
+            with-meta-call (first (filter #(and (seq? %) (= `with-meta (first %))) forms))
+            inner-vec (first (filter #(and (vector? %) (= 3 (count %)) (= 1 (first %)) (= 3 (peek %))) forms))]
+        (eval form)
+        (is (= {:call-loc loc
+                :inner-vec-meta nil
+                :run {:rounds [#{:x}] :result [1 2 3]}
+                :result-meta loc}
+               (let [run (drive (mrtr/wrap-mrtr (deref (resolve 'with-source-meta)) (kv-provider)) nil [{:x 2}])]
+                 {:call-loc (select-keys (meta with-meta-call) (keys loc))
+                  :inner-vec-meta (meta inner-vec)
+                  :run run
+                  :result-meta (meta (:result run))})))))))
 
 (mrtr/defn throws-after [_ _]
   (throw (ex-info (str "boom " (:x (mrtr/=> {:x (input)}))) {:k :v})))
@@ -627,6 +694,21 @@
     (doseq [x xs] (vswap! answers conj [x (:y (mrtr/=> {:y (input)}))]))
     @answers))
 
+(mrtr/defn duplicate-loop-bindings [_ _]
+  (loop [^String x "ab"
+         x (.length x)]
+    (if (pos? x)
+      (do (mrtr/=> {}) (recur (event! :ignored) (dec x)))
+      x)))
+
+(mrtr/defn duplicate-loop-bindings-portable [_ _]
+  (loop [x 1
+         y (+ x 10)
+         x 2]
+    (if (pos? x)
+      (do (mrtr/=*> {}) (recur 99 (inc y) (dec x)))
+      [x y])))
+
 (deftest loops-test
   (check collect 3 [{:x :a} {:x :b} {:x :c}] {:rounds [#{:x} #{:x} #{:x}] :result [:a :b :c]})
   (check collect 0 [] {:rounds [] :result []})
@@ -643,6 +725,14 @@
   (check loop-recur-in-raw-subtree 4 [{:x :one} {:x :three}]
          {:rounds [#{:x} #{:x}] :result [:even :one :even :three]})
   (check raw-loop-after-suspension nil [{:x :a}] {:rounds [#{:x}] :result [3 :a]})
+  (testing "duplicate loop bindings keep shadowing, primitive types and recur evaluation"
+    (reset! events [])
+    (is (= {:flow {:rounds [#{} #{}] :result 0}
+            :events [:ignored :ignored]}
+           {:flow (drive (mrtr/wrap-mrtr duplicate-loop-bindings (edn-provider)) nil [{} {}])
+            :events @events}))
+    (check (assoc portable :json json-provider) duplicate-loop-bindings-portable nil [{} {}]
+           {:rounds [#{} #{}] :result [0 13]}))
   (testing "loop locals that are mutable or not serializable work in process"
     (check {:kv kv-provider} dotimes-flow 2 [{:x :a} {:x :b}] {:rounds [#{:x} #{:x}] :result [[0 :a] [1 :b]]})
     (check {:kv kv-provider} doseq-flow [:p :q] [{:y 1} {:y 2}] {:rounds [#{:y} #{:y}] :result [[:p 1] [:q 2]]})))
@@ -774,15 +864,63 @@
       '(mrtr/defn bad [] (future (mrtr/=> {:a (input)})))
       '(mrtr/defn bad [] (delay (mrtr/=> {:a (input)})))
       '(mrtr/defn bad [] (lazy-seq [(mrtr/=> {:a (input)})]))
-      '(mrtr/defn bad [] (reify Object (toString [_] (str (mrtr/=> {:a (input)})))))))
+      '(mrtr/defn bad [] (reify Object (toString [_] (str (mrtr/=> {:a (input)})))))
+      '(mrtr/defn bad [] ^{:m (mrtr/=> {:a (input)})} [1 2])
+      '(mrtr/defn bad [] ^{:m (mrtr/=*> {:a (input)})} [1 2])
+      '(mrtr/defn bad [] ^{:m (mrtr/=> {:a (input)})} {:k 1})
+      '(mrtr/defn bad [] ^{:m (mrtr/=> {:a (input)})} #{1})
+      '(mrtr/defn bad [] ^{:m (mrtr/=> {:a (input)})} (fn [x] x))
+      '(mrtr/defn bad [] ^{:m {:nested (mrtr/=> {:a (input)})}} [1])
+      '(mrtr/defn bad [] ^{:m (mrtr/=> {:b (input)})} [(mrtr/=> {:a (input)})])
+      '(mrtr/defn bad [] ^{:m 1} (fn [] (mrtr/=> {:a (input)})))
+      '(mrtr/defn bad [] ^{:m 1} (reify Object (toString [_] (str (mrtr/=> {:a (input)})))))
+      '(mrtr/defn bad [lock] (monitor-enter lock) (mrtr/=> {:a (input)}) (monitor-exit lock))
+      '(mrtr/defn bad [lock] (mrtr/=> {:a (input)}) (monitor-exit lock))
+      '(mrtr/defn bad [] (monitor-enter (mrtr/=> {:a (input)})))
+      '(mrtr/defn bad [] (monitor-exit (mrtr/=> {:a (input)})))
+      '(mrtr/defn bad [_ {:keys [x] :or {x (mrtr/=> {:a (input)})}}] x)
+      '(mrtr/defn bad [_ {:keys [x] :or {x (mrtr/=*> {:a (input)})}}] x)
+      '(mrtr/defn bad [_ [{:keys [x] :or {x (mrtr/=> {:a (input)})}}]] x)
+      '(mrtr/defn bad [_ {x (mrtr/=> {:a (input)})}] x)
+      '(mrtr/defn bad [_ & {:keys [x] :or {x (mrtr/=> {:a (input)})}}] x)
+      '(mrtr/defn bad ([_] nil) ([_ {:keys [x] :or {x (mrtr/=> {:a (input)})}}] x))
+      '(mrtr/defn bad [_ x] {:pre [(mrtr/=> {:a (input)})]} x)
+      '(mrtr/defn bad [_ x] {:pre [(mrtr/=*> {:a (input)})]} x)
+      '(mrtr/defn bad [_ x] {:post [(mrtr/=> {:a (input)})]} x)
+      '(mrtr/defn bad [_ x] {:post [(mrtr/=*> {:a (input)})]} x)
+      '(mrtr/defn bad ([_] nil) ([_ {:keys [x]}] {:pre [(mrtr/=> {:a (input)})]} x))
+      '(mrtr/defn bad ([_] nil) ([_ x] {:post [(and % (mrtr/=> {:a (input)}))]} x))))
   (testing "recur to the function after a suspension"
     (are [form] (= ::mrtr/unsupported-suspension (error-type form))
       '(mrtr/defn bad [n] (do (mrtr/=> {:a (input)}) (recur (dec n))))
       '(mrtr/defn bad [n] (let [a (mrtr/=> {:a (input)})] (if a (recur (dec n)) n)))
       '(mrtr/defn bad [n] (if (:a (mrtr/=> {:a (input)})) (recur (dec n)) n))))
-  (testing "=> outside mrtr/defn"
-    (is (not= ::no-error (error-type '(mrtr/=> {:a (input)}))))
-    (is (not= ::no-error (error-type '(defn bad [] (mrtr/=> {:a (input)})))))))
+  (testing "=> outside mrtr/defn or in var metadata"
+    (are [form] (not= ::no-error (error-type form))
+      '(mrtr/=> {:a (input)})
+      '(defn bad [] (mrtr/=> {:a (input)}))
+      '(mrtr/defn bad {:custom (mrtr/=> {:a (input)})} [_] :ok)
+      '(mrtr/defn bad ([_] :ok) {:custom (mrtr/=> {:a (input)})}))))
+
+(deftest failed-definition-preserves-namespace-test
+  (let [test-ns (create-ns (gensym "mrtr-compile-test-"))]
+    (try
+      (binding [*ns* test-ns *err* (StringWriter.)]
+        (refer 'clojure.core :only '[identity])
+        (intern test-ns 'existing (constantly :original))
+        (intern test-ns 'declared)
+        (let [names '[fresh existing declared identity String]
+              mappings #(select-keys (ns-map test-ns) names)
+              before (mappings)]
+          (doseq [name names]
+            (testing (str name)
+              (is (thrown? Compiler$CompilerException
+                           (macroexpand-1 `(mrtr/defn ~name [n#] (mrtr/=> {}) (recur (dec n#))))))))
+          (is (= before (mappings)))
+          (is (= :original ((get (mappings) 'existing)))))
+        (let [f (eval `(mrtr/defn ~'fresh [n#] (if (pos? n#) (~'fresh (dec n#)) :done)))]
+          (is (= :done (f 2)))))
+      (finally (remove-ns (ns-name test-ns))))))
 
 (mrtr/defn supported-boundaries [_ x]
   (let [before (try (inc x) (finally (event! :finally)))
@@ -791,9 +929,22 @@
         locked (locking events :locked)
         answer (:a (mrtr/=> {:a (input)}))
         after (try (str answer) (catch Exception _ :never))
+        locked-after (locking events [:locked-after answer])
         f (fn [y] [y answer before])
         lazy (doall (for [i (range 2)] [i answer]))]
-    [before read bound locked after (f :y) lazy (letfn [(g [] answer)] (g))]))
+    [before read bound locked after locked-after (f :y) lazy (letfn [(g [] answer)] (g))]))
+
+(mrtr/defn locking-with-suspending-target [_ _]
+  (locking (:lock (mrtr/=> {:lock (input)}))
+    :locked-target))
+
+(mrtr/defn prepost-with-suspending-body [_ x]
+  {:pre [(pos? x)]
+   :post [(string? %)]}
+  (:a (mrtr/=> {:a (input)})))
+
+(mrtr/defn map-returning-pre-key [_ _]
+  {:pre (:a (mrtr/=> {:a (input)}))})
 
 (mrtr/defn closure-before-suspension [_ x]
   (let [f (fn [y] (+ x y))]
@@ -803,8 +954,16 @@
   (reset! events [])
   (check supported-boundaries 1 [{:a :ans}]
          {:rounds [#{:a}]
-          :result [2 "text" 3 :locked ":ans" [:y :ans 2] [[0 :ans] [1 :ans]] :ans]})
+          :result [2 "text" 3 :locked ":ans" [:locked-after :ans] [:y :ans 2] [[0 :ans] [1 :ans]] :ans]})
   (is (= (repeat 3 :finally) @events) "finally runs once per provider, before the suspension")
+  (testing "locking works when the lock expression itself suspends"
+    (check {:kv kv-provider} locking-with-suspending-target nil [{:lock (Object.)}]
+           {:rounds [#{:lock}] :result :locked-target}))
+  (testing ":pre/:post assertions around a suspending body and map-returning bodies work"
+    (check prepost-with-suspending-body 1 [{:a "ok"}] {:rounds [#{:a}] :result "ok"})
+    (is (thrown? AssertionError (drive (mrtr/wrap-mrtr prepost-with-suspending-body (edn-provider)) 0 [{:a "ok"}])))
+    (is (thrown? AssertionError (drive (mrtr/wrap-mrtr prepost-with-suspending-body (edn-provider)) 1 [{:a 123}])))
+    (check map-returning-pre-key nil [{:a 42}] {:rounds [#{:a}] :result {:pre 42}}))
   (testing "a closure captured across a suspension needs process-local storage"
     (check {:kv kv-provider} closure-before-suspension 5 [{:a 2}] {:rounds [#{:a}] :result 7})
     (is (thrown? Exception (drive (mrtr/wrap-mrtr closure-before-suspension (edn-provider)) 5 [{:a 2}])))))
@@ -880,11 +1039,18 @@
 
 ;; --- type hints ------------------------------------------------------------------------
 
-(deftest primitive-return-hints-test
+(deftest return-hints-test
   (are [source] (= ::mrtr/unsupported-return-hint (error-type source))
-    '(mrtr/defn primitive-return ^long [_ x] (mrtr/=> {}) (long x))
-    '(mrtr/defn ^double primitive-return [_ x] (mrtr/=> {}) (double x))
-    '(mrtr/defn primitive-return ([_] nil) (^long [_ x] (mrtr/=> {}) (long x)))))
+    '(mrtr/defn bad-return ^long [_ x] (mrtr/=> {}) (long x))
+    '(mrtr/defn ^double bad-return [_ x] (mrtr/=> {}) (double x))
+    '(mrtr/defn bad-return ^"long" [_ x] (mrtr/=> {}) (long x))
+    '(mrtr/defn ^String bad-return [_ x] (mrtr/=> {}) (str x))
+    '(mrtr/defn bad-return ^String [_ x] (mrtr/=> {}) (str x))
+    '(mrtr/defn bad-return {:tag String} [_ x] (mrtr/=> {}) (str x))
+    '(mrtr/defn bad-return ([_ x] (mrtr/=> {}) (str x)) {:tag String})
+    '(mrtr/defn bad-return ([_] nil) (^long [_ x] (mrtr/=> {}) (long x)))
+    '(mrtr/defn bad-return ([_] nil) (^"long" [_ x] (mrtr/=> {}) (long x)))
+    '(mrtr/defn bad-return ([_] nil) (^String [_ x] (mrtr/=> {}) (str x)))))
 
 (deftest array-capture-hints-test
   (binding [*ns* (the-ns 'org.clojars.roklenarcic.mcp-server.mrtr-test)]
@@ -914,6 +1080,108 @@
       (is (= "" (str err)))
       (check {:kv kv-provider} (deref (resolve 'hinted-flow)) "abc" [{:a 1} {:a {:x "B"}} {:y "d"} {:y "e"}]
              {:rounds [#{:a} #{:a} #{:y} #{:y}] :result [3 1 5 1]}))))
+
+(deftest branch-local-type-hints-test
+  (binding [*ns* (the-ns 'org.clojars.roklenarcic.mcp-server.mrtr-test)]
+    (let [eval-checked (fn [form]
+                         (let [err (StringWriter.)
+                               out (StringWriter.)
+                               val (binding [*warn-on-reflection* true *err* err *out* out]
+                                     (eval form))]
+                           {:val val :err (str err) :out (str out)}))
+          run (fn [sym args answers]
+                (drive (mrtr/wrap-mrtr (deref (resolve sym)) (kv-provider)) args answers))]
+      (testing "branch-local and method-arg hints do not poison unhinted or broader bindings"
+        (let [{:keys [err out]}
+              (eval-checked
+               '(do
+                  (mrtr/defn branch-hint-param [_ [flag x]]
+                    (let [y (if flag x (identity x))]
+                      (mrtr/=> {})
+                      (if flag
+                        [(.length ^String x) (.length ^String y)]
+                        [(.toString x) (str (.append (StringBuilder.) y))])))
+                  (mrtr/defn branch-narrow-charseq [_ [flag ^CharSequence cs]]
+                    (mrtr/=> {})
+                    (if flag
+                      (.toUpperCase ^String cs)
+                      (.length cs)))
+                  (mrtr/defn branch-method-arg-tag [_ [flag x]]
+                    (mrtr/=> {})
+                    (if flag
+                      (.concat "pre-" x)
+                      (.toString x)))
+                  (mrtr/defn branch-nested-and-join [_ [flag x]]
+                    (let [v (if flag
+                              [(mrtr/=> {:a (input)}) (.length ^String x)]
+                              [(mrtr/=> {:b (input)}) (.toString x)])]
+                      (if flag
+                        [v (.toUpperCase ^String x)]
+                        [v (.toString x)])))
+                  (mrtr/defn branch-loop-and-shadow [_ [flag x]]
+                    (loop [acc [] i 0]
+                      (if (< i 2)
+                        (do (mrtr/=> {})
+                            (let [item (if flag
+                                         (.length ^String x)
+                                         [(let [^String x (str x)]
+                                            (mrtr/=> {})
+                                            (.length x))
+                                          (.toString x)])]
+                              (recur (conj acc item) (inc i))))
+                        acc)))))]
+          (is (= {:err "" :out ""
+                  :param-str {:rounds [#{}] :result [3 3]}
+                  :param-long {:rounds [#{}] :result ["41" "41"]}
+                  :charseq-str {:rounds [#{}] :result "ABC"}
+                  :charseq-sb {:rounds [#{}] :result 3}
+                  :method-str {:rounds [#{}] :result "pre-abc"}
+                  :method-long {:rounds [#{}] :result "41"}
+                  :nested-str {:rounds [#{:a}] :result [[{:a 1} 3] "ABC"]}
+                  :nested-long {:rounds [#{:b}] :result [[{:b 2} "41"] "41"]}
+                  :loop-str {:rounds [#{} #{}] :result [3 3]}
+                  :loop-long {:rounds [#{} #{} #{} #{}] :result [[2 "41"] [2 "41"]]}}
+                 {:err err :out out
+                  :param-str (run 'branch-hint-param [true "abc"] [{}])
+                  :param-long (run 'branch-hint-param [false 41] [{}])
+                  :charseq-str (run 'branch-narrow-charseq [true "abc"] [{}])
+                  :charseq-sb (run 'branch-narrow-charseq [false (StringBuilder. "abc")] [{}])
+                  :method-str (run 'branch-method-arg-tag [true "abc"] [{}])
+                  :method-long (run 'branch-method-arg-tag [false 41] [{}])
+                  :nested-str (run 'branch-nested-and-join [true "abc"] [{:a 1}])
+                  :nested-long (run 'branch-nested-and-join [false 41] [{:b 2}])
+                  :loop-str (run 'branch-loop-and-shadow [true "abc"] [{} {}])
+                  :loop-long (run 'branch-loop-and-shadow [false 41] [{} {} {} {}])}))))
+      (testing "surrounding &env locals keep their binding hints across branch-local casts"
+        (let [{:keys [err out]}
+              (eval-checked
+               '(let [u (identity 41)
+                      ^CharSequence cs (identity (StringBuilder. "abc"))]
+                  (mrtr/defn branch-hint-env [_ flag]
+                    (mrtr/=> {})
+                    (if flag
+                      [(.length ^String u) (.toUpperCase ^String cs)]
+                      [(.toString u) (.length cs)]))))]
+          (is (= {:err "" :out ""
+                  :run {:rounds [#{}] :result ["41" 3]}}
+                 {:err err :out out
+                  :run (run 'branch-hint-env false [{}])}))))
+      (testing "widening first references do not drop binding hints"
+        (let [{:keys [err out]}
+              (eval-checked
+               '(let [^String env-s (identity "env")]
+                  (mrtr/defn callsite-widened-hints [_ ^String s ^String/1 xs]
+                    (mrtr/=> {})
+                    [(.getClass s) (.length s)
+                     (alength xs) (String/join "," xs)
+                     ^Object env-s (.length env-s)])))]
+          (is (= {:err "" :out ""
+                  :run {:rounds [#{}] :result [String 3 2 "a,b" "env" 3]}}
+                 {:err err :out out
+                  :run (drive (mrtr/wrap-mrtr (fn [req [s xs]] ((deref (resolve 'callsite-widened-hints)) req s xs))
+                                              (kv-provider))
+                              ["abc" (into-array String ["a" "b"])]
+                              [{}])})))))))
 
 ;; --- surrounding locals ---------------------------------------------------------------------
 
@@ -955,6 +1223,76 @@
                     :original? (if (= :kv provider-name) (identical? original object) (= original object))
                     :answers answers}))))))))
 
+(deftest surrounding-local-type-hints-test
+  (binding [*ns* (the-ns 'org.clojars.roklenarcic.mcp-server.mrtr-test)]
+    (let [eval-no-reflection (fn [form]
+                               (let [err (java.io.StringWriter.)
+                                     out (java.io.StringWriter.)
+                                     val (binding [*warn-on-reflection* true *err* err *out* out]
+                                           (eval form))]
+                                 {:val val :err (str err) :out (str out)}))]
+      (testing "explicitly hinted and compiler-inferred surrounding let locals avoid reflection"
+        (let [{:keys [err out]}
+              (eval-no-reflection
+               '(let [^CharSequence cs (identity "abc")
+                      lit "hi"
+                      sb (StringBuilder. "yo")
+                      inferred-arr (int-array [7 8])
+                      ^ints hinted-arr (identity (int-array [9 10 11]))
+                      ^"[Ljava.lang.String;" str-arr (into-array String ["abcd"])
+                      ^String/1 str-arr12 (into-array String ["xyz"])]
+                  (mrtr/defn surrounding-hinted-let [_ _]
+                    (let [before (.length cs)
+                          derived (.toUpperCase lit)]
+                      (mrtr/=> {})
+                      [before
+                       (.length cs)
+                       (.toUpperCase ^String cs)
+                       (.length derived)
+                       (.length sb)
+                       (alength inferred-arr)
+                       (aget hinted-arr 2)
+                       (.length ^String (aget str-arr 0))
+                       (.length ^String (aget str-arr12 0))]))))]
+          (is (= {:err "" :out ""
+                  :run {:rounds [#{}] :result [3 3 "ABC" 2 2 2 11 4 3]}}
+                 {:err err :out out
+                  :run (drive (mrtr/wrap-mrtr (deref (resolve 'surrounding-hinted-let)) (kv-provider)) nil [{}])}))))
+      (testing "hinted outer fn parameters, primitive params, and catch bindings"
+        (let [{:keys [val err out]}
+              (eval-no-reflection
+               '(fn [^String s ^ints xs ^long n]
+                  (try
+                    (throw (IllegalArgumentException. "boom"))
+                    (catch IllegalArgumentException e
+                      (mrtr/defn surrounding-hinted-fn [_ _]
+                        (mrtr/=> {})
+                        [(.length s) (aget xs 0) (+ n 1) (.getMessage e)])))))]
+          (val "hello" (int-array [42]) 5)
+          (is (= {:err "" :out ""
+                  :run {:rounds [#{}] :result [5 42 6 "boom"]}}
+                 {:err err :out out
+                  :run (drive (mrtr/wrap-mrtr (deref (resolve 'surrounding-hinted-fn)) (kv-provider)) nil [{}])}))))
+      (testing "edge cases: primitive, nil/void, case test, shadowed, and unused bad-tag surrounding locals"
+        (let [{:keys [err out]}
+              (eval-no-reflection
+               '(let [n 42
+                      nil-val nil
+                      void-val (.setLength (StringBuilder. "x") 0)
+                      ^String tag-in-case (identity "a")
+                      ^String shadowed (identity "outer")
+                      ^NonExistentClass unused (identity 1)]
+                  (mrtr/defn surrounding-edge-cases [_ ^StringBuilder shadowed]
+                    (case tag-in-case
+                      "a" (do (mrtr/=> {})
+                              [(+ n 1) nil-val void-val (.length tag-in-case) (.length shadowed)])
+                      :other))))]
+          (is (= {:err "" :out ""
+                  :run {:rounds [#{}] :result [43 nil nil 1 4]}}
+                 {:err err :out out
+                  :run (drive (mrtr/wrap-mrtr (deref (resolve 'surrounding-edge-cases)) (kv-provider))
+                              (StringBuilder. "four") [{}])})))))))
+
 ;; --- serialization -------------------------------------------------------------------------
 
 (deftest json-provider-test
@@ -992,7 +1330,7 @@
 (deftest invalid-tokens-test
   (let [p (edn-provider)
         wrapped (mrtr/wrap-mrtr collect p)
-        binding {:operation nil :additional nil}]
+        binding {:operation default-operation :additional nil}]
     (are [token expected]
          (= expected (try (wrapped (request token nil) nil)
                           (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -1004,10 +1342,11 @@
       (state/emit-state p binding "garbage") ::mrtr/invalid-continuation
       "garbage" ::state/invalid-state))
   (testing "expired tokens never restart the chain"
-    (let [wrapped (mrtr/wrap-mrtr collect (state/kv-provider (state/memory-store) {:ttl-ms -1}))
+    (let [wrapped (mrtr/wrap-mrtr collect (state/kv-provider (state/memory-store) nil))
           token (:request-state (wrapped (request) 2))]
       (is (= ::state/invalid-state
-             (try (wrapped (request token {:x 1}) nil)
+             (try (with-redefs [state/now #(+ (System/currentTimeMillis) (* 2 state/default-ttl-ms))]
+                    (wrapped (request token {:x 1}) nil))
                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))
 
 (deftest ordinary-results-pass-through-test
@@ -1029,12 +1368,29 @@
             metadata {::mcp/operation {:method "tools/call" :name "a"} :principal "alice"}
             r (resolved (wrapped (request nil nil metadata) 10))
             denied (mapv (fn [m] (try (wrapped (request (:request-state r) {} m) 999)
-                                      (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (select-keys (ex-data e) [:type :reason]))))
                          [(assoc metadata :principal "bob")
                           (assoc metadata ::mcp/operation {:method "tools/call" :name "b"})
-                          (dissoc metadata ::mcp/operation)])]
-        (is (= {:denied [:binding-mismatch :binding-mismatch :binding-mismatch] :result [10 true] :calls 5}
-               {:denied denied :result (resolved (wrapped (request (:request-state r) {:a true} metadata) 999))
+                          (dissoc metadata ::mcp/operation)
+                          (assoc metadata ::mcp/operation nil)
+                          (assoc metadata ::mcp/operation {})])
+            missing-initial (mapv (fn [m] (try (wrapped (request nil nil m) 10)
+                                               (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+                                  [(dissoc metadata ::mcp/operation)
+                                   (assoc metadata ::mcp/operation nil)
+                                   (assoc metadata ::mcp/operation {})])]
+        (is (= {:denied [{:type ::state/invalid-state :reason :binding-mismatch}
+                         {:type ::state/invalid-state :reason :binding-mismatch}
+                         {:type ::mrtr/missing-operation}
+                         {:type ::mrtr/missing-operation}
+                         {:type ::mrtr/missing-operation}]
+                :missing-initial [::mrtr/missing-operation ::mrtr/missing-operation ::mrtr/missing-operation]
+                :result [10 true]
+                :calls 4}
+               {:denied denied
+                :missing-initial missing-initial
+                :result (resolved (wrapped (request (:request-state r) {:a true} metadata) 999))
                 :calls @calls}))))))
 
 (deftest operation-metadata-test
@@ -1044,7 +1400,7 @@
                                     ["tools/list" {} {:method "tools/list"}]]]
     (let [seen (atom nil)]
       (rpc/handle-parsed {:id 1 :method method :params params :item-type :request}
-                         {method (fn [_ metadata _] (reset! seen (::mcp/operation metadata)) {})}
+                         {method [(fn [_ metadata _] (reset! seen (::mcp/operation metadata)) {}) :request]}
                          (atom {}) {::mcp/operation {:method "forged"}})
       (is (= expected @seen)))))
 
@@ -1091,24 +1447,29 @@
           capture-fn @capture-var
           hint-fn (deref (ns-resolve 'org.clojars.roklenarcic.mcp-server.mrtr.analysis 'hinted))
           reference (fn [tree]
-                      (into {}
-                            (for [node (ast/nodes tree)
-                                  :when (and (= :invoke (:op node))
-                                             (#{#'analysis/suspension #'analysis/loop-entry #'analysis/join-entry}
-                                              (get-in node [:fn :var])))
-                                  :let [[id a b] (:args node)
-                                        callback (if (= #'analysis/suspension (get-in node [:fn :var])) b a)
-                                        nodes (ast/nodes callback)
-                                        bound (set (map :name (filter #(= :binding (:op %)) nodes)))]]
-                              [(:form id) (->> nodes
-                                               (filter #(and (= :local (:op %)) (not (bound (:name %)))))
-                                               (reduce (fn [[seen locals] local]
-                                                         (if (seen (:name local)) [seen locals]
-                                                             [(conj seen (:name local)) (conj locals local)]))
-                                                       [#{} []])
-                                               second
-                                               (mapv #(let [s (hint-fn (with-meta (:form %) nil) %)]
-                                                        [s (:tag (meta s))])))])))
+                      (let [binding-nodes (into {} (for [n (ast/nodes tree)
+                                                         :when (= :binding (:op n))]
+                                                     [(:name n) n]))]
+                        (into {}
+                              (for [node (ast/nodes tree)
+                                    :when (and (= :invoke (:op node))
+                                               (#{#'analysis/suspension #'analysis/loop-entry #'analysis/join-entry}
+                                                (get-in node [:fn :var])))
+                                    :let [[id a b] (:args node)
+                                          callback (if (= #'analysis/suspension (get-in node [:fn :var])) b a)
+                                          nodes (ast/nodes callback)
+                                          bound (set (map :name (filter #(= :binding (:op %)) nodes)))]]
+                                [(:form id) (->> nodes
+                                                 (filter #(and (= :local (:op %)) (not (bound (:name %)))))
+                                                 (reduce (fn [[seen locals] local]
+                                                           (if (seen (:name local)) [seen locals]
+                                                               [(conj seen (:name local)) (conj locals local)]))
+                                                         [#{} []])
+                                                 second
+                                                 (mapv #(let [s (hint-fn (with-meta (:form %) nil)
+                                                                         (or (get binding-nodes (:name %))
+                                                                             {:tag (:o-tag %)}))]
+                                                          [s (:tag (meta s))])))]))))
           layouts #(into {} (map (fn [[id locals]] [id (mapv (fn [s] [s (:tag (meta s))]) locals)])) %)]
       (with-redefs-fn {capture-var (fn [tree]
                                      (let [result (capture-fn tree)]
@@ -1129,7 +1490,14 @@
                          '(let [outer :value]
                             (mrtr/defn capture-order [_ flag]
                               (let [x (if flag (mrtr/=> {}) outer)]
-                                [outer x (mrtr/=> {})])))]]
+                                [outer x (mrtr/=> {})])))
+                         '(let [env-u (identity 1)
+                                ^CharSequence env-cs (identity (StringBuilder. "a"))]
+                            (mrtr/defn capture-order [_ flag x ^String s]
+                              (mrtr/=> {})
+                              (if flag
+                                [(.length ^String x) (.getClass s) (.length ^String env-u) (.toUpperCase ^String env-cs)]
+                                [(.toString x) (.length s) (.toString env-u) (.length env-cs)])))]]
            (eval source))))))
 
 (deftest continuation-printer-bindings-test
@@ -1216,6 +1584,10 @@
                [(try (resume) (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
                 (analysis/registered-ids owner)]))))))
 
+(defmacro with-custom-gensym [v & body]
+  (let [s (gensym "customTemp")]
+    `(let [~s ~v] ~@body ~s)))
+
 (deftest macro-generated-locals-keep-ids-stable-test
   (binding [*ns* (the-ns 'org.clojars.roklenarcic.mcp-server.mrtr-test)]
     (let [owner "org.clojars.roklenarcic.mcp-server.mrtr-test/generated-locals"
@@ -1230,6 +1602,67 @@
           '(let [r (mrtr/=> {:a (input)})] (cond-> r x vector))
           '(let [r (mrtr/=> {:a (input)})] (for [i [r] :let [{:keys [k]} i]] k))
           '(let [{:keys [a]} (mrtr/=> {:a (input)})] (if-let [b a] (mrtr/=> {:b (input)}) a))))
+      (testing "macro-generated locals captured across nested =*> keep ids stable"
+        (are [body] (let [before (ids body)] (= before (ids body) (ids body)))
+          '(doseq [i x] (mrtr/=*> {:a (input)}))
+          '(doseq [i x] (mrtr/=*> {:a (input)}) (mrtr/=*> {:b (input)}))
+          '(do (mrtr/=> {}) (let [{:keys [a b] :or {a (mrtr/=*> {:a (input)})}} x] [a b]))
+          '(let [{:keys [a b] :or {a (mrtr/=*> {:a (input)}) b (mrtr/=*> {:b (input)})}} x] [a b])
+          '(do (mrtr/=> {}) (let [[a {:keys [b] :or {b (mrtr/=*> {:b (input)})}}] x] [a b]))
+          '(let [r (mrtr/=*> {:r (input)})] (case x "Aa" [r (mrtr/=*> {:a (input)})] "BB" [r (mrtr/=*> {:b (input)})] :other))
+          '(do (mrtr/=> {}) (cond-> x true (vector (mrtr/=*> {:a (input)})) true (vector (mrtr/=*> {:b (input)}))))
+          '(do (mrtr/=> {}) (cond->> x true (conj [(mrtr/=*> {:a (input)})]) true (conj [(mrtr/=*> {:b (input)})])))
+          '(do (mrtr/=> {}) (some-> x (vector (mrtr/=*> {:a (input)})) (vector (mrtr/=*> {:b (input)}))))
+          '(do (mrtr/=> {}) (some->> x (conj [(mrtr/=*> {:a (input)})]) (conj [(mrtr/=*> {:b (input)})])))
+          '(do (mrtr/=> {}) (condp = x (mrtr/=*> {:a (input)}) :hit :miss))
+          '(with-custom-gensym x (mrtr/=*> {:a (input)}) (mrtr/=*> {:b (input)}))))
+      (testing "portable nested =*> flows resume across reloads"
+        (let [resume-after-reload
+              (fn [body init-arg answers]
+                (reset! events [])
+                (let [source `(mrtr/defn ~'generated-locals [~'_ ~'x] ~body)
+                      _ (eval source)
+                      before (analysis/registered-ids owner)
+                      wrapped (mrtr/wrap-mrtr (deref (resolve 'generated-locals)) (edn-provider))
+                      resumer (mrtr/wrap-mrtr (fn [& _] (throw (Exception. "must not restart"))) (edn-provider))
+                      first-round (wrapped (request) init-arg)]
+                  (eval source)
+                  (let [after (analysis/registered-ids owner)
+                        result (loop [r first-round remaining (seq answers)]
+                                 (if (and (modern/input-required? r) remaining)
+                                   (recur (resumer (request (:request-state r) (first remaining)) ::retry)
+                                          (next remaining))
+                                   r))]
+                    {:same-ids? (= before after) :result result :events @events})))]
+          (are [body init-arg answers expected] (= expected (resume-after-reload body init-arg answers))
+            '(doseq [i x] (event! [i (:y (mrtr/=*> {:y (input)}))]))
+            '(:p :q)
+            [{:y 1} {:y 2}]
+            {:same-ids? true :result nil :events [[:p 1] [:q 2]]}
+
+            '(do (mrtr/=*> {:first (input)})
+                 (let [{:keys [a b] :or {a (:a (mrtr/=*> {:a (input)}))}} x]
+                   [a b]))
+            {:b 2}
+            [{:first :ok} {:a 10}]
+            {:same-ids? true :result [10 2] :events []}
+
+            '(do (mrtr/=*> {:first (input)})
+                 (cond-> x
+                   true (vector (:a (mrtr/=*> {:a (input)})))
+                   true (vector (:b (mrtr/=*> {:b (input)})))))
+            1
+            [{:first :ok} {:a :a} {:b :b}]
+            {:same-ids? true :result [[1 :a] :b] :events []}
+
+            '(let [r (:r (mrtr/=*> {:r (input)}))]
+               (case x
+                 "Aa" [r (:a (mrtr/=*> {:a (input)}))]
+                 "BB" :bb
+                 :other))
+            "Aa"
+            [{:r :first} {:a :second}]
+            {:same-ids? true :result [:first :second] :events []})))
       (testing "renaming locals keeps ids and in-flight tokens"
         (binding [*capture-layout* ['left 'right]]
           (eval '(mrtr/defn layout-dependent [_ _] (layout-dependent-flow))))
@@ -1241,7 +1674,39 @@
           (is (= [before ["value" "value" {}]]
                  [(analysis/registered-ids owner)
                   ((mrtr/wrap-mrtr (fn [& _] (throw (Exception. "must not restart"))) (edn-provider))
-                   (request token {}) nil)])))))))
+                   (request token {}) nil)]))))
+      (testing "renaming locals across nested =*> keeps ids, resumes tokens, and reports current capture name"
+        (let [owner "org.clojars.roklenarcic.mcp-server.mrtr-test/portable-rename"
+              _ (eval '(mrtr/defn portable-rename [_ original-name]
+                         (mrtr/=*> {:first (input)})
+                         (mrtr/=*> {:second (input)})
+                         original-name))
+              old-fn (deref (resolve 'portable-rename))
+              before (analysis/registered-ids owner)
+              token (:request-state ((mrtr/wrap-mrtr old-fn (edn-provider)) (request) "kept"))
+              _ (eval '(mrtr/defn portable-rename [_ renamed-local]
+                         (mrtr/=*> {:first (input)})
+                         (mrtr/=*> {:second (input)})
+                         renamed-local))
+              after (analysis/registered-ids owner)
+              resumer (mrtr/wrap-mrtr (fn [& _] (throw (Exception. "must not restart"))) (edn-provider))
+              second-round (resumer (request token {:first 1}) ::retry)
+              resumed (resumer (request (:request-state second-round) {:second 2}) ::retry)
+              new-err (try ((mrtr/wrap-mrtr (deref (resolve 'portable-rename))) (request) (Object.))
+                           (catch clojure.lang.ExceptionInfo e
+                             (select-keys (ex-data e) [:type :capture])))
+              _ (eval '(mrtr/defn portable-rename [_ x] x))
+              stale-err (try ((mrtr/wrap-mrtr old-fn) (request) (Object.))
+                             (catch clojure.lang.ExceptionInfo e
+                               (:type (ex-data e))))]
+          (is (= {:same-ids? true
+                  :resumed "kept"
+                  :new-err {:type ::mrtr/non-portable-capture :capture 'renamed-local}
+                  :stale-err ::mrtr/non-portable-capture}
+                 {:same-ids? (= before after)
+                  :resumed resumed
+                  :new-err new-err
+                  :stale-err stale-err})))))))
 
 (def portable-factor 10)
 
@@ -1290,7 +1755,8 @@
                                                                                   :name name :arguments {:amount 999}
                                                                                   :requestState (get-in r1 [:result :requestState])
                                                                                   :inputResponses {:answer {:action "accept"}}}}))]
-      (is (= ["input_required" "100" "Invalid request state: binding-mismatch"]
+      (is (= ["input_required" "100"
+              {:jsonrpc "2.0" :id 2 :error {:code -32603 :message "Internal server error"}}]
              [(get-in r1 [:result :resultType])
               (get-in (retry "first") [:result :content 0 :text])
-              (get-in (retry "other") [:error :message])])))))
+              (retry "other")])))))

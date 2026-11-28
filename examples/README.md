@@ -43,6 +43,14 @@ returns a short practice phrase in `structuredContent`, plus a text fallback
 for hosts without Apps. **Play phrase** plays the notes locally using Web Audio;
 **Next phrase** calls `next_melody` through the host. That server tool uses
 `apps/app-only-meta`, so Apps-aware hosts don't expose it to the model.
+
+Hosts that discover tools from the iframe can also call `get_practice_state`
+with `{"detail":"summary"}` or `{"detail":"notes"}` to read the currently
+selected phrase. The app rejects other values before the handler runs, using
+its declared JSON Schema and the [cfworker example adapter](apps/melody/src/example/cfworker_schema.cljs).
+Melody bundles `@cfworker/json-schema`; the library does not depend on it.
+This tool runs entirely in the browser, unlike `next_melody`.
+
 Opening the generated HTML in a regular browser tab won't establish the MCP
 connection.
 

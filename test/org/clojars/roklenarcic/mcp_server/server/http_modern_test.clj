@@ -12,14 +12,14 @@
             [org.clojars.roklenarcic.mcp-server.modern :as mo]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.adapter.jetty :as jetty])
   (:import (java.io BufferedReader)
            (java.nio.charset StandardCharsets)
            (java.util Base64)
            (java.util.concurrent CompletableFuture)))
 
-(def test-port 8092)
-(def base-url (str "http://localhost:" test-port))
+(def ^:dynamic *base-url* nil)
 (def version "2026-07-28")
 
 (defn meta*
@@ -41,7 +41,7 @@
   ([template async?] (start template async? {}))
   ([template async? opts]
    (let [handler (http/ring-handler template (http/memory-sessions-store) opts)]
-     (jetty/run-jetty handler {:port test-port :join? false :async? async?}))))
+     (jetty/run-jetty handler {:port 0 :join? false :async? async?}))))
 
 (defmacro ^{:clj-kondo/lint-as (quote clojure.core/let)} with-server
   "Second binding form is async? or a map of ring-handler opts plus :async?."
@@ -50,24 +50,48 @@
          o# ~opts
          o# (if (map? o#) o# {:async? o#})
          server# (start ~template-sym (:async? o#) (dissoc o# :async?))]
-     (try ~@body (finally (.stop server#)))))
+     (try
+       (binding [*base-url* (str "http://localhost:" (test-in/local-port server#))]
+         ~@body)
+       (finally (.stop server#)))))
 
 (defn post
   ([body] (post body {}))
   ([body headers] (post body headers {}))
   ([body headers opts]
-   (client/post base-url (merge {:body (json/write-json-str body)
-                                 :headers (merge {"Content-Type" "application/json"
-                                                  "Accept" "application/json, text/event-stream"}
-                                                 headers)
-                                 :throw-exceptions false}
-                                opts))))
+   (client/post *base-url* (merge {:body (json/write-json-str body)
+                                   :headers (merge {"Content-Type" "application/json"
+                                                    "Accept" "application/json, text/event-stream"}
+                                                   headers)
+                                   :throw-exceptions false}
+                                  opts))))
 
 (defn std-headers [method & [name]]
   (cond-> {"MCP-Protocol-Version" version "Mcp-Method" method}
     name (assoc "Mcp-Name" name)))
 
 (defn body [resp] (json/read-json (:body resp) :key-fn keyword))
+
+(deftest handler-error-exposure-on-http-test
+  (let [dispatch (server/assoc-method (server/make-dispatch) "test/fail"
+                                      (fn [& _] (throw (ex-info "Diagnostic detail" {:private true})))
+                                      :modern)
+        call (fn [context]
+               (let [session (server/make-session (server/server-info "Test" "1" nil) (charred/serde {}) context dispatch)
+                     handler (http/ring-handler session (http/memory-sessions-store) {})
+                     response (handler {:request-method :post
+                                        :headers {"content-type" "application/json"
+                                                  "accept" "application/json"
+                                                  "mcp-protocol-version" version
+                                                  "mcp-method" "test/fail"}
+                                        :body (java.io.StringReader.
+                                               (json/write-json-str {:jsonrpc "2.0" :id 1 :method "test/fail"
+                                                                     :params {:_meta (meta*)}}))})]
+                 [(:status response) (body response)]))]
+    (are [context message] (= [200 {:jsonrpc "2.0" :id 1 :error {:code -32603 :message message}}]
+                              (call context))
+      {} "Internal server error"
+      {::mcp/expose-error-messages? true} "Diagnostic detail")))
 
 (deftest configured-versions-on-http-test
   (let [older "2025-06-18"
@@ -121,7 +145,39 @@
                       (body resp))))
         (is (match? {:status 200 :body #"sunny in Paris"}
                     (post (call-tool-req {:city "Paris" :days 3})
-                          (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "3.0"}))))))))
+                          (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "3"}))))))))
+
+(deftest http-host-and-origin-allowlists-test
+  (doseq [async? [false true]]
+    (testing (str "async? " async?)
+      (with-server [_ {:async? async?
+                       :allowed-hosts ["LOCALHOST"]
+                       :allowed-origins ["https://app.example"]}]
+        (let [request {:jsonrpc "2.0" :id 1 :method "tools/list" :params {:_meta (meta*)}}]
+          (are [headers status]
+               (= status (:status (post request (merge (std-headers "tools/list") headers))))
+            {} 200
+            {"Origin" "https://app.example"} 200
+            {"Origin" "https://other.example"} 403
+            {"Origin" "null"} 403
+            {"Host" "other.example" "Origin" "https://app.example"} 403))))))
+
+(deftest ring-handler-allowlist-edge-cases-test
+  (let [template (atom {::mcp/supported-versions #{version}})
+        request {:request-method :get
+                 :protocol "HTTP/2"
+                 :headers {"mcp-protocol-version" version}}
+        with-host (assoc request :server-name "mcp.example")]
+    (testing "405 means the request reached the modern method router"
+      (are [opts req status] (= status (:status ((http/ring-handler template nil opts) req)))
+        {} request 405
+        {} (assoc-in with-host [:headers "origin"] "https://other.example") 405
+        {:allowed-origins []} with-host 405
+        {:allowed-origins []} (assoc-in with-host [:headers "origin"] "") 403
+        {:allowed-hosts []} with-host 403
+        {:allowed-hosts ["mcp.example"]} with-host 405
+        {:allowed-hosts ["mcp.example"]} request 403
+        {:allowed-hosts ["mcp.example"]} (assoc-in request [:headers "x-forwarded-host"] "mcp.example") 403))))
 
 (deftest modern-prefer-sse-test
   (doseq [async? [false true]]
@@ -133,6 +189,37 @@
           (is (= "text/event-stream" (get-in resp [:headers "Content-Type"])))
           (is (= {:id 1 :tools ["weather"]}
                  {:id (:id event) :tools (mapv :name (get-in event [:result :tools]))})))))))
+
+(deftest modern-accept-negotiation-test
+  (let [make-handler #(http/ring-handler (create-template) (http/memory-sessions-store) %)
+        ordinary (make-handler {})
+        prefer-sse (make-handler {:prefer-sse? true})
+        call (fn [handler accept method metadata]
+               (handler {:request-method :post
+                         :headers {"content-type" "Application/JSON; charset=utf-8"
+                                   "accept" accept "mcp-protocol-version" version "mcp-method" method}
+                         :body (java.io.StringReader.
+                                (json/write-json-str {:jsonrpc "2.0" :id 1 :method method
+                                                      :params {:_meta (merge (meta*) metadata)}}))}))]
+    (testing "ordinary requests honor supported formats, even with a server preference"
+      (are [handler accept expected] (let [resp (call handler accept "tools/list" nil)]
+                                       (= expected [(:status resp) (get-in resp [:headers "Content-Type"])]))
+        ordinary "application/json" [200 "application/json"]
+        ordinary "application/*, text/event-stream;q=0" [200 "application/json"]
+        ordinary "application/json, text/event-stream" [200 "application/json"]
+        ordinary "text/*" [200 "text/event-stream"]
+        ordinary "*/*, application/json;q=0" [200 "text/event-stream"]
+        ordinary "text/plain" [406 "application/json"]
+        prefer-sse "application/json, text/event-stream" [200 "text/event-stream"]
+        prefer-sse "application/json" [200 "application/json"]
+        prefer-sse "*/*, TEXT/EVENT-STREAM;Q=0" [200 "application/json"]))
+    (testing "requests that need a stream are rejected when SSE is not acceptable"
+      (are [method metadata] (= [406 "Accept must include text/event-stream"]
+                                (let [resp (call ordinary "application/json" method metadata)]
+                                  [(:status resp) (get-in (body resp) [:error :data])]))
+        "tools/list" {:progressToken "t"}
+        "tools/list" {"io.modelcontextprotocol/logLevel" "debug"}
+        "subscriptions/listen" {}))))
 
 (deftest modern-shared-context-and-request-isolation-test
   (doseq [async? [false true]]
@@ -218,8 +305,19 @@
       (call-tool-req {:city "Paris"}) (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Rome"})
       400 {:code -32020 :message #"Mcp-Param-City"}
 
-      ;; integer compared numerically
+      ;; integer header must be the canonical text of the body value
       (call-tool-req {:city "Paris" :days 3}) (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "4"})
+      400 {:code -32020 :message #"Mcp-Param-Days"}
+
+      (call-tool-req {:city "Paris" :days 3}) (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "3.0"})
+      400 {:code -32020 :message #"Mcp-Param-Days"}
+
+      ;; a string body never matches an integer header
+      (call-tool-req {:city "Paris" :days "3"}) (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "3"})
+      400 {:code -32020 :message #"Mcp-Param-Days"}
+
+      ;; Mcp-Param sent while the body has no value for it
+      (call-tool-req {:city "Paris"}) (merge (std-headers "tools/call" "weather") {"Mcp-Param-City" "Paris" "Mcp-Param-Days" "3"})
       400 {:code -32020 :message #"Mcp-Param-Days"}
 
       ;; missing required _meta
@@ -242,8 +340,8 @@
 
 (deftest modern-get-delete-test
   (with-server [_ false]
-    (are [f] (= 405 (:status (f base-url {:headers {"MCP-Protocol-Version" version "Accept" "text/event-stream"}
-                                          :throw-exceptions false})))
+    (are [f] (= 405 (:status (f *base-url* {:headers {"MCP-Protocol-Version" version "Accept" "text/event-stream"}
+                                            :throw-exceptions false})))
       client/get
       client/delete)))
 
@@ -262,6 +360,16 @@
               resp (post req (std-headers method name))]
           (is (= {:status status :code code}
                  {:status (:status resp) :code (get-in (body resp) [:error :code])}))))
+      (testing "request method sent as notification does not invoke handler"
+        (let [invoked (atom false)]
+          (server/add-tool template
+                           (server/tool "side-effect" "Side effect" (server/obj-schema nil {} [])
+                                        (fn [_ _] (reset! invoked true) "done")))
+          (let [resp (post {:jsonrpc "2.0" :method "tools/call"
+                            :params {:name "side-effect" :arguments {} :_meta (meta*)}}
+                           (std-headers "tools/call" "side-effect"))]
+            (is (= {:status 202 :body "" :invoked? false}
+                   {:status (:status resp) :body (:body resp) :invoked? @invoked})))))
       (testing "errors discovered during SSE dispatch are response events"
         (let [resp (post {:jsonrpc "2.0" :id 1 :method "tools/call"
                           :params {:name "ask" :arguments {} :_meta (assoc (meta*) :progressToken "t")}}
@@ -312,7 +420,7 @@
             (cancel "Client went away")
             (is (= "Client went away" (deref seen 5000 nil)))
             (testing "response of a cancelled request is suppressed"
-              (is (match? {:status 202 :body ""} @resp)))
+              (is (match? {:status 202 :body ""} (deref resp 5000 ::timeout))))
             (testing "cancel after completion is a no-op"
               (is (nil? (cancel))))))))))
 
@@ -340,7 +448,7 @@
                #(deliver response %) #(deliver response %)))
     ((first @cancels) "cancel first")
     (is (= ["cancel first" ::pending]
-           (mapv #(deref (mo/req-cancelled-future %) 10 ::pending) @requests)))
+           (mapv #(.getNow ^CompletableFuture (mo/req-cancelled-future %) ::pending) @requests)))
     (doseq [[result value] (map vector results ["first" "second"])]
       (.complete ^CompletableFuture result value))
     (is (= {:first-status 202 :second {:id 1 :text "second"} :inflight {} :senders [nil nil]}
@@ -351,17 +459,21 @@
             :senders (mapv mo/notification-sender @requests)}))))
 
 (deftest modern-sse-keep-alive-test
-  (with-server [template {:sse-keep-alive-ms 20}]
-    (server/add-tool template (server/tool "nap" "Nap" (server/obj-schema nil {} [])
-                                           (fn [_ _] (Thread/sleep 200) "rested")))
-    (let [req (-> slow-req (assoc-in [:params :name] "nap") (assoc-in [:params :_meta :progressToken] "t"))
-          resp (post req (std-headers "tools/call" "nap"))
-          chunks (remove str/blank? (str/split (:body resp) #"\n\n"))]
-      (is (match? {:status 200 :headers {"Content-Type" "text/event-stream"}} resp))
-      (testing "keep-alive comments precede the final response on a non-listen stream"
-        (is (< 1 (count (filter #{":"} chunks))))
-        (is (match? {:id 7 :result {:content [{:text "rested"}]}}
-                    (json/read-json (subs (last chunks) (count "data: ")) :key-fn keyword)))))))
+  (with-server [template {:sse-keep-alive-ms 20 :async? true}]
+    (let [result (CompletableFuture.)
+          req (-> slow-req (assoc-in [:params :name] "nap") (assoc-in [:params :_meta :progressToken] "t"))]
+      (server/add-tool template (server/tool "nap" "Nap" (server/obj-schema nil {} []) (fn [_ _] result)))
+      (try
+        (let [resp (post req (std-headers "tools/call" "nap") {:as :stream :socket-timeout 5000 :connection-timeout 5000})]
+          (with-open [rdr (io/reader (:body resp))]
+            (is (match? {:status 200 :headers {"Content-Type" "text/event-stream"}} resp))
+            (is (= [":" "" ":"] (mapv (fn [_] (.readLine rdr)) (range 3))))
+            (.complete result "rested")
+            (let [event (first (filter #(str/starts-with? % "data: ") (line-seq rdr)))]
+              (is (match? {:id 7 :result {:content [{:text "rested"}]}}
+                          (some-> event (subs (count "data: ")) (json/read-json :key-fn keyword))))
+              (is (= ["" nil] [(.readLine rdr) (.readLine rdr)])))))
+        (finally (.complete result "rested"))))))
 
 (deftest modern-subscriptions-listen-test
   (with-server [template true]
@@ -402,3 +514,9 @@
         (is (match? {:status 200}
                     (post {:jsonrpc "2.0" :id 3 :method "tools/list" :params {:_meta (meta*)}}
                           (std-headers "tools/list"))))))))
+
+(deftest ring-handler-sessions-test
+  (testing "legacy versions need a sessions store"
+    (is (thrown? clojure.lang.ExceptionInfo (http/ring-handler (atom {}) nil {}))))
+  (testing "a modern-only server does not"
+    (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil {})))))

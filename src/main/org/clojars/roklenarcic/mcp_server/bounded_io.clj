@@ -1,0 +1,61 @@
+(ns org.clojars.roklenarcic.mcp-server.bounded-io
+  "Bounds for inputs that are buffered before parsing or encoding."
+  (:import (java.io BufferedInputStream ByteArrayOutputStream InputStream Reader)
+           (java.nio.charset StandardCharsets)))
+
+(defn validate-limit [option limit]
+  (when-not (or (nil? limit) (and (integer? limit) (<= 1 limit Integer/MAX_VALUE)))
+    (throw (ex-info (str option " must be nil or a positive integer up to " Integer/MAX_VALUE)
+                    {option limit})))
+  (some-> limit int))
+
+(defn- too-large! [option limit]
+  (throw (ex-info (str "Input exceeds " option) {::limit-exceeded option :limit limit})))
+
+(defn read-bytes
+  "Reads at most limit + 1 bytes; the extra byte distinguishes exact fit from overflow.
+   The caller owns the input stream. A nil limit reads to EOF."
+  ^bytes [^InputStream in option limit]
+  (if (nil? limit)
+    (.readAllBytes in)
+    (let [data (.readNBytes in (int limit))]
+      (when (and (= (alength data) limit) (not= -1 (.read in)))
+        (too-large! option limit))
+      data)))
+
+(defn read-utf8-reader
+  "For Ring integrations that provide decoded characters instead of a byte stream.
+   Bounds the initial character buffer before checking the UTF-8 byte length."
+  [^Reader reader option limit]
+  (let [buf (char-array (min limit 8192))
+        text (StringBuilder.)]
+    (loop [remaining limit]
+      (if (zero? remaining)
+        (when-not (= -1 (.read reader)) (too-large! option limit))
+        (let [n (.read reader buf 0 (int (min remaining (alength buf))))]
+          (when-not (= -1 n)
+            (.append text buf 0 n)
+            (recur (- remaining n))))))
+    (let [s (.toString text)]
+      (when (> (alength (.getBytes s StandardCharsets/UTF_8)) limit)
+        (too-large! option limit))
+      s)))
+
+(defn utf8-line-reader
+  "Returns a bounded UTF-8 readLine function. Recognizes LF, CRLF, and CR;
+   terminators don't count toward limit. Does not close the stream."
+  [^InputStream in limit]
+  (let [in (BufferedInputStream. in)
+        skip-lf? (volatile! false)]
+    (fn []
+      (let [out (ByteArrayOutputStream. (int (min limit 256)))
+            first-byte (.read in)
+            first-byte (if (and @skip-lf? (= first-byte 10)) (.read in) first-byte)]
+        (vreset! skip-lf? false)
+        (loop [b first-byte n 0]
+          (cond
+            (= b -1) (when (pos? n) (.toString out StandardCharsets/UTF_8))
+            (= b 10) (.toString out StandardCharsets/UTF_8)
+            (= b 13) (do (vreset! skip-lf? true) (.toString out StandardCharsets/UTF_8))
+            (= n limit) (too-large! :max-line-bytes limit)
+            :else (do (.write out (int b)) (recur (.read in) (inc n)))))))))

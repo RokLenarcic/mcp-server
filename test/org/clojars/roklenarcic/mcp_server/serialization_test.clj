@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.json.clj-data :as clj-data]
+            [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.json.jsonista :as jsonista]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
@@ -14,9 +15,12 @@
 
 (def value {:a 1 :b "x" :c [1 2 {:d #{:e}}] :f nil :g 1.5 :h 'sym :i false})
 
+(def ^:private json-adapters
+  {:babashka (babashka/serde {}) :charred (charred/serde {}) :cheshire (cheshire/serde {})
+   :clj-data (clj-data/serde {}) :jsonista (jsonista/serde {})})
+
 (deftest dual-json-protocol-test
-  (doseq [serde [(babashka/serde {}) (charred/serde {}) (cheshire/serde {})
-                 (clj-data/serde {}) (jsonista/serde {})]]
+  (doseq [[_ serde] json-adapters]
     (let [v {:text "hello" :items [1 false nil]}
           encoded (rpc/json-serialize serde v)]
       (is (= {:protocols [true true] :same-output? true :decoded [v v] :parse-errors [true true]}
@@ -25,6 +29,117 @@
               :decoded [(rpc/json-deserialize serde encoded) (ser/deserialize serde encoded)]
               :parse-errors [(instance? Exception (rpc/json-deserialize serde "{\"a\""))
                              (instance? Exception (ser/deserialize serde "{\"a\""))]})))))
+
+(deftest json-preserves-namespaces-test
+  (doseq [[adapter serde] json-adapters]
+    (testing (name adapter)
+      (are [value expected] (= expected (ser/deserialize serde (ser/serialize serde value)))
+        :example/kw "example/kw"
+        'example/sym "example/sym"
+        {:example/key :example/kw, 'example/sym ['example/nested {:example/key :value}], :key 'sym}
+        {"example/key" "example/kw", "example/sym" ["example/nested" {"example/key" "value"}], :key "sym"}))))
+
+(deftest safe-key-fn-test
+  (let [key-fn (json-common/safe-key-fn 4)]
+    (are [input expected] (= expected (key-fn input))
+      "city" :city
+      "_meta" :_meta
+      "progressToken" :progressToken
+      "x-mcp-header" :x-mcp-header
+      "a_1-b2" :a_1-b2
+      "_" :_
+      "" ""
+      "123" "123"
+      "-flag" "-flag"
+      "a b" "a b"
+      "foo.bar" "foo.bar"
+      "$schema" "$schema"
+      ":foo" ":foo"
+      "io.modelcontextprotocol/protocolVersion" "io.modelcontextprotocol/protocolVersion"
+      "text/html" "text/html"
+      "a/b/c" "a/b/c"
+      "/etc/hosts" "/etc/hosts"
+      "foo/" "foo/"
+      "https://example.com/a" "https://example.com/a"
+      :already-keyword :already-keyword)
+    (testing "bounded cache continues to convert keys past max-entries"
+      (let [ks (mapv #(str "key_" %) (range 20))]
+        (is (= (mapv keyword ks) (mapv key-fn ks)))))))
+
+(deftest json-safe-key-fn-adapters-test
+  (let [raw-json (str "{"
+                      "\"method\":\"tools/call\","
+                      "\"_meta\":{"
+                      "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
+                      "\"progressToken\":\"t1\","
+                      "\"\":1,"
+                      "\"a b\":2,"
+                      "\"https://example.com/x\":3,"
+                      "\"a/b/c\":4,"
+                      "\"/etc/hosts\":5,"
+                      "\":foo\":6,"
+                      "\"123\":7,"
+                      "\"$schema\":8,"
+                      "\"foo.bar\":9"
+                      "},"
+                      "\"x-mcp-header\":\"v\""
+                      "}")
+        expected {:method "tools/call"
+                  :_meta {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
+                          :progressToken "t1"
+                          "" 1
+                          "a b" 2
+                          "https://example.com/x" 3
+                          "a/b/c" 4
+                          "/etc/hosts" 5
+                          ":foo" 6
+                          "123" 7
+                          "$schema" 8
+                          "foo.bar" 9}
+                  :x-mcp-header "v"}]
+    (doseq [[adapter serde] json-adapters]
+      (testing (name adapter)
+        (let [decoded (rpc/json-deserialize serde raw-json)]
+          (is (= {:decoded expected
+                  :edn-round-trip expected
+                  :fast-edn-round-trip expected}
+                 {:decoded decoded
+                  :edn-round-trip (ser/deserialize (edn/serde) (ser/serialize (edn/serde) decoded))
+                  :fast-edn-round-trip (ser/deserialize (fast-edn/serde) (ser/serialize (fast-edn/serde) decoded))})))))))
+
+(deftest json-key-fn-override-test
+  (let [raw "{\"city\":\"Paris\",\"io.modelcontextprotocol/ui\":1}"]
+    (are [serde expected] (= expected (rpc/json-deserialize serde raw))
+      (charred/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
+      (charred/serde {:key-fn keyword}) {:city "Paris" :io.modelcontextprotocol/ui 1}
+      (clj-data/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
+      (babashka/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
+      (jsonista/serde {:decode-key-fn false}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
+      (jsonista/serde {:decode-key-fn true}) {:city "Paris" :io.modelcontextprotocol/ui 1})))
+
+(deftest clj-data-custom-writer-options-test
+  (let [serde (clj-data/serde {:key-fn name
+                               :value-fn (fn transform [k v]
+                                           (case k
+                                             :example/replace (if (= :old/value v) [:new/value] v)
+                                             :example/omit transform
+                                             v))})
+        encoded (ser/serialize serde {:example/replace :old/value :example/omit 1
+                                      :example/array (object-array ['example/sym :example/kw])})]
+    (is (= {:replace ["new/value"] :array ["example/sym" "example/kw"]}
+           (ser/deserialize (clj-data/serde {}) encoded)))))
+
+(deftest json-parse-edge-cases-test
+  (doseq [[adapter serde] json-adapters]
+    (testing (name adapter)
+      (are [input] (instance? Exception (rpc/json-deserialize serde input))
+        nil "" " \n\r\t" "[1," "{\"k\":")
+      (is (= [nil "" []] (mapv #(rpc/json-deserialize serde %) [" null " "\"\"" "[]"]))))))
+
+(deftest charred-catches-key-conversion-exceptions-test
+  (let [failure (IllegalArgumentException. "bad key")
+        serde (charred/serde {:key-fn (fn [_] (throw failure))})]
+    (is (identical? failure (rpc/json-deserialize serde "{\"x\":1}")))))
 
 (deftest json-only-implementation-test
   (let [delegate (charred/serde {})
@@ -46,6 +161,11 @@
     (edn/serde)
     (fast-edn/serde)
     (nippy/serde)))
+
+(deftest nil-value-test
+  (doseq [serde (concat (vals json-adapters) [(edn/serde) (fast-edn/serde) (nippy/serde)])]
+    (is (= [true nil] [(instance? Exception (ser/deserialize serde nil))
+                       (ser/deserialize serde (ser/serialize serde nil))]))))
 
 (deftest nippy-base64url-test
   (is (re-matches #"[A-Za-z0-9_-]+" (ser/serialize (nippy/serde) value))))
@@ -82,3 +202,6 @@
     (nippy/serde) "not-nippy"
     (nippy/serde) "!!!"
     (charred/serde {}) "{\"a\""))
+
+(deftest edn-nil-opts-test
+  (is (= {:a 1} (ser/deserialize (edn/serde nil) "{:a 1}"))))

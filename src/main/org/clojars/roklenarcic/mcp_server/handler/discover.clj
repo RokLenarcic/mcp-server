@@ -17,12 +17,12 @@
    (cond-> {}
      (:logging server-info) (assoc :logging {})
      (or (:def-completion handlers)
-         (:completions handlers)) (assoc :completions {})
+         (not-empty (:completions handlers))) (assoc :completions {})
      (not-empty (:prompts handlers)) (assoc :prompts {:listChanged true})
      (not-empty (:tools handlers)) (assoc :tools {:listChanged true})
      (some? (:resources handlers)) (assoc :resources
-                                          {:subscribe (resources/supports-subscriptions? (:resources handlers)),
-                                           :listChanged (resources/supports-list-changed? (:resources handlers))})
+                                          {:subscribe (boolean (resources/supports-subscriptions? (:resources handlers))),
+                                           :listChanged (boolean (resources/supports-list-changed? (:resources handlers)))})
      (and modern? (:extensions server-info)) (assoc :extensions (:extensions server-info)))))
 
 (defn ->server-info

@@ -15,7 +15,6 @@
   Shared constructors (content, results, errors) are re-exported from core,
   so modern-only code needs only this namespace."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
@@ -49,9 +48,9 @@
      not written into this shared atom.")
   (transport-meta [this]
     "Returns request-specific transport metadata. For HTTP this is the Ring
-     request map, including middleware additions, plus ::mcp/request-id. On
-     streams it contains ::mcp/request-id when present. Dispatch also supplies
-     ::mcp/operation, a map with :method and, for tools/call or prompts/get,
+      request map, including middleware additions, plus `mcp/request-id`. On
+      streams it contains `mcp/request-id` when present. Dispatch also supplies
+      `mcp/operation`, a map with :method and, for tools/call or prompts/get,
      :name, or for resources/read, :uri. This identity comes from the parsed
      request and is used by MRTR to prevent cross-operation token reuse.")
   (notification-sender [this]

@@ -1,7 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.schema-validators-test
   "Integration tests for the three built-in SchemaValidator adapters.
   Each adapter is exercised against a real JSON Schema and a real JSON serializer."
-  (:require [clojure.test :refer :all]
+  (:require [clojure.string :as str]
+            [clojure.test :refer :all]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
@@ -104,3 +105,76 @@
       number-schema "not-a-number"
       obj-schema    {}
       obj-schema    {:name 123})))
+
+(defn- validators []
+  {:harrel (harrel/validator) :json-skema (skema/validator) :networknt (nnt/validator)})
+
+(deftest instance-path-test
+  (let [schema {:properties {:items {:items {:properties {"a~b/c" number-schema}}}}}]
+    (doseq [[adapter v] (validators)]
+      (testing (name adapter)
+        (are [schema data prefix] (let [errors (validate v schema data)]
+                                    (and (seq errors) (every? #(str/starts-with? % prefix) errors)))
+          schema {:items [{"a~b/c" "wrong"}]} "#/items/0/a~0b~1c: "
+          number-schema "wrong" "#: ")))))
+
+(deftest malformed-schema-test
+  (doseq [[adapter v] (validators)]
+    (testing (name adapter)
+      (are [schema] (let [errors (validate v schema {})]
+                      (and (seq errors) (every? #(str/starts-with? % "Invalid JSON Schema: ") errors)))
+        nil [] {:type "strng"} {:required "name"} {:properties {:nested {:minLength -1}}})
+      (is (= [nil nil true] [(validate v {} {}) (validate v true {}) (errors-are-strings? (validate v false {}))])))))
+
+(deftest schema-draft-defaults-test
+  (let [schema {:prefixItems [{:type "string"}]}
+        explicit-schema (assoc schema :$schema "https://json-schema.org/draft/2020-12/schema")]
+    (is (= [nil true true true]
+           [(validate (nnt/validator) schema [42])
+            (errors-are-strings? (validate (nnt/validator) explicit-schema [42]))
+            (errors-are-strings? (validate (harrel/validator) schema [42]))
+            (errors-are-strings? (validate (skema/validator) schema [42]))]))))
+
+(deftest skema-offline-resolution-test
+  (let [v (skema/validator)]
+    (testing "local references and bundled metaschemas still resolve"
+      (are [schema data] (nil? (validate v schema data))
+        {:$id "https://schemas.example.invalid/tool"
+         :$defs {:name string-schema}
+         :$ref "#/$defs/name"} "local"
+        {:$schema "https://json-schema.org/draft/2020-12/schema#" :type "string"} "bundled"
+        {:$ref "https://json-schema.org/draft/2020-12/meta/validation"} {:minLength 1}))
+    (testing "no fallback to network or file access"
+      (are [schema] (str/includes? (first (validate v schema {})) "External JSON Schema URI is not allowed")
+        {:$ref "http://127.0.0.1:0/external.json"}
+        {:$schema "https://127.0.0.1:0/meta.json"}
+        {:$ref "file:///not-a-bundled-schema.json"}))))
+
+(defn- counting-json-impl [calls]
+  (reify rpc/JSONSerialization
+    (json-serialize [_ value]
+      (when (map? value) (swap! calls conj value))
+      (rpc/json-serialize json-impl value))
+    (json-deserialize [_ text] (rpc/json-deserialize json-impl text))))
+
+(deftest compiled-schema-cache-test
+  (doseq [[adapter v] (validators)]
+    (testing (name adapter)
+      (let [calls (atom [])
+            codec-a (counting-json-impl calls)
+            codec-b (counting-json-impl calls)
+            check #(p/-validate v %1 string-schema %2)]
+        (is (= [nil nil true nil [string-schema string-schema]]
+               [(check codec-a "ok") (check codec-a "also ok")
+                (errors-are-strings? (check codec-a 42))
+                (check codec-b "different codec") @calls]))))))
+
+(deftest compiled-schema-cache-eviction-test
+  (let [calls (atom [])
+        codec (counting-json-impl calls)
+        v (skema/validator)
+        schemas (mapv #(assoc string-schema :title (str %)) (range 129))
+        check #(p/-validate v codec % "ok")]
+    (run! check (subvec schemas 0 128))
+    (run! check (map schemas [0 128 0 1]))
+    (is (= (conj schemas (schemas 1)) @calls))))

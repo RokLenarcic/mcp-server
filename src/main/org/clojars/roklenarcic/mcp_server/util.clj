@@ -1,7 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.util
   "This namespace provides utility functions used throughout the MCP server
    implementation. It includes helper functions for functional programming,
-   map manipulation, async operations, and naming conventions."
+   map manipulation, and async operations."
   (:require [clojure.walk :refer [walk]])
   (:import (java.util.concurrent CompletableFuture)))
 
@@ -51,6 +51,19 @@
                  "?assoc expects even number of arguments after map/vector, found odd number")))
        ret))))
 
+(defn get-key
+  "Reads key k from map m, trying the exact key first, then its string or
+   keyword equivalent. The equivalent retains any namespace. A present
+   false or nil value is returned as is. Returns nil when m is not a map."
+  [m k]
+  (when (map? m)
+    (let [v (get m k ::none)]
+      (if (= ::none v)
+        (cond
+          (string? k) (get m (keyword k))
+          (keyword? k) (get m (subs (str k) 1)))
+        v))))
+
 (defn to-role-list
   "Converts a role or sequence of roles to a vector of wire strings, or nil."
   [roles]
@@ -91,64 +104,3 @@
             true
             (catch ClassNotFoundException _
               false))))))
-
-(defn camelCaseKey
-  "Converts a kebab-case keyword to camelCase keyword.
-   
-   This function converts Clojure-style kebab-case keywords to JavaScript-style
-   camelCase keywords, which is useful for JSON serialization.
-   
-   Parameters:
-   - k: keyword to convert
-   
-   Returns a camelCase keyword.
-   
-   Examples:
-   (camelCaseKey :hello-world) => :helloWorld
-   (camelCaseKey :some-long-name) => :someLongName
-   (camelCaseKey :simple) => :simple"
-  [k]
-  (let [sb (StringBuilder.)]
-    (loop [[c & more] (name k)
-           upper-next false]
-      (if c
-        (if (= c \-)
-          (recur more true)
-          (do (.append sb (if upper-next (Character/toUpperCase (char c)) ^Character c)) (recur more false)))
-        (keyword (.toString sb))))))
-
-(defn camelcase-keys
-  "Recursively transforms all map keys from kebab-case to camelCase.
-
-   This function walks through nested data structures and converts all map keys
-   from Clojure-style kebab-case to JavaScript-style camelCase. This is useful
-   when preparing data for JSON serialization.
-
-   Special case: the value under the `:_meta` key is left untouched (no key
-   transformation, no nested walk). The MCP spec treats `_meta` keys as
-   user-defined identifiers (often reverse-DNS or custom formats) and their
-   shape must be preserved on the wire.
-
-   Parameters:
-   - m: data structure to transform
-
-   Returns the data structure with all map keys converted to camelCase.
-
-   Examples:
-   (camelcase-keys {:hello-world 1 :nested-map {:some-key 2}})
-   => {:helloWorld 1 :nestedMap {:someKey 2}}
-
-   (camelcase-keys {:_meta {:com.example/tag-name \"v\" :other-key 1}})
-   => {:_meta {:com.example/tag-name \"v\" :other-key 1}}"
-  {:added "1.1"}
-  [m]
-  (cond
-    (map? m) (reduce-kv
-              (fn [acc k v]
-                (let [k' (camelCaseKey k)]
-                  (assoc acc k' (if (= :_meta k') v (camelcase-keys v)))))
-              {}
-              m)
-    (vector? m) (mapv camelcase-keys m)
-    (sequential? m) (doall (map camelcase-keys m))
-    :else m))

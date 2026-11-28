@@ -1,9 +1,14 @@
 (ns example.melody-ui
   (:require [clojure.string :as str]
+            [example.cfworker-schema :as cfworker]
             [org.clojars.roklenarcic.mcp-apps :as apps]
+            [org.clojars.roklenarcic.mcp-tools :as tools]
             [promesa.core :as p]))
 
 (def ^:private beat-seconds 0.32)
+
+(defn- error-message [error]
+  (or (not-empty (ex-message error)) (not-empty (str error)) "Unknown error"))
 
 (defn- play-phrase! [^js audio notes]
   (let [start (+ (.-currentTime audio) 0.04)]
@@ -23,59 +28,107 @@
           (map-indexed vector notes))
     (p/delay (* 1000 (+ 0.04 (* beat-seconds (count notes)))))))
 
+(defn- render! [state]
+  (let [{:keys [elements app connection-status connection-error melody busy? message]} @state
+        {:keys [^js title ^js notes ^js status ^js play-button ^js next-button]} elements]
+    (set! (.-textContent title) (or (:title melody) "Waiting for a phrase"))
+    (set! (.-textContent notes) (str/join " · " (map :name (:notes melody))))
+    (set! (.-textContent status) (or message
+                                     (case connection-status
+                                       :connecting "Connecting to MCP host…"
+                                       :failed (str "Could not connect: " (error-message connection-error))
+                                       "")))
+    (set! (.-disabled play-button) (or (nil? app) (= :suspended connection-status) (nil? melody) (true? busy?)))
+    (set! (.-disabled next-button) (or (not= :connected connection-status) (nil? melody) (true? busy?)))))
+
+(defn- update! [state & kvs]
+  (apply swap! state assoc kvs)
+  (render! state))
+
+(defn- show-result! [state {:keys [isError structuredContent]}]
+  (if (and (not isError) (seq (:notes structuredContent)))
+    (update! state :melody structuredContent :message nil)
+    (update! state :message "The tool didn't return a phrase.")))
+
+(defn- complete! [state promise failure-message]
+  (-> promise
+      (p/catch #(when-not (= "AbortError" (some-> % .-name))
+                  (update! state :message (str failure-message (error-message %)))))
+      (p/finally (fn [_ _] (update! state :busy? false)))))
+
+(defn- audio-context! [state]
+  (or (:audio @state)
+      (let [context (js/AudioContext.)]
+        (swap! state assoc :audio context)
+        context)))
+
+(defn- play! [state]
+  (let [{:keys [app connection-status melody busy?]} @state]
+    (when (and app melody (not busy?) (not= :suspended connection-status))
+      (update! state :busy? true :message nil)
+      (complete! state
+                 (p/let [^js context (audio-context! state)]
+                   (let [current? #(identical? context (:audio @state))]
+                     (-> (p/do (.resume context))
+                         (p/then #(when (current?) (play-phrase! context (:notes melody))))
+                         (p/catch #(when (current?) (p/rejected %))))))
+                 "Could not play the phrase: "))))
+
+(defn- next! [state]
+  (let [{:keys [app connection-status melody busy?]} @state]
+    (when (and (= :connected connection-status) melody (not busy?))
+      (update! state :busy? true :message "Getting the next phrase…")
+      (complete! state
+                 (p/then (apps/call-server-tool! app "next_melody" {:id (:id melody)})
+                         (partial show-result! state))
+                 "Could not get the next phrase: "))))
+
+(defn- connection-state! [state {:keys [status error]}]
+  (if (= :suspended status)
+    (let [^js audio (:audio @state)]
+      (update! state :connection-status status :connection-error nil :audio nil :message nil)
+      (when audio
+        (p/catch (.close audio) #(js/console.error "Could not close audio" %))))
+    (update! state :connection-status status :connection-error error)))
+
+(defn- practice-state [state _ {:keys [detail]}]
+  (let [{:keys [id title notes]} (:melody @state)]
+    {:content [{:type "text" :text (or title "No phrase loaded yet.")}]
+     :structuredContent (cond-> {:ready (some? id)}
+                          id (assoc :id id :title title)
+                          (and id (= "notes" detail)) (assoc :notes notes))}))
+
+(defn- practice-state-tool [state]
+  (tools/tool "get_practice_state"
+              "Read the phrase selected in the practice app, optionally including its notes"
+              (tools/obj-schema nil {:detail (tools/str-schema nil nil ["summary" "notes"] nil nil nil)} ["detail"])
+              (partial practice-state state)
+              :annotations (tools/tool-annotations :read-only-hint true)))
+
+(defn- start-app! [state]
+  (let [app (apps/start-page-app! {:name "Melody Practice" :version "1.0.0"}
+                                  {:on-connection-state (partial connection-state! state)
+                                   :tools [(practice-state-tool state)]
+                                   :params-validator (cfworker/validator)})]
+    (update! state :app app)
+    (-> (apps/initial-tool-result app)
+        (p/then (fn [{:keys [stage output reason]}]
+                  (case stage
+                    :completed (show-result! state output)
+                    :cancelled (update! state :message (or reason "The opening tool was cancelled.")))))
+        (p/catch #(when-not (= "AbortError" (some-> % .-name))
+                    (update! state :message (str "Could not get the first phrase: " (error-message %))))))))
+
 (defn init []
-  (let [title-el (.getElementById js/document "melody-title")
-        notes-el (.getElementById js/document "notes")
-        play-button (.getElementById js/document "play")
-        next-button (.getElementById js/document "next")
-        status (.getElementById js/document "status")
-        state (atom {:message "Connecting to MCP host…"})
-        audio (volatile! nil)]
-    (letfn [(render! []
-              (let [{:keys [connection melody busy? message]} @state]
-                (set! (.-textContent title-el) (or (:title melody) "Waiting for a phrase"))
-                (set! (.-textContent notes-el) (str/join " · " (map :name (:notes melody))))
-                (set! (.-textContent status) (or message ""))
-                (set! (.-disabled play-button) (or (nil? melody) (true? busy?)))
-                (set! (.-disabled next-button) (or (nil? connection) (nil? melody) (true? busy?)))))
-            (update! [& kvs]
-              (apply swap! state assoc kvs)
-              (render!))
-            (show-result! [{:keys [isError structuredContent]}]
-              (if (and (not isError) (seq (:notes structuredContent)))
-                (update! :melody structuredContent :message nil)
-                (update! :message "The tool didn't return a phrase.")))
-            (complete! [promise failure-message]
-              (-> promise
-                  (p/catch #(update! :message (str failure-message (ex-message %))))
-                  (p/finally (fn [_ _] (update! :busy? false)))))
-            (play! [_]
-              (let [{:keys [melody busy?]} @state]
-                (when (and melody (not busy?))
-                  (update! :busy? true :message nil)
-                  (complete! (p/let [context (or @audio (vreset! audio (js/AudioContext.)))
-                                     _ (.resume ^js context)]
-                               (play-phrase! context (:notes melody)))
-                             "Could not play the phrase: "))))
-            (next! [_]
-              (let [{:keys [connection melody busy?]} @state]
-                (when (and connection melody (not busy?))
-                  (update! :busy? true :message "Getting the next phrase…")
-                  (complete! (p/then (apps/call-server-tool! connection "next_melody" {:id (:id melody)})
-                                     show-result!)
-                             "Could not get the next phrase: "))))
-            (close! [_]
-              (when-let [connection (:connection @state)]
-                (p/catch (apps/disconnect! connection) #(js/console.error "Could not disconnect" %)))
-              (when-let [^js context @audio]
-                (p/catch (.close context) #(js/console.error "Could not close audio" %))))]
-      (.addEventListener play-button "click" play!)
-      (.addEventListener next-button "click" next!)
-      (.addEventListener js/window "pagehide" close! #js {:once true})
-      (render!)
-      (if (identical? js/window (.-parent js/window))
-        (update! :message "Open the show_melody tool in an MCP Apps host to begin.")
-        (p/catch (p/let [connection (apps/connect! {:name "Melody Practice" :version "1.0.0"}
-                                                   {:handlers {:tool-result show-result!}})]
-                   (update! :connection connection))
-                 #(update! :message (str "Could not connect: " (ex-message %))))))))
+  (let [^js play-button (.getElementById js/document "play")
+        ^js next-button (.getElementById js/document "next")
+        state (atom {:elements {:title (.getElementById js/document "melody-title")
+                                :notes (.getElementById js/document "notes")
+                                :status (.getElementById js/document "status")
+                                :play-button play-button
+                                :next-button next-button}})]
+    (.addEventListener play-button "click" (fn [_] (play! state)))
+    (.addEventListener next-button "click" (fn [_] (next! state)))
+    (if (identical? js/window (.-parent js/window))
+      (update! state :message "Open the show_melody tool in an MCP Apps host to begin.")
+      (start-app! state))))

@@ -13,12 +13,13 @@ The library follows a layered architecture:
 - **Core protocols** (src/main/org/clojars/roklenarcic/mcp_server/protocol.clj) - Define contracts for content types and responses
 - **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with helper functions for creating MCP objects
 - **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Session management, handler registration, server lifecycle
+- **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS
 - **JSON-RPC layer** (src/main/org/clojars/roklenarcic/mcp_server/json_rpc.clj) - JSON-RPC protocol implementation
 - **Transport layer** (src/main/org/clojars/roklenarcic/mcp_server/server/) - HTTP, SSE, and stream-based transports
 - **Handlers** (src/main/org/clojars/roklenarcic/mcp_server/handler/) - Built-in handlers for MCP operations
 - **JSON implementations** (src/main/org/clojars/roklenarcic/mcp_server/json/) - Pluggable adapters implementing both `json-rpc/JSONSerialization` (wire JSON and schema validation) and `serialization/Serialization` (generic state serialization) on the same object; EDN, fast-edn and Nippy implement only the generic protocol in `serialization/`
 - **Request state** (src/main/org/clojars/roklenarcic/mcp_server/request_state.clj) - MRTR requestState providers (HMAC, Ed25519, AES-GCM, KV store)
-- **MRTR continuations** (src/main/org/clojars/roklenarcic/mcp_server/mrtr.clj) - Public `defn`, map-in/map-out `=>`, and `wrap-mrtr`; the CPS transformation (shared join steps for branches, trampolined loops, form-level lifting of callbacks with analyzer-computed captures) lives in `mrtr/analysis.clj`. Uses the regular dependency `org.clojure/tools.analyzer.jvm` for compile-time analysis. Unsupported callback/try/thread-bound scopes and recur-to-function after a suspension fail compilation. State providers handle token storage/encoding and operation/application binding checks. Tests in `mrtr_test.clj` are black-box: drive flows through `wrap-mrtr` with several providers.
+- **MRTR continuations** (src/main/org/clojars/roklenarcic/mcp_server/mrtr.clj) - Public `defn`, map-in/map-out `=>`, data-only `=*>` (checked captures), and `wrap-mrtr`; the CPS transformation (shared join steps for branches, trampolined loops, form-level lifting of callbacks with analyzer-computed captures) lives in `mrtr/analysis.clj`. Uses the regular dependency `org.clojure/tools.analyzer.jvm` for compile-time analysis. Unsupported callback/try/thread-bound scopes and recur-to-function after a suspension fail compilation. State providers handle token storage/encoding and operation/application binding checks. Tests in `mrtr_test.clj` are black-box: drive flows through `wrap-mrtr` with several providers.
 - **Legacy era** (src/main/org/clojars/roklenarcic/mcp_server/legacy/) - Code only used by legacy (initialize handshake, 2025-11-25 and earlier) protocol versions: init, session logging, server-to-client requests, resource subscribe, session-based HTTP/SSE transport
 
 ## Protocol Eras
@@ -66,14 +67,22 @@ clj -M:test -m cognitect.test-runner -v org.clojars.roklenarcic.mcp-server.core-
 # Tests are located in test/ directory
 # Uses test-check for property-based testing
 # Uses matcher-combinators for test assertions
+
+# ClojureScript MCP Apps helpers (src/apps), tested separately
+npm run test:apps
 ```
 
 ### Building
 The build system uses tools.build:
 ```bash
-# Build is configured in build.clj
-# Currently has some namespace loading issues that need resolution
+clojure -T:build test       # run the JVM test suite
+clojure -T:build jar        # build the JVM server JAR
+clojure -T:build apps-jar   # build the CLJS Apps source JAR
+clojure -T:build ci         # run JVM tests and build both JARs
 ```
+
+The artifacts share a version. Use `install` / `apps-install` for local Maven
+installation or `deploy` / `apps-deploy` to publish the built JARs to Clojars.
 
 ### Examples
 ```bash
@@ -81,6 +90,7 @@ clojure -X:examples :tool weather  # stdio
 clojure -X:examples :tool legacy   # HTTP on port 5556
 clojure -X:examples :tool modern   # HTTP on port 5557
 clojure -X:examples :tool mrtr     # HTTP on port 5558
+clojure -X:examples :tool apps     # stdio; build the melody UI first (see examples/example/apps.clj)
 ```
 
 See [examples/README.md](examples/README.md) for client walkthroughs.
@@ -91,6 +101,7 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 - `org.clojars.roklenarcic.mcp-server.modern` - Modern (2026-07-28) `Request` protocol, MRTR (`input-required`), re-exports core constructors
 - `org.clojars.roklenarcic.mcp-server.server` - Server lifecycle and session management
 - `org.clojars.roklenarcic.mcp-server.json-rpc` - JSON-RPC protocol implementation
+- `org.clojars.roklenarcic.mcp-server.apps` - MCP Apps helpers; the browser-side ClojureScript counterpart is in `src/apps` (tested in `test-apps`)
 - `org.clojars.roklenarcic.mcp-server.handler.*` - Built-in handlers for different MCP operations
 
 ## Development Notes

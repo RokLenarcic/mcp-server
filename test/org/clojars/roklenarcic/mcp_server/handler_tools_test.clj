@@ -286,3 +286,27 @@
                    :data "Schema validation failed: Schema validation error: boom"}
                   (tools/tools-call session {} {:name "t" :arguments {:x 1}})))
       (is (false? @called?)))))
+
+(deftest tools-call-arguments-shape-test
+  (let [seen (atom [])
+        session (atom {})]
+    (server/add-tool session (server/tool "t" "desc" (server/obj-schema nil {} [])
+                                          (fn [_ arguments] (swap! seen conj arguments) "ok")))
+    (testing "absent arguments reach the handler as an empty object"
+      (tools/tools-call session {} {:name "t"})
+      (is (= [{}] @seen)))
+
+    (testing "non-object arguments are rejected before the handler runs"
+      (is (= (c/invalid-params "Tool arguments must be an object")
+             (tools/tools-call session {} {:name "t" :arguments ["x"]})))
+      (is (= [{}] @seen)))
+
+    (testing "an empty error list from the validator is not a failure"
+      (server/set-params-validator session (reify p/SchemaValidator
+                                             (-validate [_ _ _ _] [])))
+      (tools/tools-call session {} {:name "t" :arguments {:x 1}})
+      (is (= [{} {:x 1}] @seen)))))
+
+(deftest structured-result-omits-nil-fields-test
+  (is (= {:content [{:type "text" :text "ok"}] :isError false}
+         (tools/map->tool-message (c/tool-result [(c/text-content "ok")] nil)))))

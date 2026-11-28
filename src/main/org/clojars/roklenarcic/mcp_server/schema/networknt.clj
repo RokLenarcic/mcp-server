@@ -10,11 +10,12 @@
 
   With a non-default schema draft:
     (server/set-params-validator session (nnt/validator {:draft :draft-2020-12}))"
-  (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p])
+  (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common])
   (:import (com.fasterxml.jackson.databind JsonNode ObjectMapper)
-           (com.networknt.schema Schema SchemaRegistry SpecificationVersion)))
+           (com.networknt.schema Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
+                                 SchemaRegistryConfig SpecificationVersion)
+           (com.networknt.schema.path PathType)
+           (java.util.function Consumer)))
 
 (def ^:private draft-map
   {:draft-04 SpecificationVersion/DRAFT_4
@@ -25,11 +26,19 @@
 
 (def ^:private ^ObjectMapper default-om (ObjectMapper.))
 
+(def ^:private pointer-config
+  (let [builder (SchemaRegistryConfig/builder)]
+    (.pathType builder PathType/JSON_POINTER)
+    (.build builder)))
+
+(defn- error-message [^com.networknt.schema.Error error]
+  (str "#" (.getInstanceLocation error) ": " (.getMessage error)))
+
 (defn validator
   "Creates a SchemaValidator backed by com.networknt/json-schema-validator.
 
   Options:
-  - :draft  JSON Schema draft to use. Default: :draft-07.
+  - :draft  JSON Schema draft to use when the schema omits $schema. Default: :draft-07.
             Supported: :draft-04 :draft-06 :draft-07 :draft-2019-09 :draft-2020-12
 
   The session's JSONSerialization instance is used to convert the schema and
@@ -37,20 +46,24 @@
   into JsonNodes for validation."
   ([] (validator {}))
   ([{:keys [draft] :or {draft :draft-07}}]
-   (let [version-flag (or (get draft-map draft)
-                          (throw (ex-info "Unknown JSON Schema draft"
-                                          {:draft draft
-                                           :supported (keys draft-map)})))
-         registry (SchemaRegistry/withDefaultDialect version-flag)]
-     (reify p/SchemaValidator
-       (-validate [_ json-impl schema data]
-         (try
-           (let [^JsonNode schema-node (.readTree default-om ^String (rpc/json-serialize json-impl schema))
-                 ^JsonNode data-node   (.readTree default-om ^String (rpc/json-serialize json-impl data))
-                 ^Schema json-schema (.getSchema registry schema-node)
-                 errors      (.validate json-schema data-node)]
-             (when (seq errors)
-               (mapv #(.getMessage ^com.networknt.schema.Error %) errors)))
-           (catch Exception e
-             (log/warn e "networknt schema validation threw an exception")
-             [(str "Schema validation error: " (ex-message e))])))))))
+   (let [^SpecificationVersion version-flag (or (get draft-map draft)
+                                                (throw (ex-info "Unknown JSON Schema draft"
+                                                                {:draft draft
+                                                                 :supported (keys draft-map)})))
+         registry (SchemaRegistry/withDefaultDialect
+                   version-flag
+                   (reify Consumer
+                     (accept [_ builder]
+                       (.schemaRegistryConfig ^SchemaRegistry$Builder builder pointer-config))))]
+     (common/validator
+      "networknt"
+      (fn [^String schema-json]
+        (let [schema-node (.readTree default-om schema-json)
+              dialect-id (or (some-> (.get schema-node "$schema") .textValue) (.getDialectId version-flag))
+              meta-schema (.getSchema registry (SchemaLocation/of (.getId (.getDialect registry dialect-id))))]
+          (common/check-schema! (mapv error-message (.validate meta-schema schema-node)))
+          (.getSchema registry schema-node)))
+      (fn [^Schema compiled ^String data-json]
+        (let [errors (.validate compiled (.readTree default-om data-json))]
+          (when (seq errors)
+            (mapv error-message errors))))))))

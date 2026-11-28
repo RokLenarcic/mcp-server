@@ -7,7 +7,8 @@
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
-  (:import (org.clojars.roklenarcic.mcp_server.resource.lookup LookupMapResources)))
+  (:import (java.util.concurrent CountDownLatch TimeUnit)
+           (org.clojars.roklenarcic.mcp_server.resource.lookup LookupMapResources)))
 
 (deftest lookup-map-creation-test
   (testing "Create lookup map with subscriptions enabled"
@@ -239,27 +240,26 @@
     (let [session (atom {::mcp/resource-list {}})
           resource {:uri "file:///concurrent.txt" :name "Concurrent" :description "Concurrent access" :mimeType "text/plain"}
           counter (atom 0)
-          handler-fn (fn [exchange uri]
-                       (swap! counter inc)
-                       (Thread/sleep 10) ; Simulate some work
-                       (str "Access #" @counter))]
+          entered (CountDownLatch. 5)
+          release (promise)
+          handler-fn (fn [_ _]
+                       (let [n (swap! counter inc)]
+                         (.countDown entered)
+                         (when (deref release 5000 false)
+                           (str "Access #" n))))]
 
       (lookup/add-resource session resource handler-fn)
 
       ;; Simulate concurrent access to the resource
-      (let [futures (doall (for [i (range 5)]
+      (let [futures (doall (for [_ (range 5)]
                              (future
                                (let [resource-obj (get-in @session [::mcp/resource-list "file:///concurrent.txt"])]
-                                 ((:handler resource-obj) nil "file:///concurrent.txt")))))
-            results (map deref futures)]
-
-        ;; All should succeed
-        (is (= 5 (count results)))
-        (is (every? string? results))
-        (is (every? #(.startsWith % "Access #") results))
-
-        ;; Counter should have been incremented 5 times
-        (is (= 5 @counter)))))
+                                 ((:handler resource-obj) nil "file:///concurrent.txt")))))]
+        (try
+          (is (.await entered 5 TimeUnit/SECONDS) "All readers enter before any is released")
+          (finally (deliver release true)))
+        (is (= [(set (map #(str "Access #" %) (range 1 6))) 5]
+               [(set (map #(deref % 5000 ::timeout) futures)) @counter])))))
 
   (testing "Concurrent add/remove operations"
     (let [session (atom {::mcp/resource-list {}})

@@ -15,7 +15,8 @@
      (run (atom @session-template) is os opts)"
   (:require [clojure.java.io :as io]
             [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
@@ -51,30 +52,28 @@
 
    Returns a JSON-RPC response object or CompletableFuture, or nil for notifications."
   [session str-msg]
-  (try
-    (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
-          parsed (rpc/parse-string str-msg serde)
-          modern (modern? session-map parsed)
-          {:keys [item-type method id params]} parsed
-          version (era/meta-get (:_meta params) era/meta-protocol-version)
-          error (cond
-                  (and modern (some? version)
-                       (not (and (era/modern-versions version) (era/version-enabled? session-map version))))
-                  (c/unsupported-protocol-version (era/enabled-versions session-map) version)
+  (let [recover (fn [e]
+                  (log/error (rpc/unwrap-exception e) "Error during message processing")
+                  (rpc/internal-error-response nil))]
+    (try
+      (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
+            parsed (rpc/parse-string str-msg serde)
+            modern (modern? session-map parsed)
+            {:keys [item-type method id params]} parsed
+            version (era/meta-get (:_meta params) era/meta-protocol-version)
+            error (cond
+                    (and modern (some? version)
+                         (not (and (era/modern-versions version) (era/version-enabled? session-map version))))
+                    (c/unsupported-protocol-version (era/enabled-versions session-map) version)
 
-                  (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
-                  (c/invalid-request {:supported (era/enabled-versions session-map)}
-                                     "Legacy protocol versions are disabled"))]
-      (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
-      (if (and error (not= :error item-type))
-        (when (= :request item-type) (rpc/make-response error id))
-        (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil)
-                (fn [e]
-                  (log/error e "Error during message processing")
-                  (rpc/make-response (c/internal-error nil (ex-message e)) nil)))))
-    (catch Exception e
-      (log/error e "Error during message processing")
-      (rpc/make-response (c/internal-error nil (ex-message e)) nil))))
+                    (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
+                    (c/invalid-request {:supported (era/enabled-versions session-map)}
+                                       "Legacy protocol versions are disabled"))]
+        (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
+        (if (and error (not= :error item-type))
+          (when (= :request item-type) (rpc/make-response error id))
+          (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil) recover)))
+      (catch Exception e (recover e)))))
 
 (defn run
   "Runs the MCP server using the provided streams for reading and writing
@@ -88,7 +87,9 @@
    - is: InputStream to read JSON-RPC messages from
    - os: OutputStream to write JSON-RPC responses to
    - opts: options map containing:
-     - :client-req-timeout-ms: timeout in milliseconds for client requests (default: 120000)
+      - :client-req-timeout-ms: timeout in milliseconds for client requests (default: 120000)
+      - :max-line-bytes: maximum UTF-8 bytes per input line, excluding its
+        terminator (default nil, unlimited). A larger line stops the server.
 
    The server will continue running until:
    - The input stream is closed (EOF reached)
@@ -100,9 +101,10 @@
    not closed; the caller owns their lifecycle.
 
    The function blocks until the server stops."
-  [session-atom ^InputStream is ^OutputStream os {:keys [client-req-timeout-ms]}]
-  (let [mutex (Object.)
-        writer (io/writer os)
+  [session-atom ^InputStream is ^OutputStream os {:keys [client-req-timeout-ms max-line-bytes]}]
+  (let [line-limit (bounded/validate-limit :max-line-bytes max-line-bytes)
+        mutex (Object.)
+        writer (io/writer os :encoding "UTF-8")
         write-string-fn (fn [json-str]
                           (log/trace "Writing response to stream:" json-str)
                           (locking mutex
@@ -111,7 +113,10 @@
                               (.write (int \newline))
                               (.flush))
                             nil))
-        ^BufferedReader r (io/reader is)
+        read-line! (if line-limit
+                     (bounded/utf8-line-reader is line-limit)
+                     (let [^BufferedReader reader (io/reader is :encoding "UTF-8")]
+                       #(.readLine reader)))
         timeout-ms (or client-req-timeout-ms 120000)
         ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
         ;; loop itself. Each async write future adds a party via .register before
@@ -126,23 +131,27 @@
     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
     (try
       (loop []
-        (if-let [msg (.readLine r)]
+        (if-let [msg (read-line!)]
           (do (l.rpc/cleanup-requests timeout-ms)
               (let [write-fut (papply (process session-atom msg)
                                       (fn [response]
                                         (when response
-                                          (let [json-response (rpc/json-serialize (::mcp/serde @session-atom) response)]
+                                          (let [json-response (rpc/json-serialize (mcp/serde @session-atom) response)]
                                             (log/trace "Sending response of length:" (count json-response))
                                             (write-string-fn json-response)))))]
                 (when (instance? CompletableFuture write-fut)
                   ;; Register before attaching the callback so the party count
                   ;; is incremented before the future can complete and decrement it.
                   (.register phaser)
-                  (.whenComplete write-fut
+                  (.whenComplete ^CompletableFuture write-fut
                                  (reify java.util.function.BiConsumer
                                    (accept [_ _ _] (.arriveAndDeregister phaser))))))
               (recur))
           (log/info "EOF reached, stopping server")))
+      (catch clojure.lang.ExceptionInfo e
+        (if (= :max-line-bytes (::bounded/limit-exceeded (ex-data e)))
+          (log/warn "Stdio input line exceeded" line-limit "bytes; stopping server")
+          (throw e)))
       (catch InterruptedException _
         (log/info "Stream server interrupted, stopping..."))
       (catch ClosedByInterruptException _

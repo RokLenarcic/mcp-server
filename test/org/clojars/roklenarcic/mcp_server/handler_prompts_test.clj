@@ -1,11 +1,11 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-prompts-test
   (:require [clojure.test :refer :all]
-            [org.clojars.roklenarcic.mcp-server.handler.prompts :as prompts]
-            [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [matcher-combinators.matchers :as m]))
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.prompts :as prompts]
+            [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (def sample-prompt
   (server/prompt "weather-prompt"
@@ -13,13 +13,13 @@
                  {:location "The location to get weather for"}
                  {:units "Temperature units (optional)"}
                  (fn [exchange arguments]
-                   (c/prompt-resp 
-                     (str "Weather for " (:location arguments))
-                     [(c/text-content 
-                        (str "It's sunny in " (:location arguments) 
-                             (when (:units arguments) 
-                               (str " (units: " (:units arguments) ")")))
-                        1.0 :user)]))))
+                   (c/prompt-resp
+                    (str "Weather for " (:location arguments))
+                    [(c/text-content
+                      (str "It's sunny in " (:location arguments)
+                           (when (:units arguments)
+                             (str " (units: " (:units arguments) ")")))
+                      1.0 :user)]))))
 
 (deftest prompts-list-test
   (testing "List prompts when none exist"
@@ -103,20 +103,20 @@
                                         {:optional-param "This is optional"
                                          :another-optional "Another optional"}
                                         (fn [exchange arguments]
-                                          (c/prompt-resp 
-                                            "Complex response"
-                                            [(c/text-content 
-                                               (str "Required: " (:required-param arguments)
-                                                    ", Optional: " (:optional-param arguments)))])))
+                                          (c/prompt-resp
+                                           "Complex response"
+                                           [(c/text-content
+                                             (str "Required: " (:required-param arguments)
+                                                  ", Optional: " (:optional-param arguments)))])))
           session (atom {::mcp/handlers {:prompts {"complex-prompt" complex-prompt}}
                          ::mcp/initialized? true})]
-      
+
       ;; Should succeed with required parameter
       (is (match? {:description "Complex response"
                    :messages vector?}
                   (prompts/prompts-get session {} {:name "complex-prompt"
                                                    :arguments {:required-param "test"}})))
-      
+
       ;; Should succeed with both required and optional
       (is (match? {:description "Complex response"
                    :messages vector?}
@@ -127,11 +127,11 @@
   (testing "Prompt argument list structure"
     (let [session (atom {::mcp/handlers {:prompts {"complex-prompt"
                                                    (#'prompts/->prompt
-                                                     (server/prompt "complex-prompt"
-                                                                    "Complex prompt"
-                                                                    {:req1 "Required 1" :req2 "Required 2"}
-                                                                    {:opt1 "Optional 1" :opt2 "Optional 2"}
-                                                                    (fn [e a] (c/prompt-resp "test" []))))}}})
+                                                    (server/prompt "complex-prompt"
+                                                                   "Complex prompt"
+                                                                   {:req1 "Required 1" :req2 "Required 2"}
+                                                                   {:opt1 "Optional 1" :opt2 "Optional 2"}
+                                                                   (fn [e a] (c/prompt-resp "test" []))))}}})
           result (prompts/prompts-list session {} {})]
       (is (= {:prompts [{:arguments [{:description "Required 1"
                                       :name :req1
@@ -156,16 +156,16 @@
                                      {}
                                      {}
                                      (fn [exchange arguments]
-                                       (c/prompt-resp 
-                                         "Rich content response"
-                                         [(c/text-content "Text message" 1.0 :user)
-                                          (c/image-content (byte-array [1 2 3]) "image/png" 2.0 :assistant)
-                                          (c/text-content "Simple string")
-                                          (c/audio-content (byte-array [4 5 6]) "audio/mp3")])))
+                                       (c/prompt-resp
+                                        "Rich content response"
+                                        [(c/text-content "Text message" 1.0 :user)
+                                         (c/image-content (byte-array [1 2 3]) "image/png" 2.0 :assistant)
+                                         (c/text-content "Simple string")
+                                         (c/audio-content (byte-array [4 5 6]) "audio/mp3")])))
           session (atom {::mcp/handlers {:prompts {"rich-prompt" rich-prompt}}
                          ::mcp/initialized? true})
           result (prompts/prompts-get session {} {:name "rich-prompt"
-                                               :arguments {}})]
+                                                  :arguments {}})]
       (is (match? {:description "Rich content response"
                    :messages [{:content {:type "text"}}
                               {:content {:type "image"}}
@@ -179,13 +179,13 @@
                                          {}
                                          {}
                                          (fn [exchange arguments]
-                                           (c/prompt-resp 
-                                             "Resource response"
-                                             [(c/embedded-content "JSON data" 1.0 :user)])))
+                                           (c/prompt-resp
+                                            "Resource response"
+                                            [(c/embedded-content "JSON data" 1.0 :user)])))
           session (atom {::mcp/handlers {:prompts {"resource-prompt" resource-prompt}}
                          ::mcp/initialized? true})
           result (prompts/prompts-get session {} {:name "resource-prompt"
-                                               :arguments {}})]
+                                                  :arguments {}})]
       (is (match? {:description "Resource response"
                    :messages [{:content {:type "resource"}}]}
                   result)))))
@@ -199,25 +199,23 @@
                    :message "Invalid Params"}
                   result))))
 
-  (testing "Prompt function returns invalid format"
-    (let [invalid-prompt (server/prompt "invalid-prompt"
-                                        "Returns invalid data"
-                                        {}
-                                        {}
-                                        (fn [exchange arguments] "not-a-prompt-response"))
-          session (atom {::mcp/handlers {:prompts {"invalid-prompt" invalid-prompt}}
-                         ::mcp/initialized? true})
-          result (prompts/prompts-get session {} {:name "invalid-prompt"
-                                                  :arguments {}})]
-      ;; Should handle gracefully - the result might be a description with messages
-      (is (or (contains? result :code)
-              (contains? result :description))))))
+  (testing "Prompt function returning a plain string produces a text message"
+    (let [string-prompt (server/prompt "string-prompt"
+                                       "Returns a plain string"
+                                       {}
+                                       {}
+                                       (fn [_ _] "plain-string"))
+          session (atom {::mcp/handlers {:prompts {"string-prompt" string-prompt}}
+                         ::mcp/initialized? true})]
+      (is (= {:messages [{:content {:type "text" :text "plain-string"}}]}
+             (prompts/prompts-get session {} {:name "string-prompt"
+                                              :arguments {}}))))))
 
 (deftest prompt-message-conversion-test
   (testing "Message extraction from various response types"
     (let [text-content (c/text-content "Hello" 1.0 :user)]
       (are [arg result]
-        (= result (#'prompts/get-prompt-result arg))
+           (= result (#'prompts/get-prompt-result arg))
         (c/prompt-resp "Test" [text-content])
         {:description "Test"
          :messages [{:content {:annotations {:audience ["user"]
@@ -225,13 +223,11 @@
                                :text "Hello"
                                :type "text"}}]}
         text-content
-        {:description nil
-         :messages [{:content {:annotations {:audience ["user"] :priority 1.0}
+        {:messages [{:content {:annotations {:audience ["user"] :priority 1.0}
                                :text "Hello"
                                :type "text"}}]}
         [text-content]
-        {:description nil
-         :messages [{:content {:annotations {:audience ["user"]
+        {:messages [{:content {:annotations {:audience ["user"]
                                              :priority 1.0}
                                :text "Hello"
                                :type "text"}}]})))
@@ -278,3 +274,62 @@
           processed (#'prompts/->prompt raw-prompt)]
       ;; Keys are preserved without camelCase transformation
       (is (contains? processed :some-kebab-key)))))
+
+(deftest nil-description-omitted-test
+  (is (= {:arguments [{:name "x" :required true} {:name "y" :required false}]}
+         (#'prompts/->prompt {:required-args {"x" nil} :optional-args {"y" nil}})))
+  (is (= {:messages [{:content {:type "text" :text "hi"}}]}
+         (prompts/get-prompt-result [(c/text-content "hi")]))))
+
+(deftest prompts-get-validation-test
+  (let [prompt (#'prompts/->prompt sample-prompt)
+        session (atom {::mcp/handlers {:prompts {"weather-prompt" prompt}}
+                       ::mcp/initialized? true})]
+    (testing "a missing required argument is an invalid params error"
+      (is (= (c/invalid-params {:missing [:location]} "Missing required prompt arguments")
+             (prompts/prompts-get session {} {:name "weather-prompt" :arguments {:units "celsius"}}))))
+
+    (testing "required arguments are found under string keys"
+      (is (contains? (prompts/prompts-get session {} {:name "weather-prompt" :arguments {"location" "London"}})
+                     :messages)))
+
+    (testing "arguments must be an object"
+      (is (= (c/invalid-params "Prompt arguments must be an object")
+             (prompts/prompts-get session {} {:name "weather-prompt" :arguments ["London"]}))))))
+
+(deftest prompt-result-element-validation-test
+  (testing "elements must be messages, content or resource contents"
+    (are [result] (= (c/internal-error nil "Prompt handler returned an invalid result")
+                     (prompts/get-prompt-result result))
+      [1]
+      [nil]
+      [{:a 1}]
+      [:keyword]
+      [[(c/text-content "nested")]]
+      (c/prompt-resp "desc" [1])))
+
+  (testing "a map, a number or nil as the whole result is rejected"
+    (are [result] (= (c/internal-error nil "Prompt handler returned an invalid result")
+                     (prompts/get-prompt-result result))
+      {:a 1}
+      {}
+      42
+      nil))
+
+  (testing "messages, content and strings are accepted in a vector or a set"
+    (let [text (c/text-content "hi")]
+      (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}
+                         {:content {:type "text" :text "plain"}}]}
+             (prompts/get-prompt-result [(c/message :user text) "plain"])))
+      (is (= {:messages [{:content {:type "text" :text "hi"}}]}
+             (prompts/get-prompt-result #{text}))))))
+
+(deftest prompts-get-invalid-result-test
+  (testing "a handler result that is not a message sequence is an internal error"
+    (are [ret] (= (c/internal-error nil "Prompt handler returned an invalid result")
+                  (let [bad (#'prompts/->prompt (server/prompt "bad" "Bad" {} {} (fn [_ _] ret)))
+                        session (atom {::mcp/handlers {:prompts {"bad" bad}} ::mcp/initialized? true})]
+                    (prompts/prompts-get session {} {:name "bad" :arguments {}})))
+      42
+      {:not :a-message}
+      nil)))

@@ -15,21 +15,22 @@
    Behaviour:
    - When page-size is nil: returns all items, nextCursor nil.
    - When cursor is nil or stale: returns first page-size items.
-   - When cursor matches a sort-key value: returns page-size items AFTER that item."
+   - When cursor matches a sort-key value: returns page-size items AFTER that item,
+     which may be none when that item was the last one.
+   - Throws when page-size is not a positive integer or nil."
   [items sort-key cursor page-size]
-  (if (nil? page-size)
+  (cond
+    (nil? page-size)
     {:items (vec items) :nextCursor nil}
-    (let [items (if cursor
-                   (or (next (drop-while #(not= (get % sort-key) cursor) items))
-                       items)
-                   items)]
-      (if (seq items)
-        (loop [ret []
-               i 1
-               [x & more] items]
-            (if (>= i page-size)
-              {:items (conj ret x) :nextCursor (when more (get x sort-key))}
-            (if more
-              (recur (conj ret x) (inc i) more)
-              {:items (conj ret x) :nextCursor nil})))
-        {:items [] :nextCursor nil}))))
+
+    (not (pos-int? page-size))
+    (throw (ex-info "page-size must be a positive integer or nil" {:page-size page-size}))
+
+    :else
+    (let [after (when cursor
+                  (drop-while #(not= (get % sort-key) cursor) items))
+          items (if (seq after) (rest after) items)
+          page  (vec (take page-size items))]
+      {:items page
+       :nextCursor (when (seq (drop page-size items))
+                     (get (peek page) sort-key))})))

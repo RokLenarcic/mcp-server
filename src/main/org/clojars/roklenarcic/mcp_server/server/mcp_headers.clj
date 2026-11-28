@@ -3,14 +3,26 @@
   HTTP transport (MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Param-*),
   and of x-mcp-header annotations in tool input schemas."
   (:require [clojure.string :as str]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :refer [header]])
-  (:import (java.nio.charset StandardCharsets)
+            [org.clojars.roklenarcic.mcp-server.server.http-util :refer [header]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
+  (:import (java.nio ByteBuffer)
+           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.util Base64)))
 
 ;; --- value encoding ------------------------------------------------------------
+
+(defn- strict-utf8
+  "Decodes UTF-8 bytes, throwing CharacterCodingException on malformed input
+   instead of substituting U+FFFD."
+  [^bytes bs]
+  (-> (.newDecoder StandardCharsets/UTF_8)
+      (.onMalformedInput CodingErrorAction/REPORT)
+      (.onUnmappableCharacter CodingErrorAction/REPORT)
+      (.decode (ByteBuffer/wrap bs))
+      str))
 
 (defn decode-value
   "Decodes a header value that may use the =?base64?...?= sentinel encoding.
@@ -18,18 +30,14 @@
   [^String v]
   (if (and (str/starts-with? v "=?base64?") (str/ends-with? v "?=") (>= (count v) 11))
     (try
-      (String. (.decode (Base64/getDecoder) (subs v 9 (- (count v) 2))) StandardCharsets/UTF_8)
-      (catch IllegalArgumentException _ ::invalid))
+      (strict-utf8 (.decode (Base64/getDecoder) (subs v 9 (- (count v) 2))))
+      (catch IllegalArgumentException _ ::invalid)
+      (catch CharacterCodingException _ ::invalid))
     (if (every? #(let [i (int %)] (or (<= 0x20 i 0x7E) (= i 9))) v)
       v
       ::invalid)))
 
 ;; --- x-mcp-header annotations -------------------------------------------------
-
-(defn- get-key [m k]
-  (when (map? m)
-    (let [v (get m k ::none)]
-      (if (= ::none v) (get m (keyword k)) v))))
 
 (def ^:private header-types #{"string" "integer" "boolean"})
 
@@ -110,19 +118,29 @@
 
 ;; --- request validation ---------------------------------------------------------
 
-(defn- value-matches? [type value header-value]
+(defn- value-matches?
+  "Whether the header value is the canonical text form of the body value.
+   The body value must have the JSON type of the schema property, so a string
+   body never matches an integer or boolean header and \"1.0\"/\"1e2\" never
+   match an integer."
+  [type value header-value]
   (case type
-    "integer" (try (== (bigdec header-value) (bigdec value)) (catch Exception _ false))
-    "boolean" (= (str (boolean value)) header-value)
-    (= (str value) header-value)))
+    "integer" (and (integer? value) (= (str value) header-value))
+    "boolean" (and (boolean? value) (= (str value) header-value))
+    "string" (and (string? value) (= value header-value))
+    false))
 
-(defn- param-errors [req tool arguments]
+(defn- param-errors
+  "The first Mcp-Param-* problem with the tool's annotated arguments, or nil.
+   Arguments may be keyed by strings or keywords; non-map arguments are absent."
+  [req tool arguments]
   (some (fn [{:keys [path name type]}]
-          (let [value (get-in arguments (mapv keyword path))
+          (let [value (reduce get-key arguments path)
                 hdr (header req (str "mcp-param-" (str/lower-case name)))]
             (cond
               (nil? value)
-              nil
+              (when (some? hdr)
+                (c/header-mismatch (format "Header mismatch: Mcp-Param-%s header sent but the body has no value" name)))
 
               (nil? hdr)
               (c/header-mismatch (format "Missing Mcp-Param-%s header" name))
@@ -182,5 +200,5 @@
                                     (format "Header mismatch: Mcp-Name header value '%s' does not match body value '%s'"
                                             decoded body-name))
           (= "tools/call" method)
-          (when-let [tool (get-in session-map [::mcp/handlers :tools body-name])]
+          (when-let [tool (get-in session-map [mcp/handlers :tools body-name])]
             (param-errors req tool (:arguments params))))))))

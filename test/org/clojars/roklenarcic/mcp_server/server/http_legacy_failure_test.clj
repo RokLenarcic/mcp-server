@@ -47,7 +47,7 @@
                          (json-deserialize [_ text] (rpc/json-deserialize serde text)))
             result (CompletableFuture.)
             context (atom {::mcp/serde serializer
-                           ::mcp/dispatch-table {"initialize" (fn [& _] result)}})
+                           ::mcp/dispatch-table {"initialize" [(fn [& _] result) :request]}})
             handler (http/ring-handler context sessions {})
             response (promise)
             run (future

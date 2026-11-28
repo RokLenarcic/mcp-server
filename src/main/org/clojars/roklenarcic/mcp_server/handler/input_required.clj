@@ -18,11 +18,13 @@
     (throw (ex-info (str "Unknown input request method " method)
                     {:type ::unsupported-input-request-method :method method}))))
 
-(defn- has-capability?
-  "Elicitation modes must be declared explicitly, except an empty elicitation
-   capability object also implies form support for backward compatibility."
+(defn has-capability?
+  "Whether the client capabilities declare the capability at path. A capability
+   must be an object. Elicitation modes must be declared explicitly, except an
+   empty elicitation capability object also implies form support for backward
+   compatibility."
   [capabilities path]
-  (or (some? (get-in capabilities path))
+  (or (map? (get-in capabilities path))
       (and (= path [:elicitation :form]) (= {} (:elicitation capabilities)))))
 
 (defn missing-capabilities
@@ -61,5 +63,5 @@
       (->wire input-required))
     (catch clojure.lang.ExceptionInfo e
       (if (= ::unsupported-input-request-method (:type (ex-data e)))
-        (c/invalid-params {:method (:method (ex-data e))} (ex-message e))
+        (c/internal-error {:method (:method (ex-data e))} (ex-message e))
         (throw e)))))

@@ -3,8 +3,11 @@
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as logging]
-            [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]))
+            [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
+            [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 ;; ---------------------------------------------------------------------------
 ;; loggable? predicate
@@ -109,3 +112,55 @@
                    :message "Invalid Params"
                    :data    string?}
                   result)))))
+
+(deftest message-params-test
+  (is (= {:level "info" :data {:message "m" :details nil}}
+         (logging/message-params :info nil "m" nil)))
+  (is (= {:level "info" :logger "app" :data {:message "m" :details nil}}
+         (logging/message-params :info "app" "m" nil))))
+
+(deftest parse-level-test
+  (testing "namespaced keywords and unknown levels are rejected"
+    (are [level] (nil? (logging/parse-level level))
+      :mcp/debug
+      "mcp/debug"
+      "LOUD"
+      nil
+      123))
+
+  (testing "string and keyword levels are parsed"
+    (are [level expected] (= expected (logging/parse-level level))
+      "warning" :warning
+      :error :error)))
+
+(deftest unknown-level-not-loggable-test
+  (testing "unknown message levels are never forwarded, even at the lowest threshold"
+    (is (false? (logging/loggable? :debug :bogus)))
+    (is (false? (logging/loggable? :debug nil)))))
+
+(deftest log-locally-unknown-level-test
+  (testing "a level without a tools.logging equivalent does not throw"
+    (is (= :ok (try (logging/log-locally nil "logger" "msg" nil)
+                    :ok
+                    (catch Throwable _ :threw))))))
+
+(deftest server-info-logging-test
+  (testing "server-info stores a valid logging level and rejects unknown ones"
+    (is (= {:name "n" :version "1" :logging :warning :instructions nil}
+           (server/server-info "n" "1" nil "warning")))
+    (is (thrown? clojure.lang.ExceptionInfo (server/server-info "n" "1" nil "LOUD")))))
+
+(deftest modern-log-level-error-shape-test
+  (testing "an invalid _meta log level is reported with the same data shape as other _meta errors"
+    (is (= (c/invalid-params {:invalid ["io.modelcontextprotocol/logLevel"]}
+                             "Invalid io.modelcontextprotocol/logLevel value")
+           (modern-handler/validate-meta {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
+                                          "io.modelcontextprotocol/clientCapabilities" {}
+                                          "io.modelcontextprotocol/logLevel" "LOUD"}
+                                         nil)))))
+
+(deftest wrap-logging-enabled-test
+  (let [handler (l.logging/wrap-logging-enabled (fn [_ _ _] {}))]
+    (are [logging expected] (= expected (handler (atom {::mcp/server-info {:logging logging}}) nil {:level "debug"}))
+      :info {}
+      nil (c/->JSONRPCError -32601 "Method 'logging/setLevel' not found." nil))))

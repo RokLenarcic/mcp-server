@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- tools.build template for the dependency-free ClojureScript source JAR. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>org.clojars.roklenarcic</groupId>
+    <artifactId>mcp-apps</artifactId>
+    <packaging>jar</packaging>
+    <version>0.0.0</version>
+    <name>mcp-apps</name>
+    <description>ClojureScript helpers for building MCP Apps</description>
+    <url>https://github.com/RokLenarcic/mcp-server</url>
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://github.com/RokLenarcic/mcp-server/blob/main/LICENSE</url>
+        </license>
+    </licenses>
+    <scm>
+        <url>https://github.com/RokLenarcic/mcp-server</url>
+        <connection>scm:git:https://github.com/RokLenarcic/mcp-server.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/RokLenarcic/mcp-server.git</developerConnection>
+    </scm>
+</project>

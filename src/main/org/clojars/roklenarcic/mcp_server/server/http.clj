@@ -8,7 +8,7 @@
     resources/read and prompts/get) headers that must match the body. The
     response is a single JSON object, or an SSE stream scoped to the request
     when the request opted into progress or log notifications, for
-    subscriptions/listen, or when :prefer-sse? is enabled. There are no
+     subscriptions/listen, or when content negotiation selects SSE. There are no
     sessions, no GET stream and no resumability. Closing the response stream
     cancels the request: SSE responses get periodic keep-alive comments so a disconnect surfaces as a
     write failure, and the :register-cancel option lets the HTTP server
@@ -20,7 +20,8 @@
   is an initialize request, or declares a legacy (or no) MCP-Protocol-Version
   without modern _meta in the body."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern]
@@ -34,7 +35,8 @@
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
-           (java.util.concurrent CompletableFuture Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)))
+           (java.util.concurrent CompletableFuture Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)
+           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- legacy session store API (re-exported) --------------------------------
 
@@ -161,14 +163,24 @@
     :else 200))
 
 (defn- streaming?
-  "True when this transport should offer a notification channel by default: the request
-   has a progress token, opts into logging, or opens subscriptions/listen.
-   Other requests use JSON responses unless :prefer-sse? is enabled."
+  "True when the request needs a notification channel: it has a progress token,
+   opts into logging, or opens subscriptions/listen."
   [{:keys [method params]}]
   (let [_meta (:_meta params)]
     (or (= "subscriptions/listen" method)
         (some? (:progressToken _meta))
         (some? (era/meta-get _meta era/meta-log-level)))))
+
+(defn- modern-response-type [req parsed session-map]
+  (if (= :notification (:item-type parsed))
+    :empty
+    (let [accept (header req "accept")
+          sse? (http-util/accepts? accept "text/event-stream")
+          json? (http-util/accepts? accept "application/json")]
+      (cond
+        (streaming? parsed) (when sse? :sse)
+        (and sse? (or (::mcp/prefer-sse? session-map) (not json?))) :sse
+        json? :json))))
 
 (defn- json-rpc-resp
   "Ring response for a (non-streamed) modern JSON-RPC response."
@@ -192,7 +204,7 @@
    background changes belong on matching subscriptions/listen streams.
 
   `cancel` completes the request's cancellation future. It is called when an
-  SSE write fails, and it is handed to the session's ::mcp/register-cancel
+  SSE write fails, and it is handed to the session's `mcp/register-cancel`
   delegate (if any) so the HTTP server integration can signal a client
   disconnect it detects itself (e.g. Servlet AsyncListener, http-kit on-close),
   which also covers non-streamed JSON responses. Calls after the request has
@@ -202,7 +214,7 @@
         ;; existing one), so cancel works even before the handler starts
         key (when id (Object.))
         cancelled (when id (CompletableFuture.))
-        dispatch-table (rpc/dispatch-for (::mcp/dispatch-table session-map) true)
+        dispatch-table (rpc/dispatch-for (mcp/dispatch-table session-map) true)
         cancel (fn cancel
                  ([] (cancel "Client disconnected"))
                  ([reason]
@@ -212,7 +224,7 @@
                   nil))]
     {:dispatch (fn [send]
                  (rpc/update-inflight server-context assoc key cancelled)
-                 (when-let [register (and id (::mcp/register-cancel session-map))]
+                 (when-let [register (and id (mcp/register-cancel session-map))]
                    (try (register req cancel)
                         (catch Exception e (log/warn e "register-cancel delegate failed"))))
                  (rpc/handle-parsed parsed dispatch-table
@@ -227,11 +239,10 @@
   [parsed session-map]
   (when (= :request (:item-type parsed))
     (or (modern/validate-meta (get-in parsed [:params :_meta]) session-map)
-        (when-not (contains? (rpc/dispatch-for (::mcp/dispatch-table session-map) true)
-                             (:method parsed))
-          (c/->JSONRPCError parse/METHOD_NOT_FOUND
-                            (format "Method '%s' not found." (:method parsed))
-                            nil)))))
+        (let [resolved (rpc/resolve-method (rpc/dispatch-for (mcp/dispatch-table session-map) true)
+                                           :request
+                                           (:method parsed))]
+          (when (instance? JSONRPCError resolved) resolved)))))
 
 (def ^:private sse-headers
   (assoc http-util/sse-headers "X-Accel-Buffering" "no"))
@@ -256,7 +267,7 @@
    Rejects HTTP notifications/cancelled: cancellation is signalled by closing
    the response stream. Accepted inbound notifications get an empty 202 and no
    outbound notification channel. Ordinary requests use a JSON response with
-   a nil sender unless streaming? selects them or :prefer-sse? is enabled.
+   a nil sender unless streaming is requested or content negotiation selects SSE.
    A nil sender makes outbound progress/logging unavailable; final responses
    and MRTR input requests still travel in the returned result.
 
@@ -264,25 +275,28 @@
    unrelated notifications. List changes and resource updates are delivered
    through active subscriptions/listen requests."
   [req parsed session-map server-context sync?]
-  (let [serde (::mcp/serde session-map)
+  (let [serde (mcp/serde session-map)
         err (or (mcp-headers/validate req parsed session-map)
                 (when (= "notifications/cancelled" (:method parsed))
                   (c/invalid-request "HTTP cancellation is signalled by closing the response stream"))
                 (modern-request-error parsed session-map))
-        {:keys [dispatch cancel cancelled?]} (when-not err (modern-dispatcher req parsed session-map server-context))]
+        response-type (when-not err (modern-response-type req parsed session-map))]
     (cond
       err
       (json-resp (error-status err) (rpc/make-response err (:id parsed)) serde)
 
-      (= :notification (:item-type parsed))
-      (papply (dispatch nil) (fn [_] (empty-resp 202)))
-
-      (or (::mcp/prefer-sse? session-map) (streaming? parsed))
-      (streaming-response dispatch cancel cancelled? (:id parsed) serde sync?
-                          (::mcp/sse-keep-alive-ms session-map keep-alive-ms))
+      (nil? response-type)
+      (http-util/not-acceptable serde (if (streaming? parsed)
+                                        "text/event-stream"
+                                        "application/json or text/event-stream"))
 
       :else
-      (papply (dispatch nil) json-rpc-resp serde))))
+      (let [{:keys [dispatch cancel cancelled?]} (modern-dispatcher req parsed session-map server-context)]
+        (case response-type
+          :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
+          :sse (streaming-response dispatch cancel cancelled? (:id parsed) serde sync?
+                                   (::mcp/sse-keep-alive-ms session-map keep-alive-ms))
+          :json (papply (dispatch nil) json-rpc-resp serde))))))
 
 ;; --- routing -------------------------------------------------------------------
 
@@ -303,18 +317,27 @@
   "Validates common HTTP headers, parses the body, and selects the protocol
    era before dispatch. Parse errors produce JSON responses without dispatch."
   [req sessions {::mcp/keys [serde] :as session-map} server-context sync?]
-  (or (http-util/post-headers-error req serde)
-      (let [parsed (parse-body req serde)]
+  (or (http-util/post-content-type-error req serde)
+      (let [parsed (try
+                     (parse-body req serde (::mcp/max-request-body-bytes session-map))
+                     (catch clojure.lang.ExceptionInfo e
+                       (if (= :max-request-body-bytes (::bounded/limit-exceeded (ex-data e)))
+                         ::body-too-large
+                         (throw e))))]
         (cond
+          (= ::body-too-large parsed)
+          (http-util/text-resp 413 "Request body too large")
+
           (= :error (:item-type parsed))
           (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
 
           (legacy-request? req parsed)
-          (if-let [error (legacy-version-error req parsed session-map)]
-            (if (= :notification (:item-type parsed))
-              (empty-resp 202)
-              (json-resp 400 (rpc/make-response error (:id parsed)) serde))
-            (l.http/route-post req parsed sessions session-map sync?))
+          (or (l.http/post-headers-error req serde)
+              (if-let [error (legacy-version-error req parsed session-map)]
+                (if (= :notification (:item-type parsed))
+                  (empty-resp 202)
+                  (json-resp 400 (rpc/make-response error (:id parsed)) serde))
+                (l.http/route-post req parsed sessions session-map sync?)))
 
           :else
           (handle-modern-post req parsed session-map server-context sync?)))))
@@ -326,14 +349,14 @@
        (contains? era/modern-versions (header req "mcp-protocol-version"))))
 
 (defn handle-common
-  "Dispatches an HTTP request to the appropriate route after the origin check."
-  [req origins sessions session-map server-context sync?]
+  "Dispatches an HTTP request to the appropriate route after the host and origin check."
+  [req allowed-request? sessions session-map server-context sync?]
   (try
     (let [origin (header req "origin")
           method (:request-method req)]
       (log/debug "HTTP request - method:" method "origin:" origin "sync?:" sync?)
       (cond
-        (not (origins origin))
+        (not (allowed-request? req))
         (http-util/text-resp 403 "Forbidden")
 
         (= :post method) (route-post req sessions session-map server-context sync?)
@@ -343,7 +366,7 @@
 
         (#{:get :delete} method)
         (if-let [error (legacy-version-error req nil session-map)]
-          (json-resp 400 (rpc/make-response error nil) (::mcp/serde session-map))
+          (json-resp 400 (rpc/make-response error nil) (mcp/serde session-map))
           (if (= :get method)
             (l.http/route-get req sessions session-map sync?)
             (l.http/route-delete req sessions session-map)))
@@ -366,7 +389,14 @@
   - sessions: a Sessions instance for storing live legacy sessions, or nil
     when the server context enables only modern protocol versions
   - opts: option map
-    - :allowed-origins - collection of allowed Origin headers (nil permits all)
+    - :allowed-hosts - collection of allowed destination hostnames, matched
+      case-insensitively against Ring's :server-name (no port). nil disables
+      this check; when configured, a missing or unlisted hostname gets 403.
+    - :allowed-origins - collection of allowed Origin header values (exact
+      match). nil disables this check; missing Origin is always accepted.
+      An empty collection rejects every present Origin.
+    - :max-request-body-bytes - maximum body size for POST requests (default
+      16 MiB, nil disables the limit). Larger bodies get HTTP 413.
     - :client-req-timeout-ms - client request timeout in ms (default 120000),
       legacy only
     - :sse-queue-capacity - max number of messages buffered per legacy session
@@ -376,8 +406,8 @@
       retained per legacy session for `Last-Event-ID` replay on reconnect
       (default: same as :sse-queue-capacity). When full, the oldest
       replay entry is dropped first.
-     - :prefer-sse? - when true, return request-scoped SSE streams for every
-       valid modern request instead of JSON responses (default false)
+     - :prefer-sse? - prefer request-scoped SSE streams over JSON for modern
+       responses when the client accepts both (default false)
      - :sse-keep-alive-ms - interval of SSE keep-alive comments on modern SSE
       response streams (default 15000, 0 or negative disables). The periodic
       write also detects client disconnects, which cancel the request.
@@ -388,34 +418,40 @@
       http-kit on-close, Netty close future). This is the only way to detect
       disconnects on non-streamed (JSON) responses. Calling it after the
       request finished is a no-op. Can also be set in the session template
-      as ::mcp/register-cancel.
+       with the `mcp/register-cancel` key.
 
   Returns a Ring handler that supports both 1-arity (synchronous) and
   3-arity (asynchronous) Ring operation."
-  [session-template sessions {:keys [allowed-origins client-req-timeout-ms prefer-sse?
+  [session-template sessions {:keys [allowed-hosts allowed-origins client-req-timeout-ms prefer-sse? max-request-body-bytes
                                      sse-queue-capacity sse-replay-capacity
-                                     sse-keep-alive-ms register-cancel]}]
+                                     sse-keep-alive-ms register-cancel]
+                              :or {max-request-body-bytes (* 16 1024 1024)}}]
   (log/debug "Creating Ring handler for MCP Streamable HTTP")
-  (let [origins (if allowed-origins (set allowed-origins) (constantly true))
+  (when (and (nil? sessions) (era/legacy-enabled? @session-template))
+    (throw (ex-info "Legacy protocol versions are enabled, ring-handler needs a sessions store"
+                    {:versions (era/enabled-versions @session-template)})))
+  (let [allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
+        body-limit (bounded/validate-limit :max-request-body-bytes max-request-body-bytes)
         timeout (or client-req-timeout-ms 120000)
         capacity (or sse-queue-capacity 1024)
         replay-cap (or sse-replay-capacity capacity)
         session-map-of #(cond-> (assoc @session-template
                                        ::mcp/timeout-ms timeout
                                        ::mcp/prefer-sse? (boolean prefer-sse?)
+                                       ::mcp/max-request-body-bytes body-limit
                                        ::mcp/sse-queue-capacity capacity
                                        ::mcp/sse-replay-capacity replay-cap)
                           sse-keep-alive-ms (assoc ::mcp/sse-keep-alive-ms sse-keep-alive-ms)
-                          register-cancel (assoc ::mcp/register-cancel register-cancel))]
+                          register-cancel (assoc mcp/register-cancel register-cancel))]
     (fn
       ([req]
        (l.rpc/cleanup-requests timeout)
-       (let [resp (handle-common req origins sessions (session-map-of) session-template true)]
+       (let [resp (handle-common req allowed-request? sessions (session-map-of) session-template true)]
          (if (instance? CompletableFuture resp) @resp resp)))
       ([req respond raise]
        (l.rpc/cleanup-requests timeout)
        (try
-         (-> (handle-common req origins sessions (session-map-of) session-template false)
+         (-> (handle-common req allowed-request? sessions (session-map-of) session-template false)
              (papply respond)
              (pcatch raise))
          (catch Exception e (raise e)))))))

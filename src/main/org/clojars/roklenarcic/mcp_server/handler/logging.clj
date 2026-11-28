@@ -5,7 +5,8 @@
   Legacy (session-scoped, logging/setLevel) logging lives in
   legacy.handler.logging. Modern (2026-07-28) logging uses the per-request
   `io.modelcontextprotocol/logLevel` `_meta` key."
-  (:require [clojure.tools.logging :as log]))
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (def clj-logging-level
   "Maps MCP protocol log levels to Clojure tools.logging levels.
@@ -34,24 +35,31 @@
    :emergency 7})
 
 (defn parse-level
-  "Parses a client supplied level string/keyword, returns level keyword or nil if invalid."
+  "Parses a client supplied level string/keyword, returns level keyword or nil if invalid.
+   Namespaced keywords are not MCP levels and are rejected."
   [level]
   (when (or (string? level) (keyword? level))
-    (let [k (keyword (name level))]
-      (when (contains? level-severity k) k))))
+    (let [k (if (keyword? level) level (keyword level))]
+      (when (and (nil? (namespace k)) (contains? level-severity k))
+        k))))
 
 (defn loggable?
-  "Returns true when msg-level meets or exceeds threshold-level."
+  "Returns true when msg-level meets or exceeds threshold-level. Unknown levels
+   on either side are never loggable."
   [threshold-level msg-level]
-  (>= (level-severity msg-level 0) (level-severity threshold-level 0)))
+  (let [msg-severity (level-severity msg-level)
+        threshold-severity (level-severity threshold-level)]
+    (boolean (and msg-severity threshold-severity (>= msg-severity threshold-severity)))))
 
-(defn log-locally [level logger msg data]
-  (log/logp (clj-logging-level level) logger msg (pr-str data)))
+(defn log-locally
+  "Logs locally. A level without a tools.logging equivalent logs at :info."
+  [level logger msg data]
+  (log/logp (get clj-logging-level level :info) logger msg (pr-str data)))
 
 (defn message-params
   "Builds params for a notifications/message notification."
   [level logger msg data]
-  {:level (name level)
-   :logger logger
-   :data {:message msg
-          :details data}})
+  (?assoc {:level (name level)
+           :data {:message msg
+                  :details data}}
+          :logger logger))

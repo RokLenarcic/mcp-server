@@ -3,6 +3,11 @@
 `server/make-session` creates a mutable server context atom containing configuration,
 handlers, and application data. Its scope depends on the protocol era and transport.
 
+Require `org.clojars.roklenarcic.mcp-server` as `mcp` to use the documented
+public keys and look them up at the REPL (for example, `(doc mcp/supported-versions)`).
+The vars hold the existing keyword values: `mcp/supported-versions` is the same
+key as `::mcp/supported-versions`, so existing Clojure and EDN configuration still works.
+
 ## Modern Server Context
 
 Modern MCP (2026-07-28) has no protocol-level client sessions. All modern requests
@@ -37,7 +42,7 @@ serves tools, you can also supply a context atom directly:
 
 ```clojure
 (ns example.manual-weather
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
@@ -45,10 +50,10 @@ serves tools, you can also supply a context atom directly:
   (let [tool (server/tool "get_current_weather" "Report the current weather"
                           (server/obj-schema nil {} [])
                           (fn [_ _] "Sunny"))
-        context (atom {::mcp/server-info (server/server-info "Weather Service" "1.0.0" nil)
-                       ::mcp/serde (json/serde {})
-                       ::mcp/dispatch-table (server/make-dispatch)
-                       ::mcp/handlers {:tools {(:name tool) tool}}})]
+        context (atom {mcp/server-info (server/server-info "Weather Service" "1.0.0" nil)
+                       mcp/serde (json/serde {})
+                       mcp/dispatch-table (server/make-dispatch)
+                       mcp/handlers {:tools {(:name tool) tool}}})]
     (server/start-server-on-streams context System/in System/out {})))
 ```
 
@@ -168,7 +173,7 @@ of them. `http/ring-handler` takes this store and returns the Ring handler:
 
 ## Root Changes
 
-Monitor when the client's filesystem roots change:
+Monitor when the client's filesystem roots change (legacy sessions only):
 
 ```clojure
 (server/set-roots-changed-callback session 
@@ -224,8 +229,8 @@ add user-specific tools before starting, then hold the atom for ongoing access:
     session))
 ```
 
-For legacy HTTP, customise sessions from within the `initialize` handler
-using the exchange object, or iterate `http/all-sessions` externally.
+For legacy HTTP, iterate `http/all-sessions` externally, as described in
+[Legacy HTTP Transport — Accessing Live Sessions](#legacy-http-transport--accessing-live-sessions).
 
 Modern HTTP has no initialize handshake or per-client protocol session. Its
 server context is shared across clients; use authenticated identity in

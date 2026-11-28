@@ -6,7 +6,7 @@
    at runtime. It supports both subscription-based and polling-based resource
    access patterns."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
@@ -27,7 +27,7 @@
   (supports-subscriptions? [this] support-subscriptions?)
   (list-resources [this exchange cursor]
     (let [session-val (session-of exchange)
-          page-size   (::mcp/page-size session-val)
+          page-size   (mcp/page-size session-val)
           resources   (sort-by :uri
                                (mapv #(dissoc % :handler)
                                      (vals (::mcp/resource-list session-val))))

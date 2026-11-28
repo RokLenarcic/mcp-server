@@ -2,7 +2,7 @@
   "Legacy Streamable HTTP with application state scoped to each client session."
   (:require [charred.api :as wire]
             [clj-http.client :as client]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -31,7 +31,7 @@
 (defn start []
   (let [session (-> (server/make-session
                      server-info (json/serde {})
-                     {::mcp/supported-versions #{"2025-11-25" "2025-06-18"}
+                     {mcp/supported-versions #{"2025-11-25" "2025-06-18"}
                       ;; Copied into a separate atom for each initialize handshake.
                       :report-count 0})
                     (server/add-tool tool))]

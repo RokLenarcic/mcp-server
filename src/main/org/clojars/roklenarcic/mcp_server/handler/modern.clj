@@ -11,8 +11,7 @@
    `_meta`, installs the modern request constructor into req-meta,
   and decorates results (resultType, serverInfo, cache hints), and builds the
   modern dispatch table."
-  (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
@@ -22,7 +21,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
   (:import (java.util.concurrent CompletableFuture)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -33,13 +32,13 @@
   [rpc-session req-meta params]
   (let [{:keys [_meta inputResponses requestState]} params
         sender (get req-meta ::mcp/send-to-client (::mcp/send-to-client @rpc-session))
-        serde (::mcp/serde @rpc-session)
+        serde (mcp/serde @rpc-session)
         threshold (h.logging/parse-level (era/meta-get _meta era/meta-log-level))
         cancelled (or (rpc/cancelled-future rpc-session req-meta)
                       (CompletableFuture/completedFuture nil))
         send (fn [method params]
                (when sender
-                 (sender (rpc/json-serialize serde {:jsonrpc "2.0" :method method :params params}))
+                 (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
         transport-meta (dissoc req-meta ::mcp/exchange-fn
                                ::mcp/send-to-client ::mcp/in-flight-key)]
@@ -57,7 +56,7 @@
           (send "notifications/message" (h.logging/message-params level logger msg data))))
       (report-progress [_ msg]
         (boolean
-         (when-let [token (get-in params [:_meta :progressToken])]
+         (when-let [token (era/meta-get _meta "progressToken")]
            (send "notifications/progress" (assoc msg :progressToken token)))))
       (req-cancelled-future [_]
         cancelled))))
@@ -88,7 +87,7 @@
 (defn- finish
   "Converts a raw handler result to the modern wire result."
   [result rpc-session _meta]
-  (let [server-info (::mcp/server-info @rpc-session)
+  (let [server-info (mcp/server-info @rpc-session)
         client-capabilities (era/meta-get _meta era/meta-client-capabilities)]
     (-> (if (m/input-required? result)
           (input-required/input-required->result client-capabilities result)
@@ -118,7 +117,7 @@
 
        (and (some? (era/meta-get _meta era/meta-log-level))
             (nil? (h.logging/parse-level (era/meta-get _meta era/meta-log-level))))
-       (c/invalid-params (str "Invalid " era/meta-log-level " value"))))))
+       (c/invalid-params {:invalid [era/meta-log-level]} (str "Invalid " era/meta-log-level " value"))))))
 
 (defn wrap-modern-request
   "Middleware for modern request handlers: validates _meta, installs the
@@ -130,8 +129,7 @@
           error (validate-meta _meta @context)]
       (if error
         error
-        (let [req-meta (assoc req-meta
-                              ::mcp/exchange-fn create-exchange)]
+        (let [req-meta (assoc req-meta ::mcp/exchange-fn create-exchange)]
           (papply (handler context req-meta params) finish context _meta))))))
 
 (defn wrap-cacheable
@@ -143,7 +141,7 @@
     (papply (handler context req-meta params)
             (fn [result]
               (if (and (result-map? result) (= "complete" (:resultType result "complete")))
-                (let [{:keys [ttl-ms scope]} (:cache (::mcp/server-info @context))]
+                (let [{:keys [ttl-ms scope]} (:cache (mcp/server-info @context))]
                   (cond-> result
                     (not (contains? result :ttlMs)) (assoc :ttlMs (or ttl-ms 0))
                     (not (contains? result :cacheScope)) (assoc :cacheScope (or scope "private"))))
@@ -152,22 +150,20 @@
 (def cacheable-methods
   #{"tools/list" "prompts/list" "resources/list" "resources/read" "resources/templates/list" "server/discover"})
 
-(def notification-methods
-  "Modern client notifications (handled without _meta validation)."
-  #{"notifications/cancelled"})
-
 (defn modern-table
   "Builds the modern dispatch table from the shared (era-neutral) handlers."
   [shared]
-  (-> (reduce-kv (fn [acc method handler]
+  (-> (reduce-kv (fn [acc method [handler kind]]
                    (assoc acc method
-                          (if (notification-methods method)
-                            handler
-                            (cond-> (wrap-modern-request handler)
-                              (cacheable-methods method) wrap-cacheable))))
+                          (if (= :notification kind)
+                            [handler :notification]
+                            [(cond-> (wrap-modern-request handler)
+                               (cacheable-methods method) wrap-cacheable)
+                             kind])))
                  {}
                  shared)
-      (assoc "server/discover" (-> discover/discover
-                                   wrap-modern-request
-                                   wrap-cacheable)
-             "subscriptions/listen" (wrap-modern-request subscriptions/listen))))
+      (assoc "server/discover" [(-> discover/discover
+                                    wrap-modern-request
+                                    wrap-cacheable)
+                                :request]
+             "subscriptions/listen" [(wrap-modern-request subscriptions/listen) :request])))

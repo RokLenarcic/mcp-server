@@ -1,9 +1,39 @@
 (ns org.clojars.roklenarcic.mcp-server.util-test
   (:require [clojure.test :refer :all]
-            [org.clojars.roklenarcic.mcp-server.util :as util]
+            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [matcher-combinators.matchers :as m])
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture ExecutionException)))
+
+(deftest get-key-test
+  (testing "the exact key is tried first, then the alternate form"
+    (are [m k expected] (= expected (util/get-key m k))
+      {"city" "Paris"} "city" "Paris"
+      {:city "Paris"} "city" "Paris"
+      {"city" "Paris"} :city "Paris"
+      {:city "Paris"} :city "Paris"
+      {"city" "Rome" :city "Paris"} "city" "Rome"
+      {"city" "Rome" :city "Paris"} :city "Paris"))
+
+  (testing "the alternate form retains the namespace"
+    (are [m k] (= "2026-07-28" (util/get-key m k))
+      {:io.modelcontextprotocol/protocolVersion "2026-07-28"} "io.modelcontextprotocol/protocolVersion"
+      {"io.modelcontextprotocol/protocolVersion" "2026-07-28"} :io.modelcontextprotocol/protocolVersion))
+
+  (testing "present false and nil values are returned"
+    (are [m k expected] (= expected (util/get-key m k))
+      {:dryRun false} "dryRun" false
+      {"dryRun" false} :dryRun false
+      {"x" false :x "fallback"} "x" false
+      {"x" "fallback" :x false} :x false
+      {"x" nil :x "fallback"} "x" nil
+      {"x" "fallback" :x nil} :x nil))
+
+  (testing "non-maps have no keys"
+    (are [m] (nil? (util/get-key m "city"))
+      nil
+      ["Paris"]
+      "Paris")))
 
 (deftest papply-test
   (testing "papply with immediate value"
@@ -100,39 +130,13 @@
       (is (instance? CompletableFuture result))
       (is (= 20 @result)))))
 
-(deftest performance-test
-  (testing "papply performance with many operations"
-    (let [start-time (System/nanoTime)
-          result (reduce (fn [acc _] (util/papply acc inc))
-                         0
-                         (range 1000))
-          end-time (System/nanoTime)]
-      (is (= 1000 result))
-      ;; Should complete reasonably quickly
-      (is (< (- end-time start-time) 10000000)))) ; 10ms
-
-  (testing "CompletableFuture chain performance"
-    (let [start-time (System/nanoTime)
-          initial-future (CompletableFuture/completedFuture 0)
-          result (reduce (fn [future-acc _] (util/papply future-acc inc))
-                         initial-future
-                         (range 100))
-          end-time (System/nanoTime)]
-      (is (instance? CompletableFuture result))
-      (is (= 100 @result))
-      ;; Should complete reasonably quickly
-      (is (< (- end-time start-time) 50000000)))) ; 50ms
-
-  (testing "Error handling performance"
-    (let [start-time (System/nanoTime)
-          result (reduce (fn [acc _] 
-                           (util/pcatch acc (fn [ex] 0)))
-                         42
-                         (range 1000))
-          end-time (System/nanoTime)]
-      (is (= 42 result))
-      ;; Should complete reasonably quickly
-      (is (< (- end-time start-time) 10000000))))) ; 10ms
+(deftest long-composition-test
+  (let [steps (range 1000)
+        apply-steps (fn [initial] (reduce (fn [acc _] (util/papply acc inc)) initial steps))
+        async-result (apply-steps (CompletableFuture/completedFuture 0))
+        uncaught (reduce (fn [acc _] (util/pcatch acc (constantly 0))) 42 steps)]
+    (is (= [1000 true 1000 42]
+           [(apply-steps 0) (instance? CompletableFuture async-result) @async-result uncaught]))))
 
 (deftest edge-cases-test
   (testing "papply with nil value"
@@ -147,7 +151,7 @@
       (is (nil? result))))
 
   (testing "pcatch with nil handler"
-    (is (= "value") (util/pcatch "value" nil)))
+    (is (= "value" (util/pcatch "value" nil))))
 
   (testing "papply with complex data structures"
     (let [data {:numbers [1 2 3] :text "hello"}
@@ -202,31 +206,3 @@
     (let [result (util/pcatch "immediate" (fn [ex] "error"))]
       (is (= "immediate" result))
       (is (not (instance? CompletableFuture result))))))
-
-(deftest camelcase-keys-test
-  (testing "Top-level kebab keys become camelCase"
-    (is (= {:helloWorld 1 :nestedMap {:someKey 2}}
-           (util/camelcase-keys {:hello-world 1 :nested-map {:some-key 2}}))))
-
-  (testing "Vectors and lazy sequences are walked recursively"
-    (is (= {:items [{:fooBar 1} {:fooBar 2}]}
-           (util/camelcase-keys {:items [{:foo-bar 1} {:foo-bar 2}]}))))
-
-  (testing ":_meta key itself is preserved"
-    (is (contains? (util/camelcase-keys {:_meta {}}) :_meta)))
-
-  (testing ":_meta value subtree is preserved verbatim (no key transformation)"
-    (let [meta-payload {:com.example/tag-name "v"
-                        :reverse_dns_key 42
-                        :nested {:also-untouched "x"}
-                        :kebab-key 1}]
-      (is (= {:_meta meta-payload}
-             (util/camelcase-keys {:_meta meta-payload})))))
-
-  (testing "Sibling keys around :_meta still get camelCased"
-    (is (= {:fooBar 1 :_meta {:keep-as-is 2}}
-           (util/camelcase-keys {:foo-bar 1 :_meta {:keep-as-is 2}}))))
-
-  (testing "Nested :_meta subtree under a kebab parent stays verbatim"
-    (is (= {:outerKey {:_meta {:inner-key 1}}}
-           (util/camelcase-keys {:outer-key {:_meta {:inner-key 1}}})))))

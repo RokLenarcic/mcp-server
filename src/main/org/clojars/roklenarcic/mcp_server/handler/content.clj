@@ -1,28 +1,45 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.content
   "Conversion of content, resource and message protocol objects to plain
    MCP wire-shaped maps."
-  (:require [clojure.java.io :as io]
-            [clojure.tools.logging :as log]
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire to-role-list ?assoc]])
-  (:import (java.io ByteArrayOutputStream InputStream)
+            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire to-role-list ?assoc papply]])
+  (:import (java.io InputStream)
            (java.util Base64)))
 
 (defn base64-encode
   "Encodes binary content to base64 string.
    
    Parameters:
-   - c: content to encode (string, byte array, or InputStream)
+   - c: content to encode: a string (returned unchanged, assumed to be base64
+     already), a byte array, or an InputStream (read fully, then closed).
+     Other types throw ex-info.
    
+   The optional limit is in raw bytes and applies only to InputStream values.
    Returns base64 encoded string."
-  [c]
-  (cond
-    (string? c) c
-    (bytes? c) (.encodeToString (Base64/getEncoder) c)
-    :else (let [out (ByteArrayOutputStream.)]
-            (io/copy c out)
-            (base64-encode (.toByteArray out)))))
+  ([c] (base64-encode c nil))
+  ([c stream-limit]
+   (cond
+     (string? c) c
+     (bytes? c) (.encodeToString (Base64/getEncoder) c)
+     (instance? InputStream c) (with-open [^InputStream in c]
+                                 (base64-encode (bounded/read-bytes in mcp/max-content-stream-bytes stream-limit)))
+     :else (throw (ex-info "base64-encode accepts a string, byte array or InputStream"
+                           {:class (some-> c class .getName)})))))
+
+(defn convert-result
+  "Converts a handler result (possibly a future), turning an over-limit binary
+   stream into a JSON-RPC error without swallowing other conversion errors."
+  [result convert & args]
+  (papply result (fn [response]
+                   (try (apply convert response args)
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data e)))
+                            (c/internal-error nil "Binary content stream exceeds the configured size limit")
+                            (throw e)))))))
 
 (defn proto->resource
   "Converts a protocol resource object to MCP wire format.
@@ -32,26 +49,27 @@
    - o: resource object implementing ResourceContents protocol
    
    Returns a map in MCP resource format."
-  [base-uri o]
-  (let [body (p/-res-body o)
-        resource (?assoc {}
-                         :uri (or (p/-res-uri o) base-uri)
-                         :mimeType (p/-res-mime o)
-                         :_meta (p/-res-meta o))]
-    (cond
-      (string? body) (assoc resource :text body)
-      (or (bytes? body) (instance? InputStream body)) (assoc resource :blob (base64-encode body))
-      :else (do
-              (log/error "Cannot convert resource body of type:" (class body))
-              (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {}))))))
+  ([base-uri o] (proto->resource base-uri o nil))
+  ([base-uri o stream-limit]
+   (let [body (p/-res-body o)
+         resource (?assoc {}
+                          :uri (or (p/-res-uri o) base-uri)
+                          :mimeType (p/-res-mime o)
+                          :_meta (p/-res-meta o))]
+     (cond
+       (string? body) (assoc resource :text body)
+       (or (bytes? body) (instance? InputStream body)) (assoc resource :blob (base64-encode body stream-limit))
+       :else (do
+               (log/error "Cannot convert resource body of type:" (class body))
+               (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {})))))))
 
-(defn- content-fields [o]
+(defn- content-fields [o stream-limit]
   (cond
     (satisfies? p/ImageContent o)
-    (?assoc {:type "image" :data (base64-encode (p/-con-data o))} :mimeType (p/-con-mime-type o))
+    (?assoc {:type "image" :data (base64-encode (p/-con-data o) stream-limit)} :mimeType (p/-con-mime-type o))
 
     (satisfies? p/AudioContent o)
-    (?assoc {:type "audio" :data (base64-encode (p/-aud-data o))} :mimeType (p/-aud-mime-type o))
+    (?assoc {:type "audio" :data (base64-encode (p/-aud-data o) stream-limit)} :mimeType (p/-aud-mime-type o))
 
     (satisfies? p/TextContent o)
     (?assoc {:type "text"} :text (p/-con-text o))
@@ -60,7 +78,7 @@
     (assoc (p/-link-resource o) :type "resource_link")
 
     (satisfies? p/EmbeddedResourceContent o)
-    {:type "resource" :resource (proto->resource nil (p/-embedded-resource o))}))
+    {:type "resource" :resource (proto->resource nil (p/-embedded-resource o) stream-limit)}))
 
 (defn proto->content
   "Converts a protocol content object to MCP wire format.
@@ -69,14 +87,15 @@
    - o: content object (Content, ResourceContents, or string)
    
    Returns a map in MCP content format."
-  [o]
-  (let [o (cond
-            (satisfies? p/Content o) o
-            (string? o) (c/text-content o)
-            (satisfies? p/ResourceContents o) (c/embedded-content o)
-            :else (c/text-content (str o)))]
-    (when-let [block (content-fields o)]
-      (?assoc block :annotations (annotations->wire (p/-con-annotations o)) :_meta (p/-con-meta o)))))
+  ([o] (proto->content o nil))
+  ([o stream-limit]
+   (let [o (cond
+             (satisfies? p/Content o) o
+             (string? o) (c/text-content o)
+             (satisfies? p/ResourceContents o) (c/embedded-content o)
+             :else (c/text-content (str o)))]
+     (when-let [block (content-fields o stream-limit)]
+       (?assoc block :annotations (annotations->wire (p/-con-annotations o)) :_meta (p/-con-meta o))))))
 
 (defn ->content-vector
   "Converts content objects to a vector of MCP content format.
@@ -85,12 +104,13 @@
    - o: content object(s) - can be single object, vector, or ToolErrorResponse
    
    Returns a vector of content maps in MCP format."
-  [o]
-  (log/trace "Converting to content vector - input type:" (type o))
-  (cond
-    (satisfies? p/ToolErrorResponse o) (->content-vector (p/-err-contents o))
-    (sequential? o) (mapv proto->content o)
-    :else (->content-vector [o])))
+  ([o] (->content-vector o nil))
+  ([o stream-limit]
+   (log/trace "Converting to content vector - input type:" (type o))
+   (cond
+     (satisfies? p/ToolErrorResponse o) (->content-vector (p/-err-contents o) stream-limit)
+     (sequential? o) (mapv #(proto->content % stream-limit) o)
+     :else (->content-vector [o] stream-limit))))
 
 (defn proto->message
   "Converts a protocol message object to MCP wire format.
@@ -99,11 +119,12 @@
    - o: message object (Message or Content)
    
    Returns a map in MCP message format."
-  [o]
-  (let [role (when (satisfies? p/Message o) (p/-msg-role o))
-        content (if (satisfies? p/Message o) (p/-msg-content o) o)]
-    (?assoc {:content (proto->content content)}
-            :role (first (to-role-list role)))))
+  ([o] (proto->message o nil))
+  ([o stream-limit]
+   (let [role (when (satisfies? p/Message o) (p/-msg-role o))
+         content (if (satisfies? p/Message o) (p/-msg-content o) o)]
+     (?assoc {:content (proto->content content stream-limit)}
+             :role (first (to-role-list role))))))
 
 (defn sampling-params
   "Converts a sampling request to wire-shaped sampling/createMessage params."

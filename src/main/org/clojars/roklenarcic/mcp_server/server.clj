@@ -3,10 +3,12 @@
    It includes session management, handler registration, and server lifecycle management."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as h.completions]
+            [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.handler.prompts :as h.prompts]
@@ -18,13 +20,14 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
-            [org.clojars.roklenarcic.mcp-server.util :as util :refer [map-of ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias map-of ?assoc]]
+            [org.clojars.roklenarcic.mcp-tools :as tools])
   (:import (java.util.concurrent Executors)))
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
-  (-> {"notifications/cancelled" handler/handle-request-cancelled
-       "completion/complete" h.completions/handler}
+  (-> {"notifications/cancelled" [handler/handle-request-cancelled :notification]
+       "completion/complete" [h.completions/handler :request]}
       h.resources/add-resources-handlers
       h.prompts/add-prompt-handlers
       h.tools/add-tool-handlers))
@@ -35,6 +38,11 @@
    (per-request _meta, protocol version 2026-07-28)."
   (rpc/->Dispatch (l.dispatch/legacy-table shared-functions)
                   (h.modern/modern-table shared-functions)))
+
+(defn- plain-dispatch
+  "Makes a plain map (pre 2026-07-28 API) the legacy table, with the default modern table."
+  [table]
+  (rpc/->Dispatch (l.dispatch/wrap-table table) (:modern mcp-functions)))
 
 (defn add-tool
   "Adds a tool to a session and notifies the client.
@@ -47,7 +55,7 @@
   [session tool-spec]
   (log/info "Adding tool:" (:name tool-spec))
   (mcp-headers/validate-tool! tool-spec)
-  (swap! session update-in [::mcp/handlers :tools] assoc (:name tool-spec) tool-spec)
+  (swap! session update-in [mcp/handlers :tools] assoc (:name tool-spec) tool-spec)
   session)
 
 (defn remove-tool
@@ -60,7 +68,7 @@
    Returns the session atom."
   [session tool-name]
   (log/info "Removing tool:" tool-name)
-  (swap! session update-in [::mcp/handlers :tools] dissoc tool-name)
+  (swap! session update-in [mcp/handlers :tools] dissoc tool-name)
   session)
 
 (defn add-prompt
@@ -73,7 +81,7 @@
    Returns the session atom."
   [session prompt-spec]
   (log/info "Adding prompt:" (:name prompt-spec))
-  (swap! session update-in [::mcp/handlers :prompts] assoc (:name prompt-spec) (h.prompts/->prompt prompt-spec))
+  (swap! session update-in [mcp/handlers :prompts] assoc (:name prompt-spec) (h.prompts/->prompt prompt-spec))
   session)
 
 (defn remove-prompt
@@ -86,7 +94,7 @@
    Returns the updated session atom."
   [session prompt-name]
   (log/info "Removing prompt:" prompt-name)
-  (swap! session update-in [::mcp/handlers :prompts] dissoc prompt-name)
+  (swap! session update-in [mcp/handlers :prompts] dissoc prompt-name)
   session)
 
 (defn set-roots-changed-callback
@@ -100,9 +108,9 @@
   [session callback]
   (if callback
     (do (log/info "Setting roots changed callback")
-        (swap! session update ::mcp/handlers assoc :roots-changed-callback callback))
+        (swap! session update mcp/handlers assoc :roots-changed-callback callback))
     (do (log/info "Unsetting roots changed callback")
-        (swap! session update ::mcp/handlers dissoc :roots-changed-callback)))
+        (swap! session update mcp/handlers dissoc :roots-changed-callback)))
   session)
 
 (defn add-resource-template
@@ -114,7 +122,8 @@
    - name: programmatic name for the template
    - description: description of what the template provides
    - mime-type: MIME type of resources created from this template
-   - annotations: (optional) additional metadata annotations
+   - annotations: (optional) MCP Annotations map (:audience, :priority, :lastModified).
+   A template with the same name as an existing one replaces it.
 
     Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
@@ -134,8 +143,10 @@
    (let [spec (-> {:uriTemplate uri-template :name name :description description :mimeType mime-type}
                   (?assoc :annotations annotations :title title :_meta _meta :icons icons))]
      (swap! session update-in
-            [::mcp/handlers :resource-templates]
-            (fn [templates] (conj (or templates []) (h.resources/->resource-template spec)))))
+            [mcp/handlers :resource-templates]
+            (fn [templates]
+              (conj (filterv #(not= name (:name %)) templates)
+                    (h.resources/->resource-template spec)))))
    session))
 
 (defn remove-resource-template
@@ -149,7 +160,7 @@
   [session template-name]
   (log/info "Removing resource template:" template-name)
   (swap! session update-in
-         [::mcp/handlers :resource-templates]
+         [mcp/handlers :resource-templates]
          (fn [templates] (filterv #(not= template-name (:name %)) templates)))
   session)
 
@@ -169,7 +180,7 @@
    Returns the updated session atom."
   [session ref-type ref-name handler]
   (log/info "Adding completion handler for" ref-type ref-name)
-  (swap! session update-in [::mcp/handlers :completions] assoc [ref-type ref-name] handler)
+  (swap! session update-in [mcp/handlers :completions] assoc [ref-type ref-name] handler)
   session)
 
 (defn remove-completion
@@ -183,7 +194,7 @@
    Returns the session atom."
   [session ref-type ref-name]
   (log/info "Removing completion handler for" ref-type ref-name)
-  (swap! session update-in [::mcp/handlers :completions] dissoc [ref-type ref-name])
+  (swap! session update-in [mcp/handlers :completions] dissoc [ref-type ref-name])
   session)
 
 (defn set-completion-handler
@@ -204,10 +215,10 @@
   (if handler
     (do
       (log/info "Setting default completion handler")
-      (swap! session update ::mcp/handlers assoc :def-completion handler))
+      (swap! session update mcp/handlers assoc :def-completion handler))
     (do
       (log/info "Unsetting default completion handler")
-      (swap! session update ::mcp/handlers dissoc :def-completion)))
+      (swap! session update mcp/handlers dissoc :def-completion)))
   session)
 
 (defn set-resources-handler
@@ -222,10 +233,10 @@
   (if resources-proto
     (do
       (log/info "Setting resources handler")
-      (swap! session update ::mcp/handlers assoc :resources resources-proto))
+      (swap! session update mcp/handlers assoc :resources resources-proto))
     (do
       (log/info "Unsetting resources handler")
-      (swap! session update ::mcp/handlers dissoc :resources)))
+      (swap! session update mcp/handlers dissoc :resources)))
   session)
 
 (defn make-dispatch
@@ -265,10 +276,10 @@
        (assoc-method method handler :legacy)
        (assoc-method method handler :modern)))
   ([dispatch method handler era]
-   (let [dispatch (if (rpc/dispatch? dispatch) dispatch (rpc/->Dispatch dispatch (:modern mcp-functions)))]
+   (let [dispatch (if (rpc/dispatch? dispatch) dispatch (plain-dispatch dispatch))]
      (case era
-       :legacy (assoc-in dispatch [:legacy method] (l.client/wrap-check-init handler))
-       :modern (assoc-in dispatch [:modern method] (h.modern/wrap-modern-request handler))))))
+       :legacy (assoc-in dispatch [:legacy method] [(l.client/wrap-check-init handler) :request])
+       :modern (assoc-in dispatch [:modern method] [(h.modern/wrap-modern-request handler) :request])))))
 
 (defn add-async-to-dispatch
   "Makes every function in the dispatch table run asynchronously with the provided executor.
@@ -298,7 +309,7 @@
     (nil? dispatch) (make-dispatch)
     (rpc/dispatch? dispatch) dispatch
     :else (do (log/warn "Plain map dispatch table is treated as the legacy table; the default modern (2026-07-28) table is used alongside it. Use make-dispatch and assoc-method to customize both.")
-              (rpc/->Dispatch dispatch (:modern mcp-functions)))))
+              (plain-dispatch dispatch))))
 
 (defn make-session
   "Creates a mutable server context atom. Modern requests share this atom;
@@ -310,15 +321,18 @@
    - json-serialization: json-rpc/JSONSerialization instance (see json package namespaces for implementations)
 
    Optional params (they have defaults):
-   - context is a map of anything you want available to handlers
-     ::mcp/supported-versions selects a non-empty subset of implemented MCP
-     versions for every transport using this context; defaults to all versions.
+   - context is a map of application data and server configuration. See
+     `org.clojars.roklenarcic.mcp-server` for supported keys, including protocol
+      version selection, resource limits, and development-only exception message exposure.
    - dispatch is RPC dispatch table, use make-dispatch to make your own"
   ([server-info json-serialization context]
    (make-session server-info json-serialization context nil))
   ([server-info json-serialization context dispatch]
    (doto (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
-             (assoc ::mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
+             (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
+             (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 128))
+                    mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 256))
+                    mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context)))
              (assoc ::mcp/subscriptions (h.subscriptions/registry))
              (atom))
      (add-watch ::subscriptions h.subscriptions/template-watcher))))
@@ -341,7 +355,7 @@
     (when-not (and (integer? page-size) (pos? page-size))
       (throw (ex-info "page-size must be a positive integer or nil"
                       {:page-size page-size}))))
-  (swap! session assoc ::mcp/page-size page-size)
+  (swap! session assoc mcp/page-size page-size)
   session)
 
 (defn set-params-validator
@@ -366,9 +380,9 @@
   [session validator]
   (if validator
     (do (log/info "Setting tool params validator")
-        (swap! session assoc ::mcp/params-validator validator))
+        (swap! session assoc mcp/params-validator validator))
     (do (log/info "Unsetting tool params validator")
-        (swap! session dissoc ::mcp/params-validator)))
+        (swap! session dissoc mcp/params-validator)))
   session)
 
 (defn start-server-on-streams
@@ -378,10 +392,13 @@
    - session-template: session template to use for creating the actual session
    - input-stream: input stream to read JSON-RPC messages from
    - output-stream: output stream to write JSON-RPC responses to
-   - opts: options map with optional keys:
-     - :client-req-timeout-ms: timeout in milliseconds for client request roundtrips
+    - opts: options map with optional keys:
+      - :client-req-timeout-ms: timeout in milliseconds for client request roundtrips
+      - :max-line-bytes: maximum UTF-8 bytes per incoming JSON-RPC line, excluding
+        its terminator (default nil, unlimited)
    
-   The server will run until the input stream is closed or the thread is interrupted.
+   The server will run until input ends, a line exceeds the configured limit,
+   or the thread is interrupted.
    Interrupting the thread will cause the server to stop gracefully."
   [session-template input-stream output-stream opts]
   (streams/run session-template input-stream output-stream opts))
@@ -463,7 +480,10 @@
   ([name version instructions]
    (server-info name version instructions nil))
   ([name version instructions logging]
-   (map-of name version logging instructions)))
+   (let [logging (when (some? logging)
+                   (or (h.logging/parse-level logging)
+                       (throw (ex-info "logging must be a valid MCP log level or nil" {:logging logging}))))]
+     (map-of name version logging instructions))))
 
 (defn server-info-ext
   "Extends a server-info map with optional MCP 2025-11-25 implementation metadata.
@@ -521,56 +541,14 @@
   (-> (map-of name description required-args optional-args handler)
       (?assoc :title title :_meta _meta :icons icons)))
 
-(defn str-schema
-  "Creates a string JSON schema.
-   
-   Parameters:
-   - description: schema description
-   - format: string format (e.g., 'email', 'uri', 'date-time')
-   - enum: (optional) allowed values vector
-   - pattern: (optional) regex pattern string
-   - min-length: (optional) minimum string length
-   - max-length: (optional) maximum string length"
-  ([description format]
-   (str-schema description format nil nil nil nil))
-  ([description format enum pattern min-length max-length]
-   (?assoc {} :type "string" :description description :format format :enum enum :pattern pattern
-           :minLength min-length :maxLength max-length)))
-
-(defn num-schema
-  "Creates a number JSON schema.
-   
-   Parameters:
-   - description: schema description
-   - minimum: (optional) minimum value
-   - maximum: (optional) maximum value
-   - exclusive-minimum: (optional) exclusive minimum value
-   - exclusive-maximum: (optional) exclusive maximum value
-   - multiple-of: (optional) number must be multiple of this value"
-  ([description] (num-schema description nil nil nil nil nil))
-  ([description minimum maximum exclusive-minimum exclusive-maximum multiple-of]
-   (?assoc {} :description description :minimum minimum :maximum maximum :exclusiveMinimum exclusive-minimum
-           :exclusiveMaximum exclusive-maximum :multipleOf multiple-of :type "number")))
-
-(defn int-schema
-  "Creates an integer JSON schema.
-   
-   Parameters:
-   - description: schema description
-   - minimum: (optional) minimum value
-   - maximum: (optional) maximum value
-   - exclusive-minimum: (optional) exclusive minimum value
-   - exclusive-maximum: (optional) exclusive maximum value
-   - multiple-of: (optional) number must be multiple of this value"
-  ([description] (int-schema description nil nil nil nil nil))
-  ([description minimum maximum exclusive-minimum exclusive-maximum multiple-of]
-   (?assoc {} :description description :minimum minimum :maximum maximum
-           :exclusiveMinimum exclusive-minimum :exclusiveMaximum exclusive-maximum
-           :multipleOf multiple-of :type "integer")))
-
-(defn bool-schema
-  [description]
-  {:type "boolean" :description description})
+(defalias str-schema tools/str-schema)
+(defalias num-schema tools/num-schema)
+(defalias int-schema tools/int-schema)
+(defalias bool-schema tools/bool-schema)
+(defalias arr-schema tools/arr-schema)
+(defalias obj-schema tools/obj-schema)
+(defalias tool-annotations tools/tool-annotations)
+(defalias tool tools/tool)
 
 (defn mcp-header
   "Marks a property schema to be mirrored by clients into the
@@ -590,127 +568,3 @@
       (throw (ex-info (str "Invalid x-mcp-header " (pr-str header-name) ": " (str/join "; " errors))
                       {:header header-name :schema schema :errors errors})))
     (assoc schema :x-mcp-header header-name)))
-
-(defn arr-schema
-  "Creates an array JSON schema.
-   
-   Parameters:
-   - description: schema description
-   - item-schema: schema for array items
-   - unique?: (optional) whether items must be unique
-   - min-items: (optional) minimum number of items
-   - max-items: (optional) maximum number of items"
-  ([description item-schema] (arr-schema description item-schema nil nil nil))
-  ([description item-schema unique? min-items max-items]
-   (?assoc {}
-           :items item-schema :uniqueItems unique? :minItems min-items :maxItems max-items
-           :type "array" :description description)))
-
-(defn obj-schema
-  "Creates an object JSON schema.
-   
-   Parameters:
-   - description: schema description
-   - properties: map of property names to schemas
-   - required: vector of required property names
-   - additionalProperties: (optional) whether additional properties are allowed
-   - patternProperties: (optional) map of regex patterns to schemas"
-  ([description properties required]
-   (obj-schema description properties required nil nil))
-  ([description properties required additionalProperties patternProperties]
-   (?assoc {}
-           :description description :properties properties :required required :type "object"
-           :additionalProperties additionalProperties :patternProperties patternProperties)))
-
-(defn tool-annotations
-  "Creates a ToolAnnotations map (MCP wire keys) for the :annotations option of
-   the tool function. All hints are optional; omitted hints are left out.
-
-   Optional keyword arguments:
-   - :title - human-readable title for the tool
-   - :read-only-hint - the tool does not modify its environment
-   - :destructive-hint - the tool may perform destructive updates
-   - :idempotent-hint - repeated calls with the same arguments have no
-     additional effect
-   - :open-world-hint - the tool interacts with an open world of external
-     entities"
-  [& {:keys [title read-only-hint destructive-hint idempotent-hint open-world-hint]}]
-  (?assoc {}
-          :title title
-          :readOnlyHint read-only-hint
-          :destructiveHint destructive-hint
-          :idempotentHint idempotent-hint
-          :openWorldHint open-world-hint))
-
-(defn tool
-  "Creates a tool specification for registration with the server.
-
-   A tool is a function that can be called by the client with structured parameters.
-
-   Parameters:
-   - name: tool name (string)
-   - description: tool description (string)
-   - input-schema: object JSON schema describing the tool's input parameters
-   - handler: tool handler function (fn [exchange params] ...)
-
-   Optional keyword arguments (MCP 2025-06-18):
-   - :title - human-readable display name; clients SHOULD prefer it over name
-     when present
-   - :annotations - tool behavior hints map with wire keys (:readOnlyHint,
-     :destructiveHint, :idempotentHint, :openWorldHint, :title), see
-     tool-annotations
-   - :output-schema - object JSON Schema describing the structure of
-     :structuredContent the tool returns. When provided, handlers should
-     return values built with core/tool-result so the wire response carries
-     :structuredContent in addition to :content.
-   - :_meta - map of arbitrary metadata to attach to this tool. Keys
-     under :_meta are preserved verbatim on the wire.
-
-   Optional keyword arguments (MCP 2025-11-25):
-   - :icons - vector of icon maps for display in user interfaces. Each map
-     has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon).
-
-   JSON Schema supports the following types and constraints:
-
-   Basic Types:
-   - string: Text values
-   - number: Numeric values (integers and floats)
-   - integer: Whole numbers only
-   - boolean: true/false values
-   - array: Lists of items
-   - object: Complex structured data
-   - null: Null values
-
-   Type Combinations:
-   - anyOf: Value must match one of several schemas
-   - oneOf: Value must match exactly one of several schemas
-   - allOf: Value must match all the specified schemas
-
-   String Constraints:
-   - enum: Restrict to specific allowed values
-   - pattern: Regular expression validation
-   - minLength/maxLength: String length constraints
-   - format: Standard formats like \"email\", \"uri\", \"date-time\", etc.
-
-   Numeric Constraints:
-   - minimum/maximum: Value bounds
-   - exclusiveMinimum/exclusiveMaximum: Exclusive bounds
-   - multipleOf: Must be multiple of specified number
-
-   Array Constraints:
-   - items: Schema for array elements
-   - minItems/maxItems: Array length constraints
-   - uniqueItems: Whether items must be unique
-
-   Object Constraints:
-   - properties: Define object properties
-   - required: Specify required properties
-   - additionalProperties: Control extra properties
-   - patternProperties: Properties matching patterns"
-  [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
-  (?assoc {:name name :description description :inputSchema input-schema :handler handler}
-          :title title
-          :annotations annotations
-          :outputSchema output-schema
-          :_meta _meta
-          :icons icons))

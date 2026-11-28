@@ -1,4 +1,4 @@
-{:source-paths ["../../../src/apps" "src"]
+{:source-paths ["../../../src/apps" "../../../src/shared" "src"]
  :dependencies [[funcool/promesa "11.0.678"]]
  :builds {:melody {:target :browser
                    :output-dir "../../../target/apps-example/js"

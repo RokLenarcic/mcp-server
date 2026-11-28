@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
+            [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
   (:import (clojure.lang ExceptionInfo)))
 
@@ -93,11 +94,10 @@
 (deftest resources-subscribe-test
   (testing "Subscribe to resource"
     (let [session (atom {::mcp/handlers {:resources (lookup/lookup-map true)}})
-          exchange (server/exchange session)
-          resource-obj {:uri "file:///test.txt"}]
-      (is (= {} (l.resources/subscribe exchange resource-obj)))
+          _ (lookup/add-resource session (c/resource-desc "file:///test.txt" "Test" "A test" "text/plain" nil) (constantly nil))]
+      (is (= {} (l.resources/subscribe-request session {} {:uri "file:///test.txt"})))
       (is (= #{"file:///test.txt"} (::mcp/resource-subscriptions @session)))
-      (is (= {} (l.resources/unsubscribe exchange resource-obj)))
+      (is (= {} (l.resources/unsubscribe-request session {} {:uri "file:///test.txt"})))
       (is (= #{} (::mcp/resource-subscriptions @session))))))
 
 (deftest resources-templates-list-test
@@ -111,7 +111,7 @@
                     :name "Text Files"
                     :description "Text file template"
                     :mimeType "text/plain"
-                    :annotations [{:audience [:user] :priority 1.0}]}
+                    :annotations {:audience ["user"] :priority 1.0}}
           session (atom {::mcp/handlers {:resource-templates [template]}})
           result (resources/templates-list session {} {})]
       (is (match? {:resourceTemplates [template]} result)))))
@@ -198,7 +198,7 @@
   (testing "Resources list changed notification"
     (let [notifications (atom [])
           send-fn (fn [session method params] (swap! notifications conj {:method method :params params}))
-          session (atom {::mcp/initialized? true})
+          session (atom {::mcp/initialized? true ::mcp/handlers {:resources (lookup/lookup-map true)}})
           _ (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification send-fn]
               (l.resources/notify-changed-list session))]
       (is (match? [{:method "notifications/resources/list_changed" :params nil}]
@@ -208,22 +208,27 @@
   (testing "Convert resource template with annotations"
     (let [template {:uriTemplate "file:///{name}.txt"
                     :name "Text Files"
-                    :annotations [{:audience [:user :assistant] :priority 1.0}]}
+                    :annotations {:audience [:user :assistant] :priority 1.0}}
           converted (#'resources/->resource-template template)]
-      (is (match? {:uriTemplate "file:///{name}.txt"
-                   :name "Text Files"
-                   :annotations [{:audience ["user" "assistant"] :priority 1.0}]}
-                  converted))))
+      (is (= {:uriTemplate "file:///{name}.txt"
+              :name "Text Files"
+              :annotations {:audience ["user" "assistant"] :priority 1.0}}
+             converted))))
 
   (testing "Convert resource template without annotations"
     (let [template {:uriTemplate "file:///{name}.txt"
                     :name "Text Files"
                     :annotations nil}
           converted (#'resources/->resource-template template)]
-      (is (match? {:uriTemplate "file:///{name}.txt"
-                   :name "Text Files"
-                   :annotations nil}
-                  converted)))))
+      (is (= {:uriTemplate "file:///{name}.txt"
+              :name "Text Files"}
+             converted))))
+
+  (testing "Non-map annotations are rejected"
+    (is (thrown? ExceptionInfo
+                 (#'resources/->resource-template {:uriTemplate "file:///{name}.txt"
+                                                   :name "Text Files"
+                                                   :annotations [{:audience [:user]}]})))))
 
 (deftest get-resource-result-test
   (testing "Convert resource response to MCP format"
@@ -329,3 +334,64 @@
                             ;; Missing :handler key
                             }]
       (is (thrown? Exception (resources/resources-read nil invalid-resource))))))
+
+(deftest notify-changed-list-without-list-changed-test
+  (testing "No list changed notification when the provider does not support them"
+    (let [notifications (atom [])
+          resources (reify res/Resources
+                      (supports-list-changed? [_] false))
+          session (atom {::mcp/initialized? true ::mcp/handlers {:resources resources}})]
+      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
+                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
+        (l.resources/notify-changed-list session))
+      (is (empty? @notifications)))))
+
+(deftest legacy-subscription-support-test
+  (testing "subscribe and unsubscribe return method not found when subscriptions are not supported"
+    (let [handlers (l.resources/add-subscription-handlers {})
+          session (atom {::mcp/handlers {:resources (lookup/lookup-map false)}})]
+      (are [method] (= (c/->JSONRPCError -32601 (format "Method '%s' not found." method) nil)
+                       ((first (get handlers method)) session {} {:uri "file:///test.txt"}))
+        "resources/subscribe"
+        "resources/unsubscribe")))
+
+  (testing "unsubscribe works after the resource has been removed"
+    (let [session (atom {::mcp/handlers {:resources (lookup/lookup-map true)}})
+          _ (lookup/add-resource session (c/resource-desc "file:///test.txt" "Test" "A test" "text/plain" nil) (constantly nil))]
+      (is (= {} (l.resources/unsubscribe-request session {} {:uri "file:///test.txt"})))
+      (is (= {} (l.resources/subscribe-request session {} {:uri "file:///test.txt"})))
+      (lookup/remove-resource session "file:///test.txt")
+      (is (= {} (l.resources/unsubscribe-request session {} {:uri "file:///test.txt"})))
+      (is (= #{} (::mcp/resource-subscriptions @session)))))
+
+  (testing "unsubscribe requires a string uri"
+    (let [session (atom {::mcp/handlers {:resources (lookup/lookup-map true)}})]
+      (is (= (c/invalid-params "Param 'uri' needs to be a string.")
+             (l.resources/unsubscribe-request session {} {:uri 1}))))))
+
+(deftest subscribe-request-validation-test
+  (let [session (atom {::mcp/handlers {:resources (lookup/lookup-map true)}})]
+    (testing "subscribe to an unknown resource is a resource not found error"
+      (is (= (c/resource-not-found "file:///missing.txt")
+             (l.resources/subscribe-request session {} {:uri "file:///missing.txt"}))))
+
+    (testing "subscribe requires a string uri"
+      (is (= (c/invalid-params "Param 'uri' needs to be a string.")
+             (l.resources/subscribe-request session {} {:uri 1}))))))
+
+(deftest wrap-resource-uri-fallback-test
+  (testing "the requested uri is passed on when get-resource omits :uri"
+    (let [provider (reify res/Resources
+                     (get-resource [_ _ _] {:handler (fn [_ _] "body")}))
+          session (atom {::mcp/handlers {:resources provider}})
+          handler (resources/wrap-resource (fn [_ resource] (:uri resource)))]
+      (is (= "file:///x.txt" (handler session {} {:uri "file:///x.txt"}))))))
+
+(deftest add-resource-template-replaces-same-name-test
+  (testing "a template with the same name replaces the existing one"
+    (let [session (atom {::mcp/handlers {}})]
+      (server/add-resource-template session "file:///{a}" "same" "first" "text/plain")
+      (server/add-resource-template session "file:///{b}" "same" "second" "text/plain")
+      (is (= [{:uriTemplate "file:///{b}" :name "same" :description "second" :mimeType "text/plain"}]
+             (get-in @session [::mcp/handlers :resource-templates]))))))
+

@@ -40,3 +40,21 @@
                                                   "input-required is only supported under MCP 2026-07-28"))
                           {:completion response})}
                {:invocation @seen :result result}))))))
+
+(deftest completion-resource-ref-test
+  (testing "resource refs are routed by :uri to a specific handler"
+    (let [seen (atom nil)
+          handler (fn [_ _ _ _] (reset! seen :specific) (c/completion-resp ["file-a"]))
+          context (atom {::mcp/handlers {:completions {["ref/resource" "file:///a"] handler}}})
+          result (completions/do-completion context nil
+                                            {:ref {:type "ref/resource" :uri "file:///a"}
+                                             :argument {:name "path" :value "f"}})]
+      (is (= {:invocation :specific :result {:completion (c/completion-resp ["file-a"])}}
+             {:invocation @seen :result result}))))
+
+  (testing "the general handler receives the resource uri as its target"
+    (let [context (atom {::mcp/handlers {:def-completion (fn [_ _ target _ _ _] (c/completion-resp [target]))}})]
+      (is (= {:completion (c/completion-resp ["file:///a"])}
+             (completions/do-completion context nil
+                                        {:ref {:type "ref/resource" :uri "file:///a"}
+                                         :argument {:name "path" :value "f"}}))))))

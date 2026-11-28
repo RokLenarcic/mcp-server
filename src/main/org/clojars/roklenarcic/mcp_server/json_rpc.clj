@@ -1,11 +1,11 @@
 (ns org.clojars.roklenarcic.mcp-server.json-rpc
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
-  (:import (clojure.lang IAtom)
-           (java.util.concurrent CompletableFuture)
+  (:import (clojure.lang IAtom IDeref)
+           (java.util.concurrent CompletableFuture CompletionException)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defprotocol JSONSerialization
@@ -24,12 +24,12 @@
    
    Returns a session map with all core MCP configuration."
   [base-context server-info serde dispatch-table]
-  (merge #::mcp {:server-info server-info
-                 :serde serde
-                 :dispatch-table dispatch-table
-                 :handlers {}
-                 :in-flight {}
-                 :logging-level (:logging server-info)}
+  (merge {mcp/server-info server-info
+          mcp/serde serde
+          mcp/dispatch-table dispatch-table
+          mcp/handlers {}
+          ::mcp/in-flight {}
+          ::mcp/logging-level (:logging server-info)}
          base-context))
 
 (defn update-inflight [context f id & args]
@@ -49,7 +49,7 @@
    ::mcp/in-flight-key (modern HTTP, where wire IDs can repeat), else the
    JSON-RPC request ID."
   [req-meta]
-  (get req-meta ::mcp/in-flight-key (::mcp/request-id req-meta)))
+  (get req-meta ::mcp/in-flight-key (mcp/request-id req-meta)))
 
 (defn cancelled-future
   "Returns the request's cancellation future from the in-flight map, or nil
@@ -75,6 +75,24 @@
     (if modern? (:modern dispatch) (:legacy dispatch))
     (when-not modern? dispatch)))
 
+(defn resolve-method
+  "Resolves a parsed method against a dispatch table map whose values are
+   [handler type] pairs (where type is :request, :notification, or nil for either).
+
+   Returns:
+   - the handler function when it should be invoked
+   - a JSONRPCError when a request should fail before dispatch
+     (method not found, or a notification method called with an id)
+   - nil when a notification should be ignored without calling a handler"
+  [dispatch-table item-type method]
+  (if-let [[handler kind] (get dispatch-table method)]
+    (cond
+      (or (nil? kind) (= kind item-type)) handler
+      (= :request item-type) (c/invalid-request nil (format "Method '%s' is a notification and must not have an id." method))
+      :else nil)
+    (when (= :request item-type)
+      (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil))))
+
 (defn make-error-response
   "Creates a JSON-RPC error response map.
    
@@ -87,9 +105,9 @@
    Returns a JSON-RPC error response map."
   ([error-code message id] (make-error-response error-code message nil id))
   ([error-code message data id]
-   (?assoc {:jsonrpc "2.0"
-            :error (?assoc {:code error-code :message message} :data data)}
-           :id id)))
+   {:jsonrpc "2.0"
+    :error (?assoc {:code error-code :message message} :data data)
+    :id id}))
 
 (defn make-response
   "Creates a JSON-RPC success response map.
@@ -115,28 +133,44 @@
   ([id] (invalid-request nil id))
   ([data id] (make-error-response p/INVALID_REQUEST "Invalid Request" data id)))
 
+(def ^:private internal-error-message "Internal server error")
+
+(defn internal-error-response
+  "Creates a generic JSON-RPC internal error response without exception details."
+  [id]
+  (make-error-response p/INTERNAL_ERROR internal-error-message id))
+
+(defn unwrap-exception
+  "Unwraps CompletionException layers that have a cause."
+  ^Throwable [^Throwable error]
+  (if-let [cause (when (instance? CompletionException error) (ex-cause error))]
+    (recur cause)
+    error))
+
+(defn- expose-error-messages? [context]
+  (mcp/expose-error-messages? (if (instance? IDeref context) @context context)))
+
+(defn- exception-error [cause expose-message?]
+  (c/internal-error nil (or (when (true? expose-message?) (not-empty (ex-message cause)))
+                            internal-error-message)))
+
 (defn wrap-error
-  "Wraps a handler with error handling middleware that catches exceptions
-   and converts them to JSON-RPC error responses.
-   
-   Parameters:
-   - handler: the handler function to wrap
-   - logging-level: logging level for caught exceptions
-   
-   Returns a wrapped handler function."
-  [handler logging-level]
-  (fn error-middleware [context req-meta params]
-    (try
-      (let [resp (handler context req-meta params)]
-        (if (instance? CompletableFuture resp)
-          (.exceptionally ^CompletableFuture resp
-                          (fn [e]
-                            (log/logp logging-level e "Error in handler")
-                            (c/internal-error nil (ex-message e))))
-          resp))
-      (catch Exception e
-        (log/logp logging-level e "Error in handler")
-        (c/internal-error nil (ex-message e))))))
+  "Catches handler exceptions, logs their causes at `logging-level`, and returns
+   JSON-RPC internal errors. The optional `:expose-message?` boolean overrides
+   the session's `mcp/expose-error-messages?` setting for this handler."
+  ([handler logging-level] (wrap-error handler logging-level nil))
+  ([handler logging-level options]
+   (fn error-middleware [context req-meta params]
+     (let [recover (fn [e]
+                     (let [cause (unwrap-exception e)]
+                       (log/logp logging-level cause "Error in handler")
+                       (exception-error cause (get options :expose-message? (expose-error-messages? context)))))]
+       (try
+         (let [resp (handler context req-meta params)]
+           (if (instance? CompletableFuture resp)
+             (.exceptionally ^CompletableFuture resp recover)
+             resp))
+         (catch Exception e (recover e)))))))
 
 (defn wrap-executor
   "Wraps a handler to run asynchronously using the provided executor.
@@ -195,40 +229,57 @@
   [parsed dispatch-table context req-meta]
   (let [{:keys [id error method params item-type]} parsed
         req-meta (-> req-meta
-                     (?assoc ::mcp/request-id id)
-                     (assoc ::mcp/operation
+                     (?assoc mcp/request-id id)
+                     (assoc mcp/operation
                             (case method
                               ("tools/call" "prompts/get") {:method method :name (:name params)}
                               "resources/read" {:method method :uri (:uri params)}
                               {:method method})))
-        key (when id (in-flight-key req-meta))
-        handle-ex (fn [e]
-                    (log/error e "Error handling request ID" id)
-                    (make-error-response p/INTERNAL_ERROR (ex-message e) id))]
+        key (when id (in-flight-key req-meta))]
     (log/debug "Handling parsed message - method:" method "type:" item-type "id:" id)
     (case item-type
       :error {:jsonrpc "2.0" :error error :id id}
-      (do
-        ;; keep a cancellation future the transport may have registered up front
-        (update-inflight context (fn [m k] (update m k #(or % (CompletableFuture.)))) key)
-        (let [handler (get dispatch-table method (method-not-found-handler method))
-              ^CompletableFuture cancelled (cancelled-future context req-meta)
-              recover (fn [e]
-                        (update-inflight context dissoc key)
-                        (when (and id (not (and cancelled (.isDone cancelled))))
-                          (handle-ex e)))
-              finish (fn [resp]
-                       (when-let [response (obj->jrpc-resp context resp key)]
-                         (assoc response :id id)))]
-          (try
-            (let [result (when-not (and cancelled (.isDone cancelled))
-                           (handler context req-meta params))]
-              (if (instance? CompletableFuture result)
-                (-> ^CompletableFuture result
-                    (.thenApply finish)
-                    (.exceptionally recover))
-                (finish result)))
-            (catch Exception e (recover e))))))))
+      (let [resolved (resolve-method dispatch-table item-type method)]
+        (cond
+          (instance? JSONRPCError resolved)
+          (let [^CompletableFuture cancelled (cancelled-future context req-meta)]
+            (when cancelled
+              (update-inflight context dissoc key))
+            (when-not (and cancelled (.isDone cancelled))
+              (make-response resolved id)))
+
+          (nil? resolved)
+          (do (log/debugf "Ignoring notification for method '%s'" method)
+              nil)
+
+          :else
+          (do
+            ;; keep a cancellation future the transport may have registered up front
+            (update-inflight context (fn [m k] (update m k #(or % (CompletableFuture.)))) key)
+            (let [^CompletableFuture cancelled (cancelled-future context req-meta)
+                  recover (fn [e]
+                            (update-inflight context dissoc key)
+                            (let [cause (unwrap-exception e)
+                                  cancelled? (and cancelled (.isDone cancelled))]
+                              (log/logp (if cancelled? :debug :error) cause
+                                        "Error handling JSON-RPC" item-type method "ID" id)
+                              (when (and id (not cancelled?))
+                                (make-response (exception-error cause (expose-error-messages? context)) id))))
+                  finish (fn [resp]
+                           (when-let [response (obj->jrpc-resp context resp key)]
+                             (assoc response :id id)))]
+              (try
+                (let [result (when-not (and cancelled (.isDone cancelled))
+                               ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
+                               (if (not (or (nil? params) (map? params)))
+                                 (c/invalid-params "Params must be an object")
+                                 (resolved context req-meta params)))]
+                  (if (instance? CompletableFuture result)
+                    (-> ^CompletableFuture result
+                        (.thenApply finish)
+                        (.exceptionally recover))
+                    (finish result)))
+                (catch Exception e (recover e))))))))))
 
 (defn parse-string [msg serde] (-> serde (json-deserialize msg) p/object->requests))
 
@@ -253,7 +304,7 @@
      (-> dispatch-table
          (with-middleware middleware-stack :legacy)
          (with-middleware middleware-stack :modern))
-     (update-vals dispatch-table #(apply-middleware % middleware-stack))))
+     (update-vals dispatch-table #(update % 0 apply-middleware middleware-stack))))
   ([dispatch-table middleware-stack era]
    (when-not (#{:legacy :modern} era)
      (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))
@@ -265,9 +316,11 @@
                        {:era era}))))))
 
 (defn send-notification
-  "Sends notification to the client."
+  "Sends notification to the client. Dropped when the session has no client transport."
   [rpc-session method params]
   (let [{::mcp/keys [send-to-client serde]} @rpc-session]
-    (log/debug "Sending notification:" method "with params:" (some? params))
-    (send-to-client (json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
+    (if send-to-client
+      (do (log/debug "Sending notification:" method "with params:" (some? params))
+          (send-to-client (json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))
+      (log/debug "No client transport, dropping notification:" method))
     nil))

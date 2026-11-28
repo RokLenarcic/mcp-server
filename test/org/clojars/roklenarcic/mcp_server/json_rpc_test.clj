@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.json-rpc-test
   (:require [clojure.test :refer :all]
+            [clojure.tools.logging.test :as log-test]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
@@ -9,7 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
-  (:import (java.util.concurrent CompletableFuture Executor ExecutionException)))
+  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)))
 
 (def test-serde (charred/serde {}))
 
@@ -197,11 +198,18 @@
                     :message "Invalid Request"}
             :id 101
             :jsonrpc "2.0"}
-           (rpc/invalid-request "missing field" 101)))))
+           (rpc/invalid-request "missing field" 101))))
+
+  (testing "Invalid request without a known id carries an explicit null id"
+    (is (= {:error {:code -32600
+                    :message "Invalid Request"}
+            :id nil
+            :jsonrpc "2.0"}
+           (rpc/invalid-request nil)))))
 
 (deftest handle-parsed-test
   (testing "Valid method dispatch"
-    (let [dispatch-table {"test-method" (fn [context req-meta params] {:success true})}
+    (let [dispatch-table {"test-method" [(fn [context req-meta params] {:success true}) :request]}
           context (atom {})
           request (parse/->request "test-method" {} 1)
           response (rpc/handle-parsed request dispatch-table context nil)]
@@ -220,7 +228,7 @@
 
   (testing "Notification handling"
     (let [handled (atom false)
-          dispatch-table {"test-notification" (fn [context req-meta params] (reset! handled true))}
+          dispatch-table {"test-notification" [(fn [context req-meta params] (reset! handled true)) :notification]}
           context (atom {})
           notification (parse/->notification "test-notification" {})]
       (is (nil? (rpc/handle-parsed notification dispatch-table context nil)))
@@ -228,7 +236,7 @@
 
   (testing "CompletableFuture response"
     (let [future-result (CompletableFuture/completedFuture {:async true})
-          dispatch-table {"async-method" (fn [context req-meta params] future-result)}
+          dispatch-table {"async-method" [(fn [context req-meta params] future-result) :request]}
           context (atom {})
           request (parse/->request "async-method" {} 1)
           response (rpc/handle-parsed request dispatch-table context nil)]
@@ -245,13 +253,63 @@
       (is (= -32600 (get-in response [:error :code])))
       (is (= 123 (:id response))))))
 
+(defn- logged-exceptions []
+  (into [] (keep (fn [{:keys [level throwable]}] (when throwable [level throwable]))) (log-test/the-log)))
+
+(deftest handler-exception-response-test
+  (let [failure (ex-info "Private detail" {:private true})
+        request (parse/->request "test" {} "req-1")
+        run (fn [context handler]
+              (log-test/with-log
+                (let [resp (rpc/handle-parsed request {"test" [handler :request]} context {})]
+                  {:response (if (instance? CompletableFuture resp) @resp resp)
+                   :inflight (rpc/inflight-map context)
+                   :logged (logged-exceptions)})))
+        throwing (fn [& _] (throw failure))
+        failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. (CompletionException. failure))))]
+    (are [expose? handler message]
+         (= {:response {:jsonrpc "2.0" :id "req-1" :error {:code -32603 :message message}}
+             :inflight {}
+             :logged [[:error failure]]}
+            (run (atom {::mcp/expose-error-messages? expose?}) handler))
+      nil throwing "Internal server error"
+      nil failed "Internal server error"
+      true throwing "Private detail"
+      true failed "Private detail"
+      "true" failed "Internal server error")
+    (testing "explicitly returned errors keep their message and data"
+      (is (= {:response {:jsonrpc "2.0" :id "req-1"
+                         :error {:code -32603 :message "Try again" :data {:retry true}}}
+              :inflight {} :logged []}
+             (run (atom {}) (constantly (c/internal-error {:retry true} "Try again"))))))))
+
+(deftest failed-notification-and-cancelled-request-test
+  (let [failure (ex-info "Handler failed" {})
+        context (atom {::mcp/expose-error-messages? true})]
+    (testing "notification exceptions are logged without responding"
+      (log-test/with-log
+        (let [response (rpc/handle-parsed (parse/->notification "test" {})
+                                          {"test" [(fn [& _] (throw failure)) :notification]}
+                                          context {})]
+          (is (= {:response nil :logged [[:error failure]]}
+                 {:response response :logged (logged-exceptions)})))))
+    (testing "a request that fails after cancellation still gets no response"
+      (log-test/with-log
+        (let [pending (CompletableFuture.)
+              reply (rpc/handle-parsed (parse/->request "test" {} 1)
+                                       {"test" [(constantly pending) :request]} context {})]
+          (.complete (rpc/cancelled-future context {::mcp/request-id 1}) "gone")
+          (.completeExceptionally pending (CompletionException. failure))
+          (is (= {:response nil :inflight {} :logged [[:debug failure]]}
+                 {:response @reply :inflight (rpc/inflight-map context) :logged (logged-exceptions)})))))))
+
 (deftest cancelled-before-dispatch-test
   (let [cancelled (doto (CompletableFuture.) (.complete "disconnected"))
         inflight (atom {::mcp/in-flight {1 cancelled}})
         context inflight
         called (atom false)
         response (rpc/handle-parsed (parse/->request "mutate" {} 1)
-                                    {"mutate" (fn [& _] (reset! called true))} context {})]
+                                    {"mutate" [(fn [& _] (reset! called true)) :request]} context {})]
     (is (= {:called? false :response nil :inflight {}}
            {:called? @called :response response :inflight (rpc/inflight-map context)}))))
 
@@ -262,7 +320,7 @@
         context (atom {::mcp/in-flight {1 cancelled}})
         called (atom false)
         handler (rpc/wrap-executor (fn [& _] (reset! called true)) executor)
-        response (rpc/handle-parsed (parse/->request "mutate" {} 1) {"mutate" handler} context {})]
+        response (rpc/handle-parsed (parse/->request "mutate" {} 1) {"mutate" [handler :request]} context {})]
     (.complete cancelled "disconnected")
     ;; Stdio cancellation removes the entry; queued work must retain its future.
     (rpc/update-inflight context dissoc 1)
@@ -358,12 +416,12 @@
       (is (= "m1-m2-original" (wrapped {} {} {})))))
 
   (testing "Apply middleware to dispatch table"
-    (let [dispatch-table {"method1" (fn [ctx req-meta params] "result1")
-                          "method2" (fn [ctx req-meta params] "result2")}
+    (let [dispatch-table {"method1" [(fn [ctx req-meta params] "result1") :request]
+                          "method2" [(fn [ctx req-meta params] "result2") :request]}
           middleware (fn [handler] (fn [ctx req-meta params] (str "wrapped-" (handler ctx req-meta params))))
           wrapped-table (rpc/with-middleware dispatch-table [middleware])]
-      (is (= "wrapped-result1" ((get wrapped-table "method1") {} {} {})))
-      (is (= "wrapped-result2" ((get wrapped-table "method2") {} {} {})))))
+      (is (= "wrapped-result1" ((first (get wrapped-table "method1")) {} {} {})))
+      (is (= "wrapped-result2" ((first (get wrapped-table "method2")) {} {} {})))))
 
   (testing "Vector-style middleware"
     (let [handler (fn [ctx req-meta params] "original")
@@ -375,11 +433,11 @@
   (let [handler (fn [& _] "original")
         middleware (fn [handler]
                      (fn [& args] (str "wrapped-" (apply handler args))))
-        legacy {"test" handler}
-        modern {"test" handler}
+        legacy {"test" [handler :request]}
+        modern {"test" [handler :request]}
         dispatch (rpc/->Dispatch legacy modern)
         results (fn [dispatch]
-                  (mapv #((get (rpc/dispatch-for dispatch %) "test") nil nil nil) [false true]))]
+                  (mapv #((first (get (rpc/dispatch-for dispatch %) "test")) nil nil nil) [false true]))]
     (are [actual expected] (= expected (results actual))
       (rpc/with-middleware dispatch [middleware]) ["wrapped-original" "wrapped-original"]
       (rpc/with-middleware dispatch [middleware] :legacy) ["wrapped-original" "original"]
@@ -387,32 +445,37 @@
     (is (= [true true]
            [(identical? modern (:modern (rpc/with-middleware dispatch [middleware] :legacy)))
             (identical? legacy (:legacy (rpc/with-middleware dispatch [middleware] :modern)))]))
-    (is (= "wrapped-original" ((get (rpc/with-middleware legacy [middleware] :legacy) "test") nil nil nil)))
+    (is (= "wrapped-original" ((first (get (rpc/with-middleware legacy [middleware] :legacy) "test")) nil nil nil)))
     (are [table era] (thrown? clojure.lang.ExceptionInfo (rpc/with-middleware table [middleware] era))
       legacy :modern
       dispatch :unknown
       legacy :unknown)))
 
 (deftest error-middleware-test
-  (testing "Wrap handler with error handling"
-    (let [handler (fn [ctx req-meta params] (throw (RuntimeException. "test error")))
-          wrapped (rpc/wrap-error handler :info)
-          result (wrapped {} {} {})]
-      (is (instance? org.clojars.roklenarcic.mcp_server.core.JSONRPCError result))
-      (is (= parse/INTERNAL_ERROR (:code result)))
-      (is (= "test error" (:message result)))))
-
-  (testing "Wrap handler that returns CompletableFuture"
-    (let [failed-future (CompletableFuture.)
-          _ (.completeExceptionally failed-future (RuntimeException. "async error"))
-          handler (fn [ctx req-meta params] failed-future)
-          wrapped (rpc/wrap-error handler :info)
-          result (wrapped {} {} {})]
-      (is (instance? CompletableFuture result))
-      (let [resolved @result]
-        (is (instance? org.clojars.roklenarcic.mcp_server.core.JSONRPCError resolved))
-        (is (= parse/INTERNAL_ERROR (:code resolved)))
-        (is (= "async error" (:message resolved)))))))
+  (let [failure (ex-info "Private detail" {})
+        run (fn [handler context opts]
+              (log-test/with-log
+                (let [wrapped (apply rpc/wrap-error handler :error opts)
+                      response (wrapped context {} {})
+                      async? (instance? CompletableFuture response)]
+                  {:response (if async? @response response) :async? async? :logged (logged-exceptions)})))
+        throwing (fn [& _] (throw failure))
+        failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. failure)))
+        dev {::mcp/expose-error-messages? true}
+        generic "Internal server error"]
+    (are [handler context options async? message]
+         (= {:response (c/internal-error nil message) :async? async? :logged [[:error failure]]}
+            (run handler context options))
+      throwing {} [] false generic
+      failed {} [] true generic
+      failed (atom dev) [] true "Private detail"
+      throwing {} [{:expose-message? true}] false "Private detail"
+      failed dev [{:expose-message? false}] true generic
+      throwing dev [{:expose-message? nil}] false generic)
+    (testing "the opt-in still returns a generic string for missing or empty exception messages"
+      (doseq [cause [(NullPointerException.) (Exception. "") (CompletionException. nil nil)]]
+        (is (= {:response (c/internal-error nil generic) :async? false :logged [[:error cause]]}
+               (run (fn [& _] (throw cause)) dev [])))))))
 
 (deftest method-not-found-handler-test
   (testing "Method not found handler"
@@ -521,3 +584,79 @@
     (is (= -32602 parse/INVALID_PARAMS))
     (is (= -32603 parse/INTERNAL_ERROR))
     (is (= -32002 parse/RESOURCE_NOT_FOUND))))
+
+(deftest send-notification-without-transport-test
+  (is (nil? (rpc/send-notification (atom {}) "notifications/test" nil))))
+
+(deftest typed-dispatch-entries-test
+  (let [calls (atom [])
+        req-handler (fn [_ _ params] (swap! calls conj [:req params]) {:ok true})
+        notif-handler (fn [_ _ params] (swap! calls conj [:notif params]) nil)
+        any-handler (fn [_ _ params] (swap! calls conj [:any params]) {:any true})
+        table {"op/run" [req-handler :request]
+               "notifications/ping" [notif-handler :notification]
+               "op/either" [any-handler nil]}
+        run (fn [msg]
+              (reset! calls [])
+              (let [ctx (atom {})
+                    resp (rpc/handle-parsed msg table ctx {})]
+                {:resp resp :calls @calls :in-flight (rpc/inflight-map ctx)}))]
+    (are [msg expected] (= expected (run msg))
+      (parse/->request "op/run" {:x 1} 1)
+      {:resp {:jsonrpc "2.0" :result {:ok true} :id 1}
+       :calls [[:req {:x 1}]]
+       :in-flight {}}
+
+      (parse/->notification "op/run" {:x 1})
+      {:resp nil :calls [] :in-flight nil}
+
+      (parse/->notification "notifications/ping" {:x 2})
+      {:resp nil :calls [[:notif {:x 2}]] :in-flight nil}
+
+      (parse/->request "notifications/ping" {:x 2} 2)
+      {:resp {:jsonrpc "2.0"
+              :error {:code parse/INVALID_REQUEST
+                      :message "Method 'notifications/ping' is a notification and must not have an id."}
+              :id 2}
+       :calls []
+       :in-flight nil}
+
+      (parse/->request "op/either" {:x 3} 3)
+      {:resp {:jsonrpc "2.0" :result {:any true} :id 3}
+       :calls [[:any {:x 3}]]
+       :in-flight {}}
+
+      (parse/->notification "op/either" {:x 3})
+      {:resp nil :calls [[:any {:x 3}]] :in-flight nil}
+
+      (parse/->request "nope/missing" {} 5)
+      {:resp {:jsonrpc "2.0"
+              :error {:code parse/METHOD_NOT_FOUND
+                      :message "Method 'nope/missing' not found."}
+              :id 5}
+       :calls []
+       :in-flight nil}
+
+      (parse/->notification "nope/missing" {})
+      {:resp nil :calls [] :in-flight nil})
+
+    (testing "pre-registered in-flight key is cleaned up when a notification method is called as a request"
+      (let [ctx (atom {})
+            key (Object.)]
+        (rpc/update-inflight ctx assoc key (CompletableFuture.))
+        (is (= {:code parse/INVALID_REQUEST :in-flight {}}
+               {:code (get-in (rpc/handle-parsed (parse/->request "notifications/ping" {} 9)
+                                                 table ctx {::mcp/in-flight-key key})
+                              [:error :code])
+                :in-flight (rpc/inflight-map ctx)}))))
+
+    (testing "with-middleware preserves handler types on pair entries"
+      (let [seen (atom [])
+            mw (fn [h] (fn [ctx meta params] (swap! seen conj (:method (::mcp/operation meta))) (h ctx meta params)))
+            wrapped (rpc/with-middleware table [mw])
+            ctx (atom {})]
+        (rpc/handle-parsed (parse/->request "op/run" {} 1) wrapped ctx {})
+        (rpc/handle-parsed (parse/->notification "notifications/ping" {}) wrapped ctx {})
+        (rpc/handle-parsed (parse/->notification "op/run" {}) wrapped ctx {})
+        (rpc/handle-parsed (parse/->notification "op/either" {}) wrapped ctx {})
+        (is (= ["op/run" "notifications/ping" "op/either"] @seen))))))

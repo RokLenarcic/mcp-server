@@ -5,17 +5,26 @@
             [deps-deploy.deps-deploy :as deps-deploy]))
 
 (def lib 'org.clojars.roklenarcic/mcp-server)
+(def apps-lib 'org.clojars.roklenarcic/mcp-apps)
 (def version (format "1.0.%s" (b/git-count-revs nil)))
 
-(defn create-opts [cli-opts aliases]
+(defn- artifact-opts [cli-opts basis artifact classes src-dirs src-pom]
   (let [target (:target cli-opts "target")
-        scm (cond (:tag cli-opts) {:tag (:tag cli-opts)}
-                  version {:tag (str "v" version)})]
-    (merge {:basis (b/create-basis {:aliases aliases})
-            :lib lib :version version :class-dir (str target "/classes") :target target
-            :src-dirs ["src/main"] :resource-dirs ["resources"] :scm scm
-            :jar-file (format "%s/%s-%s.jar" target (name lib) version)}
+        release (:version cli-opts version)]
+    (merge {:basis basis
+            :lib artifact :version release :class-dir (str target "/" classes) :target target
+            :src-dirs src-dirs :src-pom src-pom :scm {:tag (:tag cli-opts (str "v" release))}
+            :jar-file (format "%s/%s-%s.jar" target (name artifact) release)}
            cli-opts)))
+
+(defn create-opts [cli-opts aliases]
+  (artifact-opts cli-opts (b/create-basis {:aliases aliases}) lib "classes"
+                 ["src/main" "src/shared"] "build/pom-template.xml"))
+
+(defn- apps-opts [cli-opts]
+  ;; Only the server artifact should bring in the root project's JVM deps.
+  (artifact-opts cli-opts (b/create-basis {:root nil :user nil :project nil}) apps-lib "apps-classes"
+                 ["src/apps" "src/shared"] "build/pom-apps-template.xml"))
 
 (defn clean [opts] (b/delete {:path "target"}) opts)
 
@@ -36,28 +45,37 @@
   (b/copy-dir {:src-dirs (into (:src-dirs opts) (:resource-dirs opts))
                :target-dir (:class-dir opts)}))
 
-(defn ci "Run the CI pipeline of tests (and build the JAR)." [opts]
-  (test opts)
-  (-> (create-opts opts [])
-      (clean)
-      (doto (b/write-pom)
-        (copy-sources))
-      (b/jar)))
+(defn- build-jar [{:keys [class-dir] :as opts}]
+  (b/delete {:path class-dir})
+  (b/write-pom opts)
+  (copy-sources opts)
+  (b/jar opts))
 
-(defn jar "Build the JAR without running tests." [opts]
-  (-> (create-opts opts [])
-      (clean)
-      (doto (b/write-pom)
-        (copy-sources))
-      (b/jar)))
+(defn jar "Build the server JAR without running tests." [opts]
+  (build-jar (create-opts opts [])))
+
+(defn apps-jar "Build the ClojureScript Apps source JAR." [opts]
+  (build-jar (apps-opts opts)))
+
+(defn ci "Run the JVM tests and build both JARs." [opts]
+  (test opts)
+  (jar opts)
+  (apps-jar (select-keys opts [:target :version :tag])))
 
 (defn install "Install the JAR locally." [opts]
-  (-> (create-opts opts [])
-      (b/install)))
+  (b/install (create-opts opts [])))
 
-(defn deploy "Deploy the JAR to Clojars." [opts]
-  (let [{:keys [jar-file]} (create-opts opts [])]
-    (deps-deploy/deploy {:installer :remote
-                         :sign-releases? true
-                         :pom-file (b/pom-path {:lib lib :class-dir (str (:target opts "target") "/classes")})
-                         :artifact jar-file})))
+(defn apps-install "Install the Apps JAR locally." [opts]
+  (b/install (apps-opts opts)))
+
+(defn- deploy-jar [{:keys [jar-file] :as opts}]
+  (deps-deploy/deploy {:installer :remote
+                       :sign-releases? true
+                       :pom-file (b/pom-path opts)
+                       :artifact jar-file}))
+
+(defn deploy "Deploy the server JAR to Clojars." [opts]
+  (deploy-jar (create-opts opts [])))
+
+(defn apps-deploy "Deploy the Apps JAR to Clojars." [opts]
+  (deploy-jar (apps-opts opts)))

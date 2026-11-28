@@ -2,8 +2,12 @@
   "Ring request/response helpers shared by the HTTP transports."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]))
+            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse])
+  (:import (java.io InputStream Reader)
+           (java.nio.charset StandardCharsets)
+           (java.util Locale)))
 
 (def sse-headers
   "Common Ring headers for an SSE response."
@@ -15,22 +19,64 @@
   [req name]
   (get-in req [:headers name]))
 
+(defn- normalize-host [hostname]
+  (when (and (string? hostname) (not (.isBlank ^String hostname)))
+    (.toLowerCase ^String hostname Locale/ROOT)))
+
+(defn host-origin-check
+  "Builds a Ring request predicate from optional hostname and Origin allowlists.
+   A configured host list requires a match; an absent Origin always passes."
+  [allowed-hosts allowed-origins]
+  (let [hosts (when (some? allowed-hosts) (into #{} (keep normalize-host) allowed-hosts))
+        origins (when allowed-origins (set allowed-origins))]
+    (fn [req]
+      (and (or (nil? hosts) (contains? hosts (normalize-host (:server-name req))))
+           (let [origin (header req "origin")]
+             (or (nil? origins) (nil? origin) (contains? origins origin)))))))
+
+(defn- normalize-media-type [media]
+  (.toLowerCase ^String (str/trim media) Locale/ROOT))
+
+(defn- split-header
+  "Split an HTTP list or parameter list without splitting quoted values."
+  [^String value separator]
+  (let [length (.length value)]
+    (loop [i 0 start 0 quoted? false parts []]
+      (if (>= i length)
+        (conj parts (.substring value start))
+        (let [c (.charAt value i)]
+          (cond
+            (and quoted? (= c \\)) (recur (+ i 2) start quoted? parts)
+            (= c \") (recur (inc i) start (not quoted?) parts)
+            (and (not quoted?) (= c separator))
+            (recur (inc i) (inc i) false (conj parts (.substring value start i)))
+            :else (recur (inc i) start quoted? parts)))))))
+
+(defn- quality [params]
+  (if-let [q (some #(second (re-matches #"(?i)\s*q\s*=\s*(.*?)\s*" %)) params)]
+    (if (re-matches #"0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?" q)
+      (parse-double q)
+      0.0)
+    1.0))
+
 (defn accepts?
-  "True when `accept-header` lists `mime-type` or */*."
+  "True when the most specific matching media range has a nonzero quality.
+   An absent Accept header does not advertise support."
   [accept-header mime-type]
-  (boolean
-   (when accept-header
-     (some (fn [^String part]
-             (let [media (-> part (str/split #";") first str/trim)]
-               (or (= media mime-type) (= media "*/*"))))
-           (str/split accept-header #",")))))
+  (let [mime-type (normalize-media-type mime-type)
+        type-range (str (first (str/split mime-type #"/" 2)) "/*")
+        weights (reduce (fn [weights part]
+                          (let [[media & params] (split-header part \;)]
+                            (update weights (normalize-media-type media) (fnil max 0.0) (quality params))))
+                        {} (when accept-header (split-header accept-header \,)))]
+    (pos? (or (weights mime-type) (weights type-range) (weights "*/*") 0))))
 
 (defn json-content-type?
   "True when the request declares Content-Type: application/json."
   [req]
   (boolean
    (when-let [ct (header req "content-type")]
-     (str/starts-with? (str/trim ct) "application/json"))))
+     (= "application/json" (normalize-media-type (first (str/split ct #";" 2)))))))
 
 (defn json-resp
   "Builds a Ring response with `body` serialized as JSON."
@@ -42,8 +88,8 @@
 (defn internal-error-response
   "Builds a minimal internal-error response without retaining exception data."
   [id error]
-  (log/error error "Failed to produce JSON-RPC response")
-  (rpc/make-error-response parse/INTERNAL_ERROR "Internal server error" id))
+  (log/error (rpc/unwrap-exception error) "Failed to produce JSON-RPC response")
+  (rpc/internal-error-response id))
 
 (defn serialize-response
   "Serializes a response, falling back to a minimal internal error if result
@@ -72,19 +118,37 @@
   ([status code message data id serde]
    (json-resp status (rpc/make-error-response code message data id) serde)))
 
-(defn parse-body [req serde]
-  (let [msg (slurp (:body req))]
-    (log/debug "Received message length:" (count msg))
-    (rpc/parse-string msg serde)))
+(defn parse-body
+  ([req serde] (parse-body req serde nil))
+  ([{:keys [body]} serde limit]
+   (let [msg (cond
+               (and limit (instance? InputStream body))
+               (with-open [^InputStream in body]
+                 (String. (bounded/read-bytes in :max-request-body-bytes limit) StandardCharsets/UTF_8))
+
+               (and limit (instance? Reader body))
+               (with-open [^Reader reader body]
+                 (bounded/read-utf8-reader reader :max-request-body-bytes limit))
+
+               (nil? limit) (slurp body :encoding "UTF-8")
+               :else (throw (ex-info "Expected a Ring request body stream or reader" {})))]
+     (log/debug "Received message length:" (count msg))
+     (rpc/parse-string msg serde))))
+
+(defn post-content-type-error [req serde]
+  (when-not (json-content-type? req)
+    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
+                "Content-Type must be application/json" serde)))
+
+(defn not-acceptable [serde media-types]
+  (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
+              (str "Accept must include " media-types) serde))
 
 (defn post-headers-error
-  "Validates common POST headers; returns a Ring error response or nil."
+  "Validates legacy POST headers; returns a Ring error response or nil."
   [req serde]
-  (cond
-    (not (json-content-type? req))
-    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                "Content-Type must be application/json" serde)
-
-    (not (accepts? (header req "accept") "text/event-stream"))
-    (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
-                "Accept must include text/event-stream" serde)))
+  (or (post-content-type-error req serde)
+      (let [accept (header req "accept")]
+        (when-not (and (accepts? accept "application/json")
+                       (accepts? accept "text/event-stream"))
+          (not-acceptable serde "application/json and text/event-stream")))))

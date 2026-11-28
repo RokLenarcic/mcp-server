@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-integration-test
   (:require [charred.api :as json]
             [clj-http.client :as client]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer :all]
             [matcher-combinators.test]
@@ -13,11 +14,9 @@
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.adapter.jetty :as jetty])
-  (:import (java.util.concurrent CompletableFuture CountDownLatch Executors TimeUnit)))
-
-(def test-port 8091)
-(def base-url (str "http://localhost:" test-port))
+  (:import (java.util.concurrent CompletableFuture CountDownLatch TimeUnit)))
 
 (def origin "http://localhost:3000")
 (def post-accept "application/json, text/event-stream")
@@ -25,7 +24,7 @@
 
 (defn create-test-session []
   (server/make-session
-   (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" true)
+   (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" :debug)
    (charred/serde {})
    {}))
 
@@ -36,32 +35,37 @@
          handler (http/ring-handler session-template sessions
                                     {:allowed-origins ["http://localhost:3000" "http://127.0.0.1:3000"]
                                      :client-req-timeout-ms 30000})
-         server (jetty/run-jetty handler {:port test-port :join? false :async? async?})]
-     {:server server :sessions sessions})))
+         server (jetty/run-jetty handler {:port 0 :join? false :async? async?})
+         port (test-in/local-port server)]
+     {:server server :sessions sessions :port port :base-url (str "http://localhost:" port)})))
 
 (defn stop-test-server [server-info]
   (.stop (:server server-info)))
 
 (defn post-request
   ([url body] (post-request url body {}))
-  ([url body headers]
+  ([url body headers] (post-request url body headers {}))
+  ([url body headers opts]
    (client/post url
-                {:body (if (string? body) body (json/write-json-str body))
-                 :headers (merge {"Content-Type" "application/json"
-                                  "Accept" post-accept
-                                  "Origin" origin}
-                                 headers)
-                 :throw-exceptions false})))
+                (merge {:body (if (string? body) body (json/write-json-str body))
+                        :headers (merge {"Content-Type" "application/json"
+                                         "Accept" post-accept
+                                         "Origin" origin}
+                                        headers)
+                        :throw-exceptions false}
+                       opts))))
 
 (defn get-request
   ([url] (get-request url {}))
-  ([url headers]
-   (client/get url {:headers (merge {"Accept" get-accept
-                                     "Origin" origin}
-                                    headers)
-                    :throw-exceptions false
-                    :socket-timeout 2000
-                    :connection-timeout 2000})))
+  ([url headers] (get-request url headers {}))
+  ([url headers opts]
+   (client/get url (merge {:headers (merge {"Accept" get-accept
+                                            "Origin" origin}
+                                           headers)
+                           :throw-exceptions false
+                           :socket-timeout 2000
+                           :connection-timeout 2000}
+                          opts))))
 
 (defn- parse-sse-events
   "Parses an SSE response body into a vector of `{:event-id :data}` maps.
@@ -87,13 +91,22 @@
   [body]
   (mapv :data (parse-sse-events body)))
 
+(defn- read-sse-event [^java.io.BufferedReader reader]
+  (loop [lines []]
+    (when-let [line (.readLine reader)]
+      (if (str/blank? line)
+        (or (when (some #(str/starts-with? % "data: ") lines)
+              (first (parse-sse-events (str/join "\n" lines))))
+            (recur []))
+        (recur (conj lines line))))))
+
 (defn delete-request
   ([url] (delete-request url {}))
   ([url headers]
    (client/delete url {:headers (merge {"Origin" origin} headers)
                        :throw-exceptions false})))
 
-(defn initialize-session []
+(defn initialize-session [{:keys [base-url]}]
   (let [init-request {:jsonrpc "2.0"
                       :method "initialize"
                       :params {:protocolVersion init/server-protocol-version
@@ -111,7 +124,7 @@
 (deftest http-initialization-test
   (testing "POST /mcp without Mcp-Session-Id and a valid initialize request creates a session"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
@@ -137,8 +150,8 @@
 (deftest http-session-management-test
   (testing "Session lifecycle: ping, delete, ping after delete returns 404"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0" :method "ping" :params {} :id 2}
@@ -161,7 +174,7 @@
 (deftest http-cors-test
   (testing "Origin allowlist blocks unknown origins"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
@@ -195,8 +208,8 @@
                                            "add" (+ (:a params) (:b params))
                                            "multiply" (* (:a params) (:b params)))))
           _ (server/add-tool session-template calculator-tool)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0" :method "tools/list" :params {} :id 2}
@@ -240,8 +253,8 @@
                                       {:level "info" :data "piggyback"})
                                      "ok"))
           _ (server/add-tool session-template notify-tool)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
@@ -295,8 +308,8 @@ notification is sent."
                                     (.await latch 5 TimeUnit/SECONDS)
                                     tag)))
           _ (server/add-tool session-template tag-tool)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [send-post (fn [tag req-id]
                           (future
@@ -394,10 +407,10 @@ before dispatch() is invoked."
                                             (deref handler-unblock 5000 nil)
                                             (deliver handler-finished true)
                                             "done")))
-          server-info (start-test-server session-template {:async? true})
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template {:async? true})
+          session-id (initialize-session server-info)]
       (try
-        (with-open [sock (java.net.Socket. "localhost" test-port)]
+        (with-open [sock (java.net.Socket. "localhost" (:port server-info))]
           (.setSoTimeout sock 5000)
           (let [sock-in  (.getInputStream sock)
                 sock-out (.getOutputStream sock)
@@ -407,7 +420,7 @@ before dispatch() is invoked."
                             :params {:name "slow-tool" :arguments {}}})
                 body-bytes (.getBytes ^String body-json "UTF-8")
                 raw-req (str "POST / HTTP/1.1\r\n"
-                             "Host: localhost:" test-port "\r\n"
+                             "Host: localhost:" (:port server-info) "\r\n"
                              "Origin: " origin "\r\n"
                              "Mcp-Session-Id: " session-id "\r\n"
                              "Content-Type: application/json\r\n"
@@ -446,75 +459,41 @@ before dispatch() is invoked."
           (stop-test-server server-info))))))
 
 (deftest http-post-sse-async-completable-future-test
-  (testing "POST request with a handler that returns a CompletableFuture is
-dispatched without blocking the Ring thread (async adapter): post-sse-resp
-attaches a .thenAccept callback that writes the response to the SSE
-stream once the future completes on a different thread. Also verifies
-that a notification sent synchronously by the handler before it returns
-the future still routes to the originating POST-SSE stream via the
-*post-stream* binding."
-    (let [executor (Executors/newSingleThreadExecutor)
-          completion-thread (atom nil)
-          dispatch-thread (atom nil)
-          session-template (create-test-session)
-          async-tool (server/tool "async-notify-then-reply"
-                                  "Sends a notification, then completes its response on a worker executor"
-                                  (server/obj-schema "params"
-                                                     {:msg (server/str-schema "msg" nil)}
-                                                     ["msg"])
-                                  (fn [exchange params]
-                                    (reset! dispatch-thread (.getName (Thread/currentThread)))
-                                    ;; Synchronous notification — must route to the
-                                    ;; POST-SSE stream via the *post-stream* binding
-                                    ;; established by post-sse-resp.
-                                    (rpc/send-notification
-                                     (c/get-session exchange)
-                                     "notifications/message"
-                                     {:level "info" :data (str "starting " (:msg params))})
-                                    ;; Return a CompletableFuture that completes
-                                    ;; on the worker executor — exercises the
-                                    ;; .thenAccept (non-blocking) branch in
-                                    ;; post-sse-resp.
-                                    (CompletableFuture/supplyAsync
-                                     (reify java.util.function.Supplier
-                                       (get [_]
-                                         (Thread/sleep 50)
-                                         (reset! completion-thread
-                                                 (.getName (Thread/currentThread)))
-                                         (:msg params)))
-                                     executor)))
-          _ (server/add-tool session-template async-tool)
-          server-info (start-test-server session-template {:async? true})
-          session-id (initialize-session)]
-      (try
-        (let [response (post-request base-url
-                                     {:jsonrpc "2.0"
-                                      :method "tools/call"
-                                      :params {:name "async-notify-then-reply"
-                                               :arguments {:msg "hello"}}
-                                      :id 200}
-                                     {"Mcp-Session-Id" session-id})
-              events (parse-sse-events (:body response))]
-          (is (= 200 (:status response)))
-          (is (= "text/event-stream" (get-in response [:headers "content-type"])))
-          (is (match? [{"jsonrpc" "2.0"
-                        "method" "notifications/message"
-                        "params" {"level" "info" "data" "starting hello"}}
-                       {"jsonrpc" "2.0"
-                        "result" {"content" [{"type" "text" "text" "hello"}]
-                                  "isError" false}
-                        "id" 200}]
-                      (mapv :data events))
-              "Sync notification and async response both delivered on the POST-SSE stream in order")
-          (is (apply < (mapv :event-id events))
-              "Event IDs strictly increasing across notification + async response")
-          (is (some? @dispatch-thread) "Dispatch thread recorded")
-          (is (some? @completion-thread) "Completion thread recorded")
-          (is (not= @dispatch-thread @completion-thread)
-              "The CompletableFuture completed on the worker executor, not on the dispatch thread — proves the response write went through the .thenAccept callback rather than a blocking deref"))
-        (finally
-          (stop-test-server server-info)
-          (.shutdown executor))))))
+  (let [result (CompletableFuture.)
+        template (create-test-session)
+        tool (server/tool "async-notify-then-reply" "Notify before completing"
+                          (server/obj-schema nil {} [])
+                          (fn [exchange _]
+                            (rpc/send-notification (c/get-session exchange)
+                                                   "notifications/message"
+                                                   {:level "info" :data "starting"})
+                            result))
+        _ (server/add-tool template tool)
+        {:keys [base-url] :as server-info} (start-test-server template {:async? true})]
+    (try
+      (let [session-id (initialize-session server-info)
+            response (post-request base-url
+                                   {:jsonrpc "2.0" :id 200 :method "tools/call"
+                                    :params {:name "async-notify-then-reply" :arguments {}}}
+                                   {"Mcp-Session-Id" session-id}
+                                   {:as :stream :socket-timeout 5000 :connection-timeout 5000})]
+        (with-open [reader (io/reader (:body response))]
+          (let [notification (read-sse-event reader)]
+            (is (match? {:status 200 :headers {"content-type" "text/event-stream"}}
+                        (select-keys response [:status :headers])))
+            (is (false? (.isDone result)) "The notification arrives before the tool finishes")
+            (.complete result "hello")
+            (let [reply (read-sse-event reader)]
+              (is (match? [{"jsonrpc" "2.0" "method" "notifications/message"
+                            "params" {"level" "info" "data" "starting"}}
+                           {"jsonrpc" "2.0" "id" 200
+                            "result" {"content" [{"type" "text" "text" "hello"}] "isError" false}}]
+                          (mapv :data [notification reply])))
+              (is (< (:event-id notification) (:event-id reply)))
+              (is (nil? (read-sse-event reader)) "The final response ends the stream")))))
+      (finally
+        (.complete result "hello")
+        (stop-test-server server-info)))))
 
 (deftest http-resources-integration-test
   (testing "Resource listing and reading over HTTP return SSE-wrapped JSON bodies"
@@ -524,8 +503,8 @@ the future still routes to the originating POST-SSE stream via the
              session-template
              (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil)
              (fn [_ _] "Hello from file!"))
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0" :method "resources/list" :params {} :id 2}
@@ -560,8 +539,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-notification-returns-202-test
   (testing "Notifications and client responses over POST return 202 with no body"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
@@ -576,8 +555,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-sse-test
   (testing "GET /mcp with valid session returns text/event-stream"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (get-request base-url {"Mcp-Session-Id" session-id})]
           (is (= 200 (:status response)))
@@ -588,8 +567,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-sse-queued-delivery-test
   (testing "Server-to-client notifications queued before GET are delivered on connect"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)
           session (http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue two notifications while no SSE stream is attached.
@@ -612,11 +591,32 @@ the future still routes to the originating POST-SSE stream via the
         (finally
           (stop-test-server server-info))))))
 
+(deftest http-async-get-sse-test
+  (let [{:keys [base-url sessions] :as server-info} (start-test-server (create-test-session) {:async? true})]
+    (try
+      (let [session-id (initialize-session server-info)
+            headers {"Mcp-Session-Id" session-id}
+            session (:session (http/get-session sessions session-id))
+            notify! #(rpc/send-notification session "notifications/message" {:level "info" :data %})]
+        (notify! "queued")
+        (let [response (get-request base-url headers {:as :stream})]
+          (with-open [reader (io/reader (:body response))]
+            (let [queued (read-sse-event reader)]
+              (notify! "live")
+              (let [live (read-sse-event reader)]
+                (is (= {:status 200 :type "text/event-stream" :messages ["queued" "live"]}
+                       {:status (:status response)
+                        :type (get-in response [:headers "content-type"])
+                        :messages (mapv #(get-in % [:data "params" "data"]) [queued live])}))
+                (is (= 200 (:status (delete-request base-url headers))))
+                (is (nil? (read-sse-event reader)) "Deleting the session ends the GET stream"))))))
+      (finally (stop-test-server server-info)))))
+
 (deftest http-get-sse-server-request-response-test
   (testing "Server-initiated request via SSE + client POST response completes the pending future"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)
           session (http/get-session (:sessions server-info) session-id)]
       (try
         (let [fut (l.rpc/send-request (:session session) "sampling/createMessage"
@@ -646,9 +646,9 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-sse-cross-session-isolation-test
   (testing "Client response delivered on the wrong session never completes the originating future"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-a-id (initialize-session)
-          session-b-id (initialize-session)
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-a-id (initialize-session server-info)
+          session-b-id (initialize-session server-info)
           session-a (http/get-session (:sessions server-info) session-a-id)]
       (try
         (let [fut-a (l.rpc/send-request (:session session-a) "sampling/createMessage"
@@ -682,8 +682,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-sse-last-event-id-replay-test
   (testing "GET reconnect with Last-Event-ID replays only events newer than the supplied id"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)
           session (http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue three notifications before any SSE stream is attached.
@@ -718,7 +718,7 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-without-session-test
   (testing "GET /mcp without Mcp-Session-Id returns 400"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (get-request base-url)]
           (is (= 400 (:status response))))
@@ -728,7 +728,7 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-unknown-session-test
   (testing "GET /mcp with unknown session id returns 404"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (get-request base-url {"Mcp-Session-Id" "not-a-real-session"})]
           (is (= 404 (:status response))))
@@ -738,20 +738,20 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-get-wrong-accept-test
   (testing "GET /mcp without text/event-stream in Accept returns 406"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
-        (let [response (get-request base-url {"Mcp-Session-Id" session-id
-                                              "Accept" "application/json"})]
-          (is (= 406 (:status response))))
+        (are [accept] (= 406 (:status (get-request base-url {"Mcp-Session-Id" session-id "Accept" accept})))
+          "application/json"
+          "*/*, text/event-stream;q=0")
         (finally
           (stop-test-server server-info))))))
 
 (deftest http-post-wrong-content-type-test
   (testing "POST /mcp without application/json Content-Type returns 400"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0" :method "ping" :params {} :id 9}
@@ -764,22 +764,24 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-post-wrong-accept-test
   (testing "POST /mcp without both required media types in Accept returns 406"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
-        (let [response (post-request base-url
-                                     {:jsonrpc "2.0" :method "ping" :params {} :id 9}
-                                     {"Mcp-Session-Id" session-id
-                                      "Accept" "application/json"})]
-          (is (= 406 (:status response))))
+        (are [accept expected] (= expected (:status (post-request base-url
+                                                                  {:jsonrpc "2.0" :method "ping" :params {} :id 9}
+                                                                  {"Mcp-Session-Id" session-id "Accept" accept})))
+          "application/json" 406
+          "text/event-stream" 406
+          "application/json, text/event-stream;q=0" 406
+          "Application/*, TEXT/*;Q=0.5" 200)
         (finally
           (stop-test-server server-info))))))
 
 (deftest http-batch-requests-test
   (testing "JSON-RPC batches are rejected with 400 + Invalid Request error"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (let [batch [{:jsonrpc "2.0" :method "ping" :params {} :id 1}
                      {:jsonrpc "2.0" :method "tools/list" :params {} :id 2}]
@@ -798,7 +800,7 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-error-handling-test
   (testing "Errors map to the correct HTTP status codes"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (testing "POST without session header and not initialize -> 400"
           (let [response (post-request base-url
@@ -828,8 +830,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-protocol-version-header-test
   (testing "MCP-Protocol-Version header validation"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (testing "Matching version is accepted (response arrives as SSE)"
           (let [response (post-request base-url
@@ -853,10 +855,10 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-concurrent-sessions-test
   (testing "Multiple concurrent sessions remain isolated"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
-        (let [session1-id (initialize-session)
-              session2-id (initialize-session)]
+        (let [session1-id (initialize-session server-info)
+              session2-id (initialize-session server-info)]
           (is (not= session1-id session2-id))
 
           (let [r1 (post-request base-url
@@ -877,8 +879,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-session-cleanup-test
   (testing "DELETE removes a session from the store"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)]
       (try
         (is (some? (http/get-session (:sessions server-info) session-id)))
 
@@ -892,7 +894,7 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-init-failure-no-session-leak-test
   (testing "Initialize with an unsupported protocol version does not leave a session in the store"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
@@ -916,8 +918,8 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-delete-detaches-sse-stream-test
   (testing "DELETE /mcp detaches an attached SSE stream from the session"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)
-          session-id (initialize-session)
+          {:keys [base-url] :as server-info} (start-test-server session-template)
+          session-id (initialize-session server-info)
           session (http/get-session (:sessions server-info) session-id)
           os (java.io.ByteArrayOutputStream.)]
       (try
@@ -938,7 +940,7 @@ the future still routes to the originating POST-SSE stream via the
 (deftest http-protocol-version-negotiation-test
   (testing "Initialize accepts the supported protocol version"
     (let [session-template (create-test-session)
-          server-info (start-test-server session-template)]
+          {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"

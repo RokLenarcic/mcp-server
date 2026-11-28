@@ -337,7 +337,9 @@
    - description: description of the prompt response
    - messages: one or more prompt messages (single messages are automatically wrapped into a vector)
 
-   A message can be a core/Message, or just a core/Content object (which becomes a Message with nil role).
+   A message can be a core/Message, a core/Content object (which becomes a Message with nil role),
+    or a ResourceContents value such as a string. Any other value makes the prompt request fail
+    with an internal error.
 
    Optional keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the prompt result
@@ -359,11 +361,11 @@
    
    1-arg arity assumes that the values collection contains all available items."
   ([values] (completion-resp values (count values) (< 100 (count values))))
-  ([values total] (completion-resp values total (when total (< (count values) total))))
+  ([values total] (completion-resp values total (when total (< (min 100 (count values)) total))))
   ([values total has-more?]
-   {:values (take 100 values)
-    :total total
-    :hasMore has-more?}))
+   (?assoc {:values (vec (take 100 values))}
+           :total total
+           :hasMore has-more?)))
 
 (defn request-_meta
   "Returns the inbound :_meta map from the current MCP request, or nil if

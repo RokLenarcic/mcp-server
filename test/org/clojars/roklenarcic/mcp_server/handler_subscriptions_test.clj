@@ -4,16 +4,20 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
+            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream)
            (java.util.concurrent CompletableFuture CountDownLatch TimeUnit Executor)))
 
-(defn- context []
-  (server/make-session (server/server-info "S" "1" nil) (json/serde {})
-                       {::mcp/handlers {:tools {"t" {}}}}))
+(defn- context
+  ([] (context {}))
+  ([opts]
+   (server/make-session (server/server-info "S" "1" nil) (json/serde {})
+                        (assoc opts ::mcp/handlers {:tools {"t" {}}}))))
 
 (defn- listen [context sender]
   (subscriptions/listen context {::mcp/request-id 7 ::mcp/send-to-client sender}
@@ -34,6 +38,65 @@
         (is (= {:result (c/internal-error nil "Failed to deliver subscription notification")
                 :listeners []}
                {:result (deref done 1000 ::timeout) :listeners (subscriptions/-listeners reg)}))))))
+
+(deftest listener-admission-test
+  (let [ctx (context {::mcp/max-subscription-listeners 1})
+        reg (::mcp/subscriptions @ctx)
+        entered (promise)
+        release (CountDownLatch. 1)
+        sent (atom [])
+        opening (future (listen ctx (fn [_]
+                                      (deliver entered true)
+                                      (.await release 5 TimeUnit/SECONDS))))]
+    (try
+      (is (= true (deref entered 2000 ::timeout)))
+      (testing "a second listener cannot claim the reserved slot, even while the first acknowledgement is blocked"
+        (let [rejected (future (listen ctx #(swap! sent conj %)))]
+          (is (= {:result (c/->JSONRPCError -32000 "Subscription listener capacity reached" {:limit 1})
+                  :active 1 :sent []}
+                 {:result (deref rejected 2000 ::timeout)
+                  :active (count (subscriptions/-listeners reg)) :sent @sent}))))
+      (finally (.countDown release)))
+    (let [done (deref opening 2000 ::timeout)]
+      (server/stop-subscriptions ctx)
+      (is (= {:_meta {era/meta-subscription-id 7}} (deref done 2000 ::timeout))))
+    (let [replacement (listen ctx #(swap! sent conj %))]
+      (is (= {:admitted? true :acknowledged 1}
+             {:admitted? (instance? CompletableFuture replacement) :acknowledged (count @sent)}))
+      (server/stop-subscriptions ctx))))
+
+(deftest listener-slot-reuse-test
+  (doseq [end [:cancel :failed-ack]]
+    (let [ctx (context {::mcp/max-subscription-listeners 1})
+          reg (::mcp/subscriptions @ctx)
+          cancelled (CompletableFuture.)
+          _ (swap! ctx assoc ::mcp/in-flight {7 cancelled})
+          done (listen ctx (if (= end :failed-ack) #(throw (ex-info "Disconnected" {})) identity))]
+      (when (= end :cancel) (.complete cancelled "Disconnected"))
+      (deref done 2000 ::timeout)
+      (swap! ctx dissoc ::mcp/in-flight)
+      (let [replacement (listen ctx identity)]
+        (is (= {:admitted? true :active 1}
+               {:admitted? (instance? CompletableFuture replacement)
+                :active (count (subscriptions/-listeners reg))})))
+      (server/stop-subscriptions ctx))))
+
+(deftest listener-uri-limit-test
+  (let [ctx (context {::mcp/max-subscription-uris 2})
+        sent (atom [])
+        uri "file:///a"
+        invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/send-to-client (fn [event] (swap! sent conj event))}
+                                      {:notifications %})]
+    (server/set-resources-handler ctx (lookup/lookup-map true))
+    (is (= {:result (c/invalid-params {:limit 2} "Too many resource URIs in subscription") :sent []}
+           {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
+    (let [done (invoke {"resourceSubscriptions" [uri uri]
+                        :other/resourceSubscriptions ["file:///ignored" uri uri]})]
+      (is (= {:admitted? true :uris [uri uri]}
+             {:admitted? (instance? CompletableFuture done)
+              :uris (get-in (rpc/json-deserialize (::mcp/serde @ctx) (first @sent))
+                            [:params :notifications :resourceSubscriptions])})))
+    (server/stop-subscriptions ctx)))
 
 (deftest opening-shutdown-race-test
   (let [ctx (context)
@@ -127,3 +190,15 @@
               :sender (::mcp/send-to-client @ctx)
               :listeners (subscriptions/-listeners (::mcp/subscriptions @ctx))
               :response-written? (pos? (.size output))})))))
+
+(deftest notification-mode-listen-rejected-on-stdio-test
+  (let [ctx (context)
+        output (ByteArrayOutputStream.)
+        message (str "{\"jsonrpc\":\"2.0\",\"method\":\"subscriptions/listen\","
+                     "\"params\":{\"notifications\":{\"toolsListChanged\":true},"
+                     "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","
+                     "\"io.modelcontextprotocol/clientCapabilities\":{}}}}\n")]
+    (streams/run ctx (ByteArrayInputStream. (.getBytes message "UTF-8")) output {})
+    (is (= {:output "" :listeners []}
+           {:output (.toString output "UTF-8")
+            :listeners (subscriptions/-listeners (::mcp/subscriptions @ctx))}))))

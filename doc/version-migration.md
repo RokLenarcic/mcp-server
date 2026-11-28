@@ -54,7 +54,7 @@ Changes from the previous release:
 
 ## Dispatch and middleware
 
-- `::mcp/dispatch-table` holds a `json-rpc/Dispatch` record with separate
+- `mcp/dispatch-table` holds a `json-rpc/Dispatch` record with separate
   `:legacy` and `:modern` tables instead of a plain map. Build it with
   `server/make-dispatch`, change it with `server/assoc-method`.
 - `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
@@ -69,6 +69,11 @@ Changes from the previous release:
   `serialization/Serialization` protocol. Custom JSON serializers need only
   `JSONSerialization`; `serialization/Serialization` is used for request state
   and other non-JSON-RPC payloads.
+- Built-in JSON adapters now only keywordize simple ASCII identifier keys
+  (`[A-Za-z_][A-Za-z0-9_-]*`) when decoding. Reverse-DNS `_meta` / extension
+  keys (e.g. `"io.modelcontextprotocol/..."`, `"com.example/trace-id"`) and
+  other non-identifier keys remain strings—read them with `get` (or
+  `era/meta-get` for reserved MCP metadata keys).
 
 ## Namespaces
 

@@ -6,3 +6,8 @@ target/
 .clj-kondo/
 node_modules/
 .shadow-cljs/
+*.iml
+.idea/
+.cpcache/
+.DS_Store
+opencode.json

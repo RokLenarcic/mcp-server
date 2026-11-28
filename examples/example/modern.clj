@@ -1,6 +1,6 @@
 (ns example.modern
   "Modern Streamable HTTP: per-request client metadata and optional progress."
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -26,7 +26,7 @@
   (let [context (-> (server/make-session
                      (server/server-info "Forecast Service" "1.0.0" "Provides mock forecasts")
                      (json/serde {})
-                     {::mcp/supported-versions #{"2026-07-28"}
+                     {mcp/supported-versions #{"2026-07-28"}
                       ;; Shared by every request; the client's metadata is not stored here.
                       :forecast-count 0})
                     (server/add-tool forecast-tool))]

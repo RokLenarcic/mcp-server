@@ -4,7 +4,7 @@
   This handler manages resource listing, reading, and templates. Legacy
   resource subscriptions live in legacy.handler.resources."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
@@ -12,7 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply to-role-list ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn resources'
@@ -23,7 +23,7 @@
    
    Returns the resources handler object or nil if not configured."
   [rpc-session]
-  (let [resources (-> @rpc-session ::mcp/handlers :resources)]
+  (let [resources (-> @rpc-session mcp/handlers :resources)]
     (log/trace "Retrieved resources handler from session:" (some? resources))
     resources))
 
@@ -74,7 +74,7 @@
           (if-let [res (res/get-resource resources exchange uri)]
             (do
               (log/trace "Resource resolved successfully, calling handler")
-              (handler exchange res))
+              (handler exchange (cond-> res (nil? (:uri res)) (assoc :uri uri))))
             (do
               (log/warn "Resource not found:" uri)
               (c/resource-not-found uri))))
@@ -96,19 +96,20 @@
 
    Returns a map in MCP resource response format with :contents and
    optional :_meta keys."
-  [resp req-uri]
-  (cond
-    (or (instance? JSONRPCError resp) (m/input-required? resp)) resp
+  ([resp req-uri] (get-resource-result resp req-uri nil))
+  ([resp req-uri stream-limit]
+   (cond
+     (or (instance? JSONRPCError resp) (m/input-required? resp)) resp
 
-    (satisfies? p/ResourceReadResult resp)
-    (let [contents (p/-read-contents resp)
-          contents (if (satisfies? p/ResourceContents contents) [contents] contents)]
-      (-> {:contents (mapv #(content/proto->resource req-uri %) contents)}
-          (?assoc :_meta (p/-read-meta resp))))
+     (satisfies? p/ResourceReadResult resp)
+     (let [contents (p/-read-contents resp)
+           contents (if (satisfies? p/ResourceContents contents) [contents] contents)]
+       (-> {:contents (mapv #(content/proto->resource req-uri % stream-limit) contents)}
+           (?assoc :_meta (p/-read-meta resp))))
 
-    :else
-    {:contents (mapv #(content/proto->resource req-uri %)
-                     (if (satisfies? p/ResourceContents resp) [resp] resp))}))
+     :else
+     {:contents (mapv #(content/proto->resource req-uri % stream-limit)
+                      (if (satisfies? p/ResourceContents resp) [resp] resp))})))
 
 (defn resources-read
   "Handles resources/read requests from the client.
@@ -120,25 +121,34 @@
    Returns the resource content or an error."
   [exchange res]
   (log/info "Reading resource:" (:uri res))
-  (-> (common/invoke exchange #((:handler res) % (:uri res)))
-      (papply get-resource-result (:uri res))))
+  (let [session (cond
+                  (c/legacy-exchange? exchange) (c/get-session exchange)
+                  (satisfies? m/Request exchange) (m/context exchange))
+        limit (some-> session deref mcp/max-content-stream-bytes)]
+    (-> (common/invoke exchange #((:handler res) % (:uri res)))
+        (content/convert-result get-resource-result (:uri res) limit))))
 
 (defn templates-list [rpc-session req-meta {:keys [cursor] :as _params}]
   (log/trace "Templates list called")
-  (let [templates (get-in @rpc-session [::mcp/handlers :resource-templates])]
+  (let [templates (get-in @rpc-session [mcp/handlers :resource-templates])]
     (if templates
-      (let [page-size (::mcp/page-size @rpc-session)
+      (let [page-size (mcp/page-size @rpc-session)
             sorted    (sort-by :name templates)
             {:keys [items nextCursor]} (pagination/paginate sorted :name cursor page-size)]
         (?assoc {:resourceTemplates items} :nextCursor nextCursor))
       {:resourceTemplates []})))
 
-(defn ->resource-template [all]
-  (-> all
-      (update :annotations (fn [annotations]
-                             (when annotations
-                               (log/debug "Processing" (count annotations) "template annotations")
-                               (mapv #(update % :audience to-role-list) annotations))))))
+(defn ->resource-template
+  "Converts a resource template spec to wire format. :annotations, when
+   present, must be an MCP Annotations map (:audience, :priority,
+   :lastModified); nil is omitted."
+  [all]
+  (let [annotations (:annotations all)]
+    (when (and (some? annotations) (not (map? annotations)))
+      (throw (ex-info "Resource template :annotations must be a map or nil"
+                      {:annotations annotations})))
+    (cond-> (dissoc all :annotations)
+      (some? annotations) (assoc :annotations (annotations->wire annotations)))))
 
 (defn add-resources-handlers
   "Adds resource-related handlers to the dispatch table.
@@ -149,6 +159,6 @@
    Returns the dispatch table with resource handlers added."
   [m]
   (assoc m
-         "resources/list" resources-list
-         "resources/read" (wrap-resource resources-read)
-         "resources/templates/list" templates-list))
+         "resources/list" [resources-list :request]
+         "resources/read" [(wrap-resource resources-read) :request]
+         "resources/templates/list" [templates-list :request]))

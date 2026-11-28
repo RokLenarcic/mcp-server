@@ -5,7 +5,7 @@
   with logging/setLevel. MCP 2026-07-28 removes that method in favor of a
   per-request log level in `_meta`."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]))
@@ -31,6 +31,15 @@
     (do
       (log/info "Client requested unsupported logging level:" level)
       (c/invalid-params (str "Unsupported logging level " level)))))
+
+(defn wrap-logging-enabled
+  "Middleware that answers logging/setLevel with method not found unless the
+   server declares logging in its server-info."
+  [handler]
+  (fn [rpc-session req-meta params]
+    (if (get-in @rpc-session [mcp/server-info :logging])
+      (handler rpc-session req-meta params)
+      ((rpc/method-not-found-handler "logging/setLevel") rpc-session req-meta params))))
 
 (defn do-log
   "Logs a message locally and forwards it to the client when the session has

@@ -7,11 +7,13 @@ A lightweight Clojure library for building MCP (Model Context Protocol) servers.
 
 The library is currently in beta stage with features being added incrementally.
 
+Requires Clojure 1.12 or later. The library passes Clojure functions where Java functional interfaces are expected (for example, `CompletableFuture` callbacks), a conversion that Clojure 1.12 added.
+
 [![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 
 ```clojure
 ;; deps.edn
-org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
+org.clojars.roklenarcic/mcp-server {:mvn/version "1.0.68"}
 ```
 
 ## Table of Contents
@@ -31,7 +33,7 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 - [Key Namespaces](#key-namespaces)
 - [Session Management](#session-management)
 - [Dispatch Table and Application Handlers](#dispatch-table-and-application-handlers)
-- [Execution Models](#execution-models)
+- [Execution Models](#execution-model)
 - [Handler Functions](#handler-functions)
 - [Error Handling](#error-handling)
 - [Tools](#tools)
@@ -48,7 +50,7 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "0.3.61"}
 - [Subscriptions](#subscriptions)
 - [Customizing the dispatch](#customizing-the-dispatch)
 - [Request Metadata](#request-metadata)
-- [Logging](#logging)
+- [Logging](#logging-1)
 - [Middleware](#middleware)
 - [Errors](#errors)
 - [License](#license)
@@ -154,10 +156,10 @@ By default, all three versions are enabled. To restrict a server to specific
 versions, pass a non-empty subset of the table above in the server context:
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server :as-alias mcp])
+(require '[org.clojars.roklenarcic.mcp-server :as mcp])
 
 (server/make-session info (json/serde {})
-                     {::mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
+                     {mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
 ```
 
 The selection applies to both HTTP and stdio, and `server/discover` advertises
@@ -211,7 +213,8 @@ stop a stdio server.
 
 ## Streamable HTTP Transport
 
-To serve MCP over HTTP, mount `http/ring-handler` in your Ring-compatible server:
+To serve MCP over HTTP, mount `http/ring-handler` in your Ring-compatible server.
+This example is for a local endpoint used by CLI and desktop clients:
 
 ```clojure
 (ns example.http-server
@@ -227,18 +230,46 @@ To serve MCP over HTTP, mount `http/ring-handler` in your Ring-compatible server
                     (server/add-tool my-tool))
         sessions (http/memory-sessions-store)
         handler (http/ring-handler session sessions
-                                    {:allowed-origins ["https://example.com"]})]
-    ;; Mount `handler` in your preferred Ring-compatible HTTP server
-    ;; (ring-jetty, http-kit, etc.)
+                                    {:allowed-hosts ["127.0.0.1" "localhost"]
+                                     :allowed-origins []})]
+    ;; Mount `handler` in a Ring-compatible server bound to 127.0.0.1.
     handler))
 ```
+
+> [!IMPORTANT]
+> **Choose HTTP protections based on how clients reach your server.** By default,
+> `ring-handler` does not filter destination hosts or origins.
+>
+> - **Loopback, private-network, or IP-restricted endpoints:** Reject unexpected
+>   destination hostnames. A browser may reach an endpoint that an attacker
+>   cannot reach directly, so binding to loopback alone does not prevent DNS
+>   rebinding. Use `:allowed-hosts` if your Ring adapter reports the requested
+>   hostname in `:server-name`; otherwise validate it at the HTTP server or
+>   reverse proxy, before it is rewritten.
+> - **Public HTTPS endpoints:** [Authenticate and authorize](#authentication)
+>   every MCP request. If the endpoint requires a bearer token that the browser
+>   does not attach automatically, DNS rebinding doesn’t give an attacker
+>   access they don’t already have. If you use browser cookies for
+>   authentication, protect against CSRF separately.
+>
+> The [MCP spec](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#security-endpoint)
+> requires validating a present `Origin`, but does not prescribe a fixed list
+> of browser clients. Use `:allowed-origins` for known web frontends or enforce
+> your Origin policy in middleware or at the proxy. If you don’t support direct
+> browser access, `:allowed-origins []` rejects requests that send `Origin`
+> without blocking clients that omit it. Configure CORS separately if you
+> support direct cross-origin browser clients.
 
 Use `http/memory-sessions-store` if you serve legacy clients, or pass `nil` for a
 [modern-only server](#supported-versions). Use an async Ring adapter if legacy
 clients need live server-to-client messages over a long-lived SSE stream. With a
 sync adapter, legacy clients need to reconnect to receive queued messages.
 
-The library handles protocol headers and response formats. See the
+The library handles protocol headers and response formats. Legacy POSTs require
+an `Accept` header that allows both JSON and server-sent events (SSE); legacy
+GET streams require SSE. Modern requests can use `Accept: application/json`
+when they don't request progress, log notifications, or a subscription stream.
+Clients implementing MCP should still advertise both formats as specified. See the
 [Streamable HTTP spec](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
 for wire details.
 
@@ -246,17 +277,44 @@ for wire details.
 <summary>Ring handler options</summary>
 
 Options:
-- `:allowed-origins` — collection of allowed Origin headers (`nil` permits all origins)
+- `:allowed-hosts` — allowed destination hostnames, matched case-insensitively against Ring's `:server-name`, without ports. `nil` disables the check; otherwise a missing or unlisted hostname gets `403`.
+- `:allowed-origins` — allowed `Origin` header values (exact match). `nil` disables the check; `[]` rejects every present `Origin`. Requests that omit `Origin` pass this check.
+- `:max-request-body-bytes` — maximum HTTP POST body size for either protocol era (default: 16 MiB). The handler checks the body as it reads it rather than relying on `Content-Length`, and returns `413` without dispatch. Set to `nil` to disable.
 - `:client-req-timeout-ms` — legacy client request timeout in milliseconds (default: 120000)
-- `:prefer-sse?` — when true, use a request-scoped SSE response for every valid modern request instead of JSON (default: false)
+- `:prefer-sse?` — prefer request-scoped SSE over JSON for modern requests when the client accepts both (default: false)
 - `:sse-queue-capacity` — legacy per-session buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
 - `:sse-replay-capacity` — legacy per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
 - `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
-- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses; calling it after completion is a no-op. It can also be configured as `::mcp/register-cancel` in the server context.
+- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses; calling it after completion is a no-op. It can also be configured with the `mcp/register-cancel` key in the server context.
 
 For custom legacy session storage, implement the `Sessions` protocol.
 
 </details>
+
+### Resource limits
+
+Set `mcp/max-subscription-listeners` and `mcp/max-subscription-uris` in the
+context map passed to `server/make-session` (`mcp` is an alias for
+`org.clojars.roklenarcic.mcp-server`). The defaults are 128 active modern listeners
+per registry and 256 requested URI entries per listener, including duplicates.
+At capacity, the listen request gets JSON-RPC error `-32000`; too many URI
+entries gets `-32602`. A rejected request is never acknowledged. These limits do
+not apply to legacy provider-owned subscriptions.
+
+Two additional limits are opt-in:
+
+- `:max-line-bytes` in `server/start-server-on-streams` bounds each incoming
+  stdio line in UTF-8 bytes, excluding its terminator. An oversized line stops
+  the read loop without dispatching it or closing the caller-owned streams.
+- `mcp/max-content-stream-bytes` in the session context bounds the raw bytes
+  in each binary `InputStream` returned as tool, prompt, or resource content.
+  An oversized stream is closed and the request fails rather than returning
+  truncated content. This is not a limit on already-materialized byte arrays
+  or strings, sampling inputs, or the total serialized response size.
+
+Limits must be positive integers (at most `Integer/MAX_VALUE`), or `nil` to
+disable. These are per-request or per-registry limits, not a substitute for
+HTTP server limits on connections, timeouts, or request rates.
 
 ## Authentication
 
@@ -333,6 +391,16 @@ Each JSON adapter implements both `json-rpc/JSONSerialization` and the generic
 `serialization/Serialization` protocol on the same object. JSON-RPC transports
 and schema validators use the explicit JSON protocol; state providers use the
 generic `serialize` and `deserialize` methods.
+By default, qualified Clojure keywords and symbols are encoded as `"namespace/name"`.
+On deserialization, JSON object keys that are simple ASCII identifiers
+(`[A-Za-z_][A-Za-z0-9_-]*`, covering all JSON-RPC/MCP fields and standard tool
+argument names) are converted to keywords, while all other keys—including
+reverse-DNS `_meta` keys (`"io.modelcontextprotocol/..."`, `"com.example/trace-id"`),
+paths, URLs, keys with spaces, or `""`—stay strings so parsed maps remain valid EDN.
+Adapters that forward read options (`babashka`, `charred`, `clj-data`, `jsonista`)
+allow overriding this via `:key-fn` (or `:decode-key-fn` for Jsonista).
+The JSON adapters return an exception value for empty or whitespace-only input.
+An encoded JSON `null` is valid and deserializes to Clojure `nil`.
 
 Non-JSON adapters implement only the generic protocol, e.g. for
 [request state](#multi-round-trip-requests); these cannot be used for JSON-RPC:
@@ -340,6 +408,12 @@ Non-JSON adapters implement only the generic protocol, e.g. for
 - org.clojars.roklenarcic.mcp-server.serialization.edn/serde (no extra dependency)
 - org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde (io.github.tonsky/fast-edn)
 - org.clojars.roklenarcic.mcp-server.serialization.nippy/serde (com.taoensso/nippy, base64url encoded)
+
+Passing Clojure `nil` as the input to any built-in deserializer returns an
+exception value; serialize `nil` first if you want to round-trip it. The EDN
+adapters round-trip EDN data, not arbitrary JVM objects, and do not preserve
+metadata. Only thaw trusted or authenticated Nippy data: base64url is not
+authentication, and a permissive `:serializable-allowlist` in `thaw-opts` is unsafe.
 
 Each requires its own dependency on the classpath. Guidance:
 
@@ -387,7 +461,9 @@ state by authenticated identity or explicit workflow handles as needed.
 ```
 
 See the [Session Guide](doc/session.md) for more on state and
-[manual configuration](doc/session.md#manual-configuration).
+[manual configuration](doc/session.md#manual-configuration). The root
+[`org.clojars.roklenarcic.mcp-server` namespace](src/main/org/clojars/roklenarcic/mcp_server.clj)
+documents the public context and request metadata keys as vars.
 
 ## Dispatch Table and Application Handlers
 
@@ -395,8 +471,8 @@ The context atom holds two registries with different responsibilities:
 
 | Context key | Purpose | Configuration API |
 |---|---|---|
-| `::mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/make-session` |
-| `::mcp/handlers` | Holds application tools, prompts, resource providers/templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/set-resources-handler`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
+| `mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/make-session` |
+| `mcp/handlers` | Holds application tools, prompts, resource providers/templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/set-resources-handler`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
 
 For example, a tool call follows this path:
 
@@ -404,7 +480,7 @@ For example, a tool call follows this path:
 JSON-RPC "tools/call" with params.name = "weather"
   → transport selects the legacy or modern dispatch table
   → built-in tools-call handler validates and routes the operation
-  → looks up "weather" under [::mcp/handlers :tools]
+  → looks up "weather" under [mcp/handlers :tools]
   → calls its application :handler with the era-specific request and arguments
 ```
 
@@ -519,7 +595,7 @@ Your handlers can return RPC error objects that will be sent to clients. Use the
 (core/invalid-params "Size should be one of S, M, L, XL")
 
 ;; For server-side problems
-(core/internal-error "Database connection failed")
+(core/internal-error nil "Service temporarily unavailable")
 
 ;; For missing resources
 (core/resource-not-found "Cannot find URL")
@@ -871,7 +947,8 @@ visibility settings, pass a custom `:_meta` map to `server/tool`.
 legacy exchange advertises support for the MCP App HTML MIME type. Use it
 in a handler if the fallback needs different behavior, not for access control.
 
-For the iframe side, see the [ClojureScript MCP Apps helpers](doc/apps-cljs.md).
+For the iframe side, use the separate `org.clojars.roklenarcic/mcp-apps`
+artifact. See the [ClojureScript MCP Apps guide](doc/apps-cljs.md) for setup.
 
 ## Resource Templates
 
@@ -883,15 +960,17 @@ Resource templates define URI patterns for dynamically resolved resources. They 
                               "general_file" 
                               "General file template" 
                               "text/plain"
-                              [{:audience [:user :assistant]
-                                :priority 3.4}])
+                              {:audience [:user :assistant]
+                               :priority 3.4})
 
 (server/remove-resource-template session "general_file")
 ```
 
-The annotations vector allows attaching metadata to the template:
+The annotations map (MCP `Annotations`) attaches metadata to the template:
 - `:audience` — who the resource is intended for (`:user`, `:assistant`, or both)
 - `:priority` — numeric priority hint for ordering (higher = more important)
+
+Adding a template whose name matches an existing template replaces it.
 
 `server/add-resource-template` also accepts the following optional keyword
 arguments (MCP 2025-06-18):
@@ -922,7 +1001,7 @@ To enable it, set a page size on the session using `server/set-page-size`:
     (server/add-tool my-tool))
 ```
 
-When `::mcp/page-size` is set, list responses include a `:nextCursor` field whenever more items follow. Pass that value as the `cursor` parameter in the next request. Items are returned sorted alphabetically by name (or URI for resources). A stale or unknown cursor silently returns the first page.
+When `mcp/page-size` is set, list responses include a `:nextCursor` field whenever more items follow. Pass that value as the `cursor` parameter in the next request. Items are returned sorted alphabetically by name (or URI for resources). A stale or unknown cursor silently returns the first page.
 
 ## Tool Parameter Validation
 
@@ -930,21 +1009,21 @@ The library can validate tool arguments against `:inputSchema` before invoking t
 
 The schema is the third argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
 
-You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters receive the session's `JSONSerialization` instance at validation time and use it to serialise the schema and arguments to JSON strings — no separate JSON configuration required.
+You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters use the session's `JSONSerialization` instance; no separate JSON configuration is required. Each validator caches up to 128 compiled schemas, keyed by the schema and its JSON serializer. Validation errors include the instance's JSON Pointer (`#` denotes the root), and malformed schemas fail validation rather than passing arguments to the handler.
 
 ### Using networknt/json-schema-validator (recommended)
 
 ```clojure
 ;; deps.edn
-{com.networknt/json-schema-validator {:mvn/version "1.5.1"}}
+{com.networknt/json-schema-validator {:mvn/version "2.0.8"}}
 ```
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
 
 (-> (server/make-session ...)
-    (server/set-params-validator (nnt/validator))        ; Draft-07 by default
-    (server/set-params-validator (nnt/validator {:draft :draft-2020-12}))  ; or specify draft
+    (server/set-params-validator (nnt/validator)) ; Draft-07 by default
+    ;; Or use (nnt/validator {:draft :draft-2020-12}) above.
     (server/add-tool my-tool))
 ```
 
@@ -952,13 +1031,16 @@ You bring your own JSON Schema validator. Three adapters are provided out of the
 
 | Option | Default | Description |
 |---|---|---|
-| `:draft` | `:draft-07` | Schema draft. Supported: `:draft-04` `:draft-06` `:draft-07` `:draft-2019-09` `:draft-2020-12`. |
+| `:draft` | `:draft-07` | Schema draft when `$schema` is absent. Supported: `:draft-04` `:draft-06` `:draft-07` `:draft-2019-09` `:draft-2020-12`. |
 
 ### Using json-sKema
 
+json-sKema uses Draft 2020-12. It resolves in-document references and bundled
+metaschemas only; it never fetches external schemas.
+
 ```clojure
 ;; deps.edn
-{com.github.erosb/json-sKema {:mvn/version "0.18.0"}}
+{com.github.erosb/json-sKema {:mvn/version "0.32.0"}}
 ```
 
 ```clojure
@@ -971,9 +1053,11 @@ You bring your own JSON Schema validator. Three adapters are provided out of the
 
 ### Using harrel/json-schema
 
+Harrel defaults to Draft 2020-12 when `$schema` is absent.
+
 ```clojure
 ;; deps.edn
-{dev.harrel/json-schema {:mvn/version "1.5.0"}}
+{dev.harrel/json-schema {:mvn/version "1.9.1"}}
 ```
 
 ```clojure
@@ -1252,7 +1336,21 @@ The result envelope contains `:action` (one of `"accept"`, `"decline"`,
 `"cancel"`) and, when accepted, `:content` carrying the user's response
 matching the requested schema.
 
-### Multi Round-Trip Requests
+Use `core/elicitation-url` for URL-mode elicitation, when the user must finish an interaction outside the client (for example, signing in at a URL). The client shows the URL to the user and answers the request once the user responds. When the out-of-band interaction completes, call `server/notify-elicitation-complete` with the same `elicitation-id` so the client can retry the original request:
+
+```clojure
+(core/elicitation-url exchange
+                      "Connect your account to continue."
+                      "https://auth.example.com/connect"
+                      elicitation-id)
+
+;; Later, once the user has finished in the browser
+(server/notify-elicitation-complete session elicitation-id)
+```
+
+Both are legacy only (2025-11-25 and earlier).
+
+## Multi Round-Trip Requests
 
 MCP 2026-07-28 replaces server-to-client requests with Multi Round-Trip Requests:
 a tool, prompt or resource handler returns `modern/input-required` with the input
@@ -1292,22 +1390,44 @@ verify it on the way back in:
 |---|---|---|
 | `hmac-provider` | serialized value + HMAC-SHA256 | yes |
 | `ed25519-provider` | serialized value + Ed25519 signature | yes |
-| `aes-gcm-provider` | AES-128-GCM encrypted value | no |
+| `aes-gcm-provider` | AES-GCM encrypted value (128- or 256-bit key) | no |
 | `kv-provider` | random 256-bit handle, value kept in a `KVStore` (`memory-store` provided) | no |
 
-Every state has an expiry (`:ttl-ms`, default 15 minutes) and a binding that
-must be equal on emit and recall, e.g. the authenticated principal and the
-operation. Signed and encrypted providers take a `:serializer` (see
+Every state has a positive integer expiry (`:ttl-ms`, default 15 minutes) and a
+binding that must be equal on emit and recall (e.g., the authenticated principal
+and the operation). Signed and encrypted providers take a `:serializer` (see
 [Serializers](#json-serializers)); EDN or Nippy preserve Clojure types.
+
+- **Single process, resets allowed:** pass `:auto` (e.g., `(rs/aes-gcm-provider
+  :auto {:serializer (edn/serde)})`) and construct the provider once and reuse
+  it. Restarting the process, recreating the provider, or routing a retry to
+  another independently keyed process invalidates in-flight tokens.
+- **Multiple servers or restart survival:** pass a shared persistent key via
+  `rs/aes-key`, `rs/hmac-key`, or an Ed25519 key pair.
+- **Zero-downtime key rotation:** pass a key-ring map (`{:kid "k2" :keys {"k1"
+  old-key "k2" new-key}}`); start with a one-key ring if rotation is planned,
+  since switching from a single-key empty `kid` invalidates in-flight tokens.
+  See [Key Rotation & Nonce Limits](doc/mrtr.md#key-rotation--nonce-limits).
+
+Signed and encrypted providers bound encoded token size with `:max-token-bytes`
+(default 512 KiB; pass `nil` to opt out), rejecting oversized incoming tokens as
+`:malformed` before decoding/crypto and throwing `::rs/token-too-large` on
+oversized emissions. KV tokens are fixed-size (`k1.` plus 43 Base64url
+characters).
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.request-state :as rs]
          '[org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
 
-(def states (rs/aes-gcm-provider (rs/aes-key key-bytes) {:serializer (edn/serde) :ttl-ms 600000}))
+;; Construct once and reuse. Pass a shared persistent key or key ring when
+;; tokens must survive restarts or cross servers.
+(def states (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
 
 (fn [request {:keys [paths]}]
-  (let [binding {:principal (current-user request) :operation ["tools/call" "delete-files"]}]
+  (let [principal (::principal (modern/transport-meta request))
+        _ (when-not (:id principal)
+            (throw (ex-info "Authenticated caller required" {})))
+        binding {:principal (:id principal) :operation ["tools/call" "delete-files"]}]
     (if-let [token (modern/request-state request)]
       (let [{:keys [step]} (rs/recall-state states binding token)]
         ...)
@@ -1315,16 +1435,21 @@ operation. Signed and encrypted providers take a `:serializer` (see
                              (rs/emit-state states binding {:step 1})))))
 ```
 
-`recall-state` throws `ex-info` with `:type ::rs/invalid-state` and a `:reason`
-(`:missing`, `:malformed`, `:verification-failed`, `:expired`,
-`:binding-mismatch`, `:not-found`). States can be recalled repeatedly until they
-expire; neither signing nor encryption prevents replay within that window.
-`memory-store` does not start a thread: call `rs/cleanup!` periodically.
+On recall, the binding is checked before expiry so wrong bindings report
+`:binding-mismatch` instead of leaking expiry. Unusable tokens throw `ex-info`
+with the uniform message `"Invalid request state"`, `:type ::rs/invalid-state`,
+and a `:reason` (`:missing`, `:malformed`, `:verification-failed`, `:expired`,
+`:binding-mismatch`, `:not-found`) in `ex-data` for server-side diagnostics (not
+client responses). Tokens remain replayable until they expire; neither signing,
+encryption, nor `kv-provider` prevents replay within the expiry window.
+`memory-store` evicts expired entries lazily on lookup and during throttled
+sweeps on writes (`:cleanup-interval-ms`, default 1000 ms), with no background
+thread—call `rs/cleanup!` explicitly if an idle store needs reclaiming.
 
 If the client did not declare the needed capability (e.g. `elicitation`), the
 request fails with `-32021` MissingRequiredClientCapability.
 
-#### Continuation-style MRTR
+### Continuation-style MRTR
 
 The `mrtr` namespace uses `org.clojure/tools.analyzer.jvm` 1.3.2 for compile-time
 analysis. It is included as a library dependency.
@@ -1345,10 +1470,15 @@ See [Storage and portability](doc/mrtr.md#storage-and-portability).
 (def handler (mrtr/wrap-mrtr confirm))
 ```
 
-See the [MRTR Continuations Guide](doc/mrtr.md) for retry behavior, capture
-rules, shared storage, and continuation-token binding.
+When serving authenticated callers, pass a shared `additional-binding` callback
+`(fn [request & _args] ...)` as the third argument to `mrtr/wrap-mrtr`, reading
+verified identity from `modern/transport-meta` (never `modern/request-meta`) and
+failing when required identity is missing. See
+[Binding Tokens to Callers](doc/mrtr.md#binding-tokens-to-callers) and the
+[MRTR Continuations Guide](doc/mrtr.md) for retry behavior, capture rules,
+and shared storage.
 
-### Subscriptions
+## Subscriptions
 
 `modern/notification-sender` returns a sender `(fn [method params] ...)`. The
 library builds and serializes the JSON-RPC notification envelope. It returns `nil` when no channel is
@@ -1374,7 +1504,7 @@ to listing and reading resources, but its subscription methods are only called
 for legacy requests. See [Resource Subscriptions](doc/resource-lookup.md#resource-subscriptions)
 for the current behavior and the proposed provider-owned design.
 
-### Customizing the dispatch
+## Customizing the dispatch
 
 See [Dispatch Table and Application Handlers](#dispatch-table-and-application-handlers)
 for the distinction between protocol endpoints and registered application callbacks.
@@ -1393,7 +1523,7 @@ check for legacy, `_meta` validation and result decoration for modern):
 A plain map dispatch (the pre 2026-07-28 API) is still accepted and used as the
 legacy table.
 
-### Request Metadata
+## Request Metadata
 
 Every MCP request can carry a top-level `:_meta` map (MCP 2025-06-18).
 Handlers can read it with `core/request-_meta` (legacy) or `modern/request-meta` (modern):
@@ -1407,9 +1537,11 @@ Handlers can read it with `core/request-_meta` (legacy) or `modern/request-meta`
     ...))
 ```
 
-The map is exposed verbatim — keys are not transformed. Use it to read
-correlation IDs, feature flags, or any other request-scoped metadata the
-client decides to attach.
+The map is exposed without renaming keys: with the built-in JSON adapters,
+reverse-DNS and other non-identifier keys remain strings (so read them with
+`get`, as above), while simple identifier keys like `:progressToken` become
+keywords. Use it to read correlation IDs, feature flags, or any other
+request-scoped metadata the client decides to attach.
 
 `request-_meta` (`request-meta` in `modern`) returns `nil` when the client did not include `:_meta`.
 
@@ -1486,14 +1618,14 @@ Note that this is how Reitit works, `middleware1` is outer-most.
 Here's an HTTP credential middleware example using identity attached by your
 authentication middleware to the Ring request map:
 
-```
+```clojure
 (defn wrap-check-credentials
   "Checks credentials"
   [handler]
   (fn check-credentials [rpc-session req-meta params]
     (if (:user-id req-meta)
       (handler rpc-session req-meta params)
-      (c/invalid-params "Wrong access."))))
+      (core/invalid-params nil "Wrong access."))))
 ```
 
 Middleware can be supplied to the dispatch table creation function:
@@ -1504,17 +1636,28 @@ Middleware can be supplied to the dispatch table creation function:
 
 ## Errors
 
-Any uncaught errors will be emitted as JSON-RPC internal errors, with Exception messages sent to the client. 
+Uncaught handler exceptions are logged on the server. Clients get JSON-RPC error
+`-32603` with the message `Internal server error` and no exception data. If a handler
+needs to explain an expected failure, return a `core/invalid-params`,
+`core/internal-error`, or another `JSONRPCError` with a client-safe message and data.
 
-Easiest way to modify this behavior and substitute a different strategy is to use the middleware approach and
-wrap the dispatch table handlers with middleware that performs your error handling strategy.
+In a trusted development environment, opt into sending handler exception messages
+to clients by aliasing `org.clojars.roklenarcic.mcp-server` as `mcp` and setting:
 
 ```clojure
-(server/make-dispatch [[wrap-error-strategy]])
+(server/make-session server-info serde {mcp/expose-error-messages? true})
 ```
+
+This applies to both protocol eras. Transport fallback errors, such as HTTP
+response serialization failures, remain generic. Leave this option off in
+production: exception messages can contain sensitive information.
+
+Dispatch middleware can also customize error handling. `json-rpc/wrap-error`
+respects the session setting unless its options map explicitly sets
+`:expose-message?` for the wrapped handler.
 
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
 
-Copyright (c) 2025 Rok Lenarčič
+Copyright (c) 2025-2026 Rok Lenarčič

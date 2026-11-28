@@ -1,6 +1,6 @@
 (ns example.mrtr
   "Two ways to collect client input with modern Multi Round-Trip Requests."
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
@@ -50,7 +50,7 @@
   (let [context (-> (server/make-session
                      (server/server-info "MRTR Demo" "1.0.0" "Demonstrates form elicitation")
                      (json/serde {})
-                     {::mcp/supported-versions #{"2026-07-28"}})
+                     {mcp/supported-versions #{"2026-07-28"}})
                     (server/add-tool (server/tool "confirm_forecast" "Ask before showing the forecast"
                                                   city-schema confirm-forecast))
                     ;; Wrap once at registration; the in-memory store survives across retries.

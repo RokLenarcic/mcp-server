@@ -4,11 +4,13 @@
   (:require [charred.api :as json]
             [clojure.test :refer :all]
             [clojure.tools.logging :as log]
+            [clojure.tools.logging.impl :as impl]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
+            [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
@@ -182,8 +184,7 @@
     (server/add-tool (:session s)
                      (server/tool "unknown-input" "d" (server/obj-schema nil {} [])
                                   (fn [_ _] (mo/input-required {"input" (mo/->InputRequest "unknown/method" nil)}))))
-    (is (match? {:error {:code -32602
-                         :message "Unknown input request method unknown/method"
+    (is (match? {:error {:code -32603
                          :data {:method "unknown/method"}}}
                 (call s {:id 1 :method "tools/call"
                          :params {:_meta (meta*) :name "unknown-input" :arguments {}}})))))
@@ -346,6 +347,23 @@
                  :resources {:listChanged true :subscribe false}}
                 (caps)))))
 
+(deftest discover-capabilities-values-test
+  (testing "an empty completions map does not advertise completions"
+    (is (= {} (discover/->capabilities {} {:completions {}}))))
+  (testing "resource capability flags are booleans"
+    (is (= {:resources {:subscribe false :listChanged false}}
+           (discover/->capabilities {} {:resources (reify resources/Resources
+                                                     (supports-subscriptions? [_] nil)
+                                                     (supports-list-changed? [_] nil))})))))
+
+(deftest completions-capability-follows-handlers-test
+  (let [{:keys [session] :as s} (make-session)
+        caps #(get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}}) [:result :capabilities])]
+    (server/add-completion session "prompt" "p" (fn [_ _ _ _] nil))
+    (is (= {:logging {} :completions {} :tools {:listChanged true}} (caps)))
+    (server/remove-completion session "prompt" "p")
+    (is (= {:logging {} :tools {:listChanged true}} (caps)))))
+
 (deftest subscriptions-graceful-close-test
   (let [{:keys [session]} (make-session)
         fut (streams/process session (json/write-json-str
@@ -368,9 +386,13 @@
   (testing "plain map dispatch is the legacy table, modern gets the default table"
     (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {}
                                        {"custom" (fn [_ _ _] {:custom true})})]
-      (is (match? {:result {:custom true}} (call {:session session} {:id 1 :method "custom"})))
+      (testing "legacy entries require initialization"
+        (is (match? {:error {:code -32602 :data "Session not initialized."}}
+                    (call {:session session} {:id 1 :method "custom"}))))
+      (swap! session assoc ::mcp/initialized? true)
+      (is (match? {:result {:custom true}} (call {:session session} {:id 2 :method "custom"})))
       (is (match? {:result {:supportedVersions vector?}}
-                  (call {:session session} {:id 2 :method "server/discover" :params {:_meta (meta*)}}))))))
+                  (call {:session session} {:id 3 :method "server/discover" :params {:_meta (meta*)}}))))))
 
 (deftest x-mcp-header-annotation-validation-test
   (let [tool (fn [props] (server/tool "t" "d" {:type "object" :properties props} (fn [_ _] nil)))
@@ -444,9 +466,10 @@
 
 (deftest warn-deprecated-test
   (let [logged (atom [])]
-    (with-redefs [log/log* (fn [_ level _ msg] (swap! logged conj [level msg]))]
-      (dotimes [_ 2]
-        (mo/warn-deprecated ::test-feature "feature is deprecated")))
+    (binding [log/*logger-factory* (impl/jul-factory)]
+      (with-redefs [log/log* (fn [_ level _ msg] (swap! logged conj [level msg]))]
+        (dotimes [_ 2]
+          (mo/warn-deprecated ::test-feature "feature is deprecated"))))
     (is (= [[:warn "feature is deprecated"]] @logged))))
 
 (deftest request-params-accessors-test

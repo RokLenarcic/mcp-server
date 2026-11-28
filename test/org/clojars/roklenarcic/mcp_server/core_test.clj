@@ -163,6 +163,19 @@
       (is (= 5 (:total resp)))
       (is (false? (:hasMore resp))))))
 
+(deftest completion-response-has-more-test
+  (testing "hasMore is computed against the 100 values returned, not the input size"
+    (let [resp (c/completion-resp (map str (range 150)) 150)]
+      (is (= {:total 150 :hasMore true} (select-keys resp [:total :hasMore])))
+      (is (= 100 (count (:values resp))))))
+
+  (testing "a response whose values are all the total has no more"
+    (is (= {:total 3 :hasMore false}
+           (select-keys (c/completion-resp ["a" "b" "c"] 3) [:total :hasMore]))))
+
+  (testing "nil total and has-more are omitted from the response"
+    (is (= {:values ["a"]} (c/completion-resp ["a"] nil)))))
+
 (deftest error-functions-test
   (testing "Invalid request error"
     (let [error (c/invalid-request "Missing field")]

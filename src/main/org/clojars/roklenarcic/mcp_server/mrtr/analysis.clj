@@ -20,12 +20,14 @@
      the same code can resume them."
   (:require [clojure.tools.analyzer.ast :as ast]
             [clojure.tools.analyzer.jvm :as analyzer]
+            [clojure.tools.analyzer.jvm.utils :as analyzer-utils]
             [clojure.tools.analyzer.passes.jvm.emit-form :as emit]
             [clojure.walk :as walk]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.request-state :as state])
-  (:import (java.nio.charset StandardCharsets)
+  (:import (clojure.lang Compiler$LocalBinding IObj)
+           (java.nio.charset StandardCharsets)
            (java.security MessageDigest)
            (java.util.concurrent CompletableFuture)
            (java.util.function Function)
@@ -36,9 +38,10 @@
 ;; --- runtime -------------------------------------------------------------------
 
 ;; :entries maps a step id to its implementation (fn [captures values]).
+;; :captures maps a portable step id to its diagnostic capture names.
 ;; :owners maps a function (ns/name) to its step ids, so redefining a function
 ;; removes the steps of its previous definition.
-(defonce ^:private registry (atom {:owners {} :entries {}}))
+(defonce ^:private registry (atom {:owners {} :entries {} :captures {}}))
 
 (defrecord Continuation [id captures input-keys])
 
@@ -46,12 +49,16 @@
 ;; of calling the step directly, so that loops and joins run in constant stack.
 (defrecord Jump [id captures values])
 
-(defn register-continuations! [owner entries]
-  (swap! registry (fn [{:keys [owners] :as r}]
-                    (-> r
-                        (update :entries #(merge (apply dissoc % (get owners owner)) entries))
-                        (assoc-in [:owners owner] (set (keys entries))))))
-  nil)
+(defn register-continuations!
+  ([owner entries] (register-continuations! owner entries nil))
+  ([owner entries capture-names]
+   (swap! registry (fn [{:keys [owners] :as r}]
+                     (let [previous (get owners owner)]
+                       (-> r
+                           (update :entries #(merge (apply dissoc % previous) entries))
+                           (update :captures #(merge (apply dissoc % previous) capture-names))
+                           (assoc-in [:owners owner] (set (keys entries)))))))
+   nil))
 
 (defn registered-ids
   "Returns the step ids registered for the function `owner` (\"ns/name\")."
@@ -112,16 +119,20 @@
       (map? value) (doseq [[k v] value]
                      (visit (conj path [:key k]) k)
                      (visit (conj path k) v))
-      (or (vector? value) (list? value) (set? value))
+      ;; PersistentQueue implements IPersistentList (list? is true) but not ISeq
+      ;; and does not round-trip as EDN.
+      (or (vector? value) (and (list? value) (seq? value)) (set? value))
       (doseq [[i v] (map-indexed vector value)] (visit (conj path i) v))
       :else (throw (ex-info (str "Non-portable MRTR capture " capture " at " (pr-str path)
                                  "; construct it after suspension or use => with process-local storage")
                             {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
                              :capture capture :path path :class (class value)})))))
 
-(defn suspend-portable [id captures names requests]
-  (doseq [[capture value] (map vector names captures)]
-    (portable-value! capture [] value))
+(defn suspend-portable [id captures requests]
+  (let [names (or (get-in @registry [:captures id])
+                  (map #(symbol (str "capture-" %)) (range (count captures))))]
+    (doseq [[capture value] (map vector names captures)]
+      (portable-value! capture [] value)))
   (suspend id captures requests))
 
 ;; Markers produced by the transformation. They never run: each is replaced by
@@ -160,39 +171,18 @@
     (emit/emit-form (ast/prewalk (analyzer/analyze source (analyzer/empty-env)) rename) #{:hygienic})))
 
 (defn- identity-string [source]
-  ;; Only our diagnostic capture names need spelling-based normalization.
-  ;; Actual locals are canonicalized by the analyzer; application literals must
-  ;; remain exact, even when their symbols happen to look like gensyms.
-  (let [generated (atom {})
-        normalize-name (fn [x]
-                         (if (and (symbol? x) (re-find #"__\d+(?:__auto__|#)$|__mrtr__\d+$" (name x)))
-                           (with-meta (or (get @generated x)
-                                          (let [replacement (symbol (str "generated__" (count @generated)))]
-                                            (swap! generated assoc x replacement)
-                                            replacement))
-                             (meta x))
-                           x))
-        source (letfn [(normalize [x]
-                         (if (and (seq? x) (= 'quote (first x)))
-                           x
-                           (walk/walk normalize identity
-                                      (if (and (seq? x) (= `suspend-portable (first x)))
-                                        (let [parts (vec x)
-                                              names (nth parts 3)]
-                                          (with-meta (apply list (assoc parts 3 (list 'quote (mapv normalize-name (second names)))))
-                                            (meta x)))
-                                        x))))]
-                 (normalize (canonical-form source)))
-        ;; Only type hints affect identity; source locations and other metadata
+  (let [;; Only type hints affect identity; source locations and other metadata
         ;; can vary between loads. Encode hints as data rather than print metadata.
         source (walk/postwalk (fn [x]
                                 (if (and (symbol? x) (:tag (meta x)))
                                   [::hinted-symbol (with-meta x nil) (:tag (meta x))]
-                                  x)) source)
+                                  x))
+                              (canonical-form source))
+        ^String text (binding [*print-meta* false *print-length* nil *print-level* nil
+                               *print-namespace-maps* false *print-readably* true *print-dup* false]
+                       (pr-str source))
         bytes (.digest (MessageDigest/getInstance "SHA-256")
-                       (.getBytes (binding [*print-meta* false *print-length* nil *print-level* nil
-                                            *print-namespace-maps* false *print-readably* true *print-dup* false]
-                                    (pr-str source)) StandardCharsets/UTF_8))]
+                       (.getBytes text StandardCharsets/UTF_8))]
     (apply str (map #(format "%02x" (bit-and 255 %)) bytes))))
 
 ;; Analyzed nodes are emitted without renaming locals, so generated code and code
@@ -353,21 +343,35 @@
     (fn [k]
       (let [step (gensym "loop-step__mrtr__")
             values (gensym "loop-values__mrtr__")
-            id (next-id context "loop")]
-        (cps-bindings (:bindings node)
+            id (next-id context "loop")
+            bindings (:bindings node)
+            last-index (into {} (map-indexed (fn [i b] [(with-meta (form b) nil) i]) bindings))
+            active? (fn [i b] (= i (get last-index (with-meta (form b) nil))))]
+        (cps-bindings bindings
                       {:op :const :form nil :children []}
                       (fn [_]
                         `(loop-entry ~id
                                      (fn ~step [~values]
-                                       (let [~@(mapcat (fn [i binding] [(hinted (form binding) binding) `(nth ~values ~i)])
-                                                       (range) (:bindings node))]
+                                       (let [~@(mapcat (fn [i binding]
+                                                         (when (active? i binding)
+                                                           [(hinted (with-meta (form binding) nil) binding)
+                                                            `(nth ~values ~i)]))
+                                                       (range) bindings)]
                                          ~(cps (:body node) k (assoc context :loop-id (:loop-id node) :step step))))
-                                     [~@(map form (:bindings node))]))
+                                     [~@(map-indexed (fn [i binding]
+                                                       (when (active? i binding)
+                                                         (with-meta (form binding) nil)))
+                                                     bindings)]))
                       context)))))
+
+(defn- strip-form-meta [node]
+  (update node :form #(if (instance? IObj %) (with-meta % nil) %)))
 
 (defn- cps [node k context]
   (cond
     (and (= :fn (:op node)) (parking? node)) (unsupported! node)
+
+    (#{:monitor-enter :monitor-exit} (:op node)) (unsupported! node)
 
     (await? node)
     (cps (first (:args node))
@@ -395,7 +399,14 @@
                (with-scope k node (map form (:bindings node)) context
                  (fn [k] `(letfn* [~@(mapcat (fn [b] [(form b) (raw (:init b))]) (:bindings node))]
                                   ~(cps (:body node) k context)))))
-      :with-meta (cps-values [(:expr node) (:meta node)] (fn [[expr meta]] (k `(with-meta ~expr ~meta))) context)
+      :with-meta (if (parking? (:meta node))
+                   (unsupported! node)
+                   (let [source-meta (select-keys (meta (:form node)) [:line :column :end-line :end-column :file])]
+                     (cps-values [(strip-form-meta (:expr node)) (:meta node)]
+                                 (fn [[expr meta]]
+                                   (k (cond-> (hinted `(with-meta ~expr ~meta) node)
+                                        (seq source-meta) (vary-meta merge source-meta))))
+                                 context)))
       :do (reduce (fn [tail statement] (cps statement (fn [value] `(do ~value ~tail)) context))
                   (cps (:ret node) k context)
                   (reverse (:statements node)))
@@ -434,11 +445,6 @@
    keeps its meaning, and its result runs through the trampoline, so the
    function can also be called directly."
   [method context]
-  (when (some #(or (contains? '#{long double int float short byte char boolean void} %)
-                   (and (class? %) (.isPrimitive ^Class %)))
-              [(:return-hint context) (:tag (meta (first (:form method))))])
-    (throw (ex-info "mrtr/defn does not support primitive return hints; a suspension returns an input-required value"
-                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-return-hint})))
   (let [loop-id (:loop-id method)
         body (ast/postwalk (:body method)
                            #(if (and (= :recur (:op %)) (= loop-id (:loop-id %)))
@@ -470,10 +476,12 @@
 (defn- capture-info
   "Analyzes the transformed code and returns, for every suspension, loop and
    join id, the locals its callback captures: all free locals of the callback,
-   including locals surrounding the definition, in traversal order, hinted.
+   including locals surrounding the definition, in traversal order, hinted from
+   their bindings rather than call-site references.
    Visits each AST node once; nested callbacks contribute only their free locals."
   [tree]
   (let [captures (volatile! {})
+        bindings (volatile! {})
         summary #(volatile! {:bound #{} :seen #{} :locals []})
         add-local! (fn [scope local]
                      (when-not ((:seen @scope) (:name local))
@@ -482,7 +490,8 @@
                                                  (update :locals conj local))))))]
     (letfn [(visit [node scope]
               (case (:op node)
-                :binding (vswap! scope update :bound conj (:name node))
+                :binding (do (vswap! scope update :bound conj (:name node))
+                             (vswap! bindings assoc (:name node) node))
                 :local (add-local! scope node)
                 nil)
               (if (lifted (marker node))
@@ -494,8 +503,7 @@
                         (visit child inner)
                         (let [{:keys [bound locals]} @inner
                               free (filterv #(not (bound (:name %))) locals)]
-                          (vswap! captures assoc (:form id-node)
-                                  (mapv #(hinted (with-meta (:form %) nil) %) free))
+                          (vswap! captures assoc (:form id-node) free)
                           ;; Analyzer local names are unique per binding. Only
                           ;; free locals of a nested callback can escape into
                           ;; its parent; preserve their first-reference order.
@@ -503,7 +511,14 @@
                       (visit child scope))))
                 (doseq [child (ast/children node)] (visit child scope))))]
       (visit tree (summary))
-      @captures)))
+      (let [binding-nodes @bindings]
+        (update-vals @captures
+                     (fn [free]
+                       (mapv (fn [local]
+                               (hinted (with-meta (:form local) nil)
+                                       (or (get binding-nodes (:name local))
+                                           {:tag (:o-tag local)})))
+                             free)))))))
 
 (declare rewrite)
 
@@ -511,7 +526,7 @@
   "Rewrites a suspension, loop or join marker form into code that builds its
    continuation from the captured locals, and registers its callback as a step.
    The callback body is kept as generated, it is not re-emitted from an AST."
-  [[head id a b] captures entries in-step?]
+  [[head id a b] captures registered in-step?]
   (let [[callback value] (condp = head
                            `suspension [b a]
                            `portable-suspension [b a]
@@ -525,28 +540,32 @@
         arg (gensym "arg__mrtr__")
         references (mapv #(with-meta % nil) locals)
         ;; Eager: nested callbacks register while their parent is lifted.
-        body (mapv #(rewrite % captures entries true) body)
+        body (mapv #(rewrite % captures registered true) body)
         ;; Child steps have their final IDs before this body is hashed. Loop
         ;; self-reference remains symbolic here, avoiding a circular hash.
         id (str id "/" (identity-string `(fn* [~@locals ~@(when self [self]) ~param] ~@body)))]
-    (swap! entries assoc id
+    (swap! registered assoc-in [:entries id]
            `(fn [~saved ~arg]
               (let [~@(mapcat (fn [i local] [local `(nth ~saved ~i)]) (range) locals)
                     ~@(when self [self [id saved]])
                     ~param ~arg]
                 ~@body)))
+    (when (= head `portable-suspension)
+      ;; Diagnostic capture names live in the registry rather than at the call
+      ;; site, so raw macro gensyms never appear as quoted literals in step bodies.
+      (swap! registered assoc-in [:captures id] `'~references))
     (condp = head
-      `suspension `(suspend ~id ~references ~(rewrite value captures entries in-step?))
-      `portable-suspension `(suspend-portable ~id ~references '~references ~(rewrite value captures entries in-step?))
-      `loop-entry `(->Jump ~id ~references ~(rewrite value captures entries in-step?))
+      `suspension `(suspend ~id ~references ~(rewrite value captures registered in-step?))
+      `portable-suspension `(suspend-portable ~id ~references ~(rewrite value captures registered in-step?))
+      `loop-entry `(->Jump ~id ~references ~(rewrite value captures registered in-step?))
       `join-entry [id references])))
 
 (defn- rewrite
   "Walks the transformed form, lifting callbacks and turning method recur
    markers left in the function body back into recur. Rejects those markers
    inside lifted steps during this same walk, without rescanning callbacks."
-  [form captures entries in-step?]
-  (let [rw #(rewrite % captures entries in-step?)]
+  [form captures registered in-step?]
+  (let [rw #(rewrite % captures registered in-step?)]
     (cond
       (seq? form) (let [head (first form)]
                     (cond
@@ -556,7 +575,7 @@
                         (throw (ex-info "recur to the function after an MRTR suspension (=>) is not supported; use loop/recur"
                                         {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension :op :recur}))
                         `(recur ~@(map rw (rest form))))
-                      (#{`suspension `portable-suspension `loop-entry `join-entry} head) (lift form captures entries in-step?)
+                      (#{`suspension `portable-suspension `loop-entry `join-entry} head) (lift form captures registered in-step?)
                       :else (with-meta (apply list (map rw form)) (meta form))))
       (record? form) form
       (vector? form) (with-meta (mapv rw form) (meta form))
@@ -564,24 +583,88 @@
       (set? form) (with-meta (into #{} (map rw) form) (meta form))
       :else form)))
 
+(defn- local-tag
+  "Extracts the resolved Class for a surrounding &env binding, or nil if untyped,
+   void, or unresolvable."
+  [binding]
+  (let [tag (cond
+              (instance? Compiler$LocalBinding binding)
+              (let [^Compiler$LocalBinding binding binding]
+                (try
+                  (when (.hasJavaClass binding)
+                    (.getJavaClass binding))
+                  (catch Exception _ nil)))
+
+              (map? binding)
+              (analyzer-utils/maybe-class (or (:tag binding) (:tag (meta (:form binding))))))]
+    (when (and (class? tag) (not (#{Void Void/TYPE} tag)))
+      tag)))
+
+(defn- analysis-env
+  "Builds a fresh analyzer environment with surrounding locals seeded via their
+   binding atoms so tools.analyzer.jvm inherits their types while still honoring
+   call-site type hints and isolating per-pass atom mutations."
+  [local-tags]
+  (assoc (analyzer/empty-env)
+         :locals (into {}
+                       (map (fn [[sym tag]]
+                              [sym {:op :local
+                                    :form sym
+                                    :name sym
+                                    :atom (atom {:tag (or tag Object)})}]))
+                       local-tags)))
+
+(defn- check-definition!
+  "Rejects return type hints and suspensions in non-body positions of mrtr/defn
+   (parameter destructuring and :pre/:post assertions)."
+  [definition local-tags]
+  (let [fn-form (last definition)
+        arities (filter seq? (rest fn-form))]
+    (when (or (:tag (meta (second definition)))
+              (some (comp :tag meta first) arities))
+      (throw (ex-info "mrtr/defn does not support return type hints; a suspension returns an input-required value"
+                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-return-hint})))
+    (binding [*compiling* true]
+      (doseq [[params & body] arities]
+        (when (and (not-every? symbol? params)
+                   (parking? (analyzer/analyze `(clojure.core/fn ~params nil) (analysis-env local-tags))))
+          (throw (ex-info "MRTR suspension (=>) is not supported inside parameter destructuring; move the suspension into the function body"
+                          {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
+                           :op :params :form params})))
+        (when (and (map? (first body)) (next body))
+          (let [{:keys [pre post]} (first body)]
+            (when (and (sequential? pre) (seq pre)
+                       (parking? (analyzer/analyze `(clojure.core/fn ~params ~@pre) (analysis-env local-tags))))
+              (throw (ex-info "MRTR suspension (=>) is not supported inside :pre; move the suspension into the function body"
+                              {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
+                               :op :pre :form pre})))
+            (when (and (sequential? post) (seq post)
+                       (parking? (analyzer/analyze `(clojure.core/fn ~params (clojure.core/fn [~'%] ~@post)) (analysis-env local-tags))))
+              (throw (ex-info "MRTR suspension (=>) is not supported inside :post; move the suspension into the function body"
+                              {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
+                               :op :post :form post})))))))))
+
 (defn compile-definition
-  "Expands mrtr/defn. env-locals are the locals surrounding the definition."
-  [name declarations env-locals]
+  "Expands mrtr/defn. macro-env is the enclosing macro &env map."
+  [name declarations macro-env]
   (let [owner (str (ns-name *ns*) "/" name)
-        env (assoc (analyzer/empty-env)
-                   :locals (into {} (map (fn [l] [l {:op :local :form l :name l}])) env-locals))
+        local-tags (into {} (map (fn [[sym binding]] [(with-meta sym nil) (local-tag binding)])) macro-env)
         definition (macroexpand-1 `(clojure.core/defn ~name ~@declarations))
+        _ (check-definition! definition local-tags)
         ;; Analyze the function, not the def: registration stays load-time code.
-        tree (binding [*compiling* true] (analyzer/analyze (last definition) env))
-        context {:owner owner :counter (atom 0) :return-hint (:tag (meta (second definition)))}
+        tree (binding [*compiling* true] (analyzer/analyze (last definition) (analysis-env local-tags)))
+        context {:owner owner :counter (atom 0)}
         transformed (form (transform-function tree context))
         ;; Analyze the transformed code to find the locals each callback captures.
-        captures (capture-info (analyzer/analyze transformed env))
-        entries (atom {})
-        function (rewrite transformed captures entries false)]
+        captures (capture-info (analyzer/analyze transformed (analysis-env local-tags)))
+        registered (atom {:entries {} :captures {}})
+        function (rewrite transformed captures registered false)
+        {:keys [entries] capture-names :captures} @registered]
     `(do
        ~(with-meta (apply list (concat (butlast definition) [function])) (meta definition))
-       (register-continuations! ~owner ~(deref entries))
+       ~(if (seq capture-names)
+          `(register-continuations! ~owner ~entries ~capture-names)
+          `(register-continuations! ~owner ~entries))
        (var ~name))))
 
 ;; --- wrapper ---------------------------------------------------------------------
@@ -624,7 +707,12 @@
 
 (defn wrap-handler [handler provider additional-binding]
   (fn [request & args]
-    (let [binding {:operation (::mcp/operation (modern/transport-meta request))
+    (let [operation (mcp/operation (modern/transport-meta request))
+          _ (when-not (and (map? operation) (string? (:method operation)))
+              (throw (ex-info "MRTR handler requires ::mcp/operation metadata with :method on the request"
+                              {:type :org.clojars.roklenarcic.mcp-server.mrtr/missing-operation
+                               :operation operation})))
+          binding {:operation operation
                    :additional (when additional-binding (apply additional-binding request args))}
           token (modern/request-state request)
           result (if (nil? token)

@@ -131,14 +131,15 @@ Here's a complete example showing a file-based resource system:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
-         '[org.clojars.roklenarcic.mcp-server.core :as core])
+         '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[clojure.string :as str])
 
 (defn file-resource-handler [exchange uri]
   (try
     (let [content (slurp (str "/path/to/files/" (last (str/split uri #"/"))))]
       (core/resource content "text/plain" uri))
     (catch Exception e
-      (core/resource-not-found (str "File not found: " uri)))))
+      (core/resource-not-found uri))))
 
 (defn setup-file-resources [session]
   (let [files ["config.txt" "data.json" "readme.md"]]

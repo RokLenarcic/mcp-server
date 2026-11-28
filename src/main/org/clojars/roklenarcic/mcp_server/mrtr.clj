@@ -5,7 +5,8 @@
    preceding code. Suspension does not cross ordinary function-call boundaries."
   (:refer-clojure :exclude [defn])
   (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
-            [org.clojars.roklenarcic.mcp-server.request-state :as state]))
+            [org.clojars.roklenarcic.mcp-server.request-state :as state])
+  (:import (clojure.lang Namespace Var)))
 
 (clojure.core/defn wrap-mrtr
   "Wraps a handler (fn [request & args] result) with continuation dispatch.
@@ -17,11 +18,14 @@
    providers require serializable captures and the same definitions on every
    server that resumes tokens. Continuations are ephemeral, not durable workflows.
 
-   With three arguments, additional-binding receives the handler's arguments
-   once per invocation and returns a map that must remain equal across retries,
-   e.g. {:principal (current-user request)}. Tokens are always bound to the
-   dispatched operation (method and tool/prompt name or resource URI). Arguments
-   are not compared automatically; captures preserve the original values.
+   With three arguments, additional-binding receives (request & args) once per
+   invocation and returns a value (e.g. a map) that must remain equal across
+   retries. Read verified caller identity from auth middleware in
+   modern/transport-meta, not client-controlled modern/request-meta
+   (params._meta); if identity is required, fail when it is missing rather than
+   binding all unauthenticated callers to nil. Tokens are automatically bound to
+   the dispatched operation (from mcp/operation in modern/transport-meta).
+   Arguments are not compared automatically; captures preserve original values.
 
    Retries invoke the continuation instead of the initial handler. Missing
    input responses bind to nil; decline/cancel remain ordinary result maps.
@@ -57,9 +61,10 @@
    serializer (e.g. JSON turning a Date into a string) fails on resume with a
    ClassCastException.
 
-   Suspension inside nested fn, letfn bindings, try/finally, locking, binding
-   and other unsupported boundaries is rejected at compilation, as is recur to
-   the function after a suspension. Ordinary helper calls do not suspend their
+   Suspension inside nested fn, letfn bindings, try/finally, locking, binding,
+   reader metadata (^{...}), parameter destructuring, :pre/:post assertions and
+   other unsupported boundaries is rejected at compilation, as is recur to the
+   function after a suspension. Ordinary helper calls do not suspend their
    callers."
   [requests]
   (analysis/expand-suspension requests false))
@@ -84,7 +89,7 @@
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/defn} defn
   "Defines a function containing => or =*> continuations with automatic lexical capture.
-   Accepts core/defn declarations and arities, except primitive return hints.
+   Accepts core/defn declarations and arities, except return type hints.
    Primitive parameter hints are supported. Generated continuations register
    when the namespace loads, including AOT loading, so another process can resume
    without executing the initial function. Fully macroexpanded step bodies,
@@ -95,6 +100,19 @@
   [name & declarations]
   (when-not (simple-symbol? name)
     (throw (ex-info "mrtr/defn requires a simple function name" {:name name})))
-  ;; Declare before analysis so recursive references resolve like core/defn.
-  (intern *ns* name)
-  (analysis/compile-definition name declarations (keys &env)))
+  (let [^Namespace target-ns *ns*
+        previous (get (ns-map target-ns) name)
+        ;; Declare before analysis so recursive references resolve like core/defn.
+        ^Var self (intern target-ns name)]
+    (try
+      (analysis/compile-definition name declarations &env)
+      (catch Throwable e
+        ;; Only roll back the unbound placeholder this expansion introduced.
+        (when (and (not (identical? previous self))
+                   (identical? self (get (ns-map target-ns) name))
+                   (not (.hasRoot self)))
+          (ns-unmap target-ns name)
+          (cond
+            (var? previous) (.refer target-ns name previous)
+            (class? previous) (.importClass target-ns name previous)))
+        (throw e)))))

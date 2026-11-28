@@ -78,12 +78,12 @@
     (with-redefs [rpc/obj->jrpc-resp (fn [& _] (throw (ex-info "Conversion failed" {})))]
       (let [result (rpc/handle-parsed
                     {:id 12 :method "test" :item-type :request :params {}}
-                    {"test" (fn [& _] (CompletableFuture/completedFuture {}))}
+                    {"test" [(fn [& _] (CompletableFuture/completedFuture {})) :request]}
                     context {})]
         (is (= {:response {:jsonrpc "2.0" :id 12
-                           :error {:code -32603}}
+                           :error {:code -32603 :message "Internal server error"}}
                 :inflight {}}
-               {:response (update @result :error dissoc :message)
+               {:response @result
                 :inflight (rpc/inflight-map context)}))))))
 
 (deftest async-ring-error-callback-test

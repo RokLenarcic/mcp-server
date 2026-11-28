@@ -7,9 +7,10 @@
   - modern: protocol versions that carry version, client info and client
     capabilities on every request in `_meta` (2026-07-28 and later)
 
-   This namespace has no dependencies on the rest of the library so it can be
-   required from anywhere."
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]))
+   This namespace can be required from anywhere; its dependencies do not load
+   the server or transports."
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]]))
 
 (def modern-versions
   "Supported modern (stateless, per-request _meta) protocol versions."
@@ -32,7 +33,7 @@
   (filterv (set versions) supported-versions))
 
 (defn enabled-versions [context]
-  (get context ::mcp/supported-versions supported-versions))
+  (get context mcp/supported-versions supported-versions))
 
 (defn version-enabled? [context version]
   (boolean (some #{version} (enabled-versions context))))
@@ -53,11 +54,9 @@
 
 (defn meta-get
   "Reads a reserved `_meta` key. JSON parsers may produce string or keyword
-  keys, so both are tried."
+  keys, so both are tried (see util/get-key)."
   [m k]
-  (when (map? m)
-    (let [v (get m k ::none)]
-      (if (= ::none v) (get m (keyword k)) v))))
+  (get-key m k))
 
 (defn modern-meta?
   "True when a `_meta` map carries a modern protocol version declaration."

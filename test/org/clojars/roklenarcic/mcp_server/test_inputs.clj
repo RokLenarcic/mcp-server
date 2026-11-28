@@ -12,7 +12,11 @@
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (clojure.lang IFn)
            (java.io BufferedReader InputStream PipedInputStream PipedOutputStream)
-           (java.util.concurrent LinkedBlockingQueue TimeUnit)))
+           (java.util.concurrent LinkedBlockingQueue TimeUnit)
+           (org.eclipse.jetty.server Server ServerConnector)))
+
+(defn local-port [^Server server]
+  (.getLocalPort ^ServerConnector (first (.getConnectors server))))
 
 (defn read-bytes [q arr off len]
   (if @q
@@ -61,7 +65,7 @@
         os2 (PipedOutputStream.)
         out (PipedInputStream. os2)
         session (server/make-session
-                 (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" true)
+                 (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" :debug)
                   ;(charred/serde {})
                  (cheshire/serde {})
                  {})
@@ -75,20 +79,24 @@
      :stdin stdin
      :stdout stdout}))
 
-(defn initialize [{:keys [server stdin stdout]}]
-  (print-req stdin "initialize"
-             {:protocolVersion init/server-protocol-version
-              :capabilities {:roots {} :sampling {} :elicitation {}}
-              :clientInfo {:name "Test Client" :version "1.0.0"}})
-
-  (.readLine stdout)
-
-  (print-notif stdin "notifications/initialized" nil)
-
-  (loop [i 0]
-    (when (and (not (::mcp/initialized? @server))
-               (<= i 100))
-      (Thread/sleep 20))))
+(defn initialize
+  ([s] (initialize s {:roots {} :sampling {} :elicitation {}}))
+  ([{:keys [server stdin stdout]} capabilities]
+   (print-req stdin "initialize"
+              {:protocolVersion init/server-protocol-version
+               :capabilities capabilities
+               :clientInfo {:name "Test Client" :version "1.0.0"}})
+   (.readLine stdout)
+   (let [initialized (promise)
+         watch-key (Object.)]
+     (add-watch server watch-key (fn [_ _ _ state]
+                                   (when (::mcp/initialized? state)
+                                     (deliver initialized true))))
+     (try
+       (print-notif stdin "notifications/initialized" nil)
+       (when-not (deref initialized 5000 false)
+         (throw (ex-info "Test server did not finish initialization" {})))
+       (finally (remove-watch server watch-key))))))
 
 (defn get-req-and-resp
   "Gets a request from the server and responds, with supplied result, returns request."

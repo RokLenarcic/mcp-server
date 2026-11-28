@@ -15,7 +15,7 @@
   server.http."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
@@ -201,7 +201,7 @@
    has been serialized. Handler and serialization errors leave the store
    untouched; serialization errors get a best-effort internal-error response."
   [req parsed sessions session-map]
-  (let [serde (::mcp/serde session-map)]
+  (let [serde (mcp/serde session-map)]
     (cond
       (= :error (:item-type parsed))
       (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
@@ -210,7 +210,7 @@
            (= "initialize" (:method parsed)))
       (let [ss (create-session session-map)
             session (:session ss)]
-        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (::mcp/dispatch-table session-map) false) session req)
+        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (mcp/dispatch-table session-map) false) session req)
                 (fn [r]
                   (let [[response success?]
                         (try

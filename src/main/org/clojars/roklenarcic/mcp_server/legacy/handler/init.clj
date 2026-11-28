@@ -17,18 +17,21 @@
         enabled (era/enabled-versions sess)]
     (cond
       (and (allowed-protocol-versions protocolVersion) (era/version-enabled? sess protocolVersion))
-      (if (some? (::mcp/initialized? sess))
-        (c/invalid-params "Session is initialized already")
-        (do (swap! rpc-session
-                   assoc
-                   ::mcp/initialized? false
-                   ::mcp/client-capabilities capabilities
-                   ::mcp/client-info clientInfo
-                   ::mcp/protocol-version protocolVersion)
-            (?assoc {:protocolVersion protocolVersion
-                     :serverInfo (discover/->server-info server-info)
-                     :capabilities (->capabilities server-info handlers)}
-                    :instructions (:instructions server-info))))
+      (let [[old _] (swap-vals! rpc-session
+                                (fn [s]
+                                  (if (some? (::mcp/initialized? s))
+                                    s
+                                    (assoc s
+                                           ::mcp/initialized? false
+                                           ::mcp/client-capabilities capabilities
+                                           ::mcp/client-info clientInfo
+                                           ::mcp/protocol-version protocolVersion))))]
+        (if (some? (::mcp/initialized? old))
+          (c/invalid-params "Session is initialized already")
+          (?assoc {:protocolVersion protocolVersion
+                   :serverInfo (discover/->server-info server-info)
+                   :capabilities (->capabilities server-info handlers)}
+                  :instructions (:instructions server-info))))
 
       (and (era/modern-versions protocolVersion) (era/version-enabled? sess protocolVersion))
       (c/invalid-request {:supported enabled :requested protocolVersion}
@@ -48,4 +51,6 @@
   nil)
 
 (defn add-init-handlers [m]
-  (assoc m "initialize" initialize-handler "notifications/initialized" init-notify-handler))
+  (assoc m
+         "initialize" [initialize-handler :request]
+         "notifications/initialized" [init-notify-handler :notification]))

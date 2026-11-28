@@ -4,9 +4,10 @@
   client notifications about roots and progress, and list-changed
   notifications driven by session changes."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc])
@@ -75,9 +76,9 @@
   (wrap-check-init
    (fn [rpc-session req-meta params]
      (log/debug "Client reported root directory changes")
-     (when-let [cb (-> @rpc-session ::mcp/handlers :roots-changed-callback)]
-       (cb (create-req-session rpc-session req-meta params)))
      (swap! rpc-session dissoc ::mcp/roots)
+     (when-let [cb (-> @rpc-session mcp/handlers :roots-changed-callback)]
+       (cb (create-req-session rpc-session req-meta params)))
      nil)))
 
 (def handle-progress
@@ -149,8 +150,8 @@
 (defn change-watcher
   "Watcher function that monitors session changes and sends notifications to client."
   [k rpc-session o n]
-  (let [old-handlers (::mcp/handlers o)
-        new-handlers (::mcp/handlers n)
+  (let [old-handlers (mcp/handlers o)
+        new-handlers (mcp/handlers n)
         initialized? (::mcp/initialized? o)]
     (when (and initialized? (not= (:tools old-handlers) (:tools new-handlers)))
       (log/debug "Tools changed, notifying client")
@@ -167,7 +168,7 @@
 
    Parameters:
    - rpc-session: the session atom
-   - req-meta: request metadata, including at least ::mcp/request-id if available
+   - req-meta: request metadata, including `mcp/request-id` if available
    - params: the parsed request params; :_meta is exposed through req-meta.
 
    Returns a RequestExchange object that handlers can use to interact with the client."
@@ -191,16 +192,16 @@
         (when (-> @rpc-session ::mcp/client-capabilities :sampling)
           (do-sampling rpc-session req progress-callback)))
       (elicitation [this message json-schema]
-        (when (-> @rpc-session ::mcp/client-capabilities :elicitation)
+        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
           (do-elicitation rpc-session message json-schema nil)))
       (elicitation [this message json-schema progress-callback]
-        (when (-> @rpc-session ::mcp/client-capabilities :elicitation)
+        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
           (do-elicitation rpc-session message json-schema progress-callback)))
       (elicitation-url [this message url elicitation-id]
-        (when (-> @rpc-session ::mcp/client-capabilities :elicitation :url)
+        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
           (do-elicitation-url rpc-session message url elicitation-id nil)))
       (elicitation-url [this message url elicitation-id progress-callback]
-        (when (-> @rpc-session ::mcp/client-capabilities :elicitation :url)
+        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
           (do-elicitation-url rpc-session message url elicitation-id progress-callback)))
       (report-progress [this msg]
         (notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))
