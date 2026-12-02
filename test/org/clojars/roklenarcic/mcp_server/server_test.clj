@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server-test
   (:require [charred.api :as json]
             [clojure.test :refer :all]
+            [clojure.tools.logging.test :as log-test]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
@@ -14,8 +15,8 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.io ByteArrayInputStream ByteArrayOutputStream InputStream PipedInputStream PipedOutputStream)
-           (java.util.concurrent CompletableFuture ConcurrentHashMap ConcurrentLinkedQueue CountDownLatch
+  (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException InputStream OutputStream PipedInputStream PipedOutputStream)
+           (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch
                                  ExecutionException ExecutorService TimeUnit TimeoutException)))
 
 ;; Helper function to read multiple responses
@@ -818,10 +819,14 @@
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "Test" :arguments {}})
       (.close stdin)
-      (let [client-req (read-responses stdout)]
+      (let [client-req (vec (read-responses stdout))
+            roots-id (get-in client-req [0 "id"])]
         (is (match? [{"id" int?
                       "jsonrpc" "2.0"
                       "method" "roots/list"}
+                     {"jsonrpc" "2.0"
+                      "method" "notifications/cancelled"
+                      "params" {"requestId" roots-id}}
                      {"id" int?
                       "jsonrpc" "2.0"
                       "result" {"content" [{"text" "Whatever"
@@ -1037,14 +1042,42 @@
   (let [session (server/make-session (server/server-info "Test" "1.0" nil) (cheshire/serde {})
                                      {::mcp/expose-error-messages? true})
         failure (ex-info "Transport failure detail" {:private true})
-        message "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
-        expected {:jsonrpc "2.0" :id nil :error {:code -32603 :message "Internal server error"}}]
-    (are [dispatch] (= expected
-                       (with-redefs [rpc/handle-parsed dispatch]
-                         (let [result (streams/process session message)]
-                           (if (instance? CompletableFuture result) @result result))))
-      (fn [& _] (throw failure))
-      (fn [& _] (CompletableFuture/failedFuture failure)))))
+        req-msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        notif-msg "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        run (fn [dispatch msg]
+              (with-redefs [rpc/handle-parsed dispatch]
+                (let [result (streams/process session msg)]
+                  (if (instance? CompletableFuture result) @result result))))]
+    (are [dispatch msg expected] (= expected (run dispatch msg))
+      (fn [& _] (throw failure)) req-msg {:jsonrpc "2.0" :id 1 :error {:code -32603 :message "Internal server error"}}
+      (fn [& _] (CompletableFuture/failedFuture failure)) req-msg {:jsonrpc "2.0" :id 1 :error {:code -32603 :message "Internal server error"}}
+      (fn [& _] (throw failure)) notif-msg nil
+      (fn [& _] (CompletableFuture/failedFuture failure)) notif-msg nil)
+    (testing "pre-parse exceptions return internal error with nil id"
+      (with-redefs [rpc/parse-string (fn [& _] (throw failure))]
+        (is (= {:jsonrpc "2.0" :id nil :error {:code -32603 :message "Internal server error"}}
+               (streams/process session req-msg)))))))
+
+(deftest stream-async-write-failure-logged-test
+  (let [failure (IOException. "Broken stdout")
+        pending (CompletableFuture.)
+        dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] pending) :legacy)
+        session (server/make-session (server/server-info "Log" "1" nil) (cheshire/serde {})
+                                     {::mcp/dispatch-table dispatch})
+        input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/pending\"}\n" "UTF-8"))
+        failing-os (proxy [OutputStream] []
+                     (write
+                       ([_] (throw failure))
+                       ([_ _ _] (throw failure)))
+                     (flush [] (throw failure)))]
+    (swap! session assoc ::mcp/initialized? true)
+    (log-test/with-log
+      (let [runner (future (streams/run session input failing-os {}))]
+        (.complete pending {})
+        (is (nil? (deref runner 2000 ::timeout)))
+        (is (some #(and (= :error (:level %))
+                        (identical? failure (:throwable %)))
+                  (log-test/the-log)))))))
 
 ;; Cancelled request test
 (deftest cancelled-request-test
@@ -1328,17 +1361,15 @@
 
 ;; Test request timeout behavior
 (deftest request-timeout-test
-  (let [queue (ConcurrentLinkedQueue.)
-        pending (ConcurrentHashMap.)
+  (let [pending (ConcurrentHashMap.)
         session (server/make-session (server/server-info "Timeout" "1" nil) (cheshire/serde {}) {})
         key (l.rpc/client-req-key session 99)
         result (CompletableFuture.)
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))]
     ;; Seed an unanswered request older than the configured timeout but
     ;; younger than the default. Processing the next message triggers cleanup.
-    (.offer queue [(- (System/currentTimeMillis) 1000) (first key) (second key)])
-    (.put pending key result)
-    (with-redefs [l.rpc/client-req-queue queue l.rpc/client-req-pending pending l.rpc/last-cleanup (atom 0)]
+    (.put pending key (l.rpc/->PendingRequest result (- (System/currentTimeMillis) 1000) nil))
+    (with-redefs [l.rpc/client-req-pending pending l.rpc/last-cleanup (atom 0)]
       (streams/run session input (ByteArrayOutputStream.) {:client-req-timeout-ms 100}))
     (is (= {:cause TimeoutException :pending? false}
            {:cause (try (.get result 1 TimeUnit/SECONDS)

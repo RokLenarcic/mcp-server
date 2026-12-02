@@ -328,14 +328,23 @@
   ([server-info json-serialization context]
    (make-session server-info json-serialization context nil))
   ([server-info json-serialization context dispatch]
-   (doto (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
-             (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
-             (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 128))
-                    mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 256))
-                    mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context)))
-             (assoc ::mcp/subscriptions (h.subscriptions/registry))
-             (atom))
-     (add-watch ::subscriptions h.subscriptions/template-watcher))))
+   (let [on-sub (mcp/on-subscribe context)
+         can-recv (mcp/can-receive-event? context)
+         auto-notify? (get context mcp/auto-notify-list-changes? true)]
+     (when (and (some? on-sub) (not (ifn? on-sub)))
+       (throw (ex-info "on-subscribe must be a function or nil" {:on-subscribe on-sub})))
+     (when (and (some? can-recv) (not (ifn? can-recv)))
+       (throw (ex-info "can-receive-event? must be a function or nil" {:can-receive-event? can-recv})))
+     (let [session (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
+                       (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
+                       (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 128))
+                              mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 256))
+                              mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context)))
+                       (assoc ::mcp/subscriptions (h.subscriptions/registry))
+                       (atom))]
+       (when auto-notify?
+         (add-watch session ::subscriptions h.subscriptions/template-watcher))
+       session))))
 
 (defn set-page-size
   "Enables cursor-based pagination for list operations (tools/list, prompts/list,
@@ -413,18 +422,60 @@
 
    Parameters:
    - session: the session atom (session template, or a legacy session)
-   - uri: URI of the resource that changed"
-  [session uri]
-  (notify/resource-updated session uri))
+   - uri: URI of the resource that changed
+   - opts (optional): map with optional `:meta`, `:executor`, `:sync?`,
+     `:fanout-executor`, `:can-receive-event?` for modern subscription delivery"
+  ([session uri] (notify/resource-updated session uri))
+  ([session uri opts] (notify/resource-updated session uri opts)))
+
+(defn notify-tools-list-changed
+  "Notifies modern subscriptions/listen clients that the list of tools has
+   changed (for events originating outside local `add-tool`/`remove-tool`, such
+   as an external event bus in a multi-server deployment).
+
+   Parameters:
+   - session: the server context atom
+   - opts (optional): delivery options map (`:meta`, `:executor`, `:sync?`,
+     `:fanout-executor`, `:can-receive-event?`)"
+  ([session] (notify/list-changed session :tools))
+  ([session opts] (notify/list-changed session :tools opts)))
+
+(defn notify-prompts-list-changed
+  "Notifies modern subscriptions/listen clients that the list of prompts has
+   changed (for events originating outside local `add-prompt`/`remove-prompt`,
+   such as an external event bus in a multi-server deployment).
+
+   Parameters:
+   - session: the server context atom
+   - opts (optional): delivery options map (`:meta`, `:executor`, `:sync?`,
+     `:fanout-executor`, `:can-receive-event?`)"
+  ([session] (notify/list-changed session :prompts))
+  ([session opts] (notify/list-changed session :prompts opts)))
 
 (defn notify-resources-list-changed
   "Notifies clients that the list of resources has changed (for resource
    providers that support list changed notifications).
 
    Parameters:
-   - session: the session atom (session template, or a legacy session)"
-  [session]
-  (notify/resources-list-changed session))
+   - session: the session atom (session template, or a legacy session)
+   - opts (optional): delivery options map for modern subscriptions"
+  ([session] (notify/resources-list-changed session))
+  ([session opts] (notify/resources-list-changed session opts)))
+
+(defn close-subscriptions
+  "Gracefully ends modern subscriptions/listen streams for which
+   `(pred listener)` returns a truthy value (e.g. on user/token revocation).
+   `listener` is a map with `:request`, `:subscription-id`, and `:accepted`.
+   Drops pending queued notifications by default."
+  ([session pred] (close-subscriptions session pred nil))
+  ([session pred opts]
+   (some-> (::mcp/subscriptions @session) (h.subscriptions/close-where pred opts))))
+
+(defn unsubscribe-resource
+  "Removes `uri` from modern subscriptions/listen listeners for which
+   `(pred listener)` returns a truthy value, without closing their streams."
+  [session pred uri]
+  (some-> (::mcp/subscriptions @session) (h.subscriptions/unsubscribe-uri pred uri)))
 
 (defn stop-subscriptions
   "Gracefully ends all modern subscriptions/listen streams of the session
@@ -455,8 +506,8 @@
    must have a transport sender installed for client communication.
 
    This does not represent an inbound request: it has no request params or
-   progress token. Cancellation tracking is available only when req-meta
-   identifies an in-flight request. Inside handlers, use the supplied exchange.
+   progress token. Cancellation tracking is unavailable unless `req-meta`
+   supplies `::mcp/cancelled-future`. Inside handlers, use the supplied exchange.
 
    It always creates a legacy exchange. For modern background resource
    notifications use notify-resource-changed or notify-resources-list-changed

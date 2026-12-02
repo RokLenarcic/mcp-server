@@ -62,6 +62,19 @@ Changes from the previous release:
 - Dispatch handlers receive `(context req-meta params)`; `params`, results and
   `req-meta` stay wire-shaped.
 
+## Request cancellation
+
+`core/req-cancelled-future` and `modern/req-cancelled-future` complete with a
+cancellation reason when the request is cancelled (the server supplies a
+default if omitted), and remain uncompleted otherwise.
+
+- They now return `nil` when cancellation is unavailable: out-of-band
+  exchanges, notifications, and modern HTTP JSON responses when
+  `:register-cancel` is not configured. Guard callers with `when-let` or
+  `some->` (e.g. `(some-> (modern/req-cancelled-future req) .isDone)`).
+- Handlers receive a defensive `.copy()` of the server's future, so completing
+  or cancelling it inside a handler does not affect the request.
+
 ## Serialization
 
 - JSON adapters implement both `json-rpc/JSONSerialization`

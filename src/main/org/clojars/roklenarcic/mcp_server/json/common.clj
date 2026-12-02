@@ -24,7 +24,7 @@
                         (== c (int \-)))
                   (recur (unchecked-inc i))
                   false)))))))))
-
+agent
 (defn safe-key-fn
   "Returns a JSON key-fn that converts simple ASCII identifiers
    ([A-Za-z_][A-Za-z0-9_-]*) to keywords and leaves all other keys as strings.

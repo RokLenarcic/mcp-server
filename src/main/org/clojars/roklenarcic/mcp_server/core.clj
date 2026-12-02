@@ -65,7 +65,13 @@
      If progress-callback is supplied, it will be called when client reports progress.")
   (report-progress [this msg]
     "Reports progress to the client, msg is a map with :progress :total :message keys")
-  (^CompletableFuture req-cancelled-future [this] "Returns CompletableFuture that is completed with cancellation message if the request is cancelled"))
+  (^CompletableFuture req-cancelled-future [this]
+    "Returns a CompletableFuture that completes with a cancellation reason if
+     the request is cancelled, or nil when cancellation tracking is not
+     available (e.g. out-of-band exchanges or notifications). Changing this
+     future does not affect the request. Non-async callbacks attached to this
+     future may run on a transport thread; use `.thenAcceptAsync` for blocking
+     or heavy cleanup."))
 
 (defn legacy-exchange?
   "True if x is a legacy RequestExchange, false otherwise (e.g. a modern/Request)."

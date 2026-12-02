@@ -4,7 +4,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
-  (:import (clojure.lang IAtom IDeref)
+  (:import (clojure.lang IDeref)
            (java.util.concurrent CompletableFuture CompletionException)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -28,35 +28,19 @@
           mcp/serde serde
           mcp/dispatch-table dispatch-table
           mcp/handlers {}
-          ::mcp/in-flight {}
           ::mcp/logging-level (:logging server-info)}
          base-context))
 
-(defn update-inflight [context f id & args]
-  (when id
-    (if (instance? IAtom context)
-      (apply swap! context update ::mcp/in-flight (fnil f {}) id args)
-      (apply update context ::mcp/in-flight (fnil f {}) id args)))
-  nil)
-
-(defn inflight-map
-  "Returns the map of in-flight request keys to cancellation futures."
-  [context]
-  (::mcp/in-flight (if (instance? IAtom context) @context context)))
-
-(defn in-flight-key
-  "Returns the in-flight map key of a request: the transport-provided
-   ::mcp/in-flight-key (modern HTTP, where wire IDs can repeat), else the
-   JSON-RPC request ID."
-  [req-meta]
-  (get req-meta ::mcp/in-flight-key (mcp/request-id req-meta)))
-
 (defn cancelled-future
-  "Returns the request's cancellation future from the in-flight map, or nil
-   when the request is not (or no longer) in flight."
-  ^CompletableFuture [context req-meta]
-  (when-let [key (in-flight-key req-meta)]
-    (get (inflight-map context) key)))
+  "Returns the request's cancellation future from `req-meta`, or nil when
+   cancellation is not tracked for this request."
+  ^CompletableFuture [req-meta]
+  (::mcp/cancelled-future req-meta))
+
+(defn cancelled?
+  "True when `fut` is present and has completed (i.e. the request was cancelled)."
+  [^CompletableFuture fut]
+  (boolean (and fut (.isDone fut))))
 
 ;; --- Dispatch ---------------------------------------------------------------
 
@@ -182,10 +166,8 @@
    Returns a wrapped handler that returns a CompletableFuture."
   [handler executor]
   (fn executor-middleware [context req-meta params]
-    ;; Capture before queuing: cancellation may remove the tracking entry while
-    ;; this task waits for an executor thread.
-    (let [^CompletableFuture cancelled (cancelled-future context req-meta)]
-      (-> #(when-not (and cancelled (.isDone cancelled))
+    (let [cancelled (cancelled-future req-meta)]
+      (-> #(when-not (cancelled? cancelled)
              (handler context req-meta params))
           (CompletableFuture/supplyAsync executor)
           (.thenCompose (fn [ret]
@@ -203,15 +185,44 @@
   [method]
   (fn [_ _ _] (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil)))
 
-(defn obj->jrpc-resp
-  [context resp id]
-  (when-let [^CompletableFuture fut (get (inflight-map context) id)]
-    (update-inflight context dissoc id)
-    (if (.isDone fut)
-      (log/debugf "Request %s cancelled, response ignored" id)
-      (if (and (map? resp) (= "2.0" (:jsonrpc resp)))
-        (assoc resp :id id)
-        (make-response resp id)))))
+(defn- prepare-req-meta
+  [req-meta {:keys [id method params]}]
+  (-> (if (some? id)
+        (assoc req-meta mcp/request-id id)
+        (dissoc req-meta mcp/request-id ::mcp/cancelled-future))
+      (assoc mcp/operation
+             (case method
+               ("tools/call" "prompts/get") {:method method :name (:name params)}
+               "resources/read" {:method method :uri (:uri params)}
+               {:method method}))))
+
+(defn- recover-dispatch
+  [context {:keys [id method item-type]} cancelled e]
+  (let [cause (unwrap-exception e)]
+    (log/logp (if (and (some? id) (cancelled? cancelled)) :debug :error) cause
+              "Error handling JSON-RPC" item-type method "ID" id)
+    (when (some? id)
+      (make-response (exception-error cause (expose-error-messages? context)) id))))
+
+(defn- invoke-resolved
+  [resolved context req-meta {:keys [id params] :as parsed} cancelled]
+  (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
+        finish (fn [resp]
+                 (when (some? id)
+                   (if (and (map? resp) (= "2.0" (:jsonrpc resp)))
+                     (assoc resp :id id)
+                     (make-response resp id))))]
+    (try
+      ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
+      (let [result (if (or (nil? params) (map? params))
+                     (resolved context req-meta params)
+                     (c/invalid-params "Params must be an object"))]
+        (if (instance? CompletableFuture result)
+          (-> ^CompletableFuture result
+              (.thenApply finish)
+              (.exceptionally recover))
+          (finish result)))
+      (catch Exception e (recover e)))))
 
 (defn handle-parsed
   "Handles a parsed JSON-RPC message.
@@ -221,65 +232,31 @@
    - dispatch-table: function dispatch table
    - context: server context atom (legacy HTTP uses its client session atom)
    - req-meta: request-specific metadata passed to dispatch handlers. Transports
-     may provide ::mcp/in-flight-key (and register its cancellation future under
-     it) to track a request independently of its wire ID (modern HTTP clients
-     can reuse the same ID).
+     supply `::mcp/cancelled-future` (a CompletableFuture completed with a
+     reason on cancel, or nil/absent when cancellation is unavailable) on
+     requests, and `::mcp/cancel-request` on `notifications/cancelled` when
+     supporting notification-based cancellation.
    
    Returns a JSON-RPC response object or CompletableFuture."
   [parsed dispatch-table context req-meta]
-  (let [{:keys [id error method params item-type]} parsed
-        req-meta (-> req-meta
-                     (?assoc mcp/request-id id)
-                     (assoc mcp/operation
-                            (case method
-                              ("tools/call" "prompts/get") {:method method :name (:name params)}
-                              "resources/read" {:method method :uri (:uri params)}
-                              {:method method})))
-        key (when id (in-flight-key req-meta))]
+  (let [{:keys [id error method item-type]} parsed
+        req-meta (prepare-req-meta req-meta parsed)
+        cancelled (cancelled-future req-meta)]
     (log/debug "Handling parsed message - method:" method "type:" item-type "id:" id)
-    (case item-type
-      :error {:jsonrpc "2.0" :error error :id id}
-      (let [resolved (resolve-method dispatch-table item-type method)]
-        (cond
-          (instance? JSONRPCError resolved)
-          (let [^CompletableFuture cancelled (cancelled-future context req-meta)]
-            (when cancelled
-              (update-inflight context dissoc key))
-            (when-not (and cancelled (.isDone cancelled))
-              (make-response resolved id)))
+    (when-not (cancelled? cancelled)
+      (if (= :error item-type)
+        {:jsonrpc "2.0" :error error :id id}
+        (let [resolved (resolve-method dispatch-table item-type method)]
+          (cond
+            (instance? JSONRPCError resolved)
+            (make-response resolved id)
 
-          (nil? resolved)
-          (do (log/debugf "Ignoring notification for method '%s'" method)
-              nil)
+            (nil? resolved)
+            (do (log/debugf "Ignoring notification for method '%s'" method)
+                nil)
 
-          :else
-          (do
-            ;; keep a cancellation future the transport may have registered up front
-            (update-inflight context (fn [m k] (update m k #(or % (CompletableFuture.)))) key)
-            (let [^CompletableFuture cancelled (cancelled-future context req-meta)
-                  recover (fn [e]
-                            (update-inflight context dissoc key)
-                            (let [cause (unwrap-exception e)
-                                  cancelled? (and cancelled (.isDone cancelled))]
-                              (log/logp (if cancelled? :debug :error) cause
-                                        "Error handling JSON-RPC" item-type method "ID" id)
-                              (when (and id (not cancelled?))
-                                (make-response (exception-error cause (expose-error-messages? context)) id))))
-                  finish (fn [resp]
-                           (when-let [response (obj->jrpc-resp context resp key)]
-                             (assoc response :id id)))]
-              (try
-                (let [result (when-not (and cancelled (.isDone cancelled))
-                               ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
-                               (if (not (or (nil? params) (map? params)))
-                                 (c/invalid-params "Params must be an object")
-                                 (resolved context req-meta params)))]
-                  (if (instance? CompletableFuture result)
-                    (-> ^CompletableFuture result
-                        (.thenApply finish)
-                        (.exceptionally recover))
-                    (finish result)))
-                (catch Exception e (recover e))))))))))
+            :else
+            (invoke-resolved resolved context req-meta parsed cancelled)))))))
 
 (defn parse-string [msg serde] (-> serde (json-deserialize msg) p/object->requests))
 

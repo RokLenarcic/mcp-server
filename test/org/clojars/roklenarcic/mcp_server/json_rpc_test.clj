@@ -5,6 +5,7 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
@@ -261,15 +262,17 @@
         request (parse/->request "test" {} "req-1")
         run (fn [context handler]
               (log-test/with-log
-                (let [resp (rpc/handle-parsed request {"test" [handler :request]} context {})]
+                (let [cancelled (CompletableFuture.)
+                      resp (rpc/handle-parsed request {"test" [handler :request]} context
+                                              {::mcp/cancelled-future cancelled})]
                   {:response (if (instance? CompletableFuture resp) @resp resp)
-                   :inflight (rpc/inflight-map context)
+                   :cancellation-outcome (.getNow cancelled ::pending)
                    :logged (logged-exceptions)})))
         throwing (fn [& _] (throw failure))
         failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. (CompletionException. failure))))]
     (are [expose? handler message]
          (= {:response {:jsonrpc "2.0" :id "req-1" :error {:code -32603 :message message}}
-             :inflight {}
+             :cancellation-outcome ::pending
              :logged [[:error failure]]}
             (run (atom {::mcp/expose-error-messages? expose?}) handler))
       nil throwing "Internal server error"
@@ -280,7 +283,8 @@
     (testing "explicitly returned errors keep their message and data"
       (is (= {:response {:jsonrpc "2.0" :id "req-1"
                          :error {:code -32603 :message "Try again" :data {:retry true}}}
-              :inflight {} :logged []}
+              :cancellation-outcome ::pending
+              :logged []}
              (run (atom {}) (constantly (c/internal-error {:retry true} "Try again"))))))))
 
 (deftest failed-notification-and-cancelled-request-test
@@ -293,40 +297,42 @@
                                           context {})]
           (is (= {:response nil :logged [[:error failure]]}
                  {:response response :logged (logged-exceptions)})))))
-    (testing "a request that fails after cancellation still gets no response"
+    (testing "a request that fails after cancellation logs at :debug"
       (log-test/with-log
         (let [pending (CompletableFuture.)
+              cancelled (CompletableFuture.)
               reply (rpc/handle-parsed (parse/->request "test" {} 1)
-                                       {"test" [(constantly pending) :request]} context {})]
-          (.complete (rpc/cancelled-future context {::mcp/request-id 1}) "gone")
+                                       {"test" [(constantly pending) :request]}
+                                       context {::mcp/cancelled-future cancelled})]
+          (.complete cancelled "gone")
           (.completeExceptionally pending (CompletionException. failure))
-          (is (= {:response nil :inflight {} :logged [[:debug failure]]}
-                 {:response @reply :inflight (rpc/inflight-map context) :logged (logged-exceptions)})))))))
+          @reply
+          (is (= [[:debug failure]] (logged-exceptions))))))))
 
 (deftest cancelled-before-dispatch-test
   (let [cancelled (doto (CompletableFuture.) (.complete "disconnected"))
-        inflight (atom {::mcp/in-flight {1 cancelled}})
-        context inflight
+        context (atom {})
         called (atom false)
         response (rpc/handle-parsed (parse/->request "mutate" {} 1)
-                                    {"mutate" [(fn [& _] (reset! called true)) :request]} context {})]
-    (is (= {:called? false :response nil :inflight {}}
-           {:called? @called :response response :inflight (rpc/inflight-map context)}))))
+                                    {"mutate" [(fn [& _] (reset! called true)) :request]}
+                                    context {::mcp/cancelled-future cancelled})]
+    (is (= {:called? false :response nil}
+           {:called? @called :response response}))))
 
 (deftest cancelled-while-queued-test
   (let [task (atom nil)
         executor (reify Executor (execute [_ runnable] (reset! task runnable)))
         cancelled (CompletableFuture.)
-        context (atom {::mcp/in-flight {1 cancelled}})
+        context (atom {})
         called (atom false)
         handler (rpc/wrap-executor (fn [& _] (reset! called true)) executor)
-        response (rpc/handle-parsed (parse/->request "mutate" {} 1) {"mutate" [handler :request]} context {})]
+        response (rpc/handle-parsed (parse/->request "mutate" {} 1)
+                                    {"mutate" [handler :request]}
+                                    context {::mcp/cancelled-future cancelled})]
     (.complete cancelled "disconnected")
-    ;; Stdio cancellation removes the entry; queued work must retain its future.
-    (rpc/update-inflight context dissoc 1)
     (.run ^Runnable @task)
-    (is (= {:called? false :response nil :inflight {}}
-           {:called? @called :response @response :inflight (rpc/inflight-map context)}))))
+    @response
+    (is (false? @called))))
 
 (deftest legacy-immediate-response-test
   (let [session (atom {::mcp/serde test-serde})
@@ -348,13 +354,11 @@
                   (json-serialize [_ value]
                     (if (= :serialize failure-point) (throw error) (rpc/json-serialize test-serde value))))
           session (atom {::mcp/serde serde ::mcp/send-to-client (fn [_] (throw error))})
-          pending-before (set (.keySet l.rpc/client-req-pending))
-          queued-before (set l.rpc/client-req-queue)]
-      (is (= {:error error :pending pending-before :queued queued-before}
+          pending-before (set (.keySet l.rpc/client-req-pending))]
+      (is (= {:error error :pending pending-before}
              {:error (try (l.rpc/send-request session "test" {} identity)
                           (catch Exception e e))
-              :pending (set (.keySet l.rpc/client-req-pending))
-              :queued (set l.rpc/client-req-queue)})))))
+              :pending (set (.keySet l.rpc/client-req-pending))})))))
 
 (deftest legacy-error-data-test
   (doseq [data ["detail" 42 [1 2] {:detail true} nil]]
@@ -362,7 +366,7 @@
           id 987654
           key (l.rpc/client-req-key session id)
           result (CompletableFuture.)]
-      (.put l.rpc/client-req-pending key result)
+      (.put l.rpc/client-req-pending key (l.rpc/->PendingRequest result (System/currentTimeMillis) nil))
       (l.rpc/handle-client-response session nil {:id id :error {:code -1 :message "oops" :data data}})
       (is (= {:message "oops" :data {:code -1 :type :jsonrpc-client-error :data data} :pending? false}
              (merge (try (.get result 1 java.util.concurrent.TimeUnit/SECONDS)
@@ -372,25 +376,41 @@
 
 (deftest client-request-management-test
   (testing "Client request cleanup expires composite-keyed pending futures"
-    ;; Isolate from other tests that may have populated the global queue with
-    ;; unexpired entries — cleanup bails on the first non-expired head entry.
-    (.clear @#'l.rpc/client-req-queue)
     (.clear @#'l.rpc/client-req-pending)
     (let [session-key "test-session-cleanup"
           composite-key [999 session-key]
           fut (CompletableFuture.)]
-      ;; Manually add an expired entry to both the queue and the pending map.
-      (.put @#'l.rpc/client-req-pending composite-key fut)
-      (.offer @#'l.rpc/client-req-queue
-              [(- (System/currentTimeMillis) 200000) 999 session-key])
+      (.put @#'l.rpc/client-req-pending composite-key
+            (l.rpc/->PendingRequest fut (- (System/currentTimeMillis) 200000) nil))
       ;; Bypass the 500ms throttle so cleanup actually runs.
       (reset! @#'l.rpc/last-cleanup 0)
       (l.rpc/cleanup-requests 100000)
-      ;; Entry is removed from the pending map and the future completes
-      ;; exceptionally with a TimeoutException.
-      (is (nil? (.get @#'l.rpc/client-req-pending composite-key)))
-      (is (.isDone fut))
-      (is (.isCompletedExceptionally fut))))
+      (is (= {:pending nil :done? true :exceptional? true}
+             {:pending (.get @#'l.rpc/client-req-pending composite-key)
+              :done? (.isDone fut)
+              :exceptional? (.isCompletedExceptionally fut)}))))
+
+  (testing "Per-request deadlines prevent servers with different timeouts from cross-timing out"
+    (.clear @#'l.rpc/client-req-pending)
+    (let [short-session (atom {::mcp/id "short" ::mcp/timeout-ms 50
+                               ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+          long-session (atom {::mcp/id "long" ::mcp/timeout-ms 60000
+                              ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+          now (System/currentTimeMillis)
+          short-fut (CompletableFuture.)
+          long-fut (CompletableFuture.)
+          short-key (l.rpc/client-req-key short-session 1)
+          long-key (l.rpc/client-req-key long-session 2)]
+      (.put l.rpc/client-req-pending short-key (l.rpc/->PendingRequest short-fut (- now 200) (- now 100)))
+      (.put l.rpc/client-req-pending long-key (l.rpc/->PendingRequest long-fut (- now 200) (+ now 60000)))
+      (reset! l.rpc/last-cleanup 0)
+      (l.rpc/cleanup-requests 50)
+      (is (= {:short-done? true :short-pending? false :long-done? false :long-pending? true}
+             {:short-done? (.isCompletedExceptionally short-fut)
+              :short-pending? (.containsKey l.rpc/client-req-pending short-key)
+              :long-done? (.isDone long-fut)
+              :long-pending? (.containsKey l.rpc/client-req-pending long-key)}))
+      (.remove l.rpc/client-req-pending long-key)))
 
   (testing "client-req-key uses session id when present, atom identity otherwise"
     (let [http-session (atom {::mcp/id "abc"})
@@ -600,18 +620,18 @@
               (reset! calls [])
               (let [ctx (atom {})
                     resp (rpc/handle-parsed msg table ctx {})]
-                {:resp resp :calls @calls :in-flight (rpc/inflight-map ctx)}))]
+                {:resp resp :calls @calls :ctx @ctx}))]
     (are [msg expected] (= expected (run msg))
       (parse/->request "op/run" {:x 1} 1)
       {:resp {:jsonrpc "2.0" :result {:ok true} :id 1}
        :calls [[:req {:x 1}]]
-       :in-flight {}}
+       :ctx {}}
 
       (parse/->notification "op/run" {:x 1})
-      {:resp nil :calls [] :in-flight nil}
+      {:resp nil :calls [] :ctx {}}
 
       (parse/->notification "notifications/ping" {:x 2})
-      {:resp nil :calls [[:notif {:x 2}]] :in-flight nil}
+      {:resp nil :calls [[:notif {:x 2}]] :ctx {}}
 
       (parse/->request "notifications/ping" {:x 2} 2)
       {:resp {:jsonrpc "2.0"
@@ -619,15 +639,15 @@
                       :message "Method 'notifications/ping' is a notification and must not have an id."}
               :id 2}
        :calls []
-       :in-flight nil}
+       :ctx {}}
 
       (parse/->request "op/either" {:x 3} 3)
       {:resp {:jsonrpc "2.0" :result {:any true} :id 3}
        :calls [[:any {:x 3}]]
-       :in-flight {}}
+       :ctx {}}
 
       (parse/->notification "op/either" {:x 3})
-      {:resp nil :calls [[:any {:x 3}]] :in-flight nil}
+      {:resp nil :calls [[:any {:x 3}]] :ctx {}}
 
       (parse/->request "nope/missing" {} 5)
       {:resp {:jsonrpc "2.0"
@@ -635,20 +655,10 @@
                       :message "Method 'nope/missing' not found."}
               :id 5}
        :calls []
-       :in-flight nil}
+       :ctx {}}
 
       (parse/->notification "nope/missing" {})
-      {:resp nil :calls [] :in-flight nil})
-
-    (testing "pre-registered in-flight key is cleaned up when a notification method is called as a request"
-      (let [ctx (atom {})
-            key (Object.)]
-        (rpc/update-inflight ctx assoc key (CompletableFuture.))
-        (is (= {:code parse/INVALID_REQUEST :in-flight {}}
-               {:code (get-in (rpc/handle-parsed (parse/->request "notifications/ping" {} 9)
-                                                 table ctx {::mcp/in-flight-key key})
-                              [:error :code])
-                :in-flight (rpc/inflight-map ctx)}))))
+      {:resp nil :calls [] :ctx {}})
 
     (testing "with-middleware preserves handler types on pair entries"
       (let [seen (atom [])
@@ -660,3 +670,135 @@
         (rpc/handle-parsed (parse/->notification "op/run" {}) wrapped ctx {})
         (rpc/handle-parsed (parse/->notification "op/either" {}) wrapped ctx {})
         (is (= ["op/run" "notifications/ping" "op/either"] @seen))))))
+
+(deftest handle-request-cancelled-delegates-to-transport-test
+  (let [calls (atom [])
+        cancel! (fn [id reason] (swap! calls conj [id reason]))]
+    (common/handle-request-cancelled (atom {}) {::mcp/cancel-request cancel!} {:requestId 10 :reason "client stopped"})
+    (common/handle-request-cancelled (atom {}) {::mcp/cancel-request cancel!} {:requestId 11})
+    (common/handle-request-cancelled (atom {}) {} {:requestId 12 :reason "ignored without transport hook"})
+    (is (= [[10 "client stopped"] [11 "Client cancelled"]] @calls))))
+
+(deftest transport-cancelled-future-test
+  (testing "transport-supplied ::mcp/cancelled-future never mutates context and governs response/cancellation"
+    (let [ctx (atom {:other 1})
+          watches (atom 0)
+          _ (add-watch ctx ::w (fn [_ _ _ _] (swap! watches inc)))
+          active-fut (CompletableFuture.)
+          failed-fut (CompletableFuture.)
+          notification-fut (CompletableFuture.)
+          done-fut (doto (CompletableFuture.) (.complete "disconnected"))
+          seen-fut (atom nil)
+          table {"ok" [(fn [_ req-meta _] (reset! seen-fut (::mcp/cancelled-future req-meta)) {:v 1}) :request]
+                 "boom" [(fn [_ _ _] (throw (ex-info "fail" {}))) :request]
+                 "note" [(fn [_ req-meta _] (reset! seen-fut (::mcp/cancelled-future req-meta)) {:ignored true}) :notification]}
+          ok-resp (rpc/handle-parsed (parse/->request "ok" {} 1) table ctx {::mcp/cancelled-future active-fut})
+          same-fut? (identical? active-fut @seen-fut)
+          nil-fut-resp (rpc/handle-parsed (parse/->request "ok" {} 5) table ctx {::mcp/cancelled-future nil})
+          nil-fut-seen @seen-fut
+          absent-fut-resp (rpc/handle-parsed (parse/->request "ok" {} 7) table ctx {})
+          absent-fut-seen @seen-fut
+          nil-err-resp (rpc/handle-parsed (parse/->request "boom" {} 6) table ctx {::mcp/cancelled-future nil})
+          cancelled-resp (rpc/handle-parsed (parse/->request "ok" {} 2) table ctx {::mcp/cancelled-future done-fut})
+          err-resp (rpc/handle-parsed (parse/->request "boom" {} 3) table ctx {::mcp/cancelled-future failed-fut})
+          cancelled-err-resp (rpc/handle-parsed (parse/->request "boom" {} 4) table ctx {::mcp/cancelled-future done-fut})
+          note-resp (rpc/handle-parsed (parse/->notification "note" {}) table ctx {::mcp/cancelled-future notification-fut})]
+      (is (= {:ok-resp {:jsonrpc "2.0" :result {:v 1} :id 1}
+              :same-fut? true
+              :nil-fut-resp {:jsonrpc "2.0" :result {:v 1} :id 5}
+              :nil-fut-seen nil
+              :absent-fut-resp {:jsonrpc "2.0" :result {:v 1} :id 7}
+              :absent-fut-seen nil
+              :nil-err-code parse/INTERNAL_ERROR
+              :cancelled-resp nil
+              :err-code parse/INTERNAL_ERROR
+              :cancelled-err-resp nil
+              :note-resp nil
+              :note-fut nil
+              :outcomes [::pending ::pending "disconnected" ::pending]
+              :ctx {:other 1}
+              :watches 0}
+             {:ok-resp ok-resp
+              :same-fut? same-fut?
+              :nil-fut-resp nil-fut-resp
+              :nil-fut-seen nil-fut-seen
+              :absent-fut-resp absent-fut-resp
+              :absent-fut-seen absent-fut-seen
+              :nil-err-code (get-in nil-err-resp [:error :code])
+              :cancelled-resp cancelled-resp
+              :err-code (get-in err-resp [:error :code])
+              :cancelled-err-resp cancelled-err-resp
+              :note-resp note-resp
+              :note-fut @seen-fut
+              :outcomes (mapv #(.getNow ^CompletableFuture % ::pending)
+                              [active-fut failed-fut done-fut notification-fut])
+              :ctx @ctx
+              :watches @watches}))))
+
+  (testing "handle-parsed :error item respects cancellation"
+    (let [ctx (atom {})
+          active-fut (CompletableFuture.)
+          done-fut (doto (CompletableFuture.) (.complete "disconnected"))
+          err {:code parse/INVALID_REQUEST :message "Invalid Request"}]
+      (is (= {:uncancelled {:jsonrpc "2.0" :error err :id 1}
+              :cancelled nil}
+             {:uncancelled (rpc/handle-parsed {:item-type :error :error err :id 1}
+                                              {} ctx {::mcp/cancelled-future active-fut})
+              :cancelled (rpc/handle-parsed {:item-type :error :error err :id 2}
+                                            {} ctx {::mcp/cancelled-future done-fut})})))))
+
+(deftest legacy-send-request-cancel-semantics-test
+  (let [make-session #(atom {::mcp/serde test-serde ::mcp/send-to-client (fn [_])})]
+    (testing "cancel transitions once, removes pending entry, and invokes cancel-handler at most once"
+      (let [session (make-session)
+            cancelled-ids (atom [])
+            fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))
+            first-res (.cancel fut true)
+            second-res (.cancel fut true)
+            req-id (first @cancelled-ids)]
+        (is (= {:first true :second false :cancelled? true :calls 1 :pending? false}
+               {:first first-res :second second-res
+                :cancelled? (.isCancelled fut)
+                :calls (count @cancelled-ids)
+                :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session req-id))}))))
+
+    (testing "cancel(false) removes pending entry without calling cancel-handler"
+      (let [sent-id (atom nil)
+            session (atom {::mcp/serde test-serde
+                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
+            cancelled-ids (atom [])
+            fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
+        (is (= {:res true :cancelled? true :calls [] :pending? false}
+               {:res (.cancel fut false)
+                :cancelled? (.isCancelled fut)
+                :calls @cancelled-ids
+                :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session @sent-id))}))))
+
+    (testing "cancelling an already-completed future is a no-op"
+      (let [sent-id (atom nil)
+            session (atom {::mcp/serde test-serde
+                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
+            cancelled-ids (atom [])
+            fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
+        (l.rpc/handle-client-response session nil {:id @sent-id :result {:done true}})
+        (is (= {:res false :cancelled? false :calls [] :value {:done true}}
+               {:res (.cancel fut true)
+                :cancelled? (.isCancelled fut)
+                :calls @cancelled-ids
+                :value (.getNow fut ::missing)}))))))
+
+(deftest fail-session-requests-isolation-test
+  (let [session-a (atom {::mcp/id "sess-fail-a" ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+        session-b (atom {::mcp/id "sess-fail-b" ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+        fut-a (l.rpc/send-request session-a "roots/list" nil nil)
+        fut-b (l.rpc/send-request session-b "roots/list" nil nil)]
+    (try
+      (l.rpc/fail-session-requests! session-a "Session deleted")
+      (is (= {:a-error {:message "Session deleted" :type :session-closed}
+              :b-done? false}
+             {:a-error (try (.get fut-a 1 java.util.concurrent.TimeUnit/SECONDS)
+                            (catch ExecutionException e
+                              {:message (ex-message (.getCause e)) :type (:type (ex-data (.getCause e)))}))
+              :b-done? (.isDone fut-b)}))
+      (finally
+        (.cancel fut-b false)))))

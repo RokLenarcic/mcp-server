@@ -34,6 +34,37 @@
    Does not affect legacy resource subscriptions."
   ::max-subscription-uris)
 
+(def on-subscribe
+  "Server context option for `server/make-session`. Optional admission callback
+   `(fn [request accepted] ...)` invoked before acknowledging a modern
+   `subscriptions/listen` request. Receives the `modern/Request` (or nil when
+   invoked without modern request middleware) and the capability-filtered
+   `accepted` notifications map. Must return the filtered `accepted` map to
+   acknowledge, or a `JSONRPCError` to reject the subscription."
+  ::on-subscribe)
+
+(def can-receive-event?
+  "Server context option for `server/make-session`. Optional delivery-time
+   eligibility callback `(fn [listener event] ...)` invoked before enqueuing a
+   modern subscription notification. `listener` is a map with `:request`,
+   `:subscription-id`, and `:accepted`; `event` describes the notification
+   (`{:type :list-changed :kind ... :meta ...}` or
+   `{:type :resource-updated :uri ... :meta ...}`).
+
+   Return `:allow` (or any other truthy value) to deliver, `:skip` (or nil/false)
+   to drop this event, `:unsubscribe` to remove the matching URI/list-kind from
+   this listener, or `:close` to immediately close the listener (dropping
+   pending notifications)."
+  ::can-receive-event?)
+
+(def auto-notify-list-changes?
+  "Server context option for `server/make-session`. When true (default),
+   mutations to tools, prompts, and resource templates on the session atom
+   automatically notify modern `subscriptions/listen` listeners. Set to false
+   in multi-server setups where local mutations are broadcast through an
+   external event bus to avoid duplicate notifications."
+  ::auto-notify-list-changes?)
+
 (def max-content-stream-bytes
   "Server context option for `server/make-session`. The maximum raw bytes read
    from each binary InputStream returned in built-in tool, prompt, or resource

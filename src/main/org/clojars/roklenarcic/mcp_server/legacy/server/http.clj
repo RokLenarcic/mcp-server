@@ -20,9 +20,11 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header accepts? json-resp empty-resp error-resp]]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply defalias]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.security SecureRandom)
@@ -104,6 +106,10 @@
                                  ::mcp/session-creation-time (System/currentTimeMillis)
                                  ::mcp/q (LinkedBlockingDeque. (int capacity)))
                           (dissoc ::mcp/sse-queue-capacity ::mcp/sse-replay-capacity
+                                  ::mcp/prefer-sse? ::mcp/max-request-body-bytes
+                                  ::mcp/sse-keep-alive-ms ::mcp/sse-buffer-size ::mcp/sse-executor
+                                  ::mcp/on-subscribe ::mcp/can-receive-event?
+                                  ::mcp/auto-notify-list-changes?
                                   ::mcp/subscriptions)))]
     (add-watch session ::watcher l.client/change-watcher)
     (sse/make-streamable-session session replay-cap)))
@@ -240,13 +246,23 @@
   and return immediately (async adapter)."
   [req parsed ^StreamableSession ss sync?]
   (let [session (:session ss)
+        tracker (:cancel-tracker ss)
         {::mcp/keys [dispatch-table serde]} @session
-        dispatch #(rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table false) session req)]
-    (if (= :request (:item-type parsed))
-      {:status 200
-       :headers sse/streaming-headers
-       :body (post-sse-resp ss dispatch serde sync? (:id parsed))}
-      (papply (dispatch) post-response (:item-type parsed) serde))))
+        table (rpc/dispatch-for dispatch-table false)
+        item-type (:item-type parsed)]
+    (if (= :request item-type)
+      (let [dispatch #(cancel/track-dispatch
+                       tracker (:id parsed)
+                       (fn [cancelled]
+                         (rpc/handle-parsed parsed table session
+                                            (assoc req ::mcp/cancelled-future cancelled))))]
+        {:status 200
+         :headers sse/streaming-headers
+         :body (post-sse-resp ss dispatch serde sync? (:id parsed))})
+      (let [req-meta (if (and (= :notification item-type) (= "notifications/cancelled" (:method parsed)))
+                       (assoc req ::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2))
+                       req)]
+        (papply (rpc/handle-parsed parsed table session req-meta) post-response item-type serde)))))
 
 (defn- parse-event-id
   "Parses a `Last-Event-ID` header value into a Long; returns nil if blank,
@@ -267,8 +283,6 @@
      :body (sse/get-resp ss sync? last-event-id)}))
 
 ;; --- routing ---------------------------------------------------------------
-
-(defalias post-headers-error http-util/post-headers-error)
 
 (defn route-post
   "Routes a legacy POST. `parsed` is the parsed body; header validation
@@ -308,8 +322,13 @@
   [req sessions {::mcp/keys [serde]}]
   (if-let [session-id (header req "mcp-session-id")]
     (if-let [^StreamableSession ss (delete-session sessions session-id)]
-      (do (sse/set-os! ss nil)
-          (empty-resp 200))
+      (let [session (:session ss)]
+        (remove-watch session ::watcher)
+        (locking (:send-mutex ss)
+          (sse/set-os! ss nil))
+        (cancel/cancel-all! (:cancel-tracker ss) "Session deleted")
+        (l.rpc/fail-session-requests! session "Session deleted")
+        (empty-resp 200))
       (error-resp 404 parse/INVALID_REQUEST "Not Found"
                   "Session not found" serde))
     (error-resp 400 parse/INVALID_REQUEST "Invalid Request"

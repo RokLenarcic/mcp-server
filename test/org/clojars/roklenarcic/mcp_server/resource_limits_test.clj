@@ -76,7 +76,7 @@
                                       (close [] (swap! closed conj :input)))
                                  out (proxy [ByteArrayOutputStream] []
                                        (close [] (swap! closed conj :output)))]
-                             (with-redefs [streams/process (fn [_ msg] (swap! seen conj msg) nil)]
+                             (with-redefs [streams/process (fn [_ msg & _] (swap! seen conj msg) nil)]
                                (server/start-server-on-streams (context {}) in out {:max-line-bytes limit}))
                              {:seen @seen :closed @closed}))
     1 {:seen [] :closed []}

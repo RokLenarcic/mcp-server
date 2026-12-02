@@ -9,7 +9,9 @@
             [org.clojars.roklenarcic.mcp-server.handler.resources :as h.resources]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
-            [org.clojars.roklenarcic.mcp-server.resources :as res]))
+            [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn- subscription-resources
   "The session's resource provider when it supports subscriptions, else nil."
@@ -35,12 +37,17 @@
 
       :else
       (let [exchange (client/create-req-session rpc-session req-meta params)]
-        (if (res/get-resource resources exchange uri)
-          (do (log/debug "Subscribing to resource:" uri)
-              (res/subscribe resources exchange uri)
-              {})
-          (do (log/warn "Resource not found:" uri)
-              (c/resource-not-found uri)))))))
+        (papply (res/get-resource resources exchange uri)
+                (fn [res]
+                  (cond
+                    (instance? JSONRPCError res) res
+                    (some? res)
+                    (do (log/debug "Subscribing to resource:" uri)
+                        (res/subscribe resources exchange uri)
+                        {})
+                    :else
+                    (do (log/warn "Resource not found:" uri)
+                        (c/resource-not-found uri)))))))))
 
 (defn unsubscribe-request
   "Handles resources/unsubscribe requests from the client.

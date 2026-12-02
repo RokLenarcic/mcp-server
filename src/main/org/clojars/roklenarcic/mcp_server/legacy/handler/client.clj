@@ -12,7 +12,8 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc])
   (:import (java.util UUID)
-           (java.util.concurrent CompletableFuture ConcurrentHashMap)))
+           (java.util.concurrent CancellationException CompletableFuture)
+           (java.util.function BiConsumer)))
 
 (defn- notify-progress
   [rpc-session progress-token msg]
@@ -21,10 +22,6 @@
         (rpc/send-notification rpc-session "notifications/progress" (assoc msg :progressToken progress-token))
         true)
     false))
-
-(def ^ConcurrentHashMap client-progress
-  "Map of progress tokens to callback function"
-  (ConcurrentHashMap.))
 
 (defn send-request
   "Sends a request to the client and returns a CompletableFuture for the response.
@@ -41,13 +38,21 @@
   [rpc-session method params progress-callback]
   (let [token (when progress-callback (str (UUID/randomUUID)))
         params (if token
-                 (do (.put client-progress token progress-callback)
+                 (do (swap! rpc-session assoc-in [::mcp/client-progress token] progress-callback)
                      (assoc-in params [:_meta :progressToken] token))
                  params)
-        cancel-handler #(rpc/send-notification rpc-session "notifications/cancelled" {:requestId %})]
-    (let [^CompletableFuture fut (l.rpc/send-request rpc-session method params cancel-handler)]
-      (cond-> fut
-        token (.whenComplete (fn [_ _] (.remove client-progress token)))))))
+        cancel-handler #(rpc/send-notification rpc-session "notifications/cancelled" {:requestId %})
+        cleanup-progress! (when token
+                            #(swap! rpc-session update ::mcp/client-progress dissoc token))]
+    (try
+      (let [^CompletableFuture fut (l.rpc/send-request rpc-session method params cancel-handler)]
+        (when cleanup-progress!
+          (.whenComplete fut (reify BiConsumer
+                               (accept [_ _ _] (cleanup-progress!)))))
+        fut)
+      (catch Throwable e
+        (when cleanup-progress! (cleanup-progress!))
+        (throw e)))))
 
 (defn wrap-check-init
   "Middleware that ensures the session is initialized."
@@ -62,14 +67,30 @@
 (defn- list-roots-req
   "Sends a request to the client to list its root directories.
 
-   Returns a CompletableFuture containing a vector of root objects."
+   Returns a CompletableFuture containing a vector of root objects. Cancelling
+   the returned future propagates cancellation to the underlying client request."
   [rpc-session progress-callback]
   (log/trace "Requesting root list from client")
-  (.thenApply
-   ^CompletableFuture (send-request rpc-session "roots/list" nil progress-callback)
-   (fn [{:keys [roots]}]
-     (log/debug "Received roots response - count:" (if (map? roots) 1 (count roots)))
-     (vec (if (map? roots) [roots] roots)))))
+  (let [^CompletableFuture req-fut (send-request rpc-session "roots/list" nil progress-callback)
+        ^CompletableFuture mapped
+        (proxy [CompletableFuture] []
+          (cancel [interrupt-if-running]
+            (let [transitioned? (.completeExceptionally ^CompletableFuture this (CancellationException.))]
+              (when transitioned?
+                (.cancel req-fut interrupt-if-running))
+              transitioned?)))]
+    (.whenComplete req-fut
+                   (reify BiConsumer
+                     (accept [_ res err]
+                       (if err
+                         (.completeExceptionally mapped (rpc/unwrap-exception err))
+                         (try
+                           (let [{:keys [roots]} res]
+                             (log/debug "Received roots response - count:" (if (map? roots) 1 (count roots)))
+                             (.complete mapped (vec (if (map? roots) [roots] roots))))
+                           (catch Throwable t
+                             (.completeExceptionally mapped t)))))))
+    mapped))
 
 (def handle-changed-root
   "Handler for root change notifications from the client."
@@ -87,7 +108,7 @@
    (fn [rpc-session req-meta params]
      (log/debug "Client reported progress")
      (when-let [token (:progressToken params)]
-       (when-let [cb (.get client-progress token)]
+       (when-let [cb (get-in @rpc-session [::mcp/client-progress token])]
          (cb params)))
      nil)))
 
@@ -100,9 +121,27 @@
     (log/debug "Listing client roots - capabilities:" (keys client-capabilities))
     (if (:roots client-capabilities)
       (if (-> client-capabilities :roots :listChanged)
-        ;; Client supports list change notifications, use cached roots
-        ;; use a delay to not start a request immediately (what if swap fails and repeats?)
-        (let [state (swap! rpc-session update ::mcp/roots #(or % (delay (list-roots-req rpc-session progress-callback))))]
+        ;; Client supports list change notifications, use cached roots.
+        ;; Use a delay to not start a request inside swap! (which can retry),
+        ;; and evict the cached delay if the request fails, times out, or is cancelled.
+        (let [cached (atom nil)
+              evict! #(swap! rpc-session
+                             (fn [s]
+                               (if (identical? (::mcp/roots s) @cached)
+                                 (dissoc s ::mcp/roots)
+                                 s)))
+              d (delay
+                  (try
+                    (let [^CompletableFuture fut (list-roots-req rpc-session progress-callback)]
+                      (.whenComplete fut (reify BiConsumer
+                                           (accept [_ _ err]
+                                             (when err (evict!)))))
+                      fut)
+                    (catch Throwable t
+                      (evict!)
+                      (throw t))))
+              _ (reset! cached d)
+              state (swap! rpc-session update ::mcp/roots #(or % d))]
           (log/trace "Using cached/delayed roots request")
           @(::mcp/roots state))
         (do
@@ -173,7 +212,9 @@
 
    Returns a RequestExchange object that handlers can use to interact with the client."
   [rpc-session req-meta params]
-  (let [req-meta (cond-> (or req-meta {})
+  (let [cancelled (when-let [fut (rpc/cancelled-future req-meta)]
+                    (.copy fut))
+        req-meta (cond-> (dissoc (or req-meta {}) ::mcp/cancelled-future ::mcp/cancel-request)
                    (:_meta params) (assoc ::mcp/request-_meta (:_meta params)))]
     (reify c/RequestExchange
       (req-meta [this] req-meta)
@@ -206,5 +247,4 @@
       (report-progress [this msg]
         (notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))
       (req-cancelled-future [this]
-        (or (rpc/cancelled-future rpc-session req-meta)
-            (CompletableFuture/completedFuture nil))))))
+        cancelled))))

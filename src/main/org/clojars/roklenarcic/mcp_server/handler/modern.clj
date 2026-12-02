@@ -34,14 +34,15 @@
         sender (get req-meta ::mcp/send-to-client (::mcp/send-to-client @rpc-session))
         serde (mcp/serde @rpc-session)
         threshold (h.logging/parse-level (era/meta-get _meta era/meta-log-level))
-        cancelled (or (rpc/cancelled-future rpc-session req-meta)
-                      (CompletableFuture/completedFuture nil))
+        cancelled (when-let [fut (rpc/cancelled-future req-meta)]
+                    (.copy fut))
         send (fn [method params]
                (when sender
                  (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
         transport-meta (dissoc req-meta ::mcp/exchange-fn
-                               ::mcp/send-to-client ::mcp/in-flight-key)]
+                               ::mcp/send-to-client ::mcp/stream-mailbox
+                               ::mcp/cancelled-future ::mcp/cancel-request)]
     (reify m/Request
       (context [_] rpc-session)
       (transport-meta [_] transport-meta)

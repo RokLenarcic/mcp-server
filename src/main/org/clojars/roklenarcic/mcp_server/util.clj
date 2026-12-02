@@ -3,7 +3,8 @@
    implementation. It includes helper functions for functional programming,
    map manipulation, and async operations."
   (:require [clojure.walk :refer [walk]])
-  (:import (java.util.concurrent CompletableFuture)))
+  (:import (java.util.concurrent CompletableFuture)
+           (java.util.function Function)))
 
 (defn- ->sym
   "Extract a symbol from the form.
@@ -86,6 +87,20 @@
   [p f & args]
   (if (instance? CompletableFuture p)
     (.thenApply ^CompletableFuture p #(apply f % args))
+    (apply f p args)))
+
+(defn pcompose
+  "Apply f to CompletableFuture or a non-future value, flattening when f
+   returns a CompletableFuture."
+  [p f & args]
+  (if (instance? CompletableFuture p)
+    (.thenCompose ^CompletableFuture p
+                  (reify Function
+                    (apply [_ v]
+                      (let [res (apply f v args)]
+                        (if (instance? CompletableFuture res)
+                          res
+                          (CompletableFuture/completedFuture res))))))
     (apply f p args)))
 
 (defn pcatch

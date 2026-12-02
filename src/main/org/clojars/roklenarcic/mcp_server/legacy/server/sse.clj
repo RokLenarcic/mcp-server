@@ -118,6 +118,7 @@
     sends remain available for resumption."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
@@ -153,7 +154,8 @@
             sse-next-event-id  ;; AtomicLong — monotonic event id counter
             replay-buffer      ;; LinkedBlockingDeque — replay buffer for Last-Event-ID reconnects
             os                 ;; atom<OutputStream|nil> — the active GET-SSE stream
-            post-streams])     ;; atom<#{OutputStream}> — in-flight POST-response streams
+            post-streams       ;; atom<#{OutputStream}> — in-flight POST-response streams
+            cancel-tracker])   ;; ConcurrentHashMap — in-flight request cancellation tracker
 
 (defn cleanup-buffer
   "Drops events older than `expire-ms` from the head of the buffer.
@@ -430,7 +432,8 @@
                 os @(:os ss)
                 post-streams @(:post-streams ss)
                 bound *post-stream*
-                bound-ok? (when bound (write-to-post-stream ss bound record))]
+                bound-ok? (when (and bound (contains? post-streams bound))
+                            (write-to-post-stream ss bound record))]
             (cond
               bound-ok?
               (log/trace "Routed to bound POST-SSE stream (originating request)")
@@ -465,7 +468,8 @@
             (AtomicLong. 0)
             (LinkedBlockingDeque. (int replay-cap))
             (atom nil)
-            (atom #{}))]
+            (atom #{})
+            (cancel/make-tracker))]
     (swap! session assoc ::mcp/send-to-client (send-to-client-fn ss))
     ss))
 

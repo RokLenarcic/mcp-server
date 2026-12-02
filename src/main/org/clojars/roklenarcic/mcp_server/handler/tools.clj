@@ -8,7 +8,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
@@ -63,13 +62,11 @@
    available tools. :nextCursor is included only when more pages remain."
   [rpc-session req-meta {:keys [cursor]}]
   (log/debug "Client requested tool list")
-  (let [page-size (mcp/page-size @rpc-session)
-        tools (sort-by :name (or (-> @rpc-session mcp/handlers :tools vals) []))
-        {:keys [items nextCursor]} (pagination/paginate
-                                    (mapv #(dissoc % :handler) tools)
-                                    :name cursor page-size)]
-    (log/trace "Returning" (count items) "tools")
-    (?assoc {:tools items} :nextCursor nextCursor)))
+  (let [res (common/paginated-list rpc-session cursor :tools
+                                   (map #(dissoc % :handler)
+                                        (-> @rpc-session mcp/handlers :tools vals)))]
+    (log/trace "Returning" (count (:tools res)) "tools")
+    res))
 
 (defn tools-call
   "Handles tools/call requests from the client.

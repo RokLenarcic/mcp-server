@@ -23,6 +23,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream OutputStream)
            (java.nio.channels ClosedByInterruptException)
@@ -49,31 +50,48 @@
    Parameters:
    - session: the session atom containing server state and configuration
    - str-msg: the JSON-RPC message string to process
+   - tracker: (optional) cancellation tracker from `server.cancel/make-tracker`
 
    Returns a JSON-RPC response object or CompletableFuture, or nil for notifications."
-  [session str-msg]
-  (let [recover (fn [e]
-                  (log/error (rpc/unwrap-exception e) "Error during message processing")
-                  (rpc/internal-error-response nil))]
-    (try
-      (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
-            parsed (rpc/parse-string str-msg serde)
-            modern (modern? session-map parsed)
-            {:keys [item-type method id params]} parsed
-            version (era/meta-get (:_meta params) era/meta-protocol-version)
-            error (cond
-                    (and modern (some? version)
-                         (not (and (era/modern-versions version) (era/version-enabled? session-map version))))
-                    (c/unsupported-protocol-version (era/enabled-versions session-map) version)
+  ([session str-msg] (process session str-msg nil))
+  ([session str-msg tracker]
+   (let [recover (fn [item-type id e]
+                   (log/error (rpc/unwrap-exception e) "Error during message processing")
+                   (when (or (= :request item-type) (= :pre-parse item-type))
+                     (rpc/internal-error-response id)))]
+     (try
+       (let [{::mcp/keys [dispatch-table serde] :as session-map} @session
+             parsed (rpc/parse-string str-msg serde)
+             {:keys [item-type method id params]} parsed]
+         (try
+           (let [modern (modern? session-map parsed)
+                 version (era/meta-get (:_meta params) era/meta-protocol-version)
+                 error (cond
+                         (and modern (some? version)
+                              (not (and (era/modern-versions version) (era/version-enabled? session-map version))))
+                         (c/unsupported-protocol-version (era/enabled-versions session-map) version)
 
-                    (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
-                    (c/invalid-request {:supported (era/enabled-versions session-map)}
-                                       "Legacy protocol versions are disabled"))]
-        (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
-        (if (and error (not= :error item-type))
-          (when (= :request item-type) (rpc/make-response error id))
-          (pcatch (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table modern) session nil) recover)))
-      (catch Exception e (recover e)))))
+                         (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
+                         (c/invalid-request {:supported (era/enabled-versions session-map)}
+                                            "Legacy protocol versions are disabled"))]
+             (log/trace "Processing message of length:" (count str-msg) "modern:" modern)
+             (if (and error (not= :error item-type))
+               (when (= :request item-type) (rpc/make-response error id))
+               (let [table (rpc/dispatch-for dispatch-table modern)
+                     dispatch (fn [req-meta]
+                                (pcatch (rpc/handle-parsed parsed table session req-meta)
+                                        #(recover item-type id %)))]
+                 (cond
+                   (and (= :request item-type) (not= "initialize" method) tracker)
+                   (cancel/track-dispatch tracker id #(dispatch {::mcp/cancelled-future %}))
+
+                   (and (= :notification item-type) (= "notifications/cancelled" method) tracker)
+                   (dispatch {::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2)})
+
+                   :else
+                   (dispatch nil)))))
+           (catch Exception e (recover item-type id e))))
+       (catch Exception e (recover :pre-parse nil e))))))
 
 (defn run
   "Runs the MCP server using the provided streams for reading and writing
@@ -118,6 +136,8 @@
                      (let [^BufferedReader reader (io/reader is :encoding "UTF-8")]
                        #(.readLine reader)))
         timeout-ms (or client-req-timeout-ms 120000)
+        had-timeout? (contains? @session-atom ::mcp/timeout-ms)
+        prev-timeout (::mcp/timeout-ms @session-atom)
         ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
         ;; loop itself. Each async write future adds a party via .register before
         ;; it is submitted, and removes it via .arriveAndDeregister in its
@@ -125,15 +145,16 @@
         ;; throws). Phase 0 cannot advance until every registered party has
         ;; arrived, which means the sentinel party prevents premature completion
         ;; even if all in-flight write futures finish before the loop exits.
-        ^Phaser phaser (Phaser. 1)]
-    (swap! session-atom assoc ::mcp/send-to-client write-string-fn)
+        ^Phaser phaser (Phaser. 1)
+        tracker (cancel/make-tracker)]
+    (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
     (add-watch session-atom ::watcher l.client/change-watcher)
     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
     (try
       (loop []
         (if-let [msg (read-line!)]
           (do (l.rpc/cleanup-requests timeout-ms)
-              (let [write-fut (papply (process session-atom msg)
+              (let [write-fut (papply (process session-atom msg tracker)
                                       (fn [response]
                                         (when response
                                           (let [json-response (rpc/json-serialize (mcp/serde @session-atom) response)]
@@ -145,7 +166,10 @@
                   (.register phaser)
                   (.whenComplete ^CompletableFuture write-fut
                                  (reify java.util.function.BiConsumer
-                                   (accept [_ _ _] (.arriveAndDeregister phaser))))))
+                                   (accept [_ _ err]
+                                     (when err
+                                       (log/error (rpc/unwrap-exception err) "Failed to write async response to stream"))
+                                     (.arriveAndDeregister phaser))))))
               (recur))
           (log/info "EOF reached, stopping server")))
       (catch clojure.lang.ExceptionInfo e
@@ -158,13 +182,15 @@
         (log/info "Stream server interrupted (channel closed), stopping..."))
       (finally
         (remove-watch session-atom ::watcher)
-        ;; Prevent queued listen handlers from opening after close-all. They
-        ;; resolve the sender while holding this same registry lock.
+        ;; Prevent queued listen handlers from opening after close-all and end
+        ;; open subscriptions/listen streams so they don't hold up the drain.
         (if-let [registry (::mcp/subscriptions @session-atom)]
-          (locking registry (swap! session-atom dissoc ::mcp/send-to-client))
+          (h.subscriptions/close-all registry #(swap! session-atom dissoc ::mcp/send-to-client))
           (swap! session-atom dissoc ::mcp/send-to-client))
-        ;; End open subscriptions/listen streams, so they don't hold up the drain.
-        (some-> (::mcp/subscriptions @session-atom) h.subscriptions/close-all)
+        (l.rpc/fail-session-requests! session-atom "Stream server stopped")
+        (swap! session-atom (if had-timeout?
+                              #(assoc % ::mcp/timeout-ms prev-timeout)
+                              #(dissoc % ::mcp/timeout-ms)))
         ;; Release the sentinel party. If all write futures have already
         ;; completed this causes the phaser to terminate; otherwise
         ;; awaitAdvance blocks until the last write future deregisters.

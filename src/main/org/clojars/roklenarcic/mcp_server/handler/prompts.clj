@@ -7,7 +7,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
@@ -84,13 +83,11 @@
    available prompts. :nextCursor is included only when more pages remain."
   [rpc-session req-meta {:keys [cursor]}]
   (log/trace "Client requested prompt list")
-  (let [page-size (mcp/page-size @rpc-session)
-        prompts (sort-by :name (or (-> @rpc-session mcp/handlers :prompts vals) []))
-        {:keys [items nextCursor]} (pagination/paginate
-                                    (mapv #(dissoc % :handler) prompts)
-                                    :name cursor page-size)]
-    (log/debug "Returning" (count items) "prompts")
-    (?assoc {:prompts items} :nextCursor nextCursor)))
+  (let [res (common/paginated-list rpc-session cursor :prompts
+                                   (map #(dissoc % :handler)
+                                        (-> @rpc-session mcp/handlers :prompts vals)))]
+    (log/debug "Returning" (count (:prompts res)) "prompts")
+    res))
 
 (defn- argument-present?
   "Whether a prompt argument has a value, under a string or keyword key."

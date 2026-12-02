@@ -48,7 +48,7 @@
           (cond
             (and quoted? (= c \\)) (recur (+ i 2) start quoted? parts)
             (= c \") (recur (inc i) start (not quoted?) parts)
-            (and (not quoted?) (= c separator))
+            (and (not quoted?) (= c (char separator)))
             (recur (inc i) (inc i) false (conj parts (.substring value start i)))
             :else (recur (inc i) start quoted? parts)))))))
 

@@ -285,7 +285,9 @@ Options:
 - `:sse-queue-capacity` — legacy per-session buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
 - `:sse-replay-capacity` — legacy per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
 - `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
-- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses; calling it after completion is a no-op. It can also be configured with the `mcp/register-cancel` key in the server context.
+- `:sse-executor` — optional `java.util.concurrent.Executor` used to drain modern SSE writes (notifications, keep-alives, and final responses) asynchronously through a bounded per-stream buffer. `nil` (default) writes inline and shares a single keep-alive timer thread; pass an executor (such as virtual threads on JDK 21+ or a sized thread pool) for remote deployments so a stalled client cannot block keep-alives, subscription fan-out, or `server/stop-subscriptions`.
+- `:sse-buffer-size` — max queued outbound events per modern SSE stream when `:sse-executor` is set (default: 64). Overflow cancels and closes the stalled stream.
+- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses. For SSE, cancellation drops queued events and closes the stream after any active write, even if the handler is still running. Calling `cancel` after dispatch finishes is a no-op. It can also be configured with the `mcp/register-cancel` key in the server context.
 
 For custom legacy session storage, implement the `Sessions` protocol.
 
@@ -1571,21 +1573,21 @@ stdio clients cancel with `notifications/cancelled`. Modern HTTP clients cancel
 by closing the response stream; keep-alive writes or the `:register-cancel`
 integration detect the disconnect. Modern HTTP rejects `notifications/cancelled`.
 
+The future completes with a cancellation reason if the request is cancelled,
+or returns `nil` when cancellation tracking is unavailable (such as out-of-band
+exchanges, notifications, or modern HTTP JSON responses without
+`:register-cancel`).
+
 ```clojure
 (defn long-running-tool [exchange arguments]
-  ;; cancel-future completes if client cancels a request, 
-  ;; with 'reason' String as value
-  (let [cancel-future (core/req-cancelled-future exchange)]
-    ;; has request been cancelled?
-    (.isDone cancel-future)
-    ;; non-blockingly return cancellation reason or nil if not-cancelled
-    (.getNow cancel-future nil)
-    ;; you can await cancellation
-    (.get cancel-future)
-    ;; or add an action
-    (.thenApply cancel-future (fn [reason] (println "Client cancelled:" reason)))))
+  (when-let [cancelled (core/req-cancelled-future exchange)]
+    (.thenAccept cancelled
+                 (fn [reason]
+                   (println "Client cancelled:" reason))))
+  ;; Do the tool's work and return its result independently of the callback.
+  "Tool result")
 ```
-The return of a cancelled request handler are always ignored and won't be sent to the client.
+The result of a cancelled request is discarded.
 
 ## Logging
 

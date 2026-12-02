@@ -100,8 +100,12 @@
      Returns true if the notification was sent (the request carried a
      progressToken and the transport can stream notifications).")
   (^CompletableFuture req-cancelled-future [this]
-    "Returns a CompletableFuture completed with the cancellation message if the
-      request is cancelled. Successful completion does not signal cancellation."))
+    "Returns a CompletableFuture that completes with a cancellation reason if
+     the request is cancelled, or nil when cancellation is unavailable (e.g.
+     modern HTTP JSON responses without `mcp/register-cancel`, notifications,
+     or untracked exchanges). Changing this future does not affect the
+     request. Non-async callbacks attached to this future may run on a
+     transport thread; use `.thenAcceptAsync` for blocking or heavy cleanup."))
 
 ;; --- Multi Round-Trip Requests (MRTR) ------------------------------------
 

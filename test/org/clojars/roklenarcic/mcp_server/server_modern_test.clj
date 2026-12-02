@@ -19,6 +19,7 @@
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.util.concurrent CompletableFuture)))
@@ -61,12 +62,12 @@
                                             (mo/log-msg ex :debug "echo" "verbose" nil)
                                             (mo/report-progress ex {:progress 1 :total 2})
                                             text)))
-    {:session session :sent sent}))
+    {:session session :sent sent :tracker (cancel/make-tracker)}))
 
 (defn call
   "Processes a request map and returns the parsed response (keyword keys)."
-  [{:keys [session]} msg]
-  (let [r (streams/process session (json/write-json-str (assoc msg :jsonrpc "2.0")))
+  [{:keys [session tracker]} msg]
+  (let [r (streams/process session (json/write-json-str (assoc msg :jsonrpc "2.0")) tracker)
         r (if (instance? CompletableFuture r) (.get ^CompletableFuture r) r)]
     (when r (json/read-json (json/write-json-str r) :key-fn keyword))))
 
@@ -289,21 +290,26 @@
                 (call s {:id 1 :method "resources/read" :params {:_meta (meta*) :uri "file:///nope"}})))))
 
 (deftest subscriptions-listen-test
-  (let [{:keys [session sent] :as s} (make-session)
+  (let [{:keys [session sent tracker] :as s} (make-session)
         _ (server/set-resources-handler session (lookup/lookup-map true))
         fut (streams/process session (json/write-json-str
                                       {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
                                        :params {:_meta (meta*)
                                                 :notifications {:toolsListChanged true
                                                                 :resourceSubscriptions ["file:///a"]
-                                                                :unknownThing true}}}))]
+                                                                :unknownThing true}}})
+                             tracker)
+        outcome (get (cancel/in-flight tracker) 7)]
     (server/add-prompt session (server/prompt "p" "d" {} {} (fn [_ _] "x")))
     (server/add-tool session (server/tool "t" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
     (server/notify-resource-changed session "file:///a")
     (server/notify-resource-changed session "file:///b")
     (call s {:method "notifications/cancelled" :params {:requestId 7}})
     (server/remove-tool session "t")
-    (is (= nil (.get ^CompletableFuture fut)))
+    (is (= {:result nil :cancellation "Client cancelled" :in-flight {}}
+           {:result (.get ^CompletableFuture fut)
+            :cancellation (.getNow ^CompletableFuture outcome ::pending)
+            :in-flight (cancel/in-flight tracker)}))
     (is (= [{:jsonrpc "2.0" :method "notifications/subscriptions/acknowledged"
              :params {:notifications {:toolsListChanged true :resourceSubscriptions ["file:///a"]}
                       :_meta {(keyword "io.modelcontextprotocol" "subscriptionId") 7}}}
@@ -474,18 +480,48 @@
 
 (deftest request-params-accessors-test
   (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {})
-        req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity}
         params {:name "t" :arguments {:a 1} :_meta {"x/y" 1}
-                :inputResponses {:k {:action "accept"}} :requestState "st"}
-        r (h.modern/create-exchange session req-meta params)]
-    (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
-            :_meta {"x/y" 1}
-            :input-responses {:k {:action "accept"}}
-            :request-state "st"}
-           {:transport-meta (mo/transport-meta r)
-            :_meta (mo/request-meta r)
-            :input-responses (mo/input-responses r)
-            :request-state (mo/request-state r)}))))
+                :inputResponses {:k {:action "accept"}} :requestState "st"}]
+    (testing "untracked request returns nil for req-cancelled-future"
+      (let [req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
+                      ::mcp/cancel-request (fn [_ _])}
+            r (h.modern/create-exchange session req-meta params)
+            explicit-nil (h.modern/create-exchange
+                          session (assoc req-meta ::mcp/cancelled-future nil) params)]
+        (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
+                :_meta {"x/y" 1}
+                :input-responses {:k {:action "accept"}}
+                :request-state "st"
+                :cancelled-fut nil
+                :explicit-nil nil}
+               {:transport-meta (mo/transport-meta r)
+                :_meta (mo/request-meta r)
+                :input-responses (mo/input-responses r)
+                :request-state (mo/request-state r)
+                :cancelled-fut (mo/req-cancelled-future r)
+                :explicit-nil (mo/req-cancelled-future explicit-nil)}))))
+    (testing "handlers observe cancellation through a copy and transport-meta hides the original"
+      (let [cancelled (CompletableFuture.)
+            req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
+                      ::mcp/stream-mailbox :internal-mailbox
+                      ::mcp/cancelled-future cancelled}
+            r (h.modern/create-exchange session req-meta params)
+            ^CompletableFuture copy (mo/req-cancelled-future r)
+            other (h.modern/create-exchange session req-meta params)
+            seen (promise)]
+        (.thenAccept (mo/req-cancelled-future other) #(deliver seen %))
+        (.complete copy "handler value")
+        (.complete cancelled "client disconnected")
+        (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
+                :same-copy? true
+                :handler-value "handler value"
+                :server-value "client disconnected"
+                :observed-value "client disconnected"}
+               {:transport-meta (mo/transport-meta r)
+                :same-copy? (identical? copy (mo/req-cancelled-future r))
+                :handler-value (.getNow copy ::pending)
+                :server-value (.getNow cancelled ::pending)
+                :observed-value (deref seen 1000 ::pending)}))))))
 
 (deftest notification-sender-test
   (let [context (atom {::mcp/serde (charred/serde {})

@@ -9,7 +9,8 @@
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
-  (:import (clojure.lang ExceptionInfo)))
+  (:import (clojure.lang ExceptionInfo)
+           (java.util.concurrent CompletableFuture TimeUnit)))
 
 (deftest resources-list-test
   (testing "List resources when handler not set"
@@ -394,4 +395,80 @@
       (server/add-resource-template session "file:///{b}" "same" "second" "text/plain")
       (is (= [{:uriTemplate "file:///{b}" :name "same" :description "second" :mimeType "text/plain"}]
              (get-in @session [::mcp/handlers :resource-templates]))))))
+
+(deftest async-and-error-resources-provider-test
+  (let [custom-err (c/invalid-params "Denied")
+        provider (fn [{:keys [list-fn get-fn]}]
+                   (reify res/Resources
+                     (supports-list-changed? [_] false)
+                     (supports-subscriptions? [_] true)
+                     (list-resources [_ exchange cursor] (list-fn exchange cursor))
+                     (get-resource [_ exchange uri] (get-fn exchange uri))
+                     (subscribe [_ _ _] nil)
+                     (unsubscribe [_ _ _] nil)
+                     (subscribed? [_ _ _] false)))]
+    (testing "resources-list handles CompletableFuture results and JSONRPCError"
+      (let [ok-res (provider {:list-fn (fn [_ _]
+                                         (CompletableFuture/completedFuture
+                                          {:resources [{:uri "file:///a" :name "a"}] :nextCursor "c1"}))})
+            err-res (provider {:list-fn (fn [_ _] (CompletableFuture/completedFuture custom-err))})
+            ok-fut (resources/resources-list (atom {::mcp/handlers {:resources ok-res}}) {} {})
+            err-fut (resources/resources-list (atom {::mcp/handlers {:resources err-res}}) {} {})]
+        (is (= {:ok-async? true :ok {:resources [{:uri "file:///a" :name "a"}] :nextCursor "c1"}
+                :err-async? true :err custom-err}
+               {:ok-async? (instance? CompletableFuture ok-fut)
+                :ok (.get ^CompletableFuture ok-fut 1 TimeUnit/SECONDS)
+                :err-async? (instance? CompletableFuture err-fut)
+                :err (.get ^CompletableFuture err-fut 1 TimeUnit/SECONDS)}))))
+
+    (testing "wrap-resource handles async get-resource, async handler flattening, nil, and JSONRPCError"
+      (let [handler-calls (atom 0)
+            sync-handler (resources/wrap-resource (fn [_ res] (swap! handler-calls inc) {:uri (:uri res)}))
+            async-handler (resources/wrap-resource (fn [_ res]
+                                                     (swap! handler-calls inc)
+                                                     (CompletableFuture/completedFuture {:uri (:uri res)})))
+            make-session (fn [get-fn] (atom {::mcp/handlers {:resources (provider {:get-fn get-fn})}}))
+            r-async-sync (sync-handler (make-session (fn [_ _] (CompletableFuture/completedFuture {:handler identity})))
+                                       {} {:uri "file:///1"})
+            r-async-async (async-handler (make-session (fn [_ _] (CompletableFuture/completedFuture {:handler identity})))
+                                         {} {:uri "file:///2"})
+            r-async-nil (sync-handler (make-session (fn [_ _] (CompletableFuture/completedFuture nil)))
+                                      {} {:uri "file:///missing"})
+            calls-before-err @handler-calls
+            r-sync-err (sync-handler (make-session (fn [_ _] custom-err)) {} {:uri "file:///denied"})
+            r-async-err (sync-handler (make-session (fn [_ _] (CompletableFuture/completedFuture custom-err)))
+                                      {} {:uri "file:///denied2"})]
+        (is (= {:async-sync {:uri "file:///1"}
+                :async-async {:uri "file:///2"}
+                :async-nil (c/resource-not-found "file:///missing")
+                :sync-err custom-err
+                :async-err custom-err
+                :calls-on-errors 0}
+               {:async-sync (.get ^CompletableFuture r-async-sync 1 TimeUnit/SECONDS)
+                :async-async (.get ^CompletableFuture r-async-async 1 TimeUnit/SECONDS)
+                :async-nil (.get ^CompletableFuture r-async-nil 1 TimeUnit/SECONDS)
+                :sync-err r-sync-err
+                :async-err (.get ^CompletableFuture r-async-err 1 TimeUnit/SECONDS)
+                :calls-on-errors (- @handler-calls calls-before-err)}))))
+
+    (testing "legacy subscribe-request handles async get-resource and JSONRPCError"
+      (let [subscribed (atom [])
+            make-session (fn [get-fn]
+                           (atom {::mcp/handlers
+                                  {:resources
+                                   (reify res/Resources
+                                     (supports-subscriptions? [_] true)
+                                     (get-resource [_ exchange uri] (get-fn exchange uri))
+                                     (subscribe [_ _ uri] (swap! subscribed conj uri)))}}))
+            r-ok (l.resources/subscribe-request (make-session (fn [_ _] (CompletableFuture/completedFuture {:uri "file:///ok"})))
+                                                {} {:uri "file:///ok"})
+            r-nil (l.resources/subscribe-request (make-session (fn [_ _] (CompletableFuture/completedFuture nil)))
+                                                 {} {:uri "file:///missing"})
+            r-err (l.resources/subscribe-request (make-session (fn [_ _] (CompletableFuture/completedFuture custom-err)))
+                                                 {} {:uri "file:///denied"})]
+        (is (= {:ok {} :nil (c/resource-not-found "file:///missing") :err custom-err :subscribed ["file:///ok"]}
+               {:ok (.get ^CompletableFuture r-ok 1 TimeUnit/SECONDS)
+                :nil (.get ^CompletableFuture r-nil 1 TimeUnit/SECONDS)
+                :err (.get ^CompletableFuture r-err 1 TimeUnit/SECONDS)
+                :subscribed @subscribed}))))))
 

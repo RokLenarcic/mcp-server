@@ -17,7 +17,7 @@
   (:import (java.io BufferedReader)
            (java.nio.charset StandardCharsets)
            (java.util Base64)
-           (java.util.concurrent CompletableFuture)))
+           (java.util.concurrent CompletableFuture Executors)))
 
 (def ^:dynamic *base-url* nil)
 (def version "2026-07-28")
@@ -438,25 +438,56 @@
                                     (let [index (count @requests)]
                                       (swap! requests conj request)
                                       (nth results index)))))
-    (doseq [response responses]
+    (doseq [[idx response] (map-indexed vector responses)]
       (handler {:request-method :post
                 :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"
                           "mcp-protocol-version" version "mcp-method" "tools/call" "mcp-name" "pending"}
                 :body (java.io.StringReader.
                        (json/write-json-str {:jsonrpc "2.0" :id 1 :method "tools/call"
                                              :params {:_meta (meta*) :name "pending" :arguments {}}}))}
-               #(deliver response %) #(deliver response %)))
+               (fn [resp]
+                 (when (= idx 1)
+                   ((nth @cancels idx) "too late"))
+                 (deliver response resp))
+               #(deliver response %)))
     ((first @cancels) "cancel first")
     (is (= ["cancel first" ::pending]
            (mapv #(.getNow ^CompletableFuture (mo/req-cancelled-future %) ::pending) @requests)))
     (doseq [[result value] (map vector results ["first" "second"])]
       (.complete ^CompletableFuture result value))
-    (is (= {:first-status 202 :second {:id 1 :text "second"} :inflight {} :senders [nil nil]}
+    (is (= {:first-status 202 :second {:id 1 :text "second"} :senders [nil nil]
+            :cancellation-outcomes ["cancel first" ::pending]}
            {:first-status (:status (deref (first responses) 1000 nil))
             :second (let [result (body (deref (second responses) 1000 nil))]
                       {:id (:id result) :text (get-in result [:result :content 0 :text])})
-            :inflight (::mcp/in-flight @template)
-            :senders (mapv mo/notification-sender @requests)}))))
+            :senders (mapv mo/notification-sender @requests)
+            :cancellation-outcomes (mapv #(.getNow ^CompletableFuture (mo/req-cancelled-future %) ::pending)
+                                         @requests)}))))
+
+(deftest modern-json-without-register-cancel-has-no-cancellation-future-test
+  (let [template (create-template)
+        seen (atom [])
+        handler (http/ring-handler template (http/memory-sessions-store) {})]
+    (server/add-tool template
+                     (server/tool "probe" "Probe" (server/obj-schema nil {} [])
+                                  (fn [request _]
+                                    (swap! seen conj (some? (mo/req-cancelled-future request)))
+                                    "ok")))
+    (let [req (fn [accept]
+                {:request-method :post
+                 :headers {"content-type" "application/json" "accept" accept
+                           "mcp-protocol-version" version "mcp-method" "tools/call" "mcp-name" "probe"}
+                 :body (java.io.StringReader.
+                        (json/write-json-str {:jsonrpc "2.0" :id 1 :method "tools/call"
+                                              :params {:_meta (meta*) :name "probe" :arguments {}}}))})
+          json-resp (handler (req "application/json"))
+          sse-resp (handler (req "text/event-stream"))
+          os (java.io.ByteArrayOutputStream.)]
+      (ring.core.protocols/write-body-to-stream (:body sse-resp) nil os)
+      (is (= {:json-status 200 :sse-status 200 :has-cancel-future [false true]}
+             {:json-status (:status json-resp)
+              :sse-status (:status sse-resp)
+              :has-cancel-future @seen})))))
 
 (deftest modern-sse-keep-alive-test
   (with-server [template {:sse-keep-alive-ms 20 :async? true}]
@@ -519,4 +550,38 @@
   (testing "legacy versions need a sessions store"
     (is (thrown? clojure.lang.ExceptionInfo (http/ring-handler (atom {}) nil {}))))
   (testing "a modern-only server does not"
-    (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil {})))))
+    (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil {}))))
+  (testing "validates :sse-executor and :sse-buffer-size"
+    (are [opts] (thrown? clojure.lang.ExceptionInfo
+                         (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil opts))
+      {:sse-executor :not-an-executor}
+      {:sse-buffer-size 0}
+      {:sse-buffer-size -5}
+      {:sse-buffer-size "64"})))
+
+(deftest modern-subscriptions-with-sse-executor-test
+  (let [executor (Executors/newFixedThreadPool 2)]
+    (try
+      (with-server [template {:async? true :sse-executor executor :sse-buffer-size 16 :sse-keep-alive-ms 25}]
+        (let [resp (post {:jsonrpc "2.0" :id 11 :method "subscriptions/listen"
+                          :params {:_meta (meta*) :notifications {:toolsListChanged true}}}
+                         (std-headers "subscriptions/listen")
+                         {:as :stream})
+              ^BufferedReader rdr (io/reader (:body resp))
+              next-event (fn [] (loop []
+                                  (let [line (.readLine rdr)]
+                                    (if (str/starts-with? line "data: ")
+                                      (json/read-json (subs line 6) :key-fn keyword)
+                                      (recur)))))]
+          (try
+            (is (match? {:method "notifications/subscriptions/acknowledged"
+                         :params {:notifications {:toolsListChanged true}}}
+                        (next-event)))
+            (server/add-tool template (server/tool "async-sub" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
+            (is (match? {:method "notifications/tools/list_changed"
+                         :params {:_meta {(keyword "io.modelcontextprotocol" "subscriptionId") 11}}}
+                        (next-event)))
+            (server/stop-subscriptions template)
+            (is (match? {:id 11 :result {:resultType "complete"}} (next-event)))
+            (finally (.close rdr)))))
+      (finally (.shutdownNow executor)))))

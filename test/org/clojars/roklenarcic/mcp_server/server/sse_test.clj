@@ -585,3 +585,18 @@ streaming body returns normally; the stream is still deregistered."
       (sse/write-post-response-and-deregister ss os "{\"r\":1}")
       (is (empty? @(:post-streams ss))
           "Stream deregistered even when write fails"))))
+
+(deftest send-to-client-fn-ignores-deregistered-bound-post-stream-test
+  (testing "A background bound-fn whose POST stream has already deregistered does not write to it"
+    (let [ss (streamable-session)
+          get-os (ByteArrayOutputStream.)
+          stale-post-os (ByteArrayOutputStream.)
+          _ (sse/set-os! ss get-os)
+          _ (sse/register-post-stream ss stale-post-os)
+          _ (sse/deregister-post-stream ss stale-post-os)
+          send! (sse/send-to-client-fn ss)]
+      (binding [sse/*post-stream* stale-post-os]
+        (send! "after-close"))
+      (is (= {:stale "" :get "id: 1\ndata: after-close\n\n"}
+             {:stale (.toString stale-post-os "UTF-8")
+              :get (.toString get-os "UTF-8")})))))

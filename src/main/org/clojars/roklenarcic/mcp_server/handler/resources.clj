@@ -8,11 +8,10 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply pcompose ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn resources'
@@ -41,10 +40,11 @@
   (if-let [res (resources' rpc-session)]
     (do
       (log/trace "Delegating to resources handler for listing")
-      (let [result (res/list-resources res (common/exchange rpc-session req-meta params) cursor)]
-        (if (instance? JSONRPCError result)
-          result
-          (?assoc {:resources (:resources result)} :nextCursor (:nextCursor result)))))
+      (papply (res/list-resources res (common/exchange rpc-session req-meta params) cursor)
+              (fn [result]
+                (if (instance? JSONRPCError result)
+                  result
+                  (?assoc {:resources (:resources result)} :nextCursor (:nextCursor result))))))
     (do
       (log/info "Resources list requested but resources not supported")
       (c/invalid-params "Resources are not supported"))))
@@ -71,13 +71,18 @@
       (if (string? uri)
         (let [exchange (common/exchange rpc-session req-meta params)]
           (log/trace "Attempting to resolve resource:" uri)
-          (if-let [res (res/get-resource resources exchange uri)]
-            (do
-              (log/trace "Resource resolved successfully, calling handler")
-              (handler exchange (cond-> res (nil? (:uri res)) (assoc :uri uri))))
-            (do
-              (log/warn "Resource not found:" uri)
-              (c/resource-not-found uri))))
+          (pcompose (res/get-resource resources exchange uri)
+                    (fn [res]
+                      (cond
+                        (instance? JSONRPCError res) res
+                        (some? res)
+                        (do
+                          (log/trace "Resource resolved successfully, calling handler")
+                          (handler exchange (cond-> res (nil? (:uri res)) (assoc :uri uri))))
+                        :else
+                        (do
+                          (log/warn "Resource not found:" uri)
+                          (c/resource-not-found uri))))))
         (do
           (log/warn "Invalid URI parameter type:" (type uri))
           (c/invalid-params "Param 'uri' needs to be a string.")))
@@ -121,22 +126,14 @@
    Returns the resource content or an error."
   [exchange res]
   (log/info "Reading resource:" (:uri res))
-  (let [session (cond
-                  (c/legacy-exchange? exchange) (c/get-session exchange)
-                  (satisfies? m/Request exchange) (m/context exchange))
-        limit (some-> session deref mcp/max-content-stream-bytes)]
+  (let [limit (some-> (common/exchange-session exchange) deref mcp/max-content-stream-bytes)]
     (-> (common/invoke exchange #((:handler res) % (:uri res)))
         (content/convert-result get-resource-result (:uri res) limit))))
 
-(defn templates-list [rpc-session req-meta {:keys [cursor] :as _params}]
+(defn templates-list [rpc-session _req-meta {:keys [cursor]}]
   (log/trace "Templates list called")
-  (let [templates (get-in @rpc-session [mcp/handlers :resource-templates])]
-    (if templates
-      (let [page-size (mcp/page-size @rpc-session)
-            sorted    (sort-by :name templates)
-            {:keys [items nextCursor]} (pagination/paginate sorted :name cursor page-size)]
-        (?assoc {:resourceTemplates items} :nextCursor nextCursor))
-      {:resourceTemplates []})))
+  (common/paginated-list rpc-session cursor :resourceTemplates
+                         (get-in @rpc-session [mcp/handlers :resource-templates])))
 
 (defn ->resource-template
   "Converts a resource template spec to wire format. :annotations, when
