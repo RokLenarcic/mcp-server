@@ -7,7 +7,8 @@
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
-            [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
+            [ring.core.protocols])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream StringReader)
            (java.nio.charset StandardCharsets)
            (java.util.concurrent CompletableFuture TimeUnit)))
@@ -66,7 +67,32 @@
         handler (http/ring-handler (context {}) (http/memory-sessions-store) {:max-request-body-bytes 10})
         result (handler {:request-method :post :headers {"content-type" "application/json"} :body in})]
     (is (= {:status 413 :closed? true :remaining 112}
-           {:status (:status result) :closed? @closed? :remaining (.available in)}))))
+           {:status (:status result) :closed? @closed? :remaining (.available in)})))
+  (testing "declared Content-Length above limit rejects before reading any bytes"
+    (doseq [extra [{:content-length 123}
+                   {:headers {"content-type" "application/json" "content-length" "123"}}]]
+      (let [closed? (atom false)
+            in (proxy [ByteArrayInputStream] [(byte-array 123)]
+                 (close [] (reset! closed? true)))
+            handler (http/ring-handler (context {}) (http/memory-sessions-store) {:max-request-body-bytes 10})
+            result (handler (merge {:request-method :post :headers {"content-type" "application/json"} :body in}
+                                   extra))]
+        (is (= {:status 413 :closed? true :remaining 123}
+               {:status (:status result) :closed? @closed? :remaining (.available in)}))))))
+
+(deftest deeply-nested-json-returns-parse-error-test
+  (let [deep (str (apply str (repeat 20000 "[")) (apply str (repeat 20000 "]")))
+        handler (http/ring-handler (context {}) (http/memory-sessions-store) {})
+        http-resp (handler {:request-method :post
+                            :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
+                            :body (ByteArrayInputStream. (utf8 deep))})
+        stdio-resp (streams/process (context {}) deep)]
+    (is (= {:http-status 400
+            :http-code -32700
+            :stdio-code -32700}
+           {:http-status (:status http-resp)
+            :http-code (get-in (rpc/json-deserialize serde (:body http-resp)) [:error :code])
+            :stdio-code (get-in stdio-resp [:error :code])}))))
 
 (deftest stdio-line-limit-test
   (are [limit expected] (= expected
@@ -113,12 +139,66 @@
                  {:id (:id response) :closed? @closed? :result? (contains? response :result)
                   :error (get-in response [:error :code])})))))))
 
+(deftest content-stream-failure-closes-remaining-streams-test
+  (doseq [method ["tools/call" "prompts/get" "resources/read"]]
+    (testing method
+      (let [closed (atom [])
+            make-in (fn [tag size]
+                      (proxy [ByteArrayInputStream] [(byte-array size)]
+                        (close [] (swap! closed conj tag))))
+            in1 (make-in :first 4)
+            in2 (make-in :second 2)
+            ctx (context {::mcp/max-content-stream-bytes 3})
+            uri "file:///multi"
+            result (case method
+                     "tools/call" [(c/image-content in1 "image/png") (c/audio-content in2 "audio/mpeg")]
+                     "prompts/get" (c/prompt-resp "p" [(c/message :user (c/image-content in1 "image/png"))
+                                                       (c/message :user (c/embedded-content (c/resource in2 nil uri)))])
+                     "resources/read" (c/resource-read-result [(c/resource in1 nil uri) (c/resource in2 nil uri)]))
+            handler (constantly result)]
+        (server/add-tool ctx (server/tool "multi" "Multi" (server/obj-schema nil {} []) handler))
+        (server/add-prompt ctx (server/prompt "multi" "Multi" {} {} handler))
+        (server/set-resources-handler ctx (lookup/lookup-map false))
+        (lookup/add-resource ctx {:uri uri :name "multi" :description "Multi"} handler)
+        (let [response (streams/process ctx (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method method
+                                                                       :params {:_meta metadata :name "multi" :uri uri}}))]
+          (is (= {:error -32603 :closed #{:first :second}}
+                 {:error (get-in response [:error :code])
+                  :closed (set @closed)})))))))
+
+(deftest subscriptions-disabled-with-zero-limit-test
+  (let [on-sub-calls (atom 0)
+        ctx (context {::mcp/max-subscription-listeners 0
+                      ::mcp/on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
+        _ (server/add-tool ctx (server/tool "ping" "Ping" (server/obj-schema nil {} []) (fn [_ _] "pong")))
+        handler (http/ring-handler ctx (http/memory-sessions-store) {})
+        body (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
+                                        :params {:_meta metadata :notifications {:toolsListChanged true}}})
+        resp (handler {:request-method :post
+                       :headers {"content-type" "application/json"
+                                 "accept" "text/event-stream"
+                                 "mcp-method" "subscriptions/listen"
+                                 "mcp-protocol-version" version}
+                       :body (ByteArrayInputStream. (utf8 body))})
+        out (ByteArrayOutputStream.)]
+    (ring.core.protocols/write-body-to-stream (:body resp) resp out)
+    (let [line (first (filter #(.startsWith ^String % "data: ") (.split (.toString out "UTF-8") "\n")))
+          payload (when line (rpc/json-deserialize serde (subs line 6)))]
+      (is (= {:status 200
+              :on-sub-calls 0
+              :payload {:jsonrpc "2.0" :id 1
+                        :error {:code -32000 :message "Subscription listener capacity reached" :data {:limit 0}}}}
+             {:status (:status resp)
+              :on-sub-calls @on-sub-calls
+              :payload payload})))))
+
 (deftest limit-configuration-test
-  (is (= {::mcp/max-subscription-listeners 128 ::mcp/max-subscription-uris 256 ::mcp/max-content-stream-bytes nil}
+  (is (= {::mcp/max-subscription-listeners 1024 ::mcp/max-subscription-uris 1024 ::mcp/max-content-stream-bytes nil}
          (select-keys @(context {}) [::mcp/max-subscription-listeners ::mcp/max-subscription-uris
                                      ::mcp/max-content-stream-bytes])))
+  (is (= 0 (::mcp/max-subscription-listeners @(context {::mcp/max-subscription-listeners 0}))))
   (are [opts] (thrown? clojure.lang.ExceptionInfo (context opts))
-    {::mcp/max-subscription-listeners 0}
+    {::mcp/max-subscription-listeners -1}
     {::mcp/max-subscription-uris -2}
     {::mcp/max-content-stream-bytes 2.5})
   (is (thrown? clojure.lang.ExceptionInfo

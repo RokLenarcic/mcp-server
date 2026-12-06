@@ -503,7 +503,7 @@
     (testing "handlers observe cancellation through a copy and transport-meta hides the original"
       (let [cancelled (CompletableFuture.)
             req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
-                      ::mcp/stream-mailbox :internal-mailbox
+                      ::mcp/outbound-mailbox :internal-mailbox
                       ::mcp/cancelled-future cancelled}
             r (h.modern/create-exchange session req-meta params)
             ^CompletableFuture copy (mo/req-cancelled-future r)

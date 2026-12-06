@@ -4,6 +4,7 @@
             [clojure.test :refer [deftest is testing]]
             [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
@@ -11,7 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.core.protocols :as ring])
-  (:import (java.io ByteArrayOutputStream IOException)
+  (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
            (java.util.concurrent CompletableFuture CountDownLatch ExecutionException Executors ScheduledFuture TimeUnit)))
 
 (deftest sender-failure-closes-stream-test
@@ -28,7 +29,7 @@
             :attempts 1 :cancellations ["Response stream closed"]}
            {:original-error? (identical? failure caught)
             :after-failure (send! "second")
-            :keep-alive-after (mailbox/offer-if-idle! mailbox nil)
+            :keep-alive-after (mailbox/offer-if-idle! mailbox)
             :attempts @attempts :cancellations @cancellations}))))
 
 (deftest sync-sse-finish-blocks-late-writes-test
@@ -41,7 +42,7 @@
     (send! "{\"event\":2}")
     (is (= {:keep-alive-after false
             :events [{:event 1} {:jsonrpc "2.0" :id 3 :result {:ok true}}]}
-           {:keep-alive-after (mailbox/offer-if-idle! mailbox nil)
+           {:keep-alive-after (mailbox/offer-if-idle! mailbox)
             :events (mapv #(charred/read-json (subs % 6) :key-fn keyword)
                           (str/split (.toString os "UTF-8") #"\n\n"))}))))
 
@@ -175,15 +176,24 @@
                                                     "io.modelcontextprotocol/clientCapabilities" {}}}}))})
             stalled-entered (CountDownLatch. 1)
             release-stalled (CountDownLatch. 1)
+            stalled-resumed-batch (CountDownLatch. 1)
+            stalled-flushes (atom 0)
             stalled-closed (promise)
             healthy-notified (CountDownLatch. 2) ;; ack + first list_changed
             stalled-os (proxy [ByteArrayOutputStream] []
                          (write [^bytes bs]
                            ;; Block on the first write after ack
-                           (when (str/includes? (String. bs "UTF-8") "list_changed")
-                             (.countDown stalled-entered)
-                             (.await release-stalled 5 TimeUnit/SECONDS))
-                           (proxy-super write bs))
+                           (let [s (String. bs "UTF-8")]
+                             (when (and (pos? (.getCount stalled-entered))
+                                        (str/includes? s "list_changed"))
+                               (.countDown stalled-entered)
+                               (.await release-stalled 5 TimeUnit/SECONDS))
+                             (proxy-super write bs)))
+                         (flush []
+                           (when (pos? (.size ^ByteArrayOutputStream this))
+                             ;; 1 = ack, 2 = first list_changed, 3 = resumed conflated batch
+                             (when (= 3 (swap! stalled-flushes inc))
+                               (.countDown stalled-resumed-batch))))
                          (close []
                            (deliver stalled-closed true)))
             healthy-os (proxy [ByteArrayOutputStream] []
@@ -201,20 +211,97 @@
           (add-tool! 1)
           (is (.await stalled-entered 2 TimeUnit/SECONDS))
           (is (.await healthy-notified 2 TimeUnit/SECONDS))
-          ;; Repeated list_changed notifications conflate into 1 slot (no overflow) and never block add-tool.
-          (let [conflated (future (add-tool! 2) (add-tool! 3) (add-tool! 4) :done)]
-            (is (= {:conflated :done :still-open? true}
-                   {:conflated (deref conflated 2000 ::blocked)
-                    :still-open? (not (realized? stalled-closed))})))
-          ;; Distinct resource updates exceed buffer-size 2 (1 tools + 2 URIs -> 3rd distinct key overflows).
-          (let [overflow (future
-                           (server/notify-resource-changed template "file:///a")
-                           (server/notify-resource-changed template "file:///b")
-                           :done)]
-            (is (= :done (deref overflow 2000 ::blocked)))
+          ;; Repeated list_changed notifications and distinct subscribed URI bursts exceeding
+          ;; :sse-buffer-size conflate in the listener's pending map without blocking or overflowing.
+          (let [burst (future
+                        (add-tool! 2) (add-tool! 3) (add-tool! 4)
+                        (server/notify-resource-changed template "file:///a")
+                        (server/notify-resource-changed template "file:///b")
+                        (server/notify-resource-changed template "file:///c")
+                        :done)]
+            (is (= {:burst :done :still-open? true}
+                   {:burst (deref burst 2000 ::blocked)
+                    :still-open? (not (realized? stalled-closed))}))
             (.countDown release-stalled)
-            (is (true? (deref stalled-closed 2000 ::timeout))))
-          (server/stop-subscriptions template)))
+            (is (.await stalled-resumed-batch 2 TimeUnit/SECONDS))
+            (let [events (mapv #(charred/read-json (subs % 6) :key-fn keyword)
+                               (remove str/blank? (str/split (.toString stalled-os "UTF-8") #"\n\n")))]
+              (is (= {:still-open? true
+                      :events [["notifications/subscriptions/acknowledged" nil]
+                               ["notifications/tools/list_changed" nil]
+                               ["notifications/tools/list_changed" nil]
+                               ["notifications/resources/updated" "file:///a"]
+                               ["notifications/resources/updated" "file:///b"]
+                               ["notifications/resources/updated" "file:///c"]]}
+                     {:still-open? (not (realized? stalled-closed))
+                      :events (mapv (juxt :method #(get-in % [:params :uri])) events)}))))
+          (server/stop-subscriptions template)
+          (is (true? (deref stalled-closed 2000 ::timeout)))))
+      (finally (.shutdownNow executor)))))
+
+(deftest sse-subscription-batches-pending-events-into-single-flush-test
+  (let [executor (Executors/newSingleThreadExecutor)
+        serde (json/serde {})
+        template (server/make-session (server/server-info "S" "1" nil) serde {})]
+    (try
+      (server/set-resources-handler template (lookup/lookup-map true))
+      (server/add-tool template (server/tool "t0" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
+      (let [handler (http/ring-handler template (http/memory-sessions-store)
+                                       {:sse-keep-alive-ms 0
+                                        :sse-executor executor
+                                        :sse-buffer-size 8})
+            ack-entered (CountDownLatch. 1)
+            release-ack (CountDownLatch. 1)
+            batch-flushed (CountDownLatch. 1)
+            flushes (atom 0)
+            os (proxy [ByteArrayOutputStream] []
+                 (write [^bytes bs]
+                   (when (str/includes? (String. bs "UTF-8") "acknowledged")
+                     (.countDown ack-entered)
+                     (.await release-ack 5 TimeUnit/SECONDS))
+                   (proxy-super write bs))
+                 (flush []
+                   (when (pos? (.size ^ByteArrayOutputStream this))
+                     (when (= 2 (swap! flushes inc))
+                       (.countDown batch-flushed)))))
+            resp (promise)
+            req {:request-method :post
+                 :headers {"content-type" "application/json"
+                           "accept" "text/event-stream"
+                           "mcp-protocol-version" "2026-07-28"
+                           "mcp-method" "subscriptions/listen"}
+                 :body (ByteArrayInputStream.
+                        (.getBytes
+                         (rpc/json-serialize
+                          serde
+                          {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
+                           :params {:_meta {era/meta-protocol-version "2026-07-28"
+                                            era/meta-client-capabilities {}}
+                                    :notifications {:toolsListChanged true
+                                                    :resourceSubscriptions ["file:///a" "file:///b"]}}})
+                         "UTF-8"))}]
+        (handler req #(deliver resp %) #(deliver resp %))
+        (ring/write-body-to-stream (:body (deref resp 2000 nil)) nil os)
+        (is (.await ack-entered 2 TimeUnit/SECONDS))
+        ;; While ack write is in flight, queue 3 distinct events (+ 1 duplicate).
+        (server/notify-resource-changed template "file:///a")
+        (server/notify-resource-changed template "file:///b")
+        (server/notify-resource-changed template "file:///a")
+        (server/notify-tools-list-changed template)
+        (.countDown release-ack)
+        (is (.await batch-flushed 2 TimeUnit/SECONDS))
+        ;; All 3 conflated events must have been written in a single flush (1 for ack + 1 for batch = 2).
+        (let [flushes-after-batch @flushes
+              events (mapv #(charred/read-json (subs % 6) :key-fn keyword)
+                           (remove str/blank? (str/split (.toString os "UTF-8") #"\n\n")))]
+          (server/stop-subscriptions template)
+          (is (= {:flushes 2
+                  :methods ["notifications/subscriptions/acknowledged"
+                            "notifications/resources/updated"
+                            "notifications/resources/updated"
+                            "notifications/tools/list_changed"]}
+                 {:flushes flushes-after-batch
+                  :methods (mapv :method events)}))))
       (finally (.shutdownNow executor)))))
 
 (deftest streaming-dispatch-on-attachment-test
@@ -455,7 +542,7 @@
         os (proxy [ByteArrayOutputStream] []
              (close [] (swap! events conj :os-closed)))
         handler (fn [_ req-meta _]
-                  (let [mb (::mcp/stream-mailbox req-meta)
+                  (let [mb (:mailbox (::mcp/outbound-mailbox req-meta))
                         ^CompletableFuture fut (::mcp/cancelled-future req-meta)]
                     (.thenAccept fut (fn [reason]
                                        (swap! events conj [:handler-callback reason (mailbox/open? mb)]))))

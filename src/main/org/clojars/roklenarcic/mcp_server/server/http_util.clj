@@ -5,7 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse])
-  (:import (java.io InputStream Reader)
+  (:import (java.io Closeable InputStream Reader)
            (java.nio.charset StandardCharsets)
            (java.util Locale)))
 
@@ -118,9 +118,22 @@
   ([status code message data id serde]
    (json-resp status (rpc/make-error-response code message data id) serde)))
 
+(defn- declared-content-length [req]
+  (let [cl (:content-length req)]
+    (if (integer? cl)
+      (long cl)
+      (when-let [hdr (header req "content-length")]
+        (try (Long/parseLong (str/trim hdr))
+             (catch NumberFormatException _ nil))))))
+
 (defn parse-body
   ([req serde] (parse-body req serde nil))
-  ([{:keys [body]} serde limit]
+  ([{:keys [body] :as req} serde limit]
+   (when (and limit (when-let [cl (declared-content-length req)] (> (long cl) (long limit))))
+     (when (instance? Closeable body)
+       (try (.close ^Closeable body) (catch Exception _)))
+     (throw (ex-info "Input exceeds :max-request-body-bytes"
+                     {::bounded/limit-exceeded :max-request-body-bytes :limit limit})))
    (let [msg (cond
                (and limit (instance? InputStream body))
                (with-open [^InputStream in body]

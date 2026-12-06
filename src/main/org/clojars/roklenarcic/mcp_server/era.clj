@@ -70,3 +70,18 @@
   (or (= "server/discover" method)
       (= "subscriptions/listen" method)
       (modern-meta? (:_meta params))))
+
+(defn modern-connection-message?
+  "Decides whether a parsed message on a multiplexed bidirectional connection
+   (stdio, WebSocket) is served with modern (2026-07-28) or legacy semantics.
+
+   - client responses are legacy (only legacy servers send requests)
+   - server/discover, subscriptions/listen and messages with modern _meta are modern
+   - other notifications are modern unless a legacy session was initialized
+   - everything else (initialize, legacy requests) is legacy"
+  [legacy-initialized? parsed]
+  (cond
+    (= :client-resp (:method parsed)) false
+    (modern-message? parsed) true
+    (= :notification (:item-type parsed)) (not legacy-initialized?)
+    :else false))

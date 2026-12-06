@@ -28,13 +28,16 @@ org.clojars.roklenarcic/mcp-server {:mvn/version "1.0.68"}
   - [Extensions](#extensions)
 - [Shutdown](#shutdown)
 - [Streamable HTTP Transport](#streamable-http-transport)
+- [WebSocket Transport (Beta)](#websocket-transport-beta)
 - [Authentication](#authentication)
 - [JSON Serializers](#json-serializers)
 - [Key Namespaces](#key-namespaces)
 - [Session Management](#session-management)
 - [Dispatch Table and Application Handlers](#dispatch-table-and-application-handlers)
-- [Execution Models](#execution-model)
+- [Execution Model](#execution-model)
+- [Denial of Service Mitigation](doc/dos-mitigation.md)
 - [Handler Functions](#handler-functions)
+- [Lazy Handlers (Fast Startup)](#lazy-handlers-fast-startup)
 - [Error Handling](#error-handling)
 - [Tools](#tools)
 - [Prompts](#prompts)
@@ -261,9 +264,19 @@ This example is for a local endpoint used by CLI and desktop clients:
 > support direct cross-origin browser clients.
 
 Use `http/memory-sessions-store` if you serve legacy clients, or pass `nil` for a
-[modern-only server](#supported-versions). Use an async Ring adapter if legacy
-clients need live server-to-client messages over a long-lived SSE stream. With a
-sync adapter, legacy clients need to reconnect to receive queued messages.
+[modern-only server](#supported-versions). `memory-sessions-store` accepts an
+optional map with `:max-sessions` (default `50000`; `nil` disables; full store
+returns HTTP `503`), `:idle-timeout-ms` (default 30 minutes; `nil` disables;
+in-flight POST-SSE requests stay alive while passive GET-SSE streams expire on
+inactivity), `:init-timeout-ms` (default 30 seconds for half-initialized
+sessions before `notifications/initialized`; `nil` disables), and
+`:cleanup-interval-ms` (default `1000`); call `http/cleanup-sessions!` to reclaim
+expired sessions on an idle store. Use an async Ring adapter if legacy clients
+need live server-to-client messages over a long-lived SSE stream. With a sync
+adapter, legacy clients need to reconnect to receive queued messages, and open
+modern SSE streams (such as `subscriptions/listen`) pin Ring worker threads—see
+[Denial of Service Mitigation](doc/dos-mitigation.md) before exposing a sync
+HTTP server to untrusted or unreliable clients.
 
 The library handles protocol headers and response formats. Legacy POSTs require
 an `Accept` header that allows both JSON and server-sent events (SSE); legacy
@@ -279,17 +292,101 @@ for wire details.
 Options:
 - `:allowed-hosts` — allowed destination hostnames, matched case-insensitively against Ring's `:server-name`, without ports. `nil` disables the check; otherwise a missing or unlisted hostname gets `403`.
 - `:allowed-origins` — allowed `Origin` header values (exact match). `nil` disables the check; `[]` rejects every present `Origin`. Requests that omit `Origin` pass this check.
-- `:max-request-body-bytes` — maximum HTTP POST body size for either protocol era (default: 16 MiB). The handler checks the body as it reads it rather than relying on `Content-Length`, and returns `413` without dispatch. Set to `nil` to disable.
+- `:max-request-body-bytes` — maximum HTTP POST body size for either protocol era (default: 4 MiB). Fast-rejects declared `Content-Length` above the limit before reading, and enforces the bound while streaming so missing or falsified headers cannot bypass it. Larger bodies return `413` without dispatch. Set to `nil` to disable.
 - `:client-req-timeout-ms` — legacy client request timeout in milliseconds (default: 120000)
 - `:prefer-sse?` — prefer request-scoped SSE over JSON for modern requests when the client accepts both (default: false)
 - `:sse-queue-capacity` — legacy per-session buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
 - `:sse-replay-capacity` — legacy per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
 - `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
 - `:sse-executor` — optional `java.util.concurrent.Executor` used to drain modern SSE writes (notifications, keep-alives, and final responses) asynchronously through a bounded per-stream buffer. `nil` (default) writes inline and shares a single keep-alive timer thread; pass an executor (such as virtual threads on JDK 21+ or a sized thread pool) for remote deployments so a stalled client cannot block keep-alives, subscription fan-out, or `server/stop-subscriptions`.
-- `:sse-buffer-size` — max queued outbound events per modern SSE stream when `:sse-executor` is set (default: 64). Overflow cancels and closes the stalled stream.
+- `:sse-buffer-size` — max queued outbound events per modern SSE stream when `:sse-executor` is set (default: 256). Overflow cancels and closes the stalled stream.
 - `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses. For SSE, cancellation drops queued events and closes the stream after any active write, even if the handler is still running. Calling `cancel` after dispatch finishes is a no-op. It can also be configured with the `mcp/register-cancel` key in the server context.
 
 For custom legacy session storage, implement the `Sessions` protocol.
+
+</details>
+
+## WebSocket Transport (Beta)
+
+> [!NOTE]
+> WebSocket transport is currently **beta** and is not part of the standard MCP
+> specification (it is provided as a custom transport for environments where you
+> control both client and server). Its API and options may still change.
+
+WebSocket support serves both modern (2026-07-28) and legacy (initialize handshake) MCP messages over a single multiplexed connection. Each connection uses two bounded single-flight FIFO mailboxes (`mailbox.clj`)—one outbound (serializing writes, pulling conflated subscription notifications per listener for round-robin fairness, and coalescing keep-alive pings) and one inbound (bounding queued frames and isolating worker pools from flooding clients, with fast-path dispatch for `notifications/cancelled` and legacy client responses).
+
+Two layers are provided:
+
+- `org.clojars.roklenarcic.mcp-server.server.websocket` — container-agnostic connection engine with no Ring/Jetty/Netty dependency (`ws/connect`, `ws/connections`, `ws/close-all!`). Wire `:send-async-fn` (preferred, non-blocking) or `:send-fn`, plus `:ping-fn` and `:close-fn`, for any WebSocket server library.
+- `org.clojars.roklenarcic.mcp-server.server.websocket.ring` — Ring 1.11+ `ring.websocket` handler (`ws-ring/ring-handler`) supporting both 1-arity and 3-arity Ring conventions and non-blocking 4-arity `ring.websocket/send`.
+
+> [!WARNING]
+> **Set `:outbound-executor` when using Ring WebSockets with keep-alive enabled.**
+> Even when Ring sends text frames asynchronously, the Ring adapter sends
+> `ring.websocket/ping` synchronously. Keep-alive is enabled by default, and with
+> `:outbound-executor` left at its default of `nil`, pings run on one scheduler
+> thread shared by all WebSocket connections in the process. A blocked ping can
+> delay keep-alive pings and configured ping timeout checks for every connection.
+> Pass an outbound executor as shown below, or set `:ping-interval-ms` to `0` to
+> disable keep-alive if you don't need it.
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
+         '[org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
+         '[ring.adapter.jetty :as jetty])
+
+(def conns (ws/connections))
+
+(def ws-handler
+  (ws-ring/ring-handler session
+                        {:allowed-hosts ["localhost"]
+                         :allowed-origins ["http://localhost:8080"]
+                         :inbound-executor (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
+                         :outbound-executor (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
+                         :connections conns}))
+
+(def server (jetty/run-jetty ws-handler {:port 8080 :join? false}))
+
+;; On shutdown, close all active WebSocket connections with 1001 Going Away:
+@(ws/close-all! conns)
+```
+
+### Per-connection limits and backpressure
+
+Each WebSocket connection enforces four independent **per-connection** limits (total open connections are left to your HTTP server, proxy, or Ring middleware):
+
+| Option | Default | What it limits | When reached |
+|---|---|---|---|
+| `:max-in-flight` | `8` (`nil` = unlimited) | Concurrent unfinished non-subscription requests and async notifications on one connection | Pauses inbound draining (no thread blocked); further frames queue in `:inbound-buffer-size` until a running handler finishes |
+| `:inbound-buffer-size` | `256` (`nil` = default) | Incoming frames queued waiting to be dispatched | Closes the connection with `1008` |
+| `:outbound-buffer-size` | `256` (`nil` = default) | Outbound frames/events queued waiting to be written to the socket | Closes the connection with `1008` |
+| `:max-subscriptions` | `16` (`0` = disabled, `nil` = unlimited) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
+
+A few interactions worth knowing:
+
+- **Sync vs. async handlers:** The inbound mailbox starts frames one at a time. A synchronous handler keeps the drain loop busy so at most 1 request runs per connection while extra frames queue in `:inbound-buffer-size`. An async handler (returning a `CompletableFuture`) lets the mailbox start up to `:max-in-flight` requests concurrently, then pauses draining and queues bursts in `:inbound-buffer-size` instead of failing them—keeping a single client from saturating a shared handler pool. `notifications/cancelled` and legacy client responses bypass the inbound queue on a fast path so in-flight requests can still be cancelled while the mailbox is paused or busy.
+- **Subscriptions and `:outbound-buffer-size`:** Each active subscription holds at most one pull-ticket in the outbound mailbox at a time. Updates for the same list kind or resource URI coalesce in the listener's own pending map (bounded by `mcp/max-subscription-uris`), so a burst of subscription notifications does not overflow `:outbound-buffer-size` on its own.
+
+<details>
+<summary>WebSocket options</summary>
+
+`ws/connect` and `ws-ring/ring-handler` accept:
+
+- `:max-message-bytes` — max UTF-8 bytes per incoming text frame (default: 4 MiB, `nil` disables; violation closes with `1009`). Binary frames close with `1003`.
+- `:outbound-buffer-size` — max queued outbound frames/events per connection (default: 256; overflow closes with `1008`).
+- `:inbound-buffer-size` — max queued incoming frames waiting to dispatch (default: 256; overflow closes with `1008`).
+- `:max-in-flight` — max concurrent non-subscription requests and async notifications per connection (default: 8, `nil` disables); when reached, inbound draining pauses and further frames wait in the inbound mailbox up to `:inbound-buffer-size`.
+- `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `0` disables subscriptions, `nil` removes the cap; excess gets `-32000`).
+- `:inbound-executor` / `:outbound-executor` — optional `java.util.concurrent.Executor`s for draining inbound and outbound mailboxes (`nil` by default, drains inline). Set `:outbound-executor` for Ring keep-alive as described above. Use separate pools if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
+- `:ping-interval-ms` — idle keep-alive ping interval in ms (default: 15000; `<= 0` or `nil` disables).
+- `:ping-timeout-ms` — dead-peer timeout in ms after an unanswered ping (default: 45000, closes with `1011`; `nil` disables). Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout-ms nil` (at their own risk for half-open peers).
+- `:client-req-timeout-ms` — legacy server-to-client request timeout in ms (default: 120000).
+- `:connections` — optional set from `(ws/connections)` for tracking connections and graceful `ws/close-all!`.
+
+`ws-ring/ring-handler` additionally accepts:
+
+- `:allowed-hosts` / `:allowed-origins` — Host and Origin checks (returning `403`, strongly recommended to prevent Cross-Site WebSocket Hijacking).
+- `:subprotocols` / `:require-subprotocol?` — optional `Sec-WebSocket-Protocol` negotiation (`400` when required and unmatched).
 
 </details>
 
@@ -297,11 +394,21 @@ For custom legacy session storage, implement the `Sessions` protocol.
 
 Set `mcp/max-subscription-listeners` and `mcp/max-subscription-uris` in the
 context map passed to `server/make-session` (`mcp` is an alias for
-`org.clojars.roklenarcic.mcp-server`). The defaults are 128 active modern listeners
-per registry and 256 requested URI entries per listener, including duplicates.
-At capacity, the listen request gets JSON-RPC error `-32000`; too many URI
-entries gets `-32602`. A rejected request is never acknowledged. These limits do
-not apply to legacy provider-owned subscriptions.
+`org.clojars.roklenarcic.mcp-server`). The defaults are **1024 active modern
+listeners server-wide** (shared across HTTP and WebSocket connections) and
+**1024 requested URI entries per listener**, including duplicates. At capacity,
+the listen request gets JSON-RPC error `-32000`; too many URI entries gets
+`-32602`. A rejected request is never acknowledged. Because subscription updates
+coalesce per list kind and per subscribed URI, `mcp/max-subscription-uris` also
+naturally bounds how many distinct pending notifications a listener can hold
+while a slow stream catches up. These limits do not apply to legacy
+provider-owned subscriptions.
+
+For HTTP, each JSON-RPC message is its own request, so inbound queueing and
+request concurrency are controlled by your HTTP server rather than
+`:inbound-buffer-size` or `:max-in-flight`. Outbound streaming uses
+`:sse-buffer-size` (default `256` per modern SSE stream; overflow cancels and
+closes that stream).
 
 Two additional limits are opt-in:
 
@@ -314,9 +421,16 @@ Two additional limits are opt-in:
   truncated content. This is not a limit on already-materialized byte arrays
   or strings, sampling inputs, or the total serialized response size.
 
-Limits must be positive integers (at most `Integer/MAX_VALUE`), or `nil` to
-disable. These are per-request or per-registry limits, not a substitute for
-HTTP server limits on connections, timeouts, or request rates.
+Limits must be positive integers (at most `Integer/MAX_VALUE`), except
+`mcp/max-subscription-listeners` and `:max-subscriptions` which also accept `0`
+to disable modern `subscriptions/listen` streams (useful on synchronous Ring
+servers). Passing `nil` disables cap options (`mcp/max-subscription-*`,
+`:max-in-flight`, `:max-subscriptions`, `:max-message-bytes`,
+`:max-request-body-bytes`), while `nil` on mailbox buffer sizes
+(`:sse-buffer-size`, `:inbound-buffer-size`, `:outbound-buffer-size`) falls back
+to the default (`256`). These limits are not a substitute for HTTP server limits
+on total connections, timeouts, or request rates; see
+[Denial of Service Mitigation](doc/dos-mitigation.md) for deployment guidance.
 
 ## Authentication
 
@@ -523,9 +637,9 @@ template's current map into their own atoms at initialization.
 
 This library supports both synchronous and asynchronous execution patterns. **Your handlers can return plain values or CompletableFuture instances.**
 
-By default, handlers run synchronously. Functions that send requests to clients return `CompletableFuture` objects (or `nil` if the operation isn't supported).
+By default, handlers and transports run synchronously. **Stay on synchronous modes until your deployment actually needs async**—sync mode is simpler to debug and naturally bounds concurrency, though you should understand its DoS limits before exposing a server on a network. Functions that send legacy requests to clients return `CompletableFuture` objects (or `nil` if the operation isn't supported).
 
-See the [Sync/Async Guide](doc/async.md) for different approaches.
+See the [Sync/Async Guide](doc/async.md) and the [Denial of Service Mitigation Guide](doc/dos-mitigation.md) for when to stay sync, when to opt into async, and how to bound executors safely.
 
 ## Handler Functions
 
@@ -587,6 +701,37 @@ Check what the handler received with `core/legacy-exchange?`:
       (if (= "accept" (:action confirm)) (do (delete! paths) "Deleted") "Cancelled")
       (modern/input-required {"confirm" (modern/elicitation-input "Delete these files?" (confirm-schema))}))))
 ```
+
+## Lazy Handlers (Fast Startup)
+
+MCP clients (especially stdio clients) often enforce short startup timeouts
+while waiting for `initialize` and `tools/list`. Wrap heavy handlers with
+`server/cold-handler` or `server/warm-handler` so your entrypoint can register
+tool schemas and start the transport without requiring heavy namespaces upfront:
+
+```clojure
+;; Do not :require my.app.tools in the entrypoint namespace.
+(server/tool "search" "Search documents" search-schema
+             (server/warm-handler 'my.app.tools/search))
+
+(server/tool "export_pdf" "Export PDF" export-schema
+             (server/cold-handler
+               (fn [] ((requiring-resolve 'my.app.export/make-handler) {:dpi 300}))))
+```
+
+- `server/cold-handler` resolves on first invocation and caches the result.
+- `server/warm-handler` resolves on first invocation and also queues the handler
+  to warm up in registration order on a single background daemon thread as soon
+  as a transport starts (`start-server-on-streams`, `http/ring-handler`,
+  `ws-ring/ring-handler`, `ws/connect`) or when `server/warm-up!` is called.
+
+Targets can be a namespace-qualified symbol (resolved via `requiring-resolve`)
+or a 0-arg factory function returning a callable handler. Both wrappers work
+anywhere a handler is accepted (tools, prompts, lookup resources, completions,
+roots callbacks, and custom dispatch methods).
+
+See the [Lazy Handlers Guide](doc/lazy-handlers.md) for warmup lifecycle,
+concurrency, error handling, and composing with wrappers like `mrtr/wrap-mrtr`.
 
 ## Error Handling
 
@@ -993,7 +1138,7 @@ arguments (MCP 2025-06-18):
 
 ## Pagination
 
-The `tools/list`, `prompts/list`, `resources/list`, and `resources/templates/list` operations support cursor-based pagination. Pagination is **opt-in** and disabled by default.
+The `tools/list`, `prompts/list`, `resources/list`, and `resources/templates/list` operations support cursor-based pagination. Pagination is **opt-in** and disabled by default (`nil`). If your server exposes a large catalog of tools, prompts, or resources over a network, configure a page size so small list requests cannot trigger oversized responses (and use a custom indexed `Resources` provider for very large resource sets).
 
 To enable it, set a page size on the session using `server/set-page-size`:
 
@@ -1519,7 +1664,7 @@ check for legacy, `_meta` validation and result decoration for modern):
 ```clojure
 (-> (server/make-dispatch)
     (server/assoc-method "x/hello" (fn [rpc-session req-meta params] {:hi true}))
-    (server/add-async-to-dispatch))
+    (server/add-async-to-dispatch bounded-executor))
 ```
 
 A plain map dispatch (the pre 2026-07-28 API) is still accepted and used as the

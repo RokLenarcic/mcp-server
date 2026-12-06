@@ -24,6 +24,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream OutputStream)
            (java.nio.channels ClosedByInterruptException)
@@ -38,11 +39,7 @@
    - other notifications are modern unless a legacy session was initialized
    - everything else (initialize, legacy requests) is legacy"
   [session-map parsed]
-  (cond
-    (= :client-resp (:method parsed)) false
-    (era/modern-message? parsed) true
-    (= :notification (:item-type parsed)) (nil? (::mcp/initialized? session-map))
-    :else false))
+  (era/modern-connection-message? (some? (::mcp/initialized? session-map)) parsed))
 
 (defn process
   "Processes a single JSON-RPC message string.
@@ -149,6 +146,7 @@
         tracker (cancel/make-tracker)]
     (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
     (add-watch session-atom ::watcher l.client/change-watcher)
+    (lazy/warm-up!)
     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
     (try
       (loop []

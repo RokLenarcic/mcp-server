@@ -22,17 +22,20 @@ that exact atom with `modern/context`, so mutations persist across calls:
     ...))
 ```
 
-On HTTP, this context is shared across clients. Applications manage per-user or
-per-workflow state, for example through a session store in the context keyed by
-authenticated identity or an explicit application handle. On stdio the supplied
-atom belongs to the running server/stream and naturally persists across calls.
+On HTTP and WebSocket, this context is shared across clients. Applications
+manage per-user or per-workflow state, for example through a store in the
+context keyed by authenticated identity or an explicit application handle.
+Connection- and request-level transport limits live on the transport options
+rather than being copied into per-connection context atoms. On stdio the
+supplied atom belongs to the running server/stream and naturally persists
+across calls.
 
 Dispatch and handlers receive the live server context atom and can dereference it
 to read current configuration. Request-specific client info, capabilities,
 input responses, and state are exposed through `modern/client-spec`,
 `modern/request-meta`, `modern/input-responses`, and `modern/request-state`.
-HTTP middleware data is available through `modern/transport-meta`. These values
-are not written into the shared context.
+HTTP and WebSocket handshake middleware data is available through
+`modern/transport-meta`. These values are not written into the shared context.
 
 ## Manual Configuration
 
@@ -78,6 +81,7 @@ A template session is created by calling `server/make-session`. This session:
 Live sessions are created when clients connect:
 - **Stream transport**: Uses the supplied atom directly; callers can explicitly copy the template
 - **HTTP transport**: Creates a new atom for each initialized MCP session by copying the template
+- **WebSocket transport**: Lazily clones a per-connection atom on the first legacy message (no session store needed since the connection itself binds the client)
 
 ### Important Implications
 
@@ -232,9 +236,10 @@ add user-specific tools before starting, then hold the atom for ongoing access:
 For legacy HTTP, iterate `http/all-sessions` externally, as described in
 [Legacy HTTP Transport — Accessing Live Sessions](#legacy-http-transport--accessing-live-sessions).
 
-Modern HTTP has no initialize handshake or per-client protocol session. Its
-server context is shared across clients; use authenticated identity in
-`modern/transport-meta` to select application-managed user state and permissions.
+Modern HTTP and WebSocket have no initialize handshake or per-client protocol
+session. Their server context is shared across clients; use authenticated
+identity in `modern/transport-meta` to select application-managed user state
+and permissions.
 
 This pattern allows you to create personalised MCP servers for different users
 while sharing common infrastructure.

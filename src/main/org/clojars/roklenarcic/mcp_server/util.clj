@@ -4,6 +4,7 @@
    map manipulation, and async operations."
   (:require [clojure.walk :refer [walk]])
   (:import (java.util.concurrent CompletableFuture)
+           (java.util.concurrent.atomic AtomicReference)
            (java.util.function Function)))
 
 (defn- ->sym
@@ -40,6 +41,24 @@
    Example: (map-of id name) => {:id id :name name}"
   [& syms]
   `(zipmap ~(vec (map (comp keyword ->sym) syms)) ~(vec syms)))
+
+(defn once-fn
+  "Wraps `f` so it runs at most once across threads; subsequent calls return nil.
+   Drops the reference to `f` after the first invocation so captured locals can
+   be garbage-collected."
+  [f]
+  (let [ref (AtomicReference. f)]
+    (fn
+      ([] (when-let [f (.getAndSet ref nil)] (f)))
+      ([a] (when-let [f (.getAndSet ref nil)] (f a)))
+      ([a b] (when-let [f (.getAndSet ref nil)] (f a b)))
+      ([a b c] (when-let [f (.getAndSet ref nil)] (f a b c)))
+      ([a b c & more] (when-let [f (.getAndSet ref nil)] (apply f a b c more))))))
+
+(defmacro ^{:clj-kondo/lint-as 'clojure.core/fn} fn-once
+  "Like `fn`, but executes at most once across threads; subsequent calls return nil."
+  [& sigs]
+  `(once-fn (fn ~@sigs)))
 
 (defn ?assoc
   ([m k v] (if (nil? v) m (assoc m k v)))

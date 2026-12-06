@@ -18,6 +18,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias map-of ?assoc]]
@@ -284,20 +285,40 @@
 (defn add-async-to-dispatch
   "Makes every function in the dispatch table run asynchronously with the provided executor.
 
+   WARNING: Prefer staying synchronous until your deployment actually needs async
+   dispatch (see doc/async.md and doc/dos-mitigation.md). The 1-arity default
+   executor is UNBOUNDED:
+   - On JDK 21+, it uses `Executors/newVirtualThreadPerTaskExecutor`, which places
+     no cap on concurrent handler executions (risking heap, CPU, or downstream
+     connection-pool exhaustion under bursts).
+   - On JDK < 21, it falls back to `Executors/newCachedThreadPool`, which spawns
+     unbounded OS threads and can crash the JVM under concurrent load.
+
+   When combined with an async Ring adapter (3-arity) or stdio streams, there is
+   no transport-level in-flight request cap. For any untrusted or remote endpoint,
+   pass a bounded ExecutorService to the 2-arity form or enforce concurrency
+   limits in your server/middleware/proxy.
+
    Parameters:
    - dispatch: the dispatch table to modify
-   - executor: (optional) executor to use, defaults to virtual threads if available or cached thread pool
+   - executor: (optional) ExecutorService to use; strongly recommended for
+     remote or multi-client servers. Defaults to an unbounded virtual-thread
+     executor (JDK 21+) or unbounded cached thread pool (JDK < 21).
 
    Effectively wraps the dispatch table with wrap-executor middleware.
 
    Returns the modified dispatch table."
   ([dispatch]
-   (add-async-to-dispatch
-    dispatch
-    (if (util/runtime-vthreads?)
-      (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-          (.invoke nil (make-array Class 0)))
-      (Executors/newCachedThreadPool))))
+   (if (util/runtime-vthreads?)
+     (do
+       (log/warn "add-async-to-dispatch 1-arity uses an unbounded virtual-thread executor; pass a bounded executor or enforce concurrency limits for untrusted or remote endpoints")
+       (add-async-to-dispatch
+        dispatch
+        (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+            (.invoke nil (make-array Class 0)))))
+     (do
+       (log/warn "add-async-to-dispatch 1-arity uses an unbounded cached thread pool (Executors/newCachedThreadPool); pass a bounded ExecutorService for untrusted or remote endpoints")
+       (add-async-to-dispatch dispatch (Executors/newCachedThreadPool)))))
   ([dispatch executor]
    (rpc/with-middleware dispatch [[rpc/wrap-executor executor]])))
 
@@ -337,8 +358,8 @@
        (throw (ex-info "can-receive-event? must be a function or nil" {:can-receive-event? can-recv})))
      (let [session (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
                        (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
-                       (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 128))
-                              mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 256))
+                       (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 1024) 0)
+                              mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 1024))
                               mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context)))
                        (assoc ::mcp/subscriptions (h.subscriptions/registry))
                        (atom))]
@@ -351,7 +372,10 @@
    resources/list, resources/templates/list).
 
    When page-size is nil (the default), pagination is disabled and all items are
-   returned. When set to a positive integer, list responses include a :nextCursor
+   returned on every list call. If your server registers large catalogs of
+   tools, prompts, or resources, set a page size to avoid response-amplification
+   DoS (and use a custom indexed Resources provider for very large resource sets).
+   When set to a positive integer, list responses include a :nextCursor
    field whenever more items follow the current page.
 
    Parameters:
@@ -423,8 +447,8 @@
    Parameters:
    - session: the session atom (session template, or a legacy session)
    - uri: URI of the resource that changed
-   - opts (optional): map with optional `:meta`, `:executor`, `:sync?`,
-     `:fanout-executor`, `:can-receive-event?` for modern subscription delivery"
+   - opts (optional): map with optional `:meta`, `:fanout-executor`,
+     `:can-receive-event?` for modern subscription delivery"
   ([session uri] (notify/resource-updated session uri))
   ([session uri opts] (notify/resource-updated session uri opts)))
 
@@ -435,8 +459,8 @@
 
    Parameters:
    - session: the server context atom
-   - opts (optional): delivery options map (`:meta`, `:executor`, `:sync?`,
-     `:fanout-executor`, `:can-receive-event?`)"
+   - opts (optional): delivery options map (`:meta`, `:fanout-executor`,
+     `:can-receive-event?`)"
   ([session] (notify/list-changed session :tools))
   ([session opts] (notify/list-changed session :tools opts)))
 
@@ -447,8 +471,8 @@
 
    Parameters:
    - session: the server context atom
-   - opts (optional): delivery options map (`:meta`, `:executor`, `:sync?`,
-     `:fanout-executor`, `:can-receive-event?`)"
+   - opts (optional): delivery options map (`:meta`, `:fanout-executor`,
+     `:can-receive-event?`)"
   ([session] (notify/list-changed session :prompts))
   ([session opts] (notify/list-changed session :prompts opts)))
 
@@ -461,6 +485,18 @@
    - opts (optional): delivery options map for modern subscriptions"
   ([session] (notify/resources-list-changed session))
   ([session opts] (notify/resources-list-changed session opts)))
+
+(defn subscription-listeners
+  "Returns a snapshot vector of active modern `subscriptions/listen` listener
+   views (`{:request :subscription-id :accepted}`), or `[]` when the session has
+   no modern subscription registry.
+
+   Useful for observability and enforcing per-principal caps inside
+   `mcp/on-subscribe`."
+  [session]
+  (if-let [reg (::mcp/subscriptions @session)]
+    (mapv h.subscriptions/listener-view (h.subscriptions/listeners reg))
+    []))
 
 (defn close-subscriptions
   "Gracefully ends modern subscriptions/listen streams for which
@@ -600,6 +636,9 @@
 (defalias obj-schema tools/obj-schema)
 (defalias tool-annotations tools/tool-annotations)
 (defalias tool tools/tool)
+(defalias cold-handler lazy/cold-handler)
+(defalias warm-handler lazy/warm-handler)
+(defalias warm-up! lazy/warm-up!)
 
 (defn mcp-header
   "Marks a property schema to be mirrored by clients into the

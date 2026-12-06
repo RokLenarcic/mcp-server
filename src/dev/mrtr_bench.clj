@@ -26,7 +26,7 @@
         timed (fn [f key args]
                 (let [start (System/nanoTime)
                       result (apply f args)]
-                  (swap! timings update key + (- (System/nanoTime) start))
+                  (swap! timings update key + (unchecked-subtract (System/nanoTime) start))
                   result))
         start (System/nanoTime)]
     (with-redefs-fn {hash-var (fn [form]
@@ -39,7 +39,7 @@
                                             (try (if outer? (timed analyze-fn :analyzer-ns args) (apply analyze-fn args))
                                                  (finally (vswap! analyzer-depth dec)))))}
       #(binding [*ns* (the-ns 'mrtr-bench)] (eval source)))
-    (assoc @timings :total-ns (- (System/nanoTime) start))))
+    (assoc @timings :total-ns (unchecked-subtract (System/nanoTime) start))))
 
 (defn- median [xs]
   (nth (vec (sort xs)) (quot (count xs) 2)))

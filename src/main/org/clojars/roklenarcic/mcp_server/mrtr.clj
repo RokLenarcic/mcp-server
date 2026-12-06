@@ -13,6 +13,12 @@
    Construct once. With one argument, uses a process-local memory KV provider
    (15-minute TTL, 10000 entries). Its store is ::store in function metadata;
    call request-state/cleanup! periodically. Captures may be arbitrary objects.
+   Note: the 1-arity memory store is shared across all callers of this handler,
+   so one client invoking the initial step repeatedly can fill its capacity and
+   block other users until expiry. For multi-tenant or public HTTP endpoints,
+   prefer a stateless provider (e.g. `request-state/aes-gcm-provider` with
+   `mrtr/=*>`) or a custom `request-state/KVStore` enforcing per-user limits
+   using `:binding` from `additional-binding`.
 
    With two arguments, uses the supplied StateProvider. Serialization-backed
    providers require serializable captures and the same definitions on every

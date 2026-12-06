@@ -30,16 +30,42 @@
      :else (throw (ex-info "base64-encode accepts a string, byte array or InputStream"
                            {:class (some-> c class .getName)})))))
 
+(defn close-streams!
+  "Best-effort closes any `InputStream` values nested inside a handler result
+   (tools, prompts, or resources). Used to avoid leaking file descriptors when
+   converting a multi-item result fails partway through."
+  [x]
+  (cond
+    (nil? x) nil
+    (instance? InputStream x)
+    (try (.close ^InputStream x)
+         (catch Throwable e
+           (log/debug e "Failed to close unconsumed content InputStream")))
+    (satisfies? p/ToolErrorResponse x) (close-streams! (p/-err-contents x))
+    (satisfies? p/ToolResult x) (close-streams! (p/-result-content x))
+    (satisfies? p/PromptResponse x) (close-streams! (p/-prompt-msgs x))
+    (satisfies? p/ResourceReadResult x) (close-streams! (p/-read-contents x))
+    (satisfies? p/Message x) (close-streams! (p/-msg-content x))
+    (satisfies? p/ImageContent x) (close-streams! (p/-con-data x))
+    (satisfies? p/AudioContent x) (close-streams! (p/-aud-data x))
+    (satisfies? p/EmbeddedResourceContent x) (close-streams! (p/-embedded-resource x))
+    (satisfies? p/ResourceContents x) (close-streams! (p/-res-body x))
+    (and (coll? x) (not (map? x))) (run! close-streams! x)
+    :else nil))
+
 (defn convert-result
-  "Converts a handler result (possibly a future), turning an over-limit binary
-   stream into a JSON-RPC error without swallowing other conversion errors."
+  "Converts a handler result (possibly a future), closing any unconsumed binary
+   streams on failure and turning an over-limit binary stream into a JSON-RPC
+   error without swallowing other conversion errors."
   [result convert & args]
   (papply result (fn [response]
                    (try (apply convert response args)
-                        (catch clojure.lang.ExceptionInfo e
-                          (if (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data e)))
+                        (catch Throwable t
+                          (close-streams! response)
+                          (if (and (instance? clojure.lang.ExceptionInfo t)
+                                   (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data t))))
                             (c/internal-error nil "Binary content stream exceeds the configured size limit")
-                            (throw e)))))))
+                            (throw t)))))))
 
 (defn proto->resource
   "Converts a protocol resource object to MCP wire format.

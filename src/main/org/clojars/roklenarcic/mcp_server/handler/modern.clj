@@ -22,8 +22,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
-  (:import (java.util.concurrent CompletableFuture)
-           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- request ----------------------------------------------------------------
 
@@ -41,7 +40,7 @@
                  (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
         transport-meta (dissoc req-meta ::mcp/exchange-fn
-                               ::mcp/send-to-client ::mcp/stream-mailbox
+                               ::mcp/send-to-client ::mcp/outbound-mailbox
                                ::mcp/cancelled-future ::mcp/cancel-request)]
     (reify m/Request
       (context [_] rpc-session)

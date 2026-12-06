@@ -1,303 +1,368 @@
 (ns org.clojars.roklenarcic.mcp-server.mailbox
-  "Conflating single-flight delivery mailbox backed by a bounded LinkedHashMap.
+  "Bounded single-flight FIFO delivery mailbox backed by an ArrayDeque.
 
    Provides:
-   - O(1) FIFO queueing with optional conflation by key (semantic keys merge
-     in place without growing the queue; nil keys use unique identity tokens).
+   - O(1) FIFO queueing with zero per-item wrapper allocations.
+   - Compiler-enforced lock encapsulation via private mutable deftype fields.
    - Single-flight draining: at most one drain loop/task runs per mailbox at a
      time, so bursts to a stalled recipient never claim additional threads.
+   - Sync writes (`:write-fn`) or non-blocking async writes (`:write-async-fn`).
    - `:closed-fut` completion waits for the active write, including a final item.
    - Sync mode (executor = nil): drains inline in O(1) stack space.
    - Async mode (executor = Executor): drains up to max-batch items per turn
      and re-submits when more remain so busy recipients share fixed pools fairly.
    - Idle-only offers (`offer-if-idle!`) for coalesced keep-alive ticks.
-   - Graceful close (:drop-pending? false drains queued items before :final-item;
-     :drop-pending? true clears queued items immediately) and out-of-band abort."
+   - Graceful close (`close!` drains queued items and an optional final item)
+     and immediate out-of-band `abort!` (drops pending items)."
   (:require [clojure.tools.logging :as log])
-  (:import (java.util LinkedHashMap Map$Entry)
+  (:import (clojure.lang ILookup)
+           (java.util ArrayDeque Objects)
            (java.util.concurrent CompletableFuture Executor)
            (java.util.concurrent.locks ReentrantLock)))
 
-(def ^:const default-buffer-size 64)
+(def ^:const default-buffer-size 256)
 (def ^:const default-max-batch 16)
-(def ^:private final-item-key (Object.))
+
+(def idle-item
+  "Sentinel value passed to the write callback by `offer-if-idle!`."
+  ::idle)
+
+(defn- evict-idle!
+  [^ArrayDeque queue]
+  (when (identical? idle-item (.peekFirst queue))
+    (.pollFirst queue)))
 
 (defmacro ^:private with-lock
-  "Evaluates `body` while holding the mailbox's ReentrantLock. Keep critical
-   sections strictly in-memory; never invoke user callbacks or blocking I/O
-   inside `body`."
-  [mb & body]
-  `(let [^java.util.concurrent.locks.ReentrantLock lock# (:lock ~mb)]
+  "Evaluates `body` while holding `lock`. Keep critical sections strictly
+   in-memory and in tail position of deftype methods; never invoke user
+   callbacks or blocking I/O inside `body`."
+  [lock & body]
+  `(let [^ReentrantLock lock# ~lock]
      (.lock lock#)
      (try ~@body
           (finally (.unlock lock#)))))
 
-(defn- abort-locked!
-  "Closes the mailbox, clears the queue, and records the first failure while
-   holding the mailbox lock."
-  [mb cause error item]
-  (vreset! (:state mb) :closed)
-  (.clear ^LinkedHashMap (:queue mb))
-  (when (and (or cause error) (nil? @(:failure mb)))
-    (vreset! (:failure mb) {:cause cause :error error :item item})))
+(defn- invoke-sync-write!
+  [write-fn item]
+  (try
+    (write-fn item)
+    :ok
+    (catch Throwable t [:err t])))
 
-(defn- abort-from-drain!
-  "Releases :draining?, closes the mailbox, records the first failure under
-   one lock acquisition, and completes :closed-fut outside the lock."
-  [mb cause error item]
-  (let [failure (with-lock mb
-                  (vreset! (:draining? mb) false)
-                  (abort-locked! mb cause error item)
-                  @(:failure mb))]
-    (.complete ^CompletableFuture (:closed-fut mb) failure)))
+(defprotocol ^:private IMailbox
+  (-open? [this]
+    "Lock-free check for whether `state` is :open.")
+  (-offer-locked! [this item]
+    "Locked step for `offer!`. Enqueues `item` (evicting any unpopped idle item)
+     or transitions to :closed on overflow. Returns :ok, :drain (claiming
+     `draining?`), :closed, or :overflow.")
+  (-abort-drain-locked! [this cause error item]
+    "Locked abort called by the active drain owner on write/executor failure.
+     Releases `draining?`, marks :closed, clears pending items, preserves the
+     first failure, and returns it for immediate `closed-fut` completion.")
+  (-next-step! [this yield?]
+    "Locked drain step selection. Returns [:write item], [:yield],
+     [:closed failure] (releasing `draining?`), or [:idle] (releasing
+     `draining?`).")
+  (-invoke-async-write! [this item]
+    "Invokes `(write-async-fn item succeed fail)` and arbitrates sync vs. async
+     completion. On :async, ownership of `draining?` transfers to `succeed`
+     (resumes via `-submit-drain!`) and `fail` (aborts and releases `draining?`).
+     Returns :ok, :async, or [:err throwable].")
+  (-drain! [this]
+    "Single-flight drain loop. Caller must already hold the `draining?` claim.")
+  (-submit-drain! [this]
+    "Submits `-drain!` to `executor`, or runs inline when nil.
+     Aborts via `-abort-drain-locked!` if the executor rejects the task.")
+  (-offer! [this item]
+    "Enqueues `item` and performs off-lock drain/overflow dispatch.")
+  (-offer-if-idle! [this]
+    "Locked step for `offer-if-idle!`. Enqueues `idle-item` and claims `draining?`
+     only when :open, empty, and idle. Returns :drain, :open, or :closed.")
+  (-close! [this final-item]
+    "Locked step for `close!`. Moves :open to :closing, evicts any unpopped
+     idle item, appends an optional `final-item`, and claims `draining?` if
+     idle. Returns true when caller must submit a drain.")
+  (-abort! [this cause error item]
+    "Locked step for external `abort!`. Marks :closed, clears pending items,
+     records first failure, and claims `draining?` if idle. Returns true when
+     caller must submit a drain to settle `closed-fut`."))
 
-(declare submit-drain!)
+;; Mailbox `state` lifecycle:
+;;   :open    — accepts offer!, offer-if-idle!, close!, and abort!.
+;;   :closing — entered via close!; rejects new offers while draining
+;;              remaining queued items (including any final item). Still accepts
+;;              abort!. Transitions to :closed once empty.
+;;   :closed  — terminal state (reached when :closing finishes draining, or
+;;              immediately on abort!, overflow, write error, or executor
+;;              rejection). `closed-fut` completes once no active write holds
+;;              `draining?`.
+;;
+;;   :open ──(close!)────────────────────────► :closing ──(drained)──► :closed
+;;     │                                          │
+;;     └──(abort! / overflow / write error)───────┴──(abort! / error)─► :closed
+(deftype Mailbox [^ReentrantLock lock
+                  ^ArrayDeque queue
+                  ^CompletableFuture closed-fut
+                  write-fn
+                  write-async-fn
+                  on-overflow
+                  ^Executor executor
+                  ^long buffer-size
+                  ^long max-batch
+                  rethrow-sync-errors?
+                  ^:volatile-mutable state
+                  ^:unsynchronized-mutable draining?
+                  ^:unsynchronized-mutable failure]
 
-(defn- release-drain-locked!
-  "Releases the drain claim under the mailbox lock and returns the idle or
-   closed step. A closing mailbox reaches this step once its queue is empty."
-  [mb state]
-  (vreset! (:draining? mb) false)
-  (when (= :closing state)
-    (vreset! (:state mb) :closed))
-  (case state
-    (:closing :closed) [:closed @(:failure mb)]
-    [:idle]))
+  ILookup
+  (valAt [this k] (.valAt this k nil))
+  (valAt [_ k not-found]
+    (case k
+      :closed-fut closed-fut
+      not-found))
 
-(defn- next-drain-step!
-  "Selects the next `[action item]` under the mailbox lock when the drain can
-   still write or finish in this turn."
-  [mb]
-  (with-lock mb
-    (let [{:keys [state ^LinkedHashMap queue]} mb
-          s @state]
-      (if (and (or (= :open s) (= :closing s)) (not (.isEmpty queue)))
-        (let [it (.iterator (.entrySet queue))
-              ^Map$Entry entry (.next it)
-              item (.getValue entry)]
-          (.remove it)
-          [:write item])
+  IMailbox
+  (-open? [_]
+    (= :open state))
 
-        (release-drain-locked! mb s)))))
+  (-offer-locked! [_ item]
+    (with-lock lock
+      (if (not= :open state)
+        :closed
+        (do (evict-idle! queue)
+            (if (>= (.size queue) buffer-size)
+              (do (set! state :closed)
+                  (.clear queue)
+                  (set! failure {:cause :overflow :error nil :item nil})
+                  :overflow)
+              (do (.addLast queue item)
+                  (if-not draining?
+                    (do (set! draining? true) :drain)
+                    :ok)))))))
 
-(defn- next-drain-step-after-batch!
-  "Under the mailbox lock, keeps the drain claim and yields if there is
-   runnable work left; otherwise releases the claim."
-  [mb]
-  (with-lock mb
-    (let [{:keys [state ^LinkedHashMap queue]} mb
-          s @state]
-      (if (and (or (= :open s) (= :closing s)) (not (.isEmpty queue)))
-        [:yield]
-        (release-drain-locked! mb s)))))
+  (-abort-drain-locked! [_ cause error item]
+    (with-lock lock
+      (set! draining? false)
+      (set! state :closed)
+      (.clear queue)
+      (when (and (or cause error) (nil? failure))
+        (set! failure {:cause cause :error error :item item}))
+      failure))
 
-(defn- drain!
-  "Single-flight drain loop for `mb`. Caller must have already claimed
-   :draining? (false -> true) under the mailbox lock.
+  (-next-step! [_ yield?]
+    (with-lock lock
+      (let [s state]
+        (cond
+          (= :closed s)
+          (do (set! draining? false)
+              [:closed failure])
 
-   Each iteration locks briefly to decide the next action:
-    - :closed - aborted or drained during graceful close; clears :draining?
-                and completes :closed-fut.
-   - :yield  - async batch limit (:max-batch) reached with more work pending;
-               keeps :draining? true and re-submits to `active-exec` for
-               fairness across mailboxes sharing a fixed pool.
-   - :write  - pops the head entry from the LinkedHashMap BEFORE unlocking so
-               concurrent updates to the same conflation key arriving mid-write
-                re-enqueue instead of being lost. The optional final item runs
-                through this same step.
-   - :idle   - nothing left to do (or held in :opening); releases :draining?
-               and exits.
+          (and yield? (not (.isEmpty queue)))
+          [:yield]
 
-   Runs in O(1) stack space via `recur`. In sync mode (`active-exec` nil) with
-   :rethrow-sync-errors? true, write errors are rethrown after aborting."
-  [mb ^Executor active-exec]
-  (let [^CompletableFuture closed-fut (:closed-fut mb)
-        max-batch (long (:max-batch mb))
-        write-fn (:write-fn mb)]
+          (not (.isEmpty queue))
+          [:write (.pollFirst queue)]
+
+          :else
+          (do (set! draining? false)
+              (if (= :closing s)
+                (do (set! state :closed)
+                    [:closed failure])
+                [:idle]))))))
+
+  (-submit-drain! [this]
+    (if executor
+      (try
+        (.execute ^Executor executor ^Runnable #(-drain! this))
+        (catch Throwable t
+          (log/error t "Mailbox executor rejected write task")
+          (.complete closed-fut (-abort-drain-locked! this :executor-rejected t nil))))
+      (-drain! this)))
+
+  (-invoke-async-write! [this item]
+    ;; Arbitrates synchronous vs. asynchronous completion of `write-async-fn`:
+    ;;   :pending -> :ok | [:err e] | :async | :done
+    ;;   :async   -> :done
+    ;; Returning :async exits `-drain!` while keeping `draining? = true`,
+    ;; transferring ownership of the drain claim to `succeed`/`fail`:
+    ;;   - `succeed` resumes draining via `-submit-drain!`
+    ;;   - `fail` aborts and releases `draining?` via `-abort-drain-locked!`
+    (let [completion (atom :pending)
+          succeed (fn []
+                    (when (= :async (first (swap-vals! completion #(case % :pending :ok :async :done %))))
+                      (-submit-drain! this)))
+          fail (fn [err]
+                 (let [err (or err (ex-info "Mailbox async write failed" {:item item}))]
+                   (when (= :async (first (swap-vals! completion #(case % :pending [:err err] :async :done %))))
+                     (.complete closed-fut (-abort-drain-locked! this :write-error err item)))))
+          sync-throw (try
+                       (write-async-fn item succeed fail)
+                       nil
+                       (catch Throwable t t))]
+      (if sync-throw
+        (let [[prev] (reset-vals! completion :done)]
+          (if (vector? prev) prev [:err sync-throw]))
+        (let [[prev] (swap-vals! completion #(if (= :pending %) :async :done))]
+          (if (= :pending prev) :async prev)))))
+
+  (-drain! [this]
     (loop [batch 0]
-      (let [[action item] (if (and active-exec (>= batch max-batch))
-                            (next-drain-step-after-batch! mb)
-                            (next-drain-step! mb))]
+      (let [[action item] (-next-step! this (boolean (and executor (>= batch max-batch))))]
         (case action
           :idle nil
 
+          ;; item is failure
           :closed (.complete closed-fut item)
 
-          :yield (submit-drain! mb active-exec)
+          :yield (-submit-drain! this)
 
           :write
-          (let [err (try
-                      (write-fn item)
-                      nil
-                      (catch Throwable t t))]
-            (if err
-              (do (abort-from-drain! mb :write-error err item)
-                  (when (and (nil? active-exec) (:rethrow-sync-errors? mb))
-                    (throw err)))
-              (recur (inc batch)))))))))
+          (let [outcome (if write-async-fn
+                          (-invoke-async-write! this item)
+                          (invoke-sync-write! write-fn item))]
+            (cond
+              (= :ok outcome) (recur (inc batch))
 
-(defn- submit-drain!
-  "Dispatches `drain!` on `exec` when non-nil, or runs it inline synchronously
-   when `exec` is nil. If `exec` rejects the task, releases :draining? and
-   aborts the mailbox so it cannot wedge."
-  [mb ^Executor exec]
-  (if exec
-    (try
-      (.execute exec ^Runnable #(drain! mb exec))
-      (catch Throwable t
-        (log/error t "Mailbox executor rejected write task")
-        (abort-from-drain! mb :executor-rejected t nil)))
-    (drain! mb nil)))
+              ;; Suspended: `draining?` stays true until `succeed` calls
+              ;; `-submit-drain!` or `fail` aborts and releases it.
+              (= :async outcome) nil
+
+              :else
+              (let [[_ err] outcome]
+                (.complete closed-fut (-abort-drain-locked! this :write-error err item))
+                (when (and (nil? executor) rethrow-sync-errors?)
+                  (throw err)))))))))
+
+  (-offer! [this item]
+    (let [action (-offer-locked! this item)]
+      (case action
+        :drain (do (-submit-drain! this) :ok)
+        :overflow (do (when on-overflow (on-overflow))
+                      :overflow)
+        action)))
+
+  (-offer-if-idle! [_]
+    (with-lock lock
+      (cond
+        (not= :open state) :closed
+        (and (.isEmpty queue) (not draining?))
+        (do (.addLast queue idle-item)
+            (set! draining? true)
+            :drain)
+        :else :open)))
+
+  (-close! [_ final-val]
+    (with-lock lock
+      (when (= :open state)
+        (evict-idle! queue)
+        (when (some? final-val)
+          (.addLast queue final-val))
+        (set! state :closing)
+        (when-not draining?
+          (set! draining? true)
+          true))))
+
+  (-abort! [_ cause error item]
+    (with-lock lock
+      (when-not (= :closed state)
+        (set! state :closed)
+        (.clear queue)
+        (when (and (or cause error) (nil? failure))
+          (set! failure {:cause cause :error error :item item}))
+        (when-not draining?
+          (set! draining? true)
+          true)))))
 
 (defn create
-  "Creates a conflating single-flight mailbox starting in :open state.
+  "Creates a bounded single-flight FIFO mailbox starting in :open state.
 
    Attach close and failure cleanup to `(:closed-fut mb)` — a `CompletableFuture`
-   completed once all active writes have finished,
-   with `nil` on clean close or `{:cause :error :item}` on failure (:overflow,
-   :write-error, or :executor-rejected).
+   completed once all active writes have finished, with `nil` on clean close or
+   `{:cause :error :item}` on failure (:overflow, :write-error, or
+   :executor-rejected).
 
    Options:
-   - :write-fn             (required) (fn [item]) writes one dequeued item
+   - :write-fn             (fn [item]) writes one dequeued item synchronously
+   - :write-async-fn       (fn [item succeed fail]) writes one dequeued item
+                           asynchronously; invoke `(succeed)` or `(fail err)` on
+                           completion. Calling `(succeed)` before returning
+                           continues draining in the current batch; returning
+                           without calling it suspends draining without blocking
+                           a thread until the stored `succeed` (or `fail`) is
+                           called later from any thread. While suspended,
+                           `draining?` stays held so `:closed-fut` waits until
+                           `succeed` or `fail` is eventually invoked (including
+                           after `close!`/`abort!`). Mutually exclusive with
+                           :write-fn.
+   - :on-overflow          (optional) (fn []) invoked off-lock immediately when
+                           the mailbox overflows (even while an active write is
+                           still in flight and :closed-fut is deferred).
    - :executor             (optional) Executor for async draining; nil drains synchronously
-   - :buffer-size          positive integer max queued items (default 64)
+   - :buffer-size          positive integer max queued items (default 256)
    - :max-batch            positive integer items drained per async turn before yielding (default 16)
    - :rethrow-sync-errors? boolean (default false); rethrow write errors to sync callers"
-  [{:keys [write-fn executor
+  [{:keys [write-fn write-async-fn on-overflow executor
            buffer-size max-batch rethrow-sync-errors?]
     :or {buffer-size default-buffer-size
          max-batch default-max-batch
          rethrow-sync-errors? false}}]
-  {:lock (ReentrantLock.)
-   :queue (LinkedHashMap.)
-   :state (volatile! :open)
-   :draining? (volatile! false)
-   :failure (volatile! nil)
-   :closed-fut (CompletableFuture.)
-   :write-fn write-fn
-   :executor executor
-   :buffer-size (long buffer-size)
-   :max-batch (long max-batch)
-   :rethrow-sync-errors? (boolean rethrow-sync-errors?)})
+  (when (and write-fn write-async-fn)
+    (throw (ex-info "Mailbox accepts either :write-fn or :write-async-fn, not both" {})))
+  (when-not (or write-fn write-async-fn)
+    (throw (ex-info "Mailbox requires :write-fn or :write-async-fn" {})))
+  (when-not (and (integer? buffer-size) (pos? (long buffer-size)))
+    (throw (ex-info ":buffer-size must be a positive integer" {:buffer-size buffer-size})))
+  (when-not (and (integer? max-batch) (pos? (long max-batch)))
+    (throw (ex-info ":max-batch must be a positive integer" {:max-batch max-batch})))
+  (let [cap (long buffer-size)]
+    (->Mailbox (ReentrantLock.)
+               (ArrayDeque. (int (min 16 cap)))
+               (CompletableFuture.)
+               write-fn
+               write-async-fn
+               on-overflow
+               executor
+               cap
+               (long max-batch)
+               (boolean rethrow-sync-errors?)
+               :open
+               false
+               nil)))
 
 (defn open?
-  "Returns true when the mailbox is in :opening or :open state."
+  "Returns true when the mailbox is in :open state."
   [mb]
-  (with-lock mb
-    (let [s @(:state mb)]
-      (or (= :open s) (= :opening s)))))
-
-(defn hold!
-  "Moves an :open mailbox to :opening so pre-enqueued items (such as
-   subscription acknowledgements) stay ordered ahead of concurrent offers until
-   `start!` or `close!` is called. Returns true if held."
-  [mb]
-  (with-lock mb
-    (when (= :open @(:state mb))
-      (vreset! (:state mb) :opening)
-      true)))
-
-(defn start!
-  "Transitions an :opening mailbox to :open and starts draining any queued items."
-  ([mb] (start! mb (:executor mb)))
-  ([mb exec]
-   (let [run? (with-lock mb
-                (when (= :opening @(:state mb))
-                  (vreset! (:state mb) :open)
-                  (when (and (not @(:draining? mb))
-                             (not (.isEmpty ^LinkedHashMap (:queue mb))))
-                    (vreset! (:draining? mb) true)
-                    true)))]
-     (when run?
-       (submit-drain! mb exec))
-     nil)))
+  (-open? mb))
 
 (defn offer!
-  "Enqueues `item` under `key` (nil uses a fresh unique key for strict FIFO;
-   non-nil conflates in place without growing the queue). Evicts any unpopped
-   idle item from `offer-if-idle!`. Returns :ok, :closed, or :overflow."
-  ([mb key item] (offer! mb key item (:executor mb)))
-  ([mb key item exec]
-   (let [action (with-lock mb
-                  (let [s @(:state mb)
-                        ^LinkedHashMap queue (:queue mb)
-                        draining? (:draining? mb)]
-                    (if (or (= :closing s) (= :closed s))
-                      :closed
-                      (let [k (if (some? key) key (Object.))]
-                        (.remove queue ::idle)
-                        (if (and (not (.containsKey queue k))
-                                 (>= (.size queue) ^long (:buffer-size mb)))
-                          (do (abort-locked! mb :overflow nil nil)
-                              (if-not @draining?
-                                (do (vreset! draining? true) :overflow-drain)
-                                :overflow))
-                          (do (.put queue k item)
-                              (if (and (= :open s) (not @draining?))
-                                (do (vreset! draining? true) :drain)
-                                :ok)))))))]
-     (case action
-       :overflow-drain (do (submit-drain! mb exec) :overflow)
-       :drain (do (submit-drain! mb exec) :ok)
-       action))))
+  "Enqueues non-nil `item` in FIFO order. Evicts any unpopped idle item from
+   `offer-if-idle!`. Returns :ok, :closed, or :overflow."
+  [mb item]
+  (Objects/requireNonNull item "Mailbox item must be non-nil")
+  (-offer! mb item))
 
 (defn offer-if-idle!
-  "Enqueues `item` (e.g. a keep-alive tick) only when the mailbox is :open,
+  "Enqueues `idle-item` (for keep-alive ticks) only when the mailbox is :open,
    empty, and idle. Superseded automatically if a real `offer!` or `close!`
-   arrives before it is popped. Returns true when :open/:opening, false when
+   arrives before it is popped. Returns true when :open, false when
    closing/closed."
-  [mb item]
-  (let [result (with-lock mb
-                 (let [s @(:state mb)
-                       ^LinkedHashMap queue (:queue mb)]
-                   (cond
-                     (= :opening s) :open
-                     (not= :open s) :closed
-                     (and (.isEmpty queue)
-                          (not @(:draining? mb)))
-                     (do (.put queue ::idle item)
-                         (vreset! (:draining? mb) true)
-                         :drain)
-                     :else :open)))]
+  [mb]
+  (let [result (-offer-if-idle! mb)]
     (when (= :drain result)
-      (submit-drain! mb (:executor mb)))
+      (-submit-drain! mb))
     (not= :closed result)))
 
-(defn clear-pending!
-  "Drops queued items, preserving any final item set by `close!`."
-  [mb]
-  (with-lock mb
-    (let [^LinkedHashMap queue (:queue mb)
-          final-item (.get queue final-item-key)]
-      (.clear queue)
-      (when (some? final-item)
-        (.put queue final-item-key final-item))))
-  nil)
-
 (defn close!
-  "Gracefully closes the mailbox. When :drop-pending? is true, discards queued
-   items; otherwise drains them (evicting any unpopped idle item). A non-nil
-   :final-item is then written through write-fn and does not count toward the
-   buffer size. Returns the mailbox's closed CompletableFuture."
+  "Gracefully closes the mailbox: drains remaining queued items (evicting any
+   unpopped idle item), then writes an optional non-nil `final-item` (which
+   does not count toward the buffer size). Returns the mailbox's closed
+   CompletableFuture."
   ([mb] (close! mb nil))
-  ([mb {:keys [drop-pending? final-item executor]}]
-   (let [exec (or executor (:executor mb))
-         drain? (with-lock mb
-                  (let [s @(:state mb)
-                        ^LinkedHashMap queue (:queue mb)]
-                    (when (or (= :open s) (= :opening s))
-                      (if drop-pending?
-                        (.clear queue)
-                        (.remove queue ::idle))
-                      (when (some? final-item)
-                        (.put queue final-item-key final-item))
-                      (vreset! (:state mb) :closing)
-                      (when-not @(:draining? mb)
-                        (vreset! (:draining? mb) true)
-                        true))))]
-     (when drain?
-       (submit-drain! mb exec))
-     (:closed-fut mb))))
+  ([mb final-item]
+   (when (-close! mb final-item)
+     (-submit-drain! mb))
+   (:closed-fut mb)))
 
 (defn abort!
   "Immediately closes the mailbox and drops pending items. When `cause` or
@@ -305,15 +370,10 @@
    `{:cause cause :error error :item item}` (otherwise nil). Completes
    :closed-fut via the mailbox's executor (or inline when sync) once no write
    is active."
+  ([mb] (abort! mb nil nil nil))
   ([mb cause] (abort! mb cause nil nil))
   ([mb cause error] (abort! mb cause error nil))
   ([mb cause error item]
-   (let [drain? (with-lock mb
-                  (when-not (= :closed @(:state mb))
-                    (abort-locked! mb cause error item)
-                    (when-not @(:draining? mb)
-                      (vreset! (:draining? mb) true)
-                      true)))]
-     (when drain?
-       (submit-drain! mb (:executor mb)))
-     (:closed-fut mb))))
+   (when (-abort! mb cause error item)
+     (-submit-drain! mb))
+   (:closed-fut mb)))

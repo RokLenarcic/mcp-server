@@ -13,9 +13,10 @@ The library follows a layered architecture:
 - **Core protocols** (src/main/org/clojars/roklenarcic/mcp_server/protocol.clj) - Define contracts for content types and responses
 - **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with helper functions for creating MCP objects
 - **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Session management, handler registration, server lifecycle
+- **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `cold-handler`, `warm-handler`, and `warm-up!` (aliased in `server`) to defer namespace loading/handler construction past startup and warm queued handlers on a background daemon thread when transports start
 - **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS
 - **JSON-RPC layer** (src/main/org/clojars/roklenarcic/mcp_server/json_rpc.clj) - JSON-RPC protocol implementation
-- **Transport layer** (src/main/org/clojars/roklenarcic/mcp_server/server/) - HTTP, SSE, and stream-based transports
+- **Transport layer** (src/main/org/clojars/roklenarcic/mcp_server/server/) - HTTP, SSE, stream-based, and WebSocket (`server.websocket` container-agnostic engine + `server.websocket.ring` Ring 1.11+ adapter) transports
 - **Handlers** (src/main/org/clojars/roklenarcic/mcp_server/handler/) - Built-in handlers for MCP operations
 - **JSON implementations** (src/main/org/clojars/roklenarcic/mcp_server/json/) - Pluggable adapters implementing both `json-rpc/JSONSerialization` (wire JSON and schema validation) and `serialization/Serialization` (generic state serialization) on the same object; EDN, fast-edn and Nippy implement only the generic protocol in `serialization/`
 - **Request state** (src/main/org/clojars/roklenarcic/mcp_server/request_state.clj) - MRTR requestState providers (HMAC, Ed25519, AES-GCM, KV store)

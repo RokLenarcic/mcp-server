@@ -515,7 +515,7 @@
     (let [s @cleanup-state]
       (if (instance? CountDownLatch s)
         (.await ^CountDownLatch s)
-        (when (>= (- (long (mono-ns)) (long s)) interval-ns)
+        (when (>= (unchecked-subtract (long (mono-ns)) (long s)) interval-ns)
           (let [latch (CountDownLatch. 1)]
             (if (compare-and-set! cleanup-state s latch)
               (try

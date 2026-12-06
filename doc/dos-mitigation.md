@@ -1,0 +1,127 @@
+# Denial of Service Mitigation & Choosing Sync vs. Async
+
+**Stay on synchronous modes until your deployment actually needs async.**
+
+Synchronous execution is easier to debug, test, and reason about, and it gives you a natural concurrency cap (your HTTP server's worker pool or stdio's single read loop). Moving to async prematurely adds operational complexity—and, done without bounded concurrency, can *worsen* DoS exposure.
+
+That said, every synchronous default in this library has specific ways a slow or malicious client can exhaust threads, block shared timers, or leak memory. Use this guide to decide when sync is safe, what to tighten while staying sync, and which exact trigger calls for each async setting.
+
+---
+
+## When to Stay Sync vs. When to Go Async
+
+| Deployment profile | Recommended mode | Key protections to configure |
+|---|---|---|
+| **Local stdio** (single trusted parent process) | **100% sync** | Keep default sync loop. Only return `CompletableFuture` from individual handlers if you need in-flight cancellation or legacy server-to-client requests (`elicitation`/`sampling`/`list-roots`). |
+| **Loopback / private HTTP** (single user or small trusted team, fast tools, no subscriptions) | **Sync Ring (1-arity) + sync handlers + `:sse-executor nil`** | Set `:allowed-hosts` and `:allowed-origins` (prevents browser DNS rebinding). Disable legacy (`mcp/supported-versions #{"2026-07-28"}`, `nil` sessions) if unused. Set `mcp/max-subscription-listeners 0` if you don't use subscriptions. |
+| **Internal authenticated HTTP** (moderate concurrency, occasional slow tools or subscriptions) | **Sync Ring on JDK 21+ virtual threads**, *or* **3-arity async Ring** + `:sse-executor` | Set `:sse-executor` so stalled clients cannot block keep-alives or fan-out. Lower `:max-request-body-bytes`. Set HTTP server idle/read/write timeouts. Wire `:register-cancel` for slow tools. |
+| **Public / multi-tenant HTTP or WebSocket** | **Async Ring (3-arity)** + `:sse-executor` (HTTP) / `:inbound-executor` + `:outbound-executor` (WS) + **bounded** handler concurrency | Authenticate every request. Enforce reverse-proxy connection/rate limits and container timeouts. Never use 1-arity `server/add-async-to-dispatch` unbounded. Use stateless MRTR tokens (`aes-gcm-provider`) and per-user caps in `mcp/on-subscribe`. |
+
+---
+
+## Sync-Mode DoS Vectors
+
+This library has five independent sync-vs-async axes. Know how each sync default can be abused before exposing a server to untrusted or unreliable networks.
+
+### 1. Sync Ring (1-arity `http/ring-handler`) — Worker Thread Exhaustion
+
+In 1-arity synchronous Ring mode, every open HTTP response pins a server worker thread until the response finishes:
+
+- **Modern `subscriptions/listen` pins a thread indefinitely.** `server/discover` advertises `listChanged` automatically whenever tools or prompts are registered, and `mcp/max-subscription-listeners` defaults to **`1024`**—far larger than typical sync Jetty thread pools (50–200 threads). Fifty open `subscriptions/listen` POSTs completely lock out a 50-thread synchronous server, starving health checks, `server/discover`, and tool calls.
+  - **Staying sync?** Set `{mcp/max-subscription-listeners 0}` in `server/make-session` to reject `subscriptions/listen` with JSON-RPC `-32000` without blocking a thread.
+  - **Need subscriptions?** Use an async Ring adapter (3-arity) or run your sync Ring adapter on JDK 21+ virtual threads (and cap downstream DB/CPU concurrency separately).
+- **Legacy POSTs waiting on client input.** Legacy POST responses block the Ring thread until the handler finishes. If a handler calls `core/elicitation` or `core/sampling`, a client that never responds pins a worker thread for `:client-req-timeout-ms` (default **120 s**).
+- **Slowloris / slow-reader clients.** Slow POST body uploads (`parse-body` reads synchronously up to `:max-request-body-bytes`) and clients that stop reading responses pin worker threads until your HTTP server's read/write/idle timeouts fire.
+
+### 2. Modern HTTP SSE with `:sse-executor nil` (Default) — Shared Keep-Alive & Fan-Out Stalls
+
+Even when `:prefer-sse?` is `false` and you do not use subscriptions, **any modern client can force an SSE response** on any request by sending `Accept: text/event-stream` (without `application/json`) or including `_meta.progressToken` / `_meta.logLevel`.
+
+With `:sse-executor nil`:
+
+- **Single shared keep-alive timer thread (`mcp-sse-keepalive`).** One daemon thread services keep-alives for *every* modern SSE stream in the JVM (`:sse-keep-alive-ms`, default 15 s). When an idle stream (such as a subscription or a tool running longer than 15 s) belongs to a client that stopped reading its TCP socket, the keep-alive write runs inline on that single thread—blocking keep-alives and disconnect detection for **all** other SSE streams until the container write timeout fires.
+- **Inline subscription fan-out and revocation.** `server/notify-resource-changed`, `server/notify-*-list-changed`, automatic `template-watcher` notifications (on `server/add-tool`, `remove-tool`, `lookup/add-resource`), `server/close-subscriptions`, and `server/stop-subscriptions` write inline on the caller's thread. One stalled subscriber stalls delivery to every subsequent listener, your event-bus consumer, or your revocation loop.
+
+**Mitigation:** For remote or unreliable clients, pass an `:sse-executor` (such as `(Executors/newVirtualThreadPerTaskExecutor)` on JDK 21+ or a sized thread pool) to `http/ring-handler` and tune `:sse-buffer-size` (default `256`; overflow cancels and closes the stalled stream). If `mcp/can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
+
+### 3. WebSocket with `:outbound-executor nil` or `:inbound-executor nil` (Defaults)
+
+- **`:outbound-executor nil` + keep-alive enabled (`:ping-interval-ms 15000` default):** In Ring WebSockets, `ring.websocket/ping` is **always synchronous** even when text sends use `AsyncSocket`. One stalled peer blocks the single shared `mcp-ws-keepalive` timer thread, halting pings and `:ping-timeout-ms` dead-peer checks for every WebSocket connection in the JVM. Pass `:outbound-executor` (or set `:ping-interval-ms 0` if you rely on container/proxy timeouts).
+- **`:inbound-executor nil`:** Synchronous handlers execute inline on the container's `on-message` I/O thread. Slow handlers starve container I/O and block `notifications/cancelled` fast-path delivery on containers that serialize per-connection callbacks. Pass `:inbound-executor` for remote WebSocket deployments, using a **separate** pool from `:outbound-executor` if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
+
+### 4. Stdio (`server/streams`)
+
+- **Head-of-line blocking:** `streams/run` reads one line at a time on a single loop. While a synchronous handler runs, `notifications/cancelled` cannot be read.
+- **Self-deadlock on legacy client requests:** Never deref `@(core/elicitation ...)`, `@(core/sampling ...)`, or `@(core/list-roots ...)` inside a synchronous stdio handler—the read loop is the only thread reading the client's reply, so it will deadlock until `:client-req-timeout-ms` (120 s). Compose on the returned `CompletableFuture` with `.thenApply` instead.
+- **Socket-backed streams:** `:max-line-bytes` defaults to `nil` (unlimited). Always set `:max-line-bytes` if feeding `streams/run` from an untrusted socket or pipe.
+
+### 5. Legacy HTTP SSE (`legacy/server/sse`)
+
+- Each legacy session holds its `send-mutex` across blocking `OutputStream.write`/`.flush`. Broadcasting across all sessions (for example, iterating `http/all-sessions` to add a tool) blocks on any stalled client's socket write.
+
+---
+
+## The Async Trap: New DoS Vectors When Turning Async On
+
+Switching to async without bounding concurrency trades thread-pool exhaustion for worse failure modes:
+
+1. **`server/add-async-to-dispatch` (1-arity) uses an UNBOUNDED executor.**
+   - On **JDK < 21**, it falls back to `Executors/newCachedThreadPool`—a burst of requests spawns unbounded OS threads and can crash the JVM with `OutOfMemoryError: unable to create native thread`.
+   - On **JDK 21+**, it uses `Executors/newVirtualThreadPerTaskExecutor`—virtual threads are cheap, but unbounded concurrent handler execution still exhausts heap, CPU, file descriptors, and database connection pools.
+   - **Always pass a bounded `ExecutorService`** to the 2-arity form `(server/add-async-to-dispatch dispatch bounded-executor)` (or gate expensive tools with a semaphore / bulkhead) on remote endpoints.
+2. **Async Ring (3-arity) + async dispatch removes HTTP's implicit concurrency cap.**
+   - WebSocket enforces `:max-in-flight` (default `8`) per connection, but `http/ring-handler` and `streams/run` do not enforce an in-flight cap—HTTP relies on the web server or reverse proxy. When 3-arity Ring hands off to an unbounded executor, HTTP threads return immediately and nothing stops thousands of concurrent slow handlers from piling up.
+3. **Never share a small fixed executor across inbound and outbound directions.**
+   - Use separate pools for handler dispatch / `:inbound-executor` vs. `:sse-executor` / `:outbound-executor` so stalled client sockets cannot starve request handling or cancellation.
+
+---
+
+## Hardening Checklist (Sync and Async)
+
+Apply these regardless of whether you run sync or async:
+
+1. **Disable legacy versions if you only serve modern clients.**
+   - `server/make-session` enables both modern and legacy versions by default. Pass `{mcp/supported-versions #{"2026-07-28"}}` and `nil` as the session store to `http/ring-handler` to eliminate stateful legacy sessions entirely.
+   - If you must serve legacy HTTP clients, configure `http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout-ms`, default 30 minutes; `:init-timeout-ms`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
+2. **Tighten payload and output size limits.**
+   - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).
+   - Set `mcp/max-content-stream-bytes` if tools, prompts, or resources return `InputStream`s (defaults to `nil`, unbounded, and base64 encoding expands raw bytes by ~33%).
+   - Enable cursor pagination with `server/set-page-size` when exposing large tool, prompt, or resource catalogs to prevent response amplification.
+3. **Guard global caps against single-tenant exhaustion.**
+   - `mcp/max-subscription-listeners` (default `1024`) is server-wide across all clients. Use `(server/subscription-listeners (modern/context request))` inside `mcp/on-subscribe` (reading verified identity from `modern/transport-meta`) to enforce per-principal caps so one user cannot claim every slot:
+     ```clojure
+     {mcp/on-subscribe
+      (fn [request accepted]
+        (let [uid (:id (::principal (modern/transport-meta request)))
+              active (count (filter #(= uid (:id (::principal (modern/transport-meta (:request %)))))
+                                    (server/subscription-listeners (modern/context request))))]
+          (if (>= active 5)
+            (core/->JSONRPCError -32000 "Per-user subscription limit reached" {:limit 5})
+            accepted)))}
+     ```
+   - `mrtr/wrap-mrtr`'s default 1-arity `memory-store` holds 10,000 entries for 15 minutes shared across all callers of that handler; one client repeatedly triggering step 1 can fill it and cause `::rs/store-full` for other users. For multi-tenant HTTP, prefer stateless encrypted/signed tokens (`rs/aes-gcm-provider` or `rs/hmac-provider` with `mrtr/=*>`)—zero server state per pending flow—or implement a custom `rs/KVStore` enforcing per-user limits using `(:binding entry)` populated by `additional-binding`. Remember that MRTR tokens are replayable until `:ttl-ms` expires—make expensive resumed steps idempotent or enforce single-use in your application store.
+4. **Prevent browser-mediated DoS on local and private servers.**
+   - `:allowed-hosts` and `:allowed-origins` default to `nil`. On loopback or private-network endpoints, always configure both so a malicious webpage cannot use DNS rebinding or Cross-Site WebSocket Hijacking (CSWSH) to exhaust a local synchronous server.
+   - On public HTTPS endpoints, authenticate and authorize every request in Ring middleware.
+5. **Stop abandoned work and bound socket lifetimes.**
+   - **Modern HTTP disconnect detection (`:register-cancel` vs. `:prefer-sse?`):**
+     - On adapters that expose a per-request close hook on the Ring request map (such as `http-kit`'s `:async-channel`), wire `:register-cancel` so disconnects cancel both JSON and SSE requests immediately:
+       ```clojure
+       {:register-cancel
+        (fn [req cancel]
+          (when-let [ch (:async-channel req)]
+            (httpkit/on-close ch (fn [_status] (cancel "Client disconnected")))))}
+       ```
+     - Standard `ring-jetty-adapter` does not expose `HttpServletRequest` or a disconnect callback in the Ring request map, so plain JSON responses cannot detect disconnects there. For slow modern tools on `ring-jetty-adapter`, enable `:prefer-sse? true` (alongside `:sse-executor`) so MCP-compliant clients receive SSE responses and periodic keep-alive writes (`:sse-keep-alive-ms`) detect disconnects automatically.
+   - **Cooperate with cancellation and time out downstream I/O:** Detecting a disconnect does nothing unless your handler observes `modern/req-cancelled-future` (or `core/req-cancelled-future`) to stop work—for example, propagating cancellation to an interruptible downstream future or checking `(.isDone cancelled)` between steps:
+     ```clojure
+     (defn search-tool [request {:keys [query]}]
+       (let [cancelled (modern/req-cancelled-future request)
+             work (start-cancellable-query query {:timeout-ms 10000})]
+         (when cancelled
+           (.thenAccept cancelled (fn [_] (.cancel work true))))
+         work))
+     ```
+     This library intentionally does not provide a generic handler timeout wrapper: returning a timeout error without actually aborting the underlying database query or upstream call just frees the client to retry immediately while piling work onto your downstream systems. Set timeouts at the downstream resource boundary (JDBC statement timeout, HTTP client timeout) where the work is truly cancelled.
+   - Configure HTTP server idle/read/write timeouts, total open connection limits, and rate limits at your web server or reverse proxy. `mailbox.clj` deliberately has no stuck-write watchdog because cross-thread `OutputStream.close()` is unsafe on Servlet streams.
+   - On WebSocket, `:ping-timeout-ms` defaults to `45000` (45 s) alongside `:ping-interval-ms` (`15000`) so half-open peers are evicted. Ring WebSockets wire `on-pong` automatically; if you use low-level `ws/connect` without wiring `:on-pong`, pass `:ping-timeout-ms nil` and rely on your container's idle timeout instead (accepting the risk of lingering half-open peers).

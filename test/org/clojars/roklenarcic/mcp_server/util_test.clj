@@ -3,7 +3,7 @@
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server.util :as util])
-  (:import (java.util.concurrent CompletableFuture ExecutionException)))
+  (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException)))
 
 (deftest get-key-test
   (testing "the exact key is tried first, then the alternate form"
@@ -206,3 +206,49 @@
     (let [result (util/pcatch "immediate" (fn [ex] "error"))]
       (is (= "immediate" result))
       (is (not (instance? CompletableFuture result))))))
+
+(deftest once-fn-and-fn-once-test
+  (testing "runs at most once across arities and returns nil thereafter"
+    (are [args expected]
+         (let [calls (atom 0)
+               f (util/once-fn (fn [& xs] (swap! calls inc) (vec xs)))]
+           (= {:first expected :second nil :calls 1}
+              {:first (apply f args)
+               :second (apply f args)
+               :calls @calls}))
+      [] []
+      [1] [1]
+      [1 2] [1 2]
+      [1 2 3] [1 2 3]
+      [1 2 3 4 5] [1 2 3 4 5]))
+
+  (testing "fn-once supports multi-arity, recur, and consumes on throw"
+    (let [calls (atom 0)
+          multi (util/fn-once
+                 ([] (swap! calls inc) :zero)
+                 ([n]
+                  (swap! calls inc)
+                  (if (pos? n)
+                    (recur (dec n))
+                    :done)))
+          boom (util/fn-once [] (throw (ex-info "boom" {})))]
+      (is (= {:multi-first :done
+              :multi-second nil
+              :recur-calls 3
+              :boom-first :threw
+              :boom-second nil}
+             {:multi-first (multi 2)
+              :multi-second (multi)
+              :recur-calls @calls
+              :boom-first (try (boom) (catch clojure.lang.ExceptionInfo _ :threw))
+              :boom-second (boom)}))))
+
+  (testing "concurrent invocations execute body exactly once"
+    (let [calls (atom 0)
+          start (CountDownLatch. 1)
+          f (util/fn-once [i] (swap! calls inc) i)
+          futs (mapv (fn [i] (future (.await start) (f i))) (range 16))]
+      (.countDown start)
+      (let [results (mapv deref futs)]
+        (is (= {:calls 1 :non-nil-results 1}
+               {:calls @calls :non-nil-results (count (filter some? results))}))))))

@@ -17,17 +17,19 @@
 (def max-subscription-listeners
   "Server context option for `server/make-session`. The maximum number of active
    modern `subscriptions/listen` requests sharing one registry, across all
-   clients using it. Defaults to 128. At capacity, new listeners receive a
+   clients using it. Defaults to 1024. At capacity, new listeners receive a
    JSON-RPC error (-32000) without an acknowledgement.
 
-   Set to a positive integer (at most Integer/MAX_VALUE), or nil for no cap.
-   Does not affect legacy resource subscriptions."
+   Set to a non-negative integer (at most Integer/MAX_VALUE), or nil for no cap.
+   Setting 0 disables modern `subscriptions/listen` streams (useful on
+   synchronous Ring servers that should not pin worker threads on long-lived
+   subscription streams). Does not affect legacy resource subscriptions."
   ::max-subscription-listeners)
 
 (def max-subscription-uris
   "Server context option for `server/make-session`. The maximum number of
    requested resource URI entries in one modern `subscriptions/listen` request,
-   counting duplicates. Defaults to 256. Larger lists are rejected with
+   counting duplicates. Defaults to 1024. Larger lists are rejected with
    JSON-RPC Invalid Params (-32602) rather than partially accepted.
 
    Set to a positive integer (at most Integer/MAX_VALUE), or nil for no cap.
@@ -86,7 +88,9 @@
   "Context key set by `server/set-page-size`. A positive integer enables cursor
    pagination for built-in tool, prompt, and resource-template lists. The
    built-in lookup resource provider also uses it for `resources/list`; custom
-   providers control their own pagination. Defaults to nil (no pagination)."
+   providers control their own pagination. Defaults to nil (no pagination);
+   configure a page size if your server exposes large catalogs to avoid
+   unbounded list-response amplification."
   ::page-size)
 
 (def params-validator

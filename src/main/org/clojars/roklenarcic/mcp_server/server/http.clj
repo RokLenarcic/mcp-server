@@ -32,13 +32,13 @@
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [post-headers-error header json-resp empty-resp parse-body]]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply pcatch]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc fn-once papply pcatch]]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
            (java.util.concurrent CancellationException CompletableFuture Executor Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)
-           (java.util.concurrent.atomic AtomicBoolean)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- legacy session store API (re-exported) --------------------------------
@@ -52,6 +52,7 @@
 (def add-session l.http/add-session)
 (def all-sessions l.http/all-sessions)
 (def memory-sessions-store l.http/memory-sessions-store)
+(def cleanup-sessions! l.http/cleanup-sessions!)
 (def create-session l.http/create-session)
 
 ;; --- era routing -------------------------------------------------------------
@@ -84,8 +85,23 @@
 
 (defn- write-sse-frame!
   [^OutputStream os msg]
-  (.write os (.getBytes (if (nil? msg) ":\n\n" (str "data: " msg "\n\n")) StandardCharsets/UTF_8))
-  (.flush os))
+  (cond
+    (nil? msg) nil
+    (identical? mailbox/idle-item msg)
+    (do (.write os (.getBytes ":\n\n" StandardCharsets/UTF_8))
+        (.flush os))
+    (string? msg)
+    (do (.write os (.getBytes (str "data: " msg "\n\n") StandardCharsets/UTF_8))
+        (.flush os))
+    (seq msg)
+    (let [sb (StringBuilder.)]
+      (doseq [^String s msg]
+        (doto sb
+          (.append "data: ")
+          (.append s)
+          (.append "\n\n")))
+      (.write os (.getBytes (.toString sb) StandardCharsets/UTF_8))
+      (.flush os))))
 
 (defn- cancel-timer!
   [^ScheduledFuture ka]
@@ -107,31 +123,29 @@
                     (catch Throwable e
                       (log/error e "Failed to prepare final SSE response")
                       nil))]
-      (mailbox/close! mailbox {:final-item payload})))
+      (mailbox/close! mailbox payload)))
   nil)
 
 (defn- sse-fail-reason [cause item]
   (case cause
     :overflow "SSE buffer overflow"
     :executor-rejected "SSE executor rejected write task"
-    :write-error (if (nil? item) "SSE keep-alive failed" "Response stream closed")
+    :write-error (if (identical? mailbox/idle-item item) "SSE keep-alive failed" "Response stream closed")
     "Response stream closed"))
 
 (defn- make-sse-stream
   "SSE stream channel backed by `mailbox`. Supports both inline synchronous
    writes (`sse-executor` nil) and bounded asynchronous draining with
-   conflation, batch fairness, and coalesced keep-alives. `closed` settles after
+   batch fairness and coalesced keep-alives. `closed` settles after
    the timer and output stream have been cleaned up."
   [^OutputStream os on-fail sse-executor sse-buffer-size]
   (let [keep-alive (atom nil)
-        failed-once? (AtomicBoolean. false)
-        notify-fail! (fn [reason error]
-                       (when (.compareAndSet failed-once? false true)
-                         (when (and error (not (instance? IOException error)))
-                           (log/error error "SSE write failed unexpectedly"))
-                         (try (on-fail reason)
-                              (catch Exception cancellation-error
-                                (log/debug cancellation-error "SSE cancellation callback failed")))))
+        notify-fail! (fn-once [reason error]
+                              (when (and error (not (instance? IOException error)))
+                                (log/error error "SSE write failed unexpectedly"))
+                              (try (on-fail reason)
+                                   (catch Exception cancellation-error
+                                     (log/debug cancellation-error "SSE cancellation callback failed"))))
         mb (mailbox/create
             {:write-fn (fn [item]
                          (write-sse-frame! os (if (fn? item) (item) item)))
@@ -152,7 +166,7 @@
                          (when-let [{:keys [cause item error]} failure]
                            (notify-fail! (sse-fail-reason cause item) error))))
         send! (fn [msg]
-                (when (= :overflow (mailbox/offer! mb nil msg))
+                (when (= :overflow (mailbox/offer! mb msg))
                   (notify-fail! (sse-fail-reason :overflow nil) nil))
                 nil)]
     {:mailbox mb
@@ -169,7 +183,7 @@
   (when (and interval-ms (pos? interval-ms))
     ;; An exception from the scheduled task suppresses subsequent ticks.
     (.scheduleAtFixedRate ^ScheduledExecutorService @scheduler
-                          #(when (false? (mailbox/offer-if-idle! mb nil))
+                          #(when (false? (mailbox/offer-if-idle! mb))
                              (throw (CancellationException. "SSE stream closed")))
                           interval-ms interval-ms TimeUnit/MILLISECONDS)))
 
@@ -290,7 +304,9 @@
                           (catch Exception e (log/warn e "register-cancel delegate failed"))))
                    (let [req-meta (?assoc (assoc req ::mcp/send-to-client send
                                                  ::mcp/cancelled-future cancelled)
-                                          ::mcp/stream-mailbox stream-mailbox)]
+                                          ::mcp/outbound-mailbox
+                                          (when stream-mailbox
+                                            {:mailbox stream-mailbox :batch? true}))]
                      (cancel/run-cancellable
                       cancellation
                       #(rpc/handle-parsed parsed dispatch-table server-context req-meta)))))
@@ -465,7 +481,7 @@
       match). nil disables this check; missing Origin is always accepted.
       An empty collection rejects every present Origin.
     - :max-request-body-bytes - maximum body size for POST requests (default
-      16 MiB, nil disables the limit). Larger bodies get HTTP 413.
+      4 MiB, nil disables the limit). Larger bodies get HTTP 413.
     - :client-req-timeout-ms - client request timeout in ms (default 120000),
       legacy only
     - :sse-queue-capacity - max number of messages buffered per legacy session
@@ -489,7 +505,7 @@
       21+ or a sized thread pool) so a stalled client cannot block keep-alives,
       subscription fan-out, or `server/stop-subscriptions`.
     - :sse-buffer-size - positive integer max queued outbound events per modern
-      SSE stream when `:sse-executor` is set (default 64). Overflow cancels and
+      SSE stream when `:sse-executor` is set (default 256). Overflow cancels and
       closes the stalled stream.
     - :register-cancel - (fn [ring-request cancel]) called for every modern
       request before its handler runs. `cancel` is a (fn ([]) ([reason]))
@@ -502,12 +518,16 @@
        template with the `mcp/register-cancel` key.
 
   Returns a Ring handler that supports both 1-arity (synchronous) and
-  3-arity (asynchronous) Ring operation."
+  3-arity (asynchronous) Ring operation. Prefer synchronous operation until
+  you need async, but be aware of sync-mode DoS limits (for example, modern
+  `subscriptions/listen` SSE streams pin Ring threads in 1-arity sync mode,
+  and `:sse-executor nil` runs SSE keep-alives on a shared timer thread).
+  See doc/dos-mitigation.md for deployment guidance."
   [session-template sessions {:keys [allowed-hosts allowed-origins client-req-timeout-ms prefer-sse? max-request-body-bytes
                                      sse-queue-capacity sse-replay-capacity
                                      sse-keep-alive-ms sse-executor sse-buffer-size
                                      register-cancel]
-                              :or {max-request-body-bytes (* 16 1024 1024)
+                              :or {max-request-body-bytes (* 4 1024 1024)
                                    sse-buffer-size mailbox/default-buffer-size}}]
   (log/debug "Creating Ring handler for MCP Streamable HTTP")
   (when (and (nil? sessions) (era/legacy-enabled? @session-template))
@@ -533,6 +553,7 @@
                           sse-keep-alive-ms (assoc ::mcp/sse-keep-alive-ms sse-keep-alive-ms)
                           sse-executor (assoc ::mcp/sse-executor sse-executor)
                           register-cancel (assoc mcp/register-cancel register-cancel))]
+    (lazy/warm-up!)
     (fn
       ([req]
        (l.rpc/cleanup-requests timeout)

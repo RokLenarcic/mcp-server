@@ -35,7 +35,9 @@
                       ;; Copied into a separate atom for each initialize handshake.
                       :report-count 0})
                     (server/add-tool tool))]
-    (run-jetty (http/ring-handler session (http/memory-sessions-store) {})
+    (run-jetty (http/ring-handler session (http/memory-sessions-store)
+                                  {:allowed-hosts ["127.0.0.1" "localhost"]
+                                   :allowed-origins []})
                {:host "127.0.0.1" :port 5556})))
 
 (defn post-to-http-client

@@ -24,7 +24,7 @@
                         (== c (int \-)))
                   (recur (unchecked-inc i))
                   false)))))))))
-agent
+
 (defn safe-key-fn
   "Returns a JSON key-fn that converts simple ASCII identifiers
    ([A-Za-z_][A-Za-z0-9_-]*) to keywords and leaves all other keys as strings.
@@ -52,4 +52,7 @@ agent
     (parse s)
     (catch Exception e
       (log/debug "JSON Parse error" (ex-message e))
-      e)))
+      e)
+    (catch StackOverflowError e
+      (log/debug "JSON Parse error: maximum nesting depth exceeded")
+      (ex-info "JSON nesting depth exceeded" {:type :json-nesting-depth-exceeded} e))))

@@ -66,7 +66,8 @@
            _meta (when is-prompt-resp? (p/-prompt-meta resp))
            messages (->messages resp)]
        (if (instance? JSONRPCError messages)
-         messages
+         (do (content/close-streams! resp)
+             messages)
          (do
            (log/trace "Creating prompt result with" (count messages) "messages")
            (-> {:messages (mapv #(content/proto->message % stream-limit) messages)}

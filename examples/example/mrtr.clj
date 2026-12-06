@@ -56,5 +56,7 @@
                     ;; Wrap once at registration; the in-memory store survives across retries.
                     (server/add-tool (server/tool "plan_outing" "Choose and confirm an activity"
                                                   city-schema (mrtr/wrap-mrtr plan-outing))))]
-    (run-jetty (http/ring-handler context nil {})
+    (run-jetty (http/ring-handler context nil
+                                  {:allowed-hosts ["127.0.0.1" "localhost"]
+                                   :allowed-origins []})
                {:host "127.0.0.1" :port 5558})))

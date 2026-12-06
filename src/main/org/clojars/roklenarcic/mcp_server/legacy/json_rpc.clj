@@ -10,7 +10,8 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
   (:import (java.util Map$Entry)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeoutException)))
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)
+           (java.util.function BiFunction)))
 
 (defrecord PendingRequest [^CompletableFuture fut ^long created-ms deadline-ms])
 
@@ -32,12 +33,51 @@
   pending request that originated on session A."
   (ConcurrentHashMap.))
 
+(def ^:private ^ConcurrentHashMap session-pending-counts
+  "Per-session count of pending server-to-client requests in `client-req-pending`."
+  (ConcurrentHashMap.))
+
 (def last-cleanup (atom 0))
+
+(defn- inc-session-pending! [sk]
+  (.compute session-pending-counts sk
+            (reify BiFunction
+              (apply [_ _ v]
+                (inc (long (or v 0)))))))
+
+(defn- dec-session-pending! [sk]
+  (.compute session-pending-counts sk
+            (reify BiFunction
+              (apply [_ _ v]
+                (when (and v (> (long v) 1))
+                  (dec (long v)))))))
+
+(defn- put-pending! [k entry]
+  (when (nil? (.put client-req-pending k entry))
+    (inc-session-pending! (second k))))
+
+(defn- remove-pending!
+  ([k]
+   (when-let [removed (.remove client-req-pending k)]
+     (dec-session-pending! (second k))
+     removed))
+  ([k entry]
+   (when (.remove client-req-pending k entry)
+     (dec-session-pending! (second k))
+     true)))
 
 (defn session-key
   "Returns the stable per-session key used for tracking pending client requests."
   [rpc-session]
   (or (::mcp/id @rpc-session) rpc-session))
+
+(defn has-pending-requests?
+  "Returns true when `rpc-session` has at least one pending server-to-client request."
+  [rpc-session]
+  (boolean
+   (when (and rpc-session (not (.isEmpty client-req-pending)))
+     (when-let [n (.get session-pending-counts (session-key rpc-session))]
+       (pos? (long n))))))
 
 (defn client-req-key
   "Builds the composite key used by `client-req-pending` for a request.
@@ -53,12 +93,25 @@
     (:fut ^PendingRequest entry)
     entry))
 
+(defn- fail-request! [key entry error]
+  (when (remove-pending! key entry)
+    (.completeExceptionally (pending-future entry) error)))
+
+(defn- schedule-timeout! [key entry timeout-ms]
+  (let [^CompletableFuture fut (pending-future entry)
+        timer (.orTimeout (CompletableFuture.) (long timeout-ms) TimeUnit/MILLISECONDS)]
+    ;; Completing the request can run application callbacks. Keep that off the timer thread.
+    (.exceptionallyAsync timer (fn [_]
+                                 (fail-request! key entry (TimeoutException. "Client Request Timed Out"))
+                                 nil))
+    (.whenComplete fut (fn [_ _] (.complete timer nil)))))
+
 (defn- expired? [entry ^long now expire-ms]
   (when (instance? PendingRequest entry)
     (let [^PendingRequest pr entry
           deadline (or (:deadline-ms pr)
-                       (when expire-ms (+ (:created-ms pr) (long expire-ms))))]
-      (and deadline (<= (long deadline) now)))))
+                       (when expire-ms (+' (:created-ms pr) (long expire-ms))))]
+      (and deadline (<= deadline now)))))
 
 (defn cleanup-requests
   "Removes expired pending client requests and completes them with timeout errors.
@@ -82,7 +135,7 @@
            (let [k (.getKey e)
                  v (.getValue e)]
              (when (expired? v t expire-ms)
-               (when (.remove client-req-pending k v)
+               (when (remove-pending! k v)
                  (vswap! expired-count inc)
                  (log/debug "Timing out client request with key:" k)
                  (.completeExceptionally (pending-future v) (TimeoutException. "Client Request Timed Out"))))))
@@ -99,9 +152,7 @@
        (let [k (.getKey e)
              v (.getValue e)]
          (when (= sk (second k))
-           (when (.remove client-req-pending k v)
-             (.completeExceptionally (pending-future v)
-                                     (ex-info message {:type :session-closed})))))))))
+           (fail-request! k v (ex-info message {:type :session-closed}))))))))
 
 (defn handle-client-response
   "Handles responses from the client to our requests.
@@ -123,7 +174,7 @@
   (if
    (or (nil? params) (nil? id) (not (number? id)))
     (log/debug "Ignoring client response with missing id")
-    (if-let [entry (.remove client-req-pending (client-req-key context id))]
+    (if-let [entry (remove-pending! (client-req-key context id))]
       (let [^CompletableFuture cb (pending-future entry)]
         (log/debug "Handling client response for id:" id "error:" (some? error))
         (if-let [{:keys [code message data]} error]
@@ -144,7 +195,8 @@
    - params: (optional) request parameters
    - cancel-handler: handler function when cancel method is called on returned future
 
-   Returns a CompletableFuture that will complete with the client's response."
+   Returns a CompletableFuture for the client's response. A configured
+   `::mcp/timeout-ms` applies even if no more messages arrive."
   [rpc-session method params cancel-handler]
   (let [{::mcp/keys [send-to-client serde timeout-ms]} @rpc-session
         id (swap! client-req-cnt inc)
@@ -152,23 +204,27 @@
         req (?assoc {:jsonrpc "2.0" :id id :method method} :params params)
         encoded (rpc/json-serialize serde req)
         now (System/currentTimeMillis)
-        deadline (when timeout-ms (+ now (long timeout-ms)))
+        deadline (when timeout-ms (+' now (long timeout-ms)))
         fut (proxy [CompletableFuture] []
               (cancel [interrupt-if-running]
                 (let [transitioned? (.completeExceptionally ^CompletableFuture this (CancellationException.))]
                   (when transitioned?
-                    (.remove client-req-pending pending-key)
+                    (remove-pending! pending-key)
                     (when (and interrupt-if-running cancel-handler)
                       (cancel-handler id)))
                   transitioned?)))
         entry (->PendingRequest fut now deadline)]
     (log/debug "Sending request:" method "with id:" id "params:" (some? params))
-    (.put client-req-pending pending-key entry)
-    (try
-      (send-to-client encoded)
-      (catch Throwable e
-        (.remove client-req-pending pending-key entry)
-        (.completeExceptionally fut e)
-        (throw e)))
-    (log/debug "Request" id "queued, pending responses:" (.size client-req-pending))
+    (put-pending! pending-key entry)
+    ;; Teardown can clear the sender and sweep pending requests during serialization.
+    (if (and send-to-client (identical? send-to-client (::mcp/send-to-client @rpc-session)))
+      (try
+        (when timeout-ms
+          (schedule-timeout! pending-key entry timeout-ms))
+        (send-to-client encoded)
+        (log/debug "Request" id "queued, pending responses:" (.size client-req-pending))
+        (catch Throwable e
+          (fail-request! pending-key entry e)
+          (throw e)))
+      (fail-request! pending-key entry (ex-info "Session closed" {:type :session-closed})))
     fut))

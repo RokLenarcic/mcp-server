@@ -3,11 +3,15 @@
   (:import (java.io BufferedInputStream ByteArrayOutputStream InputStream Reader)
            (java.nio.charset StandardCharsets)))
 
-(defn validate-limit [option limit]
-  (when-not (or (nil? limit) (and (integer? limit) (<= 1 limit Integer/MAX_VALUE)))
-    (throw (ex-info (str option " must be nil or a positive integer up to " Integer/MAX_VALUE)
-                    {option limit})))
-  (some-> limit int))
+(defn validate-limit
+  ([option limit] (validate-limit option limit 1))
+  ([option limit min-val]
+   (when-not (or (nil? limit) (and (integer? limit) (<= min-val limit Integer/MAX_VALUE)))
+     (throw (ex-info (str option " must be nil or "
+                          (if (zero? min-val) "a non-negative" "a positive")
+                          " integer up to " Integer/MAX_VALUE)
+                     {option limit})))
+   (some-> limit int)))
 
 (defn- too-large! [option limit]
   (throw (ex-info (str "Input exceeds " option) {::limit-exceeded option :limit limit})))

@@ -1,6 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-legacy-failure-test
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
@@ -192,3 +192,101 @@
                   :pending2-done? (.isDone ^CompletableFuture pending2)}))))
       (finally
         (.cancel ^CompletableFuture pending2 false)))))
+
+(deftest memory-sessions-store-capacity-and-expiry-test
+  (testing "capacity limit returns HTTP 503 with -32000 on initialize and keeps store bounded"
+    (let [sessions (http/memory-sessions-store {:max-sessions 1 :idle-timeout-ms nil})
+          context (atom {::mcp/serde serde
+                         ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+          handler (http/ring-handler context sessions {})
+          r1 (handler (request "initialize"))
+          r2 (handler (request "initialize"))
+          sid1 (get-in r1 [:headers "Mcp-Session-Id"])]
+      (is (= {:r1-status 200
+              :r1-has-sid? true
+              :r2-status 503
+              :r2-has-sid? false
+              :r2-body {:jsonrpc "2.0" :id 7
+                        :error {:code -32000 :message "Session capacity reached" :data {:limit 1}}}
+              :stored 1}
+             {:r1-status (:status r1)
+              :r1-has-sid? (some? sid1)
+              :r2-status (:status r2)
+              :r2-has-sid? (some? (get-in r2 [:headers "Mcp-Session-Id"]))
+              :r2-body (rpc/json-deserialize serde (:body r2))
+              :stored (count (http/all-sessions sessions))}))
+      ;; Replacing an existing session ID succeeds even at capacity.
+      (is (some? (http/add-session sessions (http/get-session sessions sid1))))))
+
+  (testing "idle sessions expire lazily, during capacity sweeps, and via cleanup-sessions!; only active POST-SSE keeps them alive"
+    (let [sessions (http/memory-sessions-store {:max-sessions 1 :idle-timeout-ms 25 :cleanup-interval-ms 10000})
+          context (atom {::mcp/serde serde
+                         ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+          handler (http/ring-handler context sessions {})
+          r1 (handler (request "initialize"))
+          sid1 (get-in r1 [:headers "Mcp-Session-Id"])
+          ss1 (http/get-session sessions sid1)
+          pending1 (l.rpc/send-request (:session ss1) "roots/list" nil nil)]
+      (Thread/sleep 40)
+      ;; Even with a long cleanup-interval-ms, hitting max-sessions forces a sweep and admits r2.
+      (let [r2 (handler (request "initialize"))
+            sid2 (get-in r2 [:headers "Mcp-Session-Id"])
+            ss2 (http/get-session sessions sid2)
+            post-os (ByteArrayOutputStream.)
+            get-closed? (atom false)
+            get-os (proxy [ByteArrayOutputStream] []
+                     (close [] (reset! get-closed? true)))]
+        ;; Attach an active in-flight POST-SSE stream to ss2: keeps it alive past idle-timeout-ms.
+        (sse/register-post-stream ss2 post-os)
+        (Thread/sleep 40)
+        (let [still-live-during-post? (some? (http/get-session sessions sid2))
+              evicted-during-post (http/cleanup-sessions! sessions)]
+          ;; Finish the POST stream, attach a passive GET-SSE stream, and let idle-timeout-ms elapse.
+          (sse/deregister-post-stream ss2 post-os)
+          (locking (:send-mutex ss2) (sse/set-os! ss2 get-os))
+          (Thread/sleep 40)
+          (let [evicted-with-passive-get (http/cleanup-sessions! sessions)]
+            (is (= {:r2-status 200
+                    :sid1-gone? true
+                    :pending1-expired? {:message "Session expired" :type :session-closed}
+                    :still-live-during-post? true
+                    :evicted-during-post 0
+                    :evicted-with-passive-get 1
+                    :get-closed? true
+                    :remaining 0}
+                   {:r2-status (:status r2)
+                    :sid1-gone? (nil? (http/get-session sessions sid1))
+                    :pending1-expired? (try (.get ^CompletableFuture pending1 1 TimeUnit/SECONDS)
+                                            (catch ExecutionException e
+                                              {:message (ex-message (.getCause e))
+                                               :type (:type (ex-data (.getCause e)))}))
+                    :still-live-during-post? still-live-during-post?
+                    :evicted-during-post evicted-during-post
+                    :evicted-with-passive-get evicted-with-passive-get
+                    :get-closed? @get-closed?
+                    :remaining (count (http/all-sessions sessions))})))))))
+
+  (testing "half-initialized sessions expire after :init-timeout-ms while initialized sessions use :idle-timeout-ms"
+    (let [sessions (http/memory-sessions-store {:idle-timeout-ms 60000 :init-timeout-ms 25})
+          ss-half (legacy/create-session {::mcp/serde serde ::mcp/initialized? false})
+          ss-ready (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
+          sid-half (::mcp/id @(:session ss-half))
+          sid-ready (::mcp/id @(:session ss-ready))]
+      (http/add-session sessions ss-half)
+      (http/add-session sessions ss-ready)
+      (Thread/sleep 40)
+      (is (= {:evicted 1 :half-gone? true :ready-alive? true}
+             {:evicted (http/cleanup-sessions! sessions)
+              :half-gone? (nil? (http/get-session sessions sid-half))
+              :ready-alive? (some? (http/get-session sessions sid-ready))}))))
+
+  (testing "invalid memory-sessions-store options fail fast"
+    (are [opts] (thrown? clojure.lang.ExceptionInfo (http/memory-sessions-store opts))
+      {:max-sessions 0}
+      {:max-sessions -1}
+      {:max-sessions "10"}
+      {:idle-timeout-ms 0}
+      {:idle-timeout-ms -5}
+      {:init-timeout-ms 0}
+      {:init-timeout-ms -5}
+      {:cleanup-interval-ms -1})))

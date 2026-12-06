@@ -16,6 +16,7 @@
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
@@ -28,8 +29,10 @@
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.security SecureRandom)
-           (java.util Base64)
+           (java.util ArrayList Base64 Iterator Map$Entry)
            (java.util.concurrent CompletableFuture ConcurrentHashMap LinkedBlockingDeque)
+           (java.util.concurrent.atomic AtomicLong)
+           (java.util.concurrent.locks ReentrantLock)
            (org.clojars.roklenarcic.mcp_server.legacy.server.sse StreamableSession)))
 
 ;; --- session id generation -------------------------------------------------
@@ -40,6 +43,23 @@
     (.encodeToString (Base64/getUrlEncoder) buffer)))
 
 ;; --- Sessions protocol & in-memory implementation --------------------------
+
+(def default-max-sessions
+  "Default maximum number of concurrent legacy HTTP sessions in `memory-sessions-store`."
+  50000)
+
+(def default-idle-timeout-ms
+  "Default idle expiration for legacy HTTP sessions in `memory-sessions-store` (30 minutes)."
+  (* 30 60 1000))
+
+(def default-init-timeout-ms
+  "Default expiration for half-initialized legacy HTTP sessions (after `initialize`,
+   before `notifications/initialized`) in `memory-sessions-store` (30 seconds)."
+  30000)
+
+(def default-cleanup-interval-ms
+  "Default minimum interval between automatic idle-session sweeps in `memory-sessions-store`."
+  1000)
 
 (defprotocol Sessions
   "Storage for HTTP transport sessions."
@@ -54,25 +74,198 @@
   (all-sessions [this]
     "Returns a seq of all active StreamableSessions."))
 
-(defrecord MemorySessionStore [^ConcurrentHashMap storage]
+(defprotocol CleanableSessions
+  (cleanup-sessions! [this]
+    "Evicts and tears down idle expired sessions, returning the number removed."))
+
+(defn- teardown-session!
+  [ss reason]
+  (when-let [session (:session ss)]
+    (remove-watch session ::watcher)
+    (when-let [mutex (:send-mutex ss)]
+      (locking mutex
+        (sse/set-os! ss nil)))
+    (when-let [tracker (:cancel-tracker ss)]
+      (cancel/cancel-all! tracker reason))
+    (l.rpc/fail-session-requests! session reason)))
+
+(defn- active-post-stream?
+  [ss]
+  (boolean (some-> (:post-streams ss) deref seq)))
+
+(deftype SessionEntry [ss ^AtomicLong last-access-ns])
+
+(defn- effective-timeout-ns
+  [ss idle-timeout-ns init-timeout-ns]
+  (if (and init-timeout-ns (false? (some-> (:session ss) deref ::mcp/initialized?)))
+    (if idle-timeout-ns
+      (min (long idle-timeout-ns) (long init-timeout-ns))
+      (long init-timeout-ns))
+    idle-timeout-ns))
+
+(defn- expired-entry?
+  [^SessionEntry entry ^long now-ns idle-timeout-ns init-timeout-ns]
+  (let [ss (.-ss entry)]
+    (if (active-post-stream? ss)
+      (do (.set ^AtomicLong (.-last-access-ns entry) now-ns)
+          false)
+      (if-let [timeout-ns (effective-timeout-ns ss idle-timeout-ns init-timeout-ns)]
+        (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
+            (long timeout-ns))
+        false))))
+
+(defn- evict-expired-entries!
+  [^ConcurrentHashMap storage ^long now-ns idle-timeout-ns init-timeout-ns]
+  (let [evicted (ArrayList.)
+        ^Iterator it (.iterator (.entrySet storage))]
+    (while (.hasNext it)
+      (let [^Map$Entry e (.next it)
+            ^SessionEntry entry (.getValue e)]
+        (when (and (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns)
+                   (.remove storage (.getKey e) entry))
+          (.add evicted (.-ss entry)))))
+    evicted))
+
+(defn- teardown-evicted!
+  [^ArrayList evicted]
+  (let [n (.size evicted)]
+    (dotimes [i n]
+      (teardown-session! (.get evicted i) "Session expired"))
+    n))
+
+(defn- ms->ns ^long [ms]
+  (long (min (* (bigint ms) 1000000N) Long/MAX_VALUE)))
+
+(defn- validate-ms! [option v min-val]
+  (when (some? v)
+    (when-not (and (integer? v) (<= min-val v Long/MAX_VALUE))
+      (throw (ex-info (str option " must be " (if (zero? min-val) "a non-negative" "a positive")
+                           " integer up to " Long/MAX_VALUE " or nil")
+                      {option v})))
+    (long v)))
+
+(defrecord MemorySessionStore [^ConcurrentHashMap storage
+                               ^ReentrantLock insert-lock
+                               max-sessions
+                               idle-timeout-ns
+                               init-timeout-ns
+                               ^long cleanup-interval-ns
+                               ^AtomicLong last-cleanup-ns]
   Sessions
-  (get-session [_ session-id] (.get storage session-id))
+  (get-session [_ session-id]
+    (when-let [^SessionEntry entry (.get storage session-id)]
+      (let [now-ns (System/nanoTime)]
+        (if (and (or idle-timeout-ns init-timeout-ns)
+                 (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns))
+          (do (when (.remove storage session-id entry)
+                (teardown-session! (.-ss entry) "Session expired"))
+              nil)
+          (do (.set ^AtomicLong (.-last-access-ns entry) now-ns)
+              (.-ss entry))))))
   (delete-session [_ session-id]
     (log/trace "Deleting session:" session-id)
-    (.remove storage session-id))
+    (some-> ^SessionEntry (.remove storage session-id) .-ss))
   (add-session [_ ss]
     (let [session-id (::mcp/id @(:session ss))]
       (assert session-id "session must have ::mcp/id set before being added")
-      (.put storage session-id ss)
-      (log/debug "Session registered:" session-id)
-      ss))
+      (let [now-ns (System/nanoTime)
+            entry (SessionEntry. ss (AtomicLong. now-ns))
+            evicted (ArrayList.)
+            expiry? (boolean (or idle-timeout-ns init-timeout-ns))
+            full? (do (.lock insert-lock)
+                      (try
+                        (if (.containsKey storage session-id)
+                          (do (.put storage session-id entry) false)
+                          (let [swept? (if (and expiry?
+                                                (>= (unchecked-subtract now-ns (.get last-cleanup-ns))
+                                                    cleanup-interval-ns))
+                                         (do (.set last-cleanup-ns now-ns)
+                                             (.addAll evicted (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
+                                             true)
+                                         false)]
+                            (when (and max-sessions
+                                       (>= (.size storage) (long max-sessions))
+                                       expiry?
+                                       (not swept?))
+                              (.set last-cleanup-ns now-ns)
+                              (.addAll evicted (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns)))
+                            (if (and max-sessions (>= (.size storage) (long max-sessions)))
+                              true
+                              (do (.put storage session-id entry)
+                                  false))))
+                        (finally
+                          (.unlock insert-lock))))]
+        (when-not (.isEmpty evicted)
+          (teardown-evicted! evicted))
+        (when full?
+          (throw (ex-info "Legacy session store is full"
+                          {:type ::session-store-full :limit max-sessions})))
+        (log/debug "Session registered:" session-id)
+        ss)))
   (all-sessions [_]
-    (iterator-seq (.iterator (.values storage)))))
+    (if (or idle-timeout-ns init-timeout-ns)
+      (let [now-ns (System/nanoTime)
+            live (ArrayList.)
+            evicted (ArrayList.)
+            ^Iterator it (.iterator (.entrySet storage))]
+        (while (.hasNext it)
+          (let [^Map$Entry e (.next it)
+                ^SessionEntry entry (.getValue e)]
+            (if (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns)
+              (when (.remove storage (.getKey e) entry)
+                (.add evicted (.-ss entry)))
+              (.add live (.-ss entry)))))
+        (when-not (.isEmpty evicted)
+          (teardown-evicted! evicted))
+        (seq live))
+      (map #(.-ss ^SessionEntry %) (iterator-seq (.iterator (.values storage))))))
+  CleanableSessions
+  (cleanup-sessions! [_]
+    (if (or idle-timeout-ns init-timeout-ns)
+      (let [now-ns (System/nanoTime)]
+        (.set last-cleanup-ns now-ns)
+        (teardown-evicted! (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns)))
+      0)))
 
 (defn memory-sessions-store
-  "An in-memory Sessions store backed by ConcurrentHashMap."
-  []
-  (->MemorySessionStore (ConcurrentHashMap.)))
+  "Creates an in-memory Sessions store backed by ConcurrentHashMap.
+
+   Sessions with an active in-flight POST-SSE request will not expire while that
+   request is running; passive GET-SSE streams are subject to `:idle-timeout-ms`
+   because Ring does not signal silent client disconnects on GET streams. Idle
+   expired sessions are evicted lazily on lookup/listing and during automatic
+   sweeps on `add-session`. No background thread is started; call
+   `cleanup-sessions!` explicitly to reclaim an idle store.
+
+   Options:
+   - :max-sessions        - maximum number of concurrent sessions (default 50000;
+                            nil disables the cap). When full after evicting
+                            expired sessions, `add-session` throws ex-info with
+                            `:type ::session-store-full` and `initialize`
+                            returns HTTP 503.
+   - :idle-timeout-ms     - milliseconds of inactivity before an idle session
+                            expires (default 1800000 = 30 minutes; nil disables)
+   - :init-timeout-ms     - milliseconds before a half-initialized session (after
+                            `initialize`, before `notifications/initialized`)
+                            expires (default 30000 = 30 seconds; nil disables
+                            and falls back to `:idle-timeout-ms`)
+   - :cleanup-interval-ms - minimum milliseconds between automatic expiry sweeps
+                            on `add-session` (default 1000; 0 disables throttle).
+                            Bypassed when at `:max-sessions` capacity."
+  ([] (memory-sessions-store nil))
+  ([opts]
+   (let [max-sessions (bounded/validate-limit :max-sessions (get opts :max-sessions default-max-sessions))
+         idle-timeout-ms (validate-ms! :idle-timeout-ms (get opts :idle-timeout-ms default-idle-timeout-ms) 1)
+         init-timeout-ms (validate-ms! :init-timeout-ms (get opts :init-timeout-ms default-init-timeout-ms) 1)
+         cleanup-interval-ms (or (validate-ms! :cleanup-interval-ms (get opts :cleanup-interval-ms default-cleanup-interval-ms) 0)
+                                 default-cleanup-interval-ms)]
+     (->MemorySessionStore (ConcurrentHashMap.)
+                           (ReentrantLock.)
+                           max-sessions
+                           (when idle-timeout-ms (ms->ns idle-timeout-ms))
+                           (when init-timeout-ms (ms->ns init-timeout-ms))
+                           (ms->ns cleanup-interval-ms)
+                           (AtomicLong. (System/nanoTime))))))
 
 (defn protocol-version-ok?
   "Accept the request when MCP-Protocol-Version is absent or matches a
@@ -224,9 +417,17 @@
                           (catch Exception e
                             [(json-resp 200 (http-util/internal-error-response (:id parsed) e) serde) false]))]
                     (if success?
-                      (do (add-session sessions ss)
-                          (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @session)))
-                      response)))))
+                      (try
+                        (add-session sessions ss)
+                        (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @session))
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (= ::session-store-full (:type (ex-data e)))
+                            (do (teardown-session! ss "Session capacity reached")
+                                (error-resp 503 -32000 "Session capacity reached"
+                                            {:limit (:limit (ex-data e))} (:id parsed) serde))
+                            (throw e))))
+                      (do (teardown-session! ss "Session initialization failed")
+                          response))))))
 
       :else
       (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
@@ -322,13 +523,8 @@
   [req sessions {::mcp/keys [serde]}]
   (if-let [session-id (header req "mcp-session-id")]
     (if-let [^StreamableSession ss (delete-session sessions session-id)]
-      (let [session (:session ss)]
-        (remove-watch session ::watcher)
-        (locking (:send-mutex ss)
-          (sse/set-os! ss nil))
-        (cancel/cancel-all! (:cancel-tracker ss) "Session deleted")
-        (l.rpc/fail-session-requests! session "Session deleted")
-        (empty-resp 200))
+      (do (teardown-session! ss "Session deleted")
+          (empty-resp 200))
       (error-resp 404 parse/INVALID_REQUEST "Not Found"
                   "Session not found" serde))
     (error-resp 400 parse/INVALID_REQUEST "Invalid Request"

@@ -614,10 +614,11 @@
                              (deliver writer-b-thread (Thread/currentThread))
                              (rs/store! store "b" {:v 5} 9000))
                   ^Thread t (deref writer-b-thread 2000 nil)
-                  deadline (+ (System/nanoTime) (ms->ns 2000))]
+                  start (System/nanoTime)
+                  timeout-ns (ms->ns 2000)]
               (while (and t
                           (not= Thread$State/WAITING (.getState t))
-                          (< (System/nanoTime) deadline))
+                          (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
                 (Thread/yield))
               (let [b-waiting? (= Thread$State/WAITING (.getState t))]
                 (deliver release-scan true)
@@ -636,7 +637,31 @@
                         :e2 (rs/lookup store "e2")
                         :live (rs/lookup store "live")
                         :a (rs/lookup store "a")
-                        :b (rs/lookup store "b")}))))))))))
+                        :b (rs/lookup store "b")}))))))))
+    (testing "cleanup interval survives monotonic clock wraparound across Long/MAX_VALUE"
+      (let [start (- Long/MAX_VALUE (ms->ns 500))
+            mono (atom start)
+            now (atom 1000)]
+        (with-redefs [rs/mono-ns #(deref mono)
+                      rs/now #(deref now)]
+          (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
+            (rs/store! store "exp" {:v 1} 1500)
+            (reset! now 2000)
+            ;; 999ms later (wrapped past Long/MAX_VALUE into negative longs): still throttled
+            (reset! mono (unchecked-add start (ms->ns 999)))
+            (rs/store! store "a" {:v 2} 5000)
+            (let [full-before-interval (store-full? #(rs/store! store "b" {:v 3} 5000))]
+              ;; 1000ms later (wrapped): cleanup runs and reclaims "exp"
+              (reset! mono (unchecked-add start (ms->ns 1000)))
+              (rs/store! store "b" {:v 3} 5000)
+              (is (= {:full-before-interval true
+                      :exp nil
+                      :a {:v 2}
+                      :b {:v 3}}
+                     {:full-before-interval full-before-interval
+                      :exp (rs/lookup store "exp")
+                      :a (rs/lookup store "a")
+                      :b (rs/lookup store "b")})))))))))
 
 (deftest kv-token-test
   (let [store (rs/memory-store)

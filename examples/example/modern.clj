@@ -31,5 +31,7 @@
                       :forecast-count 0})
                     (server/add-tool forecast-tool))]
     ;; No legacy session store or initialize handshake.
-    (run-jetty (http/ring-handler context nil {})
+    (run-jetty (http/ring-handler context nil
+                                  {:allowed-hosts ["127.0.0.1" "localhost"]
+                                   :allowed-origins []})
                {:host "127.0.0.1" :port 5557})))
