@@ -25,29 +25,31 @@ entrypoint namespace without requiring heavy implementation namespaces in its
 ;; Do not :require my.app.tools.search or my.app.tools.export here.
 
 (def search-tool
-  (server/tool "search" "Search documents"
+  (server/tool "search"
                (server/obj-schema nil {:query (server/str-schema "Query" nil)} ["query"])
                ;; Loads on a background thread once the transport starts (or on first call)
-               (server/warm-handler 'my.app.tools.search/handle)))
+               (server/warm-handler 'my.app.tools.search/handle)
+               :description "Search documents"))
 
 (def export-tool
-  (server/tool "export_pdf" "Export report as PDF"
+  (server/tool "export_pdf"
                (server/obj-schema nil {:id (server/str-schema "Report ID" nil)} ["id"])
                ;; Loads only if a client actually invokes export_pdf
                (server/cold-handler
                  (fn []
                    (let [make-exporter (requiring-resolve 'my.app.tools.export/make-handler)]
-                     (make-exporter {:dpi 300}))))))
+                     (make-exporter {:dpi 300}))))
+               :description "Export report as PDF"))
 
 (defn -main [& _]
-  (let [session (-> (server/make-session
-                      (server/server-info "My App" "1.0.0" nil)
-                      (json/serde {})
-                      {})
-                    (server/add-tool search-tool)
-                    (server/add-tool export-tool))]
+  (let [server (-> (server/create-server
+                    (server/server-info "My App" "1.0.0" nil)
+                    (json/serde {})
+                    {})
+                   (server/add-tool search-tool)
+                   (server/add-tool export-tool))]
     ;; Responds to initialize and tools/list immediately; warms search-tool in the background.
-    (server/start-server-on-streams session System/in System/out {})))
+    (server/start-server-on-streams server System/in System/out {})))
 ```
 
 If your entrypoint namespace still `:require`s the implementation namespace,
@@ -87,8 +89,8 @@ library accepts a handler function:
 
 - Tools (`server/tool`)
 - Prompts (`server/prompt`)
-- Lookup resources (`lookup/add-resource`)
-- Completions (`server/add-completion`, `server/set-completion-handler`)
+- Static resources (`server/resource-spec`)
+- Completions (`server/completion`, `server/set-completion-handler`)
 - Legacy roots-changed callbacks (`legacy/set-roots-changed-callback`)
 - Custom dispatch methods (`server/assoc-method`)
 

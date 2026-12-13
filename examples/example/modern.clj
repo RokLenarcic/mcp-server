@@ -16,14 +16,15 @@
             city forecast-count (or client-name "unknown client"))))
 
 (def forecast-tool
-  (server/tool "get_forecast" "Returns a mock forecast for a city"
+  (server/tool "get_forecast"
                (server/obj-schema nil
                                   {:city (server/mcp-header (server/str-schema "City" nil) "City")}
                                   ["city"])
-               get-forecast))
+               get-forecast
+               :description "Returns a mock forecast for a city"))
 
 (defn start []
-  (let [context (-> (server/make-session
+  (let [context (-> (server/create-server
                      (server/server-info "Forecast Service" "1.0.0" "Provides mock forecasts")
                      (json/serde {})
                      {mcp/supported-versions #{"2026-07-28"}
@@ -31,7 +32,7 @@
                       :forecast-count 0})
                     (server/add-tool forecast-tool))]
     ;; No legacy session store or initialize handshake.
-    (run-jetty (http/ring-handler context nil
+    (run-jetty (http/ring-handler context
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})
                {:host "127.0.0.1" :port 5557})))

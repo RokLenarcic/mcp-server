@@ -100,9 +100,9 @@
 
 (defn- practice-state-tool [state]
   (tools/tool "get_practice_state"
-              "Read the phrase selected in the practice app, optionally including its notes"
               (tools/obj-schema nil {:detail (tools/str-schema nil nil ["summary" "notes"] nil nil nil)} ["detail"])
               (partial practice-state state)
+              :description "Read the phrase selected in the practice app, optionally including its notes"
               :annotations (tools/tool-annotations :read-only-hint true)))
 
 (defn- start-app! [state]

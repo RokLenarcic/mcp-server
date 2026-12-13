@@ -7,7 +7,6 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws])
@@ -28,15 +27,16 @@
 (defn- make-template
   ([] (make-template {}))
   ([opts]
-   (let [ctx (server/make-session (server/server-info "WS Server" "1.0" "ws instr" :debug) serde opts)]
-     (server/set-resources-handler ctx (lookup/lookup-map true))
-     (server/add-tool ctx (server/tool "echo" "Echo"
+   (let [ctx (server/create-server (server/server-info "WS Server" "1.0" "ws instr" :debug) serde opts)]
+     (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
+     (server/add-tool ctx (server/tool "echo"
                                        (server/obj-schema nil {:text (server/str-schema "Text" nil)} ["text"])
                                        (fn [ex {:keys [text]}]
                                          (if (legacy/legacy-exchange? ex)
                                            (str "legacy:" text)
                                            (do (c/report-progress ex {:progress 1 :total 1})
-                                               (str "modern:" (:user (c/transport-meta ex)) ":" text))))))
+                                               (str "modern:" (:user (c/transport-meta ex)) ":" text))))
+                                       :description "Echo"))
      ctx)))
 
 (defn- harness
@@ -142,11 +142,12 @@
               :active-after-b (count (h.subscriptions/listeners reg))})))))
 
 (defn- add-roots-tool! [ctx roots-fut-ref]
-  (server/add-tool ctx (server/tool "ask-roots" "Ask roots" (server/obj-schema nil {} [])
+  (server/add-tool ctx (server/tool "ask-roots" (server/obj-schema nil {} [])
                                     (fn [ex _]
                                       (let [f (legacy/list-roots ex)]
                                         (reset! roots-fut-ref f)
-                                        (.thenApply f (fn [rs] (str "roots:" (count rs)))))))))
+                                        (.thenApply f (fn [rs] (str "roots:" (count rs))))))
+                                    :description "Ask roots")))
 
 (defn- initialize-legacy! [send!]
   (send! {:jsonrpc "2.0" :id 1 :method "initialize"
@@ -240,9 +241,9 @@
                             (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
                               (deliver middleware-thread (Thread/currentThread)))
                             (handler ctx req-meta params)))]))
-        ctx (server/make-session (server/server-info "WS" "1" nil) serde {} dispatch)]
+        ctx (server/create-server (server/server-info "WS" "1" nil) serde {} dispatch)]
     (try
-      (server/add-tool ctx (server/tool "slow" "Slow"
+      (server/add-tool ctx (server/tool "slow"
                                         (server/obj-schema nil {} [])
                                         (fn [ex _]
                                           (let [fut (c/cancelled-future ex)]
@@ -251,7 +252,8 @@
                                                                (deliver cancelled-reason reason)))
                                             (.countDown entered)
                                             (deref cancelled-reason 3000 ::timeout)
-                                            "done"))))
+                                            "done"))
+                                        :description "Slow"))
       (let [{:keys [conn decoded send!]} (harness ctx {} {:inbound-executor in-exec})]
         (send! {:jsonrpc "2.0" :id 99 :method "tools/call"
                 :params {:name "slow" :arguments {} :_meta (modern-meta)}})
@@ -275,10 +277,11 @@
         {:keys [conn send!]} (harness ctx)
         calls (atom 0)
         track-dispatch cancel/track-dispatch]
-    (server/add-tool ctx (server/tool "async-op" "Async" (server/obj-schema nil {} [])
+    (server/add-tool ctx (server/tool "async-op" (server/obj-schema nil {} [])
                                       (fn [_ _]
                                         (swap! calls inc)
-                                        (CompletableFuture.))))
+                                        (CompletableFuture.))
+                                      :description "Async"))
     (with-redefs [cancel/track-dispatch (fn [tracker id dispatch]
                                           ((:close! conn))
                                           (track-dispatch tracker id dispatch))]
@@ -383,13 +386,14 @@
     (let [in-exec (Executors/newSingleThreadExecutor)
           entered (CountDownLatch. 1)
           release (CountDownLatch. 1)
-          ctx (server/make-session (server/server-info "WS" "1" nil) serde {})]
+          ctx (server/create-server (server/server-info "WS" "1" nil) serde {})]
       (try
-        (server/add-tool ctx (server/tool "block" "Block" (server/obj-schema nil {} [])
+        (server/add-tool ctx (server/tool "block" (server/obj-schema nil {} [])
                                           (fn [_ _]
                                             (.countDown entered)
                                             (.await release 5 TimeUnit/SECONDS)
-                                            "ok")))
+                                            "ok")
+                                          :description "Block"))
         (let [{:keys [closed-with send!]} (harness ctx {} {:inbound-executor in-exec
                                                            :inbound-buffer-size 1})]
           (send! {:jsonrpc "2.0" :id 1 :method "tools/call"
@@ -407,11 +411,12 @@
   (testing "max-in-flight pauses inbound draining while max-subscriptions rejects independently"
     (let [pending (atom [])
           ctx (make-template)]
-      (server/add-tool ctx (server/tool "async-op" "Async" (server/obj-schema nil {} [])
+      (server/add-tool ctx (server/tool "async-op" (server/obj-schema nil {} [])
                                         (fn [_ _]
                                           (let [f (CompletableFuture.)]
                                             (swap! pending conj f)
-                                            f))))
+                                            f))
+                                        :description "Async"))
       (let [{:keys [conn decoded send!]} (harness ctx {} {:max-in-flight 1 :max-subscriptions 1})]
         ;; 1st subscription occupies the subscription slot; 2nd is rejected.
         (send! {:jsonrpc "2.0" :id "s1" :method "subscriptions/listen"
@@ -479,14 +484,16 @@
 
   (testing "paused inbound mailbox supports fast-path cancel, overflow, and clean close"
     (let [ctx (make-template)]
-      (server/add-tool ctx (server/tool "cancellable" "Cancellable" (server/obj-schema nil {} [])
+      (server/add-tool ctx (server/tool "cancellable" (server/obj-schema nil {} [])
                                         (fn [ex _]
                                           (let [f (CompletableFuture.)]
                                             (.thenAccept (c/cancelled-future ex)
                                                          (fn [_] (.complete f "cancelled")))
-                                            f))))
-      (server/add-tool ctx (server/tool "stuck" "Stuck" (server/obj-schema nil {} [])
-                                        (fn [_ _] (CompletableFuture.))))
+                                            f))
+                                        :description "Cancellable"))
+      (server/add-tool ctx (server/tool "stuck" (server/obj-schema nil {} [])
+                                        (fn [_ _] (CompletableFuture.))
+                                        :description "Stuck"))
       (testing "Long, slash-escaped, and Unicode-escaped cancellations all bypass the paused mailbox"
         (doseq [frame [(str "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":"
                             (encode {:requestId 1 :reason (apply str (repeat 4096 "a"))}) "}")
@@ -626,21 +633,23 @@
                        (when (= :client-resp (get-in req-meta [mcp/operation :method]))
                          (deliver reply-dispatch-thread (Thread/currentThread)))
                        (handler ctx req-meta params)))])
-        ctx (server/make-session (server/server-info "WS" "1" nil) tracking-serde {} dispatch)
+        ctx (server/create-server (server/server-info "WS" "1" nil) tracking-serde {} dispatch)
         caller-thread (Thread/currentThread)]
     (try
       (let [stuck-entered (CountDownLatch. 1)
             stuck-fut (CompletableFuture.)
             echo-done (promise)
             roots-fut (atom nil)]
-        (server/add-tool ctx (server/tool "stuck" "Stuck" (server/obj-schema nil {} [])
+        (server/add-tool ctx (server/tool "stuck" (server/obj-schema nil {} [])
                                           (fn [_ _]
                                             (.countDown stuck-entered)
-                                            stuck-fut)))
-        (server/add-tool ctx (server/tool "echo" "Echo" (server/obj-schema nil {:text (server/str-schema "T" nil)} ["text"])
+                                            stuck-fut)
+                                          :description "Stuck"))
+        (server/add-tool ctx (server/tool "echo" (server/obj-schema nil {:text (server/str-schema "T" nil)} ["text"])
                                           (fn [_ {:keys [text]}]
                                             (when (= "from-b" text) (deliver echo-done true))
-                                            text)))
+                                            text)
+                                          :description "Echo"))
         (add-roots-tool! ctx roots-fut)
         (testing "oversized frame containing notifications/cancelled skips I/O-thread fast-path parse"
           (let [big-done (promise)
@@ -721,7 +730,7 @@
                                  (when (contains? (:result message) :roots)
                                    (deliver parse-thread (Thread/currentThread)))
                                  message)))
-            ctx (server/make-session (server/server-info "WS" "1" nil) tracking-serde {})
+            ctx (server/create-server (server/server-info "WS" "1" nil) tracking-serde {})
             {:keys [conn send!]} (harness ctx {:send-fn (fn [s]
                                                           (let [message (decode s)]
                                                             (when (= "roots/list" (:method message))
@@ -750,10 +759,11 @@
   (let [ctx (make-template)
         slow-started (CountDownLatch. 1)
         slow-gate (CompletableFuture.)
-        _ (server/add-tool ctx (server/tool "slow" "Slow" (server/obj-schema nil {} [])
+        _ (server/add-tool ctx (server/tool "slow" (server/obj-schema nil {} [])
                                             (fn [_ _]
                                               (.countDown slow-started)
-                                              slow-gate)))
+                                              slow-gate)
+                                            :description "Slow"))
         {:keys [conn send! decoded]} (harness ctx)]
     ;; Start an async request with wire id 1, then a subscriptions/listen with the same wire id 1.
     (send! {:jsonrpc "2.0" :id 1 :method "tools/call"

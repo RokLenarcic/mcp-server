@@ -198,9 +198,10 @@
       (log/warn e "Failed to send list change notification:" method))))
 
 (defn- resources-list-changed? [old-handlers new-handlers]
-  (when (not= (:resource-templates old-handlers) (:resource-templates new-handlers))
-    (let [res (or (:resources new-handlers) (:resources old-handlers))]
-      (or (nil? res) (resources/supports-list-changed? res)))))
+  (when (or (not= (:resources old-handlers) (:resources new-handlers))
+            (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
+    (let [provider (or (:resources-provider new-handlers) (:resources-provider old-handlers))]
+      (or (nil? provider) (resources/list-changed-supported? provider)))))
 
 (defn change-watcher
   "Watcher function that monitors session changes and sends notifications to client."

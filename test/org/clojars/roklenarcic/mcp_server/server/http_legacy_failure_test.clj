@@ -38,7 +38,7 @@
   (let [sessions (legacy/memory-sessions-store)
         context (atom {::mcp/serde serde
                        ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
-        handler (http/ring-handler context sessions {})
+        handler (http/ring-handler context {:legacy-sessions sessions})
         session-id (get-in (handler (request "initialize")) [:headers "Mcp-Session-Id"])
         {:keys [status headers]} (handler {:request-method :get
                                            :headers {"mcp-session-id" session-id
@@ -53,8 +53,9 @@
   (let [sessions (legacy/memory-sessions-store)
         context (atom {::mcp/serde serde
                        ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
-        handler (http/ring-handler context sessions
-                                   {:client-req-timeout-ms 3000
+        handler (http/ring-handler context
+                                   {:legacy-sessions sessions
+                                    :client-req-timeout-ms 3000
                                     :prefer-sse? true
                                     :max-request-body-bytes 1024
                                     :sse-keep-alive-ms 50
@@ -87,7 +88,7 @@
             result (CompletableFuture.)
             context (atom {::mcp/serde serializer
                            ::mcp/dispatch-table {"initialize" [(fn [& _] result) :request]}})
-            handler (http/ring-handler context sessions {})
+            handler (http/ring-handler context {:legacy-sessions sessions})
             response (promise)
             run (future
                   (try
@@ -191,7 +192,7 @@
         (let [sender-cleared? (not (contains? @(:session ss1) ::mcp/send-to-client))
               sent-after (atom [])]
           (swap! (:session ss1) assoc ::mcp/send-to-client #(swap! sent-after conj %))
-          (server/add-tool (:session ss1) (server/tool "late" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
+          (server/add-tool (:session ss1) (server/tool "late" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d"))
           (is (= {:status 200
                   :os nil
                   :os-closed? true
@@ -357,7 +358,7 @@
     (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout-ms nil})
           context (atom {::mcp/serde serde
                          ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
-          handler (http/ring-handler context sessions {})
+          handler (http/ring-handler context {:legacy-sessions sessions})
           r1 (handler (request "initialize"))
           r2 (handler (request "initialize"))
           sid1 (get-in r1 [:headers "Mcp-Session-Id"])]
@@ -383,7 +384,7 @@
         (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout-ms 25 :cleanup-interval-ms 1000})
               context (atom {::mcp/serde serde
                              ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
-              handler (http/ring-handler context sessions {})
+              handler (http/ring-handler context {:legacy-sessions sessions})
               r1 (handler (request "initialize"))
               sid1 (get-in r1 [:headers "Mcp-Session-Id"])
               ss1 (legacy/get-session sessions sid1)

@@ -251,19 +251,20 @@
 
 (deftest legacy-http-cancellation-and-delete-test
   (let [serde (charred/serde {})
-        template (server/make-session (server/server-info "Legacy" "1.0" nil) serde {})
+        template (server/create-server (server/server-info "Legacy" "1.0" nil) serde {})
         sessions (legacy-http/memory-sessions-store)
-        handler (http/ring-handler template sessions {})
+        handler (http/ring-handler template {:legacy-sessions sessions})
         pending (atom {})
         reasons (atom {})
         _ (server/add-tool template
-                           (server/tool "wait" "Waits" (server/obj-schema nil {:key (server/str-schema "k" nil)} [:key])
+                           (server/tool "wait" (server/obj-schema nil {:key (server/str-schema "k" nil)} [:key])
                                         (fn [exchange {:keys [key]}]
                                           (let [p (CompletableFuture.)]
                                             (swap! pending assoc key p)
                                             (.thenAccept (c/cancelled-future exchange)
                                                          #(swap! reasons assoc key %))
-                                            p))))
+                                            p))
+                                        :description "Waits"))
         post-req (fn [sid body]
                    {:request-method :post
                     :headers (cond-> {"content-type" "application/json"

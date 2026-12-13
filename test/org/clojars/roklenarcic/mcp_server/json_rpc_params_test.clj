@@ -11,7 +11,7 @@
   "Handles a JSON-RPC message against an initialized legacy session."
   ([message] (call (server/make-dispatch) message))
   ([dispatch message]
-   (let [session (server/make-session (server/server-info "t" "1" nil) serde {} dispatch)]
+   (let [session (server/create-server (server/server-info "t" "1" nil) serde {} dispatch)]
      (swap! session assoc ::mcp/initialized? true)
      (rpc/handle-parsed (rpc/parse-string (rpc/json-serialize serde message) serde)
                         (rpc/dispatch-for (::mcp/dispatch-table @session) false)

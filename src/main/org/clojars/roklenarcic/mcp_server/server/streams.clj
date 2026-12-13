@@ -224,7 +224,7 @@
    installing a change-watcher. Both are removed when `run` returns.
 
    Parameters:
-   - session-atom: atom containing the session state (from `server/make-session`)
+   - server-context: atom containing the server context (from `server/create-server`)
    - is: InputStream to read JSON-RPC messages from
    - os: OutputStream to write JSON-RPC responses to
    - opts: options map containing:

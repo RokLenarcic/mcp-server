@@ -9,7 +9,6 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
@@ -18,8 +17,8 @@
 (defn- context
   ([] (context {}))
   ([opts]
-   (server/make-session (server/server-info "S" "1" nil) (json/serde {})
-                        (update opts ::mcp/handlers #(merge {:tools {"t" {}}} %)))))
+   (server/create-server (server/server-info "S" "1" nil) (json/serde {})
+                         (update opts ::mcp/handlers #(merge {:tools {"t" {}}} %)))))
 
 (defn- listen
   ([context sender] (listen context sender nil))
@@ -96,7 +95,7 @@
         uri "file:///a"
         invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/send-to-client (fn [event] (swap! sent conj event))}
                                       {:notifications %})]
-    (server/set-resources-handler ctx (lookup/lookup-map true))
+    (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
     (is (= {:result (c/invalid-params {:limit 2} "Too many resource URIs in subscription") :sent []}
            {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
     (let [done (invoke {"resourceSubscriptions" [uri uri]
@@ -264,8 +263,8 @@
 (deftest queued-stdio-listener-after-eof-test
   (let [queued (promise)
         executor (reify Executor (execute [_ task] (deliver queued task)))
-        ctx (server/make-session (server/server-info "S" "1" nil) (json/serde {}) {}
-                                 (server/add-async-to-dispatch (server/make-dispatch) executor))
+        ctx (server/create-server (server/server-info "S" "1" nil) (json/serde {}) {}
+                                  (server/add-async-to-dispatch (server/make-dispatch) executor))
         sender-removed (promise)
         output (ByteArrayOutputStream.)
         message (str "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\","
@@ -374,7 +373,7 @@
                           :banned (c/->JSONRPCError -32001 "Forbidden" nil)
                           :alice (update accepted "resourceSubscriptions"
                                          (fn [uris] (filterv #(= "file:///public" %) uris)))))})
-        _ (server/set-resources-handler ctx (lookup/lookup-map true))
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         alice-sent (atom [])
         banned-sent (atom [])
         banned (modern-listen ctx {::mcp/request-id 1 ::mcp/send-to-client #(swap! banned-sent conj %) :user :banned}
@@ -403,7 +402,7 @@
                           (if (= :secret (:visibility (:meta event)))
                             (get @decisions user :skip)
                             :allow)))})
-        _ (server/set-resources-handler ctx (lookup/lookup-map true))
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         sent {:alice (atom []) :bob (atom []) :carol (atom []) :dave (atom [])}
         open (fn [id user]
                (modern-listen ctx {::mcp/request-id id ::mcp/send-to-client #(swap! (sent user) conj %) :user user}
@@ -450,7 +449,7 @@
                                            (reset! watched-tools (set (keys (get-in new [::mcp/handlers :tools]))))))
           (case trigger
             :explicit (server/notify-tools-list-changed ctx)
-            :watch (server/add-tool ctx (server/tool "new" "d" (server/obj-schema nil {} []) (fn [_ _] "ok"))))
+            :watch (server/add-tool ctx (server/tool "new" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d")))
           (let [first-event (first (reset-vals! received []))]
             (server/notify-tools-list-changed ctx)
             (is (= {:first-event [(if (= @failed-id 1) 2 1)]
@@ -466,7 +465,7 @@
 (deftest proactive-revocation-and-bus-ingress-test
   (let [ctx (context {mcp/auto-notify-list-changes? false
                       ::mcp/handlers {:tools {"t" {}} :prompts {"p" {}}}})
-        _ (server/set-resources-handler ctx (lookup/lookup-map true))
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         alice-sent (atom [])
         bob-sent (atom [])
         alice (modern-listen ctx {::mcp/request-id 1 ::mcp/send-to-client #(swap! alice-sent conj %) :user :alice}
@@ -475,7 +474,7 @@
         bob (modern-listen ctx {::mcp/request-id 2 ::mcp/send-to-client #(swap! bob-sent conj %) :user :bob}
                            {:toolsListChanged true :resourceSubscriptions ["file:///a"]})]
     ;; auto-notify-list-changes? false suppresses local add-tool notifications
-    (server/add-tool ctx (server/tool "t2" "d" (server/obj-schema nil {} []) (fn [_ _] "ok")))
+    (server/add-tool ctx (server/tool "t2" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d"))
     ;; Explicit bus ingress delivers list changes for all kinds
     (server/notify-tools-list-changed ctx)
     (server/notify-prompts-list-changed ctx)
@@ -532,7 +531,7 @@
 
 (deftest multiplexed-outbound-mailbox-test
   (let [ctx (context)
-        _ (server/set-resources-handler ctx (lookup/lookup-map true))
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         reg (::mcp/subscriptions @ctx)
         written (atom [])
         in-flight-cb (atom nil)
@@ -604,7 +603,7 @@
     (let [make-batch-harness
           (fn [sub-id]
             (let [ctx (context)
-                  _ (server/set-resources-handler ctx (lookup/lookup-map true))
+                  _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
                   reg (::mcp/subscriptions @ctx)
                   batches (atom [])
                   in-flight-cb (atom nil)
@@ -675,7 +674,7 @@
                                                 ::mcp/outbound-batch? true}
                                            {:notifications {:toolsListChanged true}})]
     (server/notify-tools-list-changed ctx)
-    (server/add-tool ctx (server/tool "t2" "d" (server/obj-schema nil {} []) (fn [_ _] "ok")))
+    (server/add-tool ctx (server/tool "t2" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d"))
     (is (= {:broken-done (c/internal-error nil "Failed to deliver subscription notification")
             :healthy-open? true
             :active-listeners 1
@@ -766,7 +765,7 @@
 
 (deftest unsubscribe-evicts-queued-pending-events-test
   (let [ctx (context)
-        _ (server/set-resources-handler ctx (lookup/lookup-map true))
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         reg (::mcp/subscriptions @ctx)
         written (atom [])
         in-flight-cb (atom nil)
@@ -814,8 +813,8 @@
                             (throw (ex-info "Serialization failed" {}))
                             (rpc/json-serialize base-serde v)))
                         (json-deserialize [_ s] (rpc/json-deserialize base-serde s)))
-        ctx (server/make-session (server/server-info "S" "1" nil) failing-serde
-                                 {::mcp/handlers {:tools {"t" {}}}})
+        ctx (server/create-server (server/server-info "S" "1" nil) failing-serde
+                                  {::mcp/handlers {:tools {"t" {}}}})
         reg (::mcp/subscriptions @ctx)
         in-flight-cb (atom nil)
         mb (mailbox/create {:write-async-fn (fn [item succeed _]

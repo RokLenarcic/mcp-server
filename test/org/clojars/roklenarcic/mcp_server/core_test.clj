@@ -9,20 +9,20 @@
 
 (deftest resource-desc-test
   (are [args expected] (= expected (apply c/resource-desc args))
-    ["file:///test.txt" "Test File" "A test file" "text/plain" nil]
+    ["file:///test.txt" "Test File" :description "A test file" :mime-type "text/plain"]
     {:description "A test file"
      :mimeType "text/plain"
      :name "Test File"
      :uri "file:///test.txt"}
 
-    ["http://example.com" "Web Resource" nil "application/json"
-     {:audience [:user :assistant] :priority 1.0}]
+    ["http://example.com" "Web Resource" :mime-type "application/json"
+     :annotations {:audience [:user :assistant] :priority 1.0}]
     {:annotations {:audience ["user" "assistant"] :priority 1.0}
      :mimeType "application/json"
      :name "Web Resource"
      :uri "http://example.com"}
 
-    ["file:///test.txt" "test_file" "A test file" "text/plain" nil :title "Friendly Test File"]
+    ["file:///test.txt" "test_file" :description "A test file" :mime-type "text/plain" :title "Friendly Test File"]
     {:description "A test file"
      :mimeType "text/plain"
      :name "test_file"
@@ -75,8 +75,8 @@
           annotations {:priority 0.5 :audience ["user"] :lastModified "2026-08-01T00:00:00Z"}
           metadata {"example.org/label" "link"}
           icons [{:src "https://example.org/icon.png"}]
-          descriptor (c/resource-desc uri "bar" "Configuration file" "application/json" annotations
-                                      :title "Bar Config" :size 0 :icons icons :_meta metadata)
+          descriptor (c/resource-desc uri "bar" :description "Configuration file" :mime-type "application/json"
+                                      :annotations annotations :title "Bar Config" :size 0 :icons icons :_meta metadata)
           expected (assoc descriptor :type "resource_link")]
       (is (= expected
              (c/resource-link descriptor)

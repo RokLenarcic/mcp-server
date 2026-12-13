@@ -7,9 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.core.protocols :as ring])
@@ -162,10 +160,10 @@
 (deftest async-sse-stalled-subscriber-does-not-block-add-tool-or-healthy-subscriber-test
   (let [executor (Executors/newFixedThreadPool 2)]
     (try
-      (let [template (doto (server/make-session (server/server-info "Fanout" "1" nil) (json/serde {}) {})
-                       (server/set-resources-handler (lookup/lookup-map true))
-                       (server/add-tool (server/tool "t0" "d" (server/obj-schema nil {} []) (fn [_ _] "x"))))
-            handler (http/ring-handler template (legacy-http/memory-sessions-store)
+      (let [template (doto (server/create-server (server/server-info "Fanout" "1" nil) (json/serde {}) {})
+                       (server/add-resource (server/resource-spec "file:///a" "a" (constantly "x")))
+                       (server/add-tool (server/tool "t0" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d")))
+            handler (http/ring-handler template
                                        {:sse-executor executor :sse-buffer-size 2 :sse-keep-alive-ms 0})
             listen-req (fn [id]
                          {:request-method :post
@@ -213,7 +211,7 @@
         (ring/write-body-to-stream (:body (deref resp1 2000 nil)) nil stalled-os)
         (ring/write-body-to-stream (:body (deref resp2 2000 nil)) nil healthy-os)
         (let [add-tool! (fn [n]
-                          (server/add-tool template (server/tool (str "t" n) "d" (server/obj-schema nil {} []) (fn [_ _] "x"))))]
+                          (server/add-tool template (server/tool (str "t" n) (server/obj-schema nil {} []) (fn [_ _] "x") :description "d")))]
           (add-tool! 1)
           (is (.await stalled-entered 2 TimeUnit/SECONDS))
           (is (.await healthy-notified 2 TimeUnit/SECONDS))
@@ -248,11 +246,11 @@
 (deftest sse-subscription-batches-pending-events-into-single-flush-test
   (let [executor (Executors/newSingleThreadExecutor)
         serde (json/serde {})
-        template (server/make-session (server/server-info "S" "1" nil) serde {})]
+        template (server/create-server (server/server-info "S" "1" nil) serde {})]
     (try
-      (server/set-resources-handler template (lookup/lookup-map true))
-      (server/add-tool template (server/tool "t0" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
-      (let [handler (http/ring-handler template (legacy-http/memory-sessions-store)
+      (server/add-resource template (server/resource-spec "file:///a" "a" (constantly "x")))
+      (server/add-tool template (server/tool "t0" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d"))
+      (let [handler (http/ring-handler template
                                        {:sse-keep-alive-ms 0
                                         :sse-executor executor
                                         :sse-buffer-size 8})
@@ -403,7 +401,7 @@
     (let [failure (ex-info "Response preparation failed" {})
           result (CompletableFuture.)
           callbacks (atom [])
-          handler (http/ring-handler (atom {}) (legacy-http/memory-sessions-store) {})]
+          handler (http/ring-handler (atom {}))]
       (when already-failed? (.completeExceptionally result failure))
       (with-redefs [http/handle-common (fn [& _] result)]
         (handler {} #(swap! callbacks conj [:respond %])

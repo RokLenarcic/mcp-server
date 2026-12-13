@@ -35,24 +35,27 @@
    2. If not found, fall back to the general completion handler
    3. If no handlers are available, return an error
 
+   Both specific and default completion handlers have the uniform 2-arity
+   signature `(fn [request {:keys [ref argument context]}] ...)` receiving the
+   MCP wire `completion/complete` params (without `:_meta`).
+
    Parameters:
-   - rpc-session: the session atom
+   - server-context: the server context (or legacy session) atom
    - params: completion request parameters containing:
      - :ref: map with :type identifying what to complete. The target is :name
        for prompt refs and :uri for resource refs (ref/resource)
      - :argument: map with :name and :value of the argument being completed
      - :context: optional map with previously-resolved arguments under :arguments
-       (MCP 2025-06-18); forwarded as the trailing positional argument to
-       user-defined handlers, or nil when absent.
+       (MCP 2025-06-18)
 
    Returns a completion response or error."
-  [rpc-session req-meta {:keys [ref argument context] :as params}]
-  (let [{:keys [completions def-completion]} (mcp/handlers @rpc-session)
+  [server-context req-meta {:keys [ref argument context] :as params}]
+  (let [{:keys [completions def-completion]} (mcp/handlers @server-context)
         supported? (or (some? def-completion) (boolean (seq completions)))]
     (cond
       (not supported?)
       (do (log/info "Completion requested but completions are not supported")
-          ((rpc/method-not-found-handler "completion/complete") rpc-session req-meta params))
+          ((rpc/method-not-found-handler "completion/complete") server-context req-meta params))
 
       (not (map? ref))
       (c/invalid-params "Param 'ref' must be an object")
@@ -65,23 +68,17 @@
 
       :else
       (let [{:keys [name type uri]} ref
-            target (if (= "ref/resource" type) uri name)]
+            target (if (= "ref/resource" type) uri name)
+            input (dissoc params :_meta)]
         (log/trace "Processing completion request - type:" type "target:" target "argument:" (:name argument))
         (log/trace "Completion argument value:" (:value argument))
 
-        ;; Try specific completion handler first
-        (if-let [handler (get completions [type target])]
-          (do (log/trace "Found specific completion handler for" type "/" target)
-              (-> (common/invoke rpc-session req-meta params
-                                 #(handler % (:name argument) (:value argument) context))
+        (if-let [handler (or (get completions [type target]) def-completion)]
+          (do (log/trace "Invoking completion handler for" type "/" target)
+              (-> (common/invoke server-context req-meta params #(handler % input))
                   (papply completion-result)))
-          (if def-completion
-            (do (log/trace "Using general completion handler for" type "/" target)
-                (-> (common/invoke rpc-session req-meta params
-                                   #(def-completion % type target (:name argument) (:value argument) context))
-                    (papply completion-result)))
-            (do (log/info "No completion handler found for" type "/" target)
-                (log/trace "Available specific completions:" (keys completions))
-                (c/invalid-params (format "Completion %s/%s not found" type target)))))))))
+          (do (log/info "No completion handler found for" type "/" target)
+              (log/trace "Available specific completions:" (keys completions))
+              (c/invalid-params (format "Completion %s/%s not found" type target))))))))
 
 (def handler do-completion)

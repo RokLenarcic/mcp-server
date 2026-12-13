@@ -108,31 +108,31 @@ Here's a complete weather service example:
 
 (def tool (server/tool
             "get_current_weather"
-            "Reports current weather based on the location"
             (server/obj-schema nil
                                {:location (server/str-schema "Location of interest" nil)}
                                ["location"])
-            get-weather))
+            get-weather
+            :description "Reports current weather based on the location"))
 
 (defn start []
-  ;; Create template session
-  (let [session (-> (server/make-session
-                      ;; plug in some general server config
-                      server-info
-                      ;; pick a JSON serialization implementation
-                      (json/serde {})
-                      ;; additional context in the sessions
-                      {})
-                    ;; add a tool to that
-                    (server/add-tool tool))]
+  ;; Create server context
+  (let [server (-> (server/create-server
+                    ;; plug in some general server config
+                    server-info
+                    ;; pick a JSON serialization implementation
+                    (json/serde {})
+                    ;; additional server context
+                    {})
+                   ;; add a tool to it
+                   (server/add-tool tool))]
     ;; Start STDIO server
-    (server/start-server-on-streams session System/in System/out {})))
+    (server/start-server-on-streams server System/in System/out {})))
 ```
 
 This creates a mock weather service that communicates over STDIO. The key components are:
 
 - **JSON serialization**: We chose Charred for JSON handling
-- **Session creation**: Created a session and added our tool
+- **Server creation**: Created a server context and added our tool
 - **Transport**: Started a stream-based server on stdin/stdout
 
 See the [runnable examples](examples/README.md) for legacy and modern
@@ -160,14 +160,14 @@ versions, pass a non-empty subset of the table above in the server context:
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server :as mcp])
 
-(server/make-session info (json/serde {})
-                     {mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
+(server/create-server info (json/serde {})
+                      {mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
 ```
 
 The selection applies to both HTTP and stdio, and `server/discover` advertises
 only the enabled versions, newest first. Unknown versions and empty selections
 are rejected when creating the context. For modern-only HTTP, enable only
-`"2026-07-28"` and pass `nil` as the legacy session store to `http/ring-handler`.
+`"2026-07-28"`; `http/ring-handler` skips creating a legacy session store automatically.
 
 ### How the library handles both eras
 
@@ -225,20 +225,18 @@ This example is for a local endpoint used by CLI and desktop clients:
 ```clojure
 (ns example.http-server
   (:require [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]))
 
 (defn start []
-  (let [session (-> (server/make-session
-                      (server/server-info "My Service" "1.0.0" "Description")
-                      (json/serde {})
-                      {})
-                    (server/add-tool my-tool))
-        sessions (legacy-http/memory-sessions-store)
-        handler (http/ring-handler session sessions
-                                    {:allowed-hosts ["127.0.0.1" "localhost"]
-                                     :allowed-origins []})]
+  (let [server (-> (server/create-server
+                    (server/server-info "My Service" "1.0.0" "Description")
+                    (json/serde {})
+                    {})
+                   (server/add-tool my-tool))
+        handler (http/ring-handler server
+                                   {:allowed-hosts ["127.0.0.1" "localhost"]
+                                    :allowed-origins []})]
     ;; Mount `handler` in a Ring-compatible server bound to 127.0.0.1.
     handler))
 ```
@@ -398,7 +396,7 @@ A few interactions worth knowing:
 ### Resource limits
 
 Set `mcp/max-subscription-listeners` and `mcp/max-subscription-uris` in the
-context map passed to `server/make-session` (`mcp` is an alias for
+context map passed to `server/create-server` (`mcp` is an alias for
 `org.clojars.roklenarcic.mcp-server`). The defaults are **1024 active modern
 listeners server-wide** (shared across HTTP and WebSocket connections) and
 **1024 requested URI entries per listener**, including duplicates. At capacity,
@@ -464,7 +462,7 @@ The wrapper supports both Ring handler arities:
          (respond unauthorized))))))
 
 ;; Mount this wrapped handler in your Ring server.
-(wrap-oauth (http/ring-handler session sessions {}) authenticate)
+(wrap-oauth (http/ring-handler server) authenticate)
 ```
 
 To restrict a particular tool, wrap its handler before registering it. Use
@@ -482,10 +480,11 @@ middleware. The identity is request-local; don't read it from client-supplied
         (handler request arguments)
         (core/tool-error (core/text-content "Administrator access required"))))))
 
-(server/add-tool session
-  (server/tool "admin-status" "Show administrative status"
+(server/add-tool server
+  (server/tool "admin-status"
                (server/obj-schema nil {} [])
-               (wrap-admin (fn [_ _] "Service is healthy"))))
+               (wrap-admin (fn [_ _] "Service is healthy"))
+               :description "Show administrative status"))
 ```
 
 Here `::principal` is an application-owned key; use the same namespaced key in
@@ -556,9 +555,9 @@ Optional JSON Schema validator adapters live under
 
 ## Session Management
 
-`server/make-session` creates the mutable server context atom. It holds server
+`server/create-server` creates the mutable server context atom. It holds server
 configuration, tools, prompts, resources, and application data such as database
-pools or a session store.
+pools or stores.
 
 - **Modern:** all requests served by an instance share this atom, exposed through
   `core/context`. On HTTP this includes different clients. Mutations persist
@@ -589,8 +588,8 @@ The context atom holds two registries with different responsibilities:
 
 | Context key | Purpose | Configuration API |
 |---|---|---|
-| `mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/make-session` |
-| `mcp/handlers` | Holds application tools, prompts, resource providers/templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/set-resources-handler`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
+| `mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/create-server` |
+| `mcp/handlers` | Holds application tools, prompts, static resources / custom resource provider, templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/add-resource`, `server/set-resources-provider`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
 
 For example, a tool call follows this path:
 
@@ -674,14 +673,9 @@ request supplied to you.
 #### Background resource notifications
 
 Background jobs and watchers do not need a request object to report resource
-changes. With the current API, pass the shared server context atom to
+changes. Pass the shared server context atom (or live legacy session atom) to
 `server/notify-resource-changed` for a content update or to
 `server/notify-resources-list-changed` for a list change.
-
-In the [proposed provider-owned design](doc/resource-lookup.md#proposed-provider-owned-delivery),
-background code would report content changes to the resource provider through
-its own API or event source. The provider would select subscribers and send
-through the notification targets it retained when they subscribed.
 
 ### Supporting Both Eras
 
@@ -718,12 +712,14 @@ tool schemas and start the transport without requiring heavy namespaces upfront:
 
 ```clojure
 ;; Do not :require my.app.tools in the entrypoint namespace.
-(server/tool "search" "Search documents" search-schema
-             (server/warm-handler 'my.app.tools/search))
+(server/tool "search" search-schema
+             (server/warm-handler 'my.app.tools/search)
+             :description "Search documents")
 
-(server/tool "export_pdf" "Export PDF" export-schema
+(server/tool "export_pdf" export-schema
              (server/cold-handler
-               (fn [] ((requiring-resolve 'my.app.export/make-handler) {:dpi 300}))))
+               (fn [] ((requiring-resolve 'my.app.export/make-handler) {:dpi 300})))
+             :description "Export PDF")
 ```
 
 - `server/cold-handler` resolves on first invocation and caches the result.
@@ -734,7 +730,7 @@ tool schemas and start the transport without requiring heavy namespaces upfront:
 
 Targets can be a namespace-qualified symbol (resolved via `requiring-resolve`)
 or a 0-arg factory function returning a callable handler. Both wrappers work
-anywhere a handler is accepted (tools, prompts, lookup resources, completions,
+anywhere a handler is accepted (tools, prompts, static resources, completions,
 roots callbacks, and custom dispatch methods).
 
 See the [Lazy Handlers Guide](doc/lazy-handlers.md) for warmup lifecycle,
@@ -766,24 +762,25 @@ Your handlers can return RPC error objects that will be sent to clients. Use the
 Tools can be added or removed from both template sessions and live sessions. When you modify a live session's tool list, the client automatically receives a notification.
 
 ```clojure
-(defn get-weather [exchange arguments] ...)
+(defn get-weather [request arguments] ...)
 
 (def tool (server/tool
             "get_current_weather"
-            "Reports current weather based on the location"
             (server/obj-schema nil
                                {:location (server/str-schema "Location of interest" nil)}
                                ["location"])
-            get-weather))
+            get-weather
+            :description "Reports current weather based on the location"))
 
-;; Add or remove tools (returns the session atom)
-(server/add-tool session tool)
-(server/remove-tool session "get_current_weather")
-;; Client is automatically notified of changes
+;; Add or remove tools (returns the server context atom)
+(server/add-tool server tool)
+(server/remove-tool server "get_current_weather")
+;; Subscribed clients are automatically notified of changes
 ```
 
-`server/tool` accepts the following optional keyword arguments (MCP 2025-06-18):
+`server/tool` accepts the following optional keyword arguments:
 
+- `:description` — human-readable description of what the tool does.
 - `:title` — human-readable display name; clients SHOULD prefer it over `name`.
 - `:annotations` — tool behavior hints map (`:readOnlyHint`, `:destructiveHint`,
   `:idempotentHint`, `:openWorldHint`); build it with `server/tool-annotations`.
@@ -795,9 +792,9 @@ Tools can be added or removed from both template sessions and live sessions. Whe
 ```clojure
 (server/tool
   "get_current_weather"
-  "Reports current weather based on the location"
   schema
   get-weather
+  :description "Reports current weather based on the location"
   :title "Current Weather"
   :annotations (server/tool-annotations :read-only-hint true)
   :_meta {"com.example/cost-tier" "premium"})
@@ -902,8 +899,9 @@ inline:
 
 ;; Reuse the same descriptor in resources/list and in a tool result
 (def report (core/resource-desc "file:///report.pdf" "report"
-                                "Quarterly report for review" "application/pdf"
-                                {:priority 0.8 :audience [:user]}
+                                :description "Quarterly report for review"
+                                :mime-type "application/pdf"
+                                :annotations {:priority 0.8 :audience [:user]}
                                 :title "Q4 Report"
                                 :size 12000
                                 :_meta {"com.example/owner" "finance"}))
@@ -926,9 +924,8 @@ return both displayable content and a structured payload. Use
 (def weather-tool
   (server/tool
     "get_current_weather"
-    "Reports current weather based on the location"
     location-schema
-    (fn [exchange {:keys [location]}]
+    (fn [request {:keys [location]}]
       (let [result {:location location
                     :temperature 18
                     :condition "sunny"}]
@@ -940,6 +937,7 @@ return both displayable content and a structured payload. Use
           :structured result
           ;; Optional :_meta on the result envelope
           :_meta {"com.example/source" "weather.com"})))
+    :description "Reports current weather based on the location"
     :output-schema (server/obj-schema
                      "Weather observation"
                      {:location (server/str-schema "Location" nil)
@@ -954,33 +952,38 @@ above; you only need `core/tool-result` when you also want to send
 
 ## Prompts
 
-Prompts work similarly to tools - they can be added or removed from sessions with automatic client notification:
+Prompts work similarly to tools — build a wire-shaped spec with `server/prompt`
+and `server/prompt-arg`, and register it with `server/add-prompt`:
 
 ```clojure
-(defn code-review [exchange arguments]
+(defn code-review [request arguments]
   ...)
 
-(def prompt (server/prompt "code_review" "Request Code Review"
-                           {:code "Code to review"}
-                           {}
-                           code-review))
+(def prompt
+  (server/prompt "code_review" code-review
+                 :description "Request Code Review"
+                 :arguments [(server/prompt-arg "code"
+                                                :description "Code to review"
+                                                :required true
+                                                :title "Source Code")]))
 
-(server/add-prompt session prompt)
-(server/remove-prompt session "code_review")
+(server/add-prompt server prompt)
+(server/remove-prompt server "code_review")
 ```
 
-`server/prompt` accepts the following optional keyword arguments
-(MCP 2025-06-18):
+`server/prompt` accepts the following optional keyword arguments:
 
+- `:description` — description of the prompt.
+- `:arguments` — vector of wire-shaped `PromptArgument` maps (see `server/prompt-arg`).
 - `:title` — human-readable display name; clients SHOULD prefer it over `name`.
 - `:_meta` — map of arbitrary metadata to attach to the prompt. Keys under
   `:_meta` are preserved verbatim on the wire.
+- `:icons` — vector of icon maps (see `server/icon`).
 
 ```clojure
-(server/prompt "code_review" "Request Code Review"
-               {:code "Code to review"}
-               {}
-               code-review
+(server/prompt "code_review" code-review
+               :description "Request Code Review"
+               :arguments [(server/prompt-arg "code" :description "Code to review" :required true)]
                :title "Code Review"
                :_meta {"com.example/category" "engineering"})
 ```
@@ -1010,33 +1013,42 @@ messages / content blocks / strings:
 
 ## Resources
 
-Resource support is added by setting a resource handler that implements the `Resources` protocol:
+Static resources work out of the box using `server/resource-spec` and `server/add-resource` (advertising `{:subscribe true :listChanged true}` automatically):
 
 ```clojure
-(server/set-resources-handler session resources)
+(server/add-resource server
+                     (server/resource-spec "file:///report.pdf" "report"
+                                           (fn [request {:keys [uri]}]
+                                             (core/resource (slurp-report uri) "application/pdf" uri))
+                                           :description "Quarterly report"
+                                           :mime-type "application/pdf"
+                                           :title "Q4 Report"
+                                           :_meta {"com.example/owner" "finance"}))
+
+(server/remove-resource server "file:///report.pdf")
 ```
 
-Currently, one implementation is provided:
-- [Lookup Map Resources](doc/resource-lookup.md)
+For custom dynamic backends (databases, filesystems, external APIs), implement
+`resources/Resources` (and optionally `resources/ResourceListing`,
+`resources/ResourceSubscriptions`, and `legacy/LegacyResourceSubscriptions`) and
+install the provider with:
+
+```clojure
+(server/set-resources-provider server my-provider)
+```
+
+Static resources and custom providers are mutually exclusive. See
+[Static Resources & Custom Resource Providers](doc/resource-lookup.md) for details.
 
 ### Resource Descriptions
 
-Use `core/resource-desc` to declare a resource entry. MCP 2025-06-18 adds
-two optional fields:
-
-- `:title` — human-readable display name; clients SHOULD prefer it over `name`.
-- `:_meta` — map of arbitrary metadata preserved verbatim on the wire.
-
-Pass an annotations map (or `nil`) as the fifth argument. You can also
-specify `:size` in bytes and `:icons`, and reuse the descriptor with
-`core/resource-link`.
+Use `core/resource-desc` to build a resource descriptor map (for custom
+`ResourceListing` providers or `core/resource-link`):
 
 ```clojure
-(core/resource-desc "file:///report.pdf"
-                    "report"
-                    "Quarterly report"
-                    "application/pdf"
-                    nil
+(core/resource-desc "file:///report.pdf" "report"
+                    :description "Quarterly report"
+                    :mime-type "application/pdf"
                     :title "Q4 Report"
                     :_meta {"com.example/owner" "finance"})
 ```
@@ -1082,9 +1094,10 @@ to that resource with `apps/meta`:
 (apps/html-resource player-uri html
   :connect-domains ["https://paulrosen.github.io"])
 
-(server/tool "show_player" "Open the soundfont player"
+(server/tool "show_player"
   (server/obj-schema nil {} [])
   (fn [_ _] "Soundfont player") ; text fallback for clients without Apps
+  :description "Open the soundfont player"
   :_meta (apps/meta player-uri))
 ```
 
@@ -1103,41 +1116,36 @@ artifact. See the [ClojureScript MCP Apps guide](doc/apps-cljs.md) for setup.
 
 ## Resource Templates
 
-Resource templates define URI patterns for dynamically resolved resources. They can be added or removed from sessions:
+Resource templates define URI patterns for dynamically resolved resources. Build
+a wire-shaped spec with `server/resource-template` and register it with
+`server/add-resource-template`:
 
 ```clojure
-(server/add-resource-template session 
-                              "file:///{temp}.txt" 
-                              "general_file" 
-                              "General file template" 
-                              "text/plain"
-                              {:audience [:user :assistant]
-                               :priority 3.4})
+(server/add-resource-template server
+                              (server/resource-template "file:///{temp}.txt" "general_file"
+                                                        :description "General file template"
+                                                        :mime-type "text/plain"
+                                                        :annotations {:audience [:user :assistant]
+                                                                      :priority 3.4}))
 
-(server/remove-resource-template session "general_file")
+(server/remove-resource-template server "general_file")
 ```
 
 The annotations map (MCP `Annotations`) attaches metadata to the template:
 - `:audience` — who the resource is intended for (`:user`, `:assistant`, or both)
 - `:priority` — numeric priority hint for ordering (higher = more important)
 
-Adding a template whose name matches an existing template replaces it.
+Adding a template whose `:name` matches an existing template replaces it.
 
-`server/add-resource-template` also accepts the following optional keyword
-arguments (MCP 2025-06-18):
-
-- `:title` — human-readable display name; clients SHOULD prefer it over `name`.
-- `:_meta` — map of arbitrary metadata preserved verbatim on the wire.
+`server/resource-template` also accepts `:title`, `:_meta`, and `:icons`:
 
 ```clojure
-(server/add-resource-template session
-                              "file:///{temp}.txt"
-                              "general_file"
-                              "General file template"
-                              "text/plain"
-                              nil
-                              :title "General File"
-                              :_meta {"com.example/category" "filesystem"})
+(server/add-resource-template server
+                              (server/resource-template "file:///{temp}.txt" "general_file"
+                                                        :description "General file template"
+                                                        :mime-type "text/plain"
+                                                        :title "General File"
+                                                        :_meta {"com.example/category" "filesystem"}))
 ```
 
 ## Pagination
@@ -1147,7 +1155,7 @@ The `tools/list`, `prompts/list`, `resources/list`, and `resources/templates/lis
 To enable it, set a page size on the session using `server/set-page-size`:
 
 ```clojure
-(-> (server/make-session ...)
+(-> (server/create-server ...)
     (server/set-page-size 50)
     (server/add-tool my-tool))
 ```
@@ -1158,7 +1166,7 @@ When `mcp/page-size` is set, list responses include a `:nextCursor` field whenev
 
 The library can validate tool arguments against `:inputSchema` before invoking the handler. Validation is **opt-in** and disabled by default.
 
-The schema is the third argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
+The schema is the second argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
 
 You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters use the session's `JSONSerialization` instance; no separate JSON configuration is required. Each validator caches up to 128 compiled schemas, keyed by the schema and its JSON serializer. Invalid argument errors include the instance's JSON Pointer (`#` denotes the root).
 
@@ -1174,7 +1182,7 @@ NetworkNT 3.x uses Jackson 3 and requires Java 17 or later.
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
 
-(-> (server/make-session ...)
+(-> (server/create-server ...)
     (server/set-params-validator (nnt/validator)) ; Draft 2020-12 by default
     ;; Or use (nnt/validator {:draft :draft-07}) above.
     (server/add-tool my-tool))
@@ -1199,7 +1207,7 @@ metaschemas only; it never fetches external schemas.
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])
 
-(-> (server/make-session ...)
+(-> (server/create-server ...)
     (server/set-params-validator (skema/validator))
     (server/add-tool my-tool))
 ```
@@ -1217,7 +1225,7 @@ Harrel defaults to Draft 2020-12 when `$schema` is absent. The adapter uses Jack
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel])
 
-(-> (server/make-session ...)
+(-> (server/create-server ...)
     (server/set-params-validator (harrel/validator))
     (server/add-tool my-tool))
 ```
@@ -1259,23 +1267,25 @@ Any object satisfying the `SchemaValidator` protocol works. The `json-impl` para
 
 ## Completions
 
-Completions provide autocomplete functionality:
+Completions provide autocomplete functionality. Both targeted and default
+completion handlers use the uniform 2-arity signature
+`(fn [request {:keys [ref argument context]}] ...)`:
 
 ```clojure
-(defn completion [exchange name value context]
+(defn my-completion [request {:keys [ref argument context]}]
   (core/completion-result ["completion 1" "completion 2"]))
 
-;; Add completion for specific prompts or resources
-(server/add-completion session "ref/prompt" "test-prompt" completion)
-(server/remove-completion session "ref/prompt" "test-prompt")
+;; Add completion for a specific prompt (:prompt) or resource (:resource)
+(server/add-completion server (server/completion :prompt "test-prompt" my-completion))
+(server/remove-completion server :prompt "test-prompt")
 ```
 
-You can also set a general completion handler for unmatched requests:
+You can also set a default completion handler for unmatched requests:
 
 ```clojure
 (server/set-completion-handler
-  session
-  (fn [exchange ref-type ref-name name value context]
+  server
+  (fn [request {:keys [ref argument context]}]
     (core/completion-result ["completion 1" "completion 2"])))
 ```
 
@@ -1283,14 +1293,13 @@ You can also set a general completion handler for unmatched requests:
 
 Clients can include previously resolved arguments in a completion request so
 the server can suggest values based on earlier choices.
-The trailing `context` argument carries that map (or `nil` when the
-client did not include one). It is shaped like
-`{:arguments {:arg-name "value" ...}}`:
+The `:context` entry in the params map carries that map (or `nil` when absent),
+shaped like `{:arguments {:arg-name "value" ...}}`:
 
 ```clojure
-(defn city-completion [exchange name value context]
+(defn city-completion [request {:keys [argument context]}]
   (let [country (get-in context [:arguments :country])]
-    (core/completion-result (cities-in country value))))
+    (core/completion-result (cities-in country (:value argument)))))
 ```
 
 ## Titles and Metadata
@@ -1311,8 +1320,8 @@ and additional metadata. Some results also support metadata:
 | -------------------------------- | ----------------------------------- | -------- | -------- |
 | Tool definition                  | `server/tool`                       | yes      | yes      |
 | Prompt definition                | `server/prompt`                     | yes      | yes      |
-| Resource description             | `core/resource-desc`                | yes      | yes      |
-| Resource template                | `server/add-resource-template`      | yes      | yes      |
+| Resource description             | `core/resource-desc` / `server/resource-spec` | yes      | yes      |
+| Resource template                | `server/resource-template`          | yes      | yes      |
 | Resource link content            | `core/resource-link`                | yes      | yes      |
 | Text, image, audio content blocks  | `core/*-content`                    | n/a      | yes      |
 | Embedded resource block          | `core/embedded-content`             | n/a      | yes      |
@@ -1515,7 +1524,7 @@ returning `input-required` gets an internal error. Legacy handlers use
 `legacy/elicitation`, `legacy/sampling` and `legacy/list-roots` instead.
 
 ```clojure
-(server/tool "delete-files" "Deletes files" schema
+(server/tool "delete-files" schema
   (fn [request {:keys [paths]}]
     (if-let [{:keys [confirm]} (core/input-responses request)]
       (if (= "accept" (:action confirm))
@@ -1524,7 +1533,8 @@ returning `input-required` gets an internal error. Legacy handlers use
       (core/input-required
         {"confirm" (core/elicitation-input
                      "Delete these files?"
-                     (server/obj-schema nil {:ok (server/bool-schema "Confirm")} ["ok"]))}))))
+                     (server/obj-schema nil {:ok (server/bool-schema "Confirm")} ["ok"]))})))
+  :description "Deletes files")
 ```
 
 Input request constructors: `core/elicitation-input`, `core/elicitation-url-input`,
@@ -1804,7 +1814,7 @@ In a trusted development environment, opt into sending handler exception message
 to clients by aliasing `org.clojars.roklenarcic.mcp-server` as `mcp` and setting:
 
 ```clojure
-(server/make-session server-info serde {mcp/expose-error-messages? true})
+(server/create-server server-info serde {mcp/expose-error-messages? true})
 ```
 
 This applies to both protocol eras. Transport fallback errors, such as HTTP

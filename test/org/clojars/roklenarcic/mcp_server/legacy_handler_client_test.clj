@@ -38,15 +38,19 @@
   (are [supports? expected]
        (let [sent (atom [])
              res (when (some? supports?)
-                   (reify resources/Resources
+                   (reify
+                     resources/Resources
+                     (read-resource [_ _ _] nil)
+                     resources/ResourceListing
+                     (list-resources [_ _ _] {:resources []})
                      (supports-list-changed? [_] supports?)))
              session (atom {::mcp/initialized? true
                             ::mcp/serde serde
-                            ::mcp/handlers (cond-> {} res (assoc :resources res))
+                            ::mcp/handlers (cond-> {} res (assoc :resources-provider res))
                             ::mcp/send-to-client (fn [msg]
                                                    (swap! sent conj (:method (rpc/json-deserialize serde msg))))})]
          (add-watch session ::list-changes client/change-watcher)
-         (swap! session assoc-in [::mcp/handlers :resource-templates] [{:name "t" :uriTemplate "file:///{x}"}])
+         (swap! session assoc-in [::mcp/handlers :resource-templates] {"t" {:name "t" :uriTemplate "file:///{x}"}})
          (= expected @sent))
     false []
     true ["notifications/resources/list_changed"]

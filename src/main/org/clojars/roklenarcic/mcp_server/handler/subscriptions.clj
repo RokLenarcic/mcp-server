@@ -25,6 +25,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions.registry :as reg]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (java.util LinkedHashMap Map$Entry)
            (java.util.concurrent CompletableFuture ConcurrentHashMap Executor)
@@ -316,8 +317,14 @@
                                :event {:type :resource-updated :uri uri :meta (:meta opts)}}
                               opts)))))
 
+(defn- resources-list-changed? [oh nh]
+  (when (or (not= (:resources oh) (:resources nh))
+            (not= (:resource-templates oh) (:resource-templates nh)))
+    (let [provider (or (:resources-provider nh) (:resources-provider oh))]
+      (or (nil? provider) (resources/list-changed-supported? provider)))))
+
 (defn template-watcher
-  "Watch function for the session template atom; sends list changed
+  "Watch function for the server context atom; sends list changed
    notifications to modern listeners."
   [_ _ o n]
   (let [r (::mcp/subscriptions n)
@@ -327,7 +334,7 @@
                {:can-receive-event? pred})]
     (when (not= (:tools oh) (:tools nh)) (notify-list-changed r :tools opts))
     (when (not= (:prompts oh) (:prompts nh)) (notify-list-changed r :prompts opts))
-    (when (not= (:resource-templates oh) (:resource-templates nh)) (notify-list-changed r :resources opts))))
+    (when (resources-list-changed? oh nh) (notify-list-changed r :resources opts))))
 
 (defn close-where
   "Gracefully ends all subscriptions in `r` for which `(pred listener-view)`
@@ -505,12 +512,25 @@
     (validate-subscription-uris (get-key notifications "resourceSubscriptions")
                                 max-subscription-uris)))
 
-(defn- resolve-accepted-filter [session-map request notifications caps]
-  (let [base-accepted (accepted-filter notifications caps)]
-    (if-let [on-sub (mcp/on-subscribe session-map)]
-      (let [res (on-sub request base-accepted)]
-        (if (instance? JSONRPCError res) res (accepted-filter res caps)))
+(defn- filter-provider-uris [session-map request base-accepted caps]
+  (let [provider (get-in session-map [mcp/handlers :resources-provider])]
+    (if (and provider
+             (resources/subscriptions-supported? provider)
+             (contains? base-accepted "resourceSubscriptions"))
+      (let [res (resources/filter-subscriptions provider request (get base-accepted "resourceSubscriptions"))]
+        (if (instance? JSONRPCError res)
+          res
+          (accepted-filter (assoc base-accepted "resourceSubscriptions" res) caps)))
       base-accepted)))
+
+(defn- resolve-accepted-filter [session-map request notifications caps]
+  (let [base-accepted (filter-provider-uris session-map request (accepted-filter notifications caps) caps)]
+    (cond
+      (instance? JSONRPCError base-accepted) base-accepted
+      (mcp/on-subscribe session-map)
+      (let [res ((mcp/on-subscribe session-map) request base-accepted)]
+        (if (instance? JSONRPCError res) res (accepted-filter res caps)))
+      :else base-accepted)))
 
 (defn listen
   "Handles subscriptions/listen. Acknowledges the subscription, then keeps the

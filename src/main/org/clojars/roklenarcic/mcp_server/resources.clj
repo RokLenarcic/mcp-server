@@ -1,114 +1,108 @@
 (ns org.clojars.roklenarcic.mcp-server.resources
-  "This namespace defines the Resources protocol that provides the interface
-   for serving resource endpoints in an MCP server. Resources represent files,
-   data, or content that can be accessed by clients through URIs.")
+  "Composable protocols for custom dynamic resource providers in an MCP server.
+
+   For static or in-memory resources, use `server/resource-spec` and
+   `server/add-resource` directly without implementing a provider.
+
+   Custom providers implement `Resources` (for `resources/read`) and may
+   optionally compose:
+   - `ResourceListing` — to serve `resources/list` and declare list-change
+     notification support
+   - `ResourceSubscriptions` — to advertise and filter modern (2026-07-28)
+     `subscriptions/listen` resource URI subscriptions
+   - `legacy/LegacyResourceSubscriptions` — to support legacy (2025-*)
+     per-session `resources/subscribe` and `resources/unsubscribe` requests.")
 
 (defprotocol Resources
-  "Protocol for providing resource endpoints to an MCP server.
-   
-   This protocol defines the interface for resource providers that can:
-   - List available resources with optional pagination
-   - Serve individual resource content
-   - Support subscriptions for change notifications
-   - Handle resource lifecycle management
+  "Core protocol for custom resource providers serving `resources/read`.
 
-   Listing and lookup receive a `core/Request` (which also implements
-   `legacy/LegacyExchange` under legacy sessions).
-   The subscribe, unsubscribe and subscribed? methods are currently used only
-   for legacy subscriptions. Modern subscriptions/listen uses
-   supports-subscriptions? to advertise support and tracks accepted URIs in the
-   server's stream registry. Provider-specific listing and lookup rules do not
-   automatically apply to modern subscriptions.
-   
-   Implementations should handle thread safety and proper error reporting."
+   Methods receive a `core/Request` (which also implements `legacy/LegacyExchange`
+   under legacy sessions)."
+
+  (read-resource [this request uri]
+    "Reads the resource content for `uri`.
+
+     Parameters:
+     - this: the resource provider instance
+     - request: `core/Request` for accessing server/session context and metadata
+     - uri: string URI of the requested resource
+
+     Returns a resource read result, or a `CompletableFuture` of one:
+     - a plain wire `ReadResourceResult` map (`{:contents [...] :_meta ...}`),
+       resource contents map (`{:uri ... :text/:blob ...}`), String, `byte[]`,
+       `InputStream`, or collection of them
+     - `nil` when the resource does not exist (translated to Resource Not Found)
+     - a `JSONRPCError`
+     - a `core/input-required` result (MCP 2026-07-28 only)"))
+
+(defprotocol ResourceListing
+  "Optional protocol for custom resource providers that enumerate resources
+   for `resources/list` and optionally emit `notifications/resources/list_changed`.
+
+   Providers that do not implement `ResourceListing` return an empty resource
+   list for `resources/list` and advertise `:listChanged false`."
+
+  (list-resources [this request cursor]
+    "Lists available resources with optional pagination.
+
+     Parameters:
+     - this: the resource provider instance
+     - request: `core/Request` for accessing server/session context and metadata
+     - cursor: optional pagination cursor (string or nil)
+
+     Returns a map, `JSONRPCError`, or `CompletableFuture` of either. A result
+     map contains:
+     - :resources - vector of resource description maps (see `core/resource-desc`)
+     - :nextCursor - optional string cursor for the next page
+     - :_meta - optional result metadata
+     - :ttlMs and :cacheScope - optional cache settings for modern clients")
 
   (supports-list-changed? [this]
-    "Indicates whether this resource provider supports list change notifications.
-     
-     Returns true if the provider can notify clients when the list of available
-     resources changes, false otherwise. When true, clients can rely on
-     notifications instead of polling for resource list updates.
-     
-     Returns: boolean")
+    "Returns true if this provider emits `notifications/resources/list_changed`,
+     false otherwise."))
+
+(defprotocol ResourceSubscriptions
+  "Optional protocol for custom resource providers that support modern
+   (2026-07-28) `subscriptions/listen` resource URI subscriptions.
+
+   For legacy (2025-*) per-session `resources/subscribe` support, also implement
+   `org.clojars.roklenarcic.mcp-server.legacy/LegacyResourceSubscriptions`."
 
   (supports-subscriptions? [this]
-    "Indicates whether this resource provider supports individual resource subscriptions.
-     
-     Returns true if the provider can notify clients when individual resources
-     change their content, false otherwise. When true, clients can subscribe
-     to specific resources and receive notifications when they are modified.
-     
-     Returns: boolean")
+    "Returns true if this provider supports resource subscriptions, false
+     otherwise.")
 
-  (list-resources [this exchange cursor]
-    "Lists all available resources, with optional pagination support.
-     
+  (filter-subscriptions [this request uris]
+    "Filters or validates requested resource URIs during `subscriptions/listen`.
+
+     Called only when `supports-subscriptions?` is true and the client requested
+     `resourceSubscriptions`. Runs before `mcp/on-subscribe` (if configured).
+
      Parameters:
      - this: the resource provider instance
-     - exchange: `core/Request` for accessing client context
-     - cursor: optional pagination cursor (string or nil)
-     
-      Returns a map, JSONRPCError, or CompletableFuture of either. A result
-      map contains:
-      - :nextCursor: string cursor for next page, or nil if no more pages
-      - :resources: vector of resource description maps
-      - :_meta: optional result metadata
-      - :ttlMs and :cacheScope: optional cache settings for modern clients
-     
-     Each resource description should be created using core/resource-desc
-     and contain: :uri, :name, :description, :mimeType, and optional :annotations")
+     - request: `core/Request` for the incoming listen request (or nil if invoked
+       without request middleware)
+     - uris: deduplicated vector of requested URI strings
 
-  (get-resource [this exchange uri]
-    "Retrieves a specific resource by URI for processing client requests.
-     
-     Parameters:
-     - this: the resource provider instance
-     - exchange: `core/Request` for accessing client context
-     - uri: string URI of the requested resource
-     
-     Returns a resource description map with an additional :handler key,
-     or nil if the resource doesn't exist. The :handler value should be
-     a function (fn [exchange uri] -> core/resource) that generates the
-     actual resource content when called.
-     
-     The returned map should contain the same fields as resource descriptions
-     plus the :handler function for content generation.")
+     Returns a sequential collection of accepted URI strings (e.g. `uris`
+     unchanged or filtered by existence/authorization), or a `JSONRPCError` to
+     reject the subscription."))
 
-  (subscribe [this exchange uri]
-    "Subscribes the client to receive notifications when a resource changes.
-     
-     Parameters:
-     - this: the resource provider instance  
-     - exchange: legacy `core/Request` for accessing client context
-     - uri: string URI of the resource to subscribe to
-     
-     This method should track the subscription internally and ensure that
-     the client receives notifications when the specified resource changes.
+(defn listable?
+  "True if `provider` implements `ResourceListing`."
+  [provider]
+  (satisfies? ResourceListing provider))
 
-      Returns this on success or a JSONRPCError on failure, either directly
-      or in a CompletableFuture.")
+(defn list-changed-supported?
+  "True if `provider` implements `ResourceListing` and advertises list-changed
+   notifications."
+  [provider]
+  (boolean (and (satisfies? ResourceListing provider)
+                (supports-list-changed? provider))))
 
-  (unsubscribe [this exchange uri]
-    "Removes a client's subscription to a resource.
-     
-     Parameters:
-     - this: the resource provider instance
-     - exchange: legacy `core/Request` for accessing client context  
-     - uri: string URI of the resource to unsubscribe from
-     
-     This method should remove the subscription tracking and stop sending
-     notifications for the specified resource to this client.
-
-      Returns this on success or a JSONRPCError on failure, either directly
-      or in a CompletableFuture.")
-
-  (subscribed? [this exchange uri]
-    "Checks whether the client is currently subscribed to a resource.
-     
-     Parameters:
-     - this: the resource provider instance
-     - exchange: legacy `core/Request` for accessing client context
-     - uri: string URI to check subscription status for
-     
-     Returns true if the client is subscribed to notifications for this
-     resource, false otherwise."))
+(defn subscriptions-supported?
+  "True if `provider` implements `ResourceSubscriptions` and advertises
+   subscription support."
+  [provider]
+  (boolean (and (satisfies? ResourceSubscriptions provider)
+                (supports-subscriptions? provider))))

@@ -1904,10 +1904,10 @@
     (if (= "accept" (:action answer)) amount "Declined")))
 
 (deftest stream-round-trip-test
-  (let [session (server/make-session (server/server-info "MRTR" "1" nil) (charred/serde {}) {})
+  (let [session (server/create-server (server/server-info "MRTR" "1" nil) (charred/serde {}) {})
         wrapped (mrtr/handler tool-flow (json-provider))]
     (doseq [name ["first" "other"]]
-      (server/add-tool session (server/tool name "Test" {:type "object"} wrapped)))
+      (server/add-tool session (server/tool name {:type "object"} wrapped :description "Test")))
     (let [r1 (stream-test/call {:session session}
                                {:id 1 :method "tools/call" :params {:_meta (stream-test/meta* {:elicitation {}})
                                                                     :name "first" :arguments {:amount 100}}})

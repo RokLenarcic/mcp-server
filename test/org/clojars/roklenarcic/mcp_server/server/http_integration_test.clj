@@ -12,7 +12,6 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
@@ -24,7 +23,7 @@
 (def get-accept "text/event-stream")
 
 (defn create-test-session []
-  (server/make-session
+  (server/create-server
    (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" :debug)
    (charred/serde {})
    {}))
@@ -33,8 +32,9 @@
   ([session-template] (start-test-server session-template {}))
   ([session-template {:keys [async?] :or {async? false}}]
    (let [sessions (legacy-http/memory-sessions-store)
-         handler (http/ring-handler session-template sessions
-                                    {:allowed-origins ["http://localhost:3000" "http://127.0.0.1:3000"]
+         handler (http/ring-handler session-template
+                                    {:legacy-sessions sessions
+                                     :allowed-origins ["http://localhost:3000" "http://127.0.0.1:3000"]
                                      :client-req-timeout-ms 30000})
          server (jetty/run-jetty handler {:port 0 :join? false :async? async?})
          port (test-in/local-port server)]
@@ -198,7 +198,6 @@
   (testing "Tool listing and invocation over HTTP return SSE-wrapped JSON bodies"
     (let [session-template (create-test-session)
           calculator-tool (server/tool "calculator"
-                                       "Simple calculator"
                                        (server/obj-schema "Calculator params"
                                                           {:operation (server/str-schema "Operation" nil)
                                                            :a (server/num-schema "First number")
@@ -207,7 +206,8 @@
                                        (fn [_ params]
                                          (case (:operation params)
                                            "add" (+ (:a params) (:b params))
-                                           "multiply" (* (:a params) (:b params)))))
+                                           "multiply" (* (:a params) (:b params))))
+                                       :description "Simple calculator")
           _ (server/add-tool session-template calculator-tool)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
@@ -245,14 +245,14 @@
   (testing "A tool handler that sends a notification mid-dispatch piggybacks it on the POST-SSE response stream"
     (let [session-template (create-test-session)
           notify-tool (server/tool "notify-then-reply"
-                                   "Sends a notification and replies"
                                    (server/obj-schema "params" {} [])
                                    (fn [exchange _]
                                      (rpc/send-notification
                                       (c/context exchange)
                                       "notifications/message"
                                       {:level "info" :data "piggyback"})
-                                     "ok"))
+                                     "ok")
+                                   :description "Sends a notification and replies")
           _ (server/add-tool session-template notify-tool)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
@@ -295,7 +295,6 @@ notification is sent."
     (let [latch (CountDownLatch. 2)
           session-template (create-test-session)
           tag-tool (server/tool "tag-notify"
-                                "Sends a tagged notification then awaits the sibling before replying"
                                 (server/obj-schema "params"
                                                    {:tag (server/str-schema "tag" nil)}
                                                    ["tag"])
@@ -307,7 +306,8 @@ notification is sent."
                                      {:level "info" :data tag})
                                     (.countDown latch)
                                     (.await latch 5 TimeUnit/SECONDS)
-                                    tag)))
+                                    tag))
+                                :description "Sends a tagged notification then awaits the sibling before replying")
           _ (server/add-tool session-template tag-tool)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
@@ -401,13 +401,13 @@ before dispatch() is invoked."
           session-template (create-test-session)
           _ (server/add-tool session-template
                              (server/tool "slow-tool"
-                                          "blocks until released"
                                           (server/obj-schema "params" {} [])
                                           (fn [_ _]
                                             (deliver handler-started true)
                                             (deref handler-unblock 5000 nil)
                                             (deliver handler-finished true)
-                                            "done")))
+                                            "done")
+                                          :description "blocks until released"))
           {:keys [base-url] :as server-info} (start-test-server session-template {:async? true})
           session-id (initialize-session server-info)]
       (try
@@ -462,13 +462,14 @@ before dispatch() is invoked."
 (deftest http-post-sse-async-completable-future-test
   (let [result (CompletableFuture.)
         template (create-test-session)
-        tool (server/tool "async-notify-then-reply" "Notify before completing"
+        tool (server/tool "async-notify-then-reply"
                           (server/obj-schema nil {} [])
                           (fn [exchange _]
                             (rpc/send-notification (c/context exchange)
                                                    "notifications/message"
                                                    {:level "info" :data "starting"})
-                            result))
+                            result)
+                          :description "Notify before completing")
         _ (server/add-tool template tool)
         {:keys [base-url] :as server-info} (start-test-server template {:async? true})]
     (try
@@ -499,11 +500,12 @@ before dispatch() is invoked."
 (deftest http-resources-integration-test
   (testing "Resource listing and reading over HTTP return SSE-wrapped JSON bodies"
     (let [session-template (create-test-session)
-          _ (server/set-resources-handler session-template (lookup/lookup-map true))
-          _ (lookup/add-resource
+          _ (server/add-resource
              session-template
-             (c/resource-desc "file:///test.txt" "Test File" "A test file" "text/plain" nil)
-             (fn [_ _] "Hello from file!"))
+             (server/resource-spec "file:///test.txt" "Test File"
+                                   (fn [_ _] "Hello from file!")
+                                   :description "A test file"
+                                   :mime-type "text/plain"))
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
       (try

@@ -7,4 +7,5 @@
 - Review focused on performance
 - Review Documentation and GATEKEEP Advanced cases.
 - *warn-on-reflection* audit
+- audit aliased vars
 - upgrade deps

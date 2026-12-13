@@ -63,17 +63,18 @@
               :idempotentHint idempotent-hint :openWorldHint open-world-hint}))
 
 (defn tool
-  "Creates a tool specification from a string name, optional description, object
-   JSON Schema, and a local (fn [request arguments] ...) handler. The request and
-   result contracts depend on where the tool is registered (server or app).
+  "Creates a tool specification from a string name, object JSON Schema, and a
+   local (fn [request arguments] ...) handler. The request and result contracts
+   depend on where the tool is registered (server or app).
 
    Optional keyword arguments:
+   - :description - human-readable description of what the tool does
    - :title - human-readable display name
    - :annotations - behavior hints, see tool-annotations
    - :output-schema - JSON Schema for the result's :structuredContent
    - :_meta - arbitrary tool metadata (wire keys are preserved)
    - :icons - vector of icon maps (supported by the JVM server)"
-  [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
+  [name input-schema handler & {:keys [description title annotations output-schema _meta icons]}]
   (merge {:name name :inputSchema input-schema :handler handler}
          (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema
                      :_meta _meta :icons icons})))

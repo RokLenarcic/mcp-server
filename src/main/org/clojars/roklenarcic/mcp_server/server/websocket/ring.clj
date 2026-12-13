@@ -81,7 +81,7 @@
   "Creates a Ring 1.11+ WebSocket handler backed by `server.websocket`.
 
    Parameters:
-   - session-template: mutable server context atom from `server/make-session`
+   - server: mutable server context atom from `server/create-server`
    - opts: option map supporting all `server.websocket/connect` options plus:
      - :allowed-hosts        collection of allowed Host hostnames (403 on mismatch; nil disables)
      - :allowed-origins      collection of allowed Origin header values (403 on mismatch; nil disables).

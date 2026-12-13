@@ -17,6 +17,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
+            [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [map-of]])
   (:import (java.util.concurrent CompletableFuture)))
 
@@ -65,6 +66,38 @@
      - elicitation-id: a unique identifier for the elicitation
 
      If progress-callback is supplied, it will be called when client reports progress."))
+
+(defprotocol LegacyResourceSubscriptions
+  "Optional protocol for custom resource providers that support legacy
+   (2025-11-25 and earlier) per-session `resources/subscribe` and
+   `resources/unsubscribe` requests.
+
+   If a provider also implements `resources/ResourceSubscriptions`, its
+   `supports-subscriptions?` result controls whether subscriptions are active
+   in both eras."
+  (subscribe [this exchange uri]
+    "Subscribes the client to receive notifications when `uri` changes.
+
+     The provider is responsible for existence and authorization checks;
+     return `core/resource-not-found` or another `JSONRPCError` on failure.
+
+     Returns `this` (or any non-error value) on success or a `JSONRPCError` on
+     failure, either directly or in a `CompletableFuture`.")
+  (unsubscribe [this exchange uri]
+    "Removes the client's subscription to `uri`.
+
+     Returns `this` (or any non-error value) on success or a `JSONRPCError` on
+     failure, either directly or in a `CompletableFuture`.")
+  (subscribed? [this exchange uri]
+    "Returns true if the legacy session's client is currently subscribed to
+     notifications for `uri`, false otherwise."))
+
+(defn legacy-subscriptions-supported?
+  "True if `provider` supports legacy per-session resource subscriptions."
+  [provider]
+  (boolean (and (satisfies? LegacyResourceSubscriptions provider)
+                (or (not (satisfies? res/ResourceSubscriptions provider))
+                    (res/supports-subscriptions? provider)))))
 
 (defn legacy-exchange?
   "True if x is a legacy exchange implementing `LegacyExchange`, false otherwise

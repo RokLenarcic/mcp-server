@@ -10,10 +10,11 @@ protocol's own field names, unconverted, in both directions.**
 
 ```clojure
 ;; Function arguments: kebab-case
-(server/tool "lookup" "Lookup" schema handler
+(server/tool "lookup" schema handler
+             :description "Lookup"
              :output-schema out-schema
              :annotations (server/tool-annotations :read-only-hint true))
-(core/resource-desc "file:///a.txt" "a" "A" "text/plain" nil :title "A")
+(core/resource-desc "file:///a.txt" "a" :description "A" :mime-type "text/plain" :title "A")
 
 ;; Data maps: MCP field names, exactly as on the wire
 {:name "lookup" :inputSchema schema :outputSchema out-schema
@@ -22,10 +23,12 @@ protocol's own field names, unconverted, in both directions.**
 (get-in (core/client-spec request) [:capabilities :roots :listChanged])
 ```
 
-Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
-`core/resource-desc`, `server/add-resource-template`, `core/text-content`,
-`core/tool-result`, `core/prompt-result`, `core/resource-result`,
-`core/completion-result`, ...) return plain wire-shaped maps. Data received from
+Constructors (`server/tool`, `server/prompt`, `server/prompt-arg`,
+`server/resource-spec`, `server/resource-template`, `server/completion`,
+`server/icon`, `server/server-info-ext`, `core/resource-desc`,
+`core/text-content`, `core/tool-result`, `core/prompt-result`,
+`core/resource-result`, `core/completion-result`, ...) return plain wire-shaped
+maps. Data received from
 the client (client info and
 capabilities, roots, sampling and elicitation results, `core/input-responses`,
 progress notifications, request `:_meta`) is returned exactly as sent. Application
@@ -34,9 +37,25 @@ rewritten.
 
 Changes from the previous release:
 
-- Resource providers and `resource.lookup` no longer camelCase resource
-  descriptions or resource templates. Hand-built maps must use `:mimeType`,
-  `:uriTemplate`, etc.; `core/resource-desc` and `server/add-resource-template`
+- `server/make-session` is renamed to `server/create-server`, and
+  `http/ring-handler` is now `([server] [server opts])` with `:legacy-sessions`
+  inside `opts` (defaulting to an in-memory store when legacy versions are
+  enabled, or `nil` when modern-only).
+- Static resources are built into `server` (`server/resource-spec`,
+  `server/add-resource`, `server/remove-resource`); the `resource.lookup`
+  namespace has been removed.
+- Custom resource providers use composable protocols in `resources`:
+  `Resources` (`read-resource`), optional `ResourceListing` (`list-resources`,
+  `supports-list-changed?`), optional `ResourceSubscriptions`
+  (`supports-subscriptions?`, `filter-subscriptions`), and optional
+  `legacy/LegacyResourceSubscriptions` (`subscribe`, `unsubscribe`,
+  `subscribed?`), installed via `(server/set-resources-provider server provider)`.
+- All application handlers (tools, prompts, static resources, and both specific
+  and default completions) use a uniform 2-arity `(fn [request params] ...)`
+  signature.
+- Resource providers no longer camelCase resource descriptions or resource
+  templates. Hand-built maps must use `:mimeType`, `:uriTemplate`, etc.;
+  `core/resource-desc`, `server/resource-spec`, and `server/resource-template`
   already do.
 - Resource provider pagination envelopes use `:nextCursor`.
 - `server/tool-annotations` builds tool annotation maps from kebab-case options.

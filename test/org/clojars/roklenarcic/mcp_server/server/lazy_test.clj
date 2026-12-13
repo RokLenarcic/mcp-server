@@ -224,11 +224,11 @@
         cold-fn (server/cold-handler (fn []
                                        (swap! cold-builds inc)
                                        (fn [_ex {:keys [msg]}] (str "cold:" msg))))
-        session (-> (server/make-session (server/server-info "LazyTest" "1.0" nil)
-                                         (charred/serde {})
-                                         {})
-                    (server/add-tool (server/tool "warm_tool" "Warm" (server/obj-schema nil {} []) warm-fn))
-                    (server/add-tool (server/tool "cold_tool" "Cold" (server/obj-schema nil {} []) cold-fn)))
+        session (-> (server/create-server (server/server-info "LazyTest" "1.0" nil)
+                                          (charred/serde {})
+                                          {})
+                    (server/add-tool (server/tool "warm_tool" (server/obj-schema nil {} []) warm-fn :description "Warm"))
+                    (server/add-tool (server/tool "cold_tool" (server/obj-schema nil {} []) cold-fn :description "Cold")))
         is-pipe (PipedInputStream.)
         os-in (PipedOutputStream. is-pipe)
         os-out (PipedOutputStream.)
@@ -267,16 +267,16 @@
         (deref server-fut 5000 nil)))))
 
 (deftest other-transports-drain-warm-queue-test
-  (let [session (server/make-session (server/server-info "Test" "1.0" nil)
-                                     (charred/serde {})
-                                     {})]
+  (let [session (server/create-server (server/server-info "Test" "1.0" nil)
+                                      (charred/serde {})
+                                      {})]
     (testing "invalid http/ring-handler does not drain warm queue"
       (let [ran (CountDownLatch. 1)]
         (server/warm-handler (fn [] (.countDown ran) (fn [_ _] :ok)))
         (is (thrown? clojure.lang.ExceptionInfo
-                     (http/ring-handler session nil {})))
+                     (http/ring-handler session {:legacy-sessions nil})))
         (is (= 1 (.getCount ran)))
-        (http/ring-handler session (l.http/memory-sessions-store) {})
+        (http/ring-handler session)
         (is (.await ran 5 TimeUnit/SECONDS))
         (is (nil? (server/warm-up!)))))
 

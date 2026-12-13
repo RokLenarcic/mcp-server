@@ -5,7 +5,6 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -21,7 +20,7 @@
 
 (defn- context
   ([opts] (context opts serde))
-  ([opts serializer] (server/make-session (server/server-info "S" "1" nil) serializer opts)))
+  ([opts serializer] (server/create-server (server/server-info "S" "1" nil) serializer opts)))
 
 (defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
 
@@ -52,8 +51,8 @@
                             (= method "server/discover")
                             (assoc "mcp-method" method "mcp-protocol-version" version))}]
         (doseq [source [:stream :reader :string]]
-          (let [reject (http/ring-handler ctx sessions {:max-request-body-bytes (dec size)})
-                accept (http/ring-handler ctx sessions {:max-request-body-bytes size})
+          (let [reject (http/ring-handler ctx {:legacy-sessions sessions :max-request-body-bytes (dec size)})
+                accept (http/ring-handler ctx {:legacy-sessions sessions :max-request-body-bytes size})
                 make-body #(case source
                              :stream (ByteArrayInputStream. (utf8 text))
                              :reader (StringReader. text)
@@ -68,7 +67,7 @@
   (let [closed? (atom false)
         in (proxy [ByteArrayInputStream] [(byte-array 123)]
              (close [] (reset! closed? true)))
-        handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes 10})
+        handler (http/ring-handler (context {}) {:max-request-body-bytes 10})
         result (handler {:request-method :post :headers {"content-type" "application/json"} :body in})]
     (is (= {:status 413 :closed? true :remaining 112}
            {:status (:status result) :closed? @closed? :remaining (.available in)})))
@@ -78,7 +77,7 @@
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array 123)]
                  (close [] (reset! closed? true)))
-            handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes 10})
+            handler (http/ring-handler (context {}) {:max-request-body-bytes 10})
             result (handler (merge {:request-method :post :headers {"content-type" "application/json"} :body in}
                                    extra))]
         (is (= {:status 413 :closed? true :remaining 123}
@@ -86,7 +85,7 @@
 
 (deftest deeply-nested-json-returns-parse-error-test
   (let [deep (str (apply str (repeat 20000 "[")) (apply str (repeat 20000 "]")))
-        handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {})
+        handler (http/ring-handler (context {}))
         http-resp (handler {:request-method :post
                             :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
                             :body (ByteArrayInputStream. (utf8 deep))})
@@ -130,10 +129,9 @@
                      "resources/read" (c/resource in nil uri))
             completion (CompletableFuture.)
             handler (fn [_ _] (if async? completion result))]
-        (server/add-tool ctx (server/tool "sample" "Sample" (server/obj-schema nil {} []) handler))
-        (server/add-prompt ctx (server/prompt "sample" "Sample" {} {} handler))
-        (server/set-resources-handler ctx (lookup/lookup-map false))
-        (lookup/add-resource ctx {:uri uri :name "sample" :description "Sample"} handler)
+        (server/add-tool ctx (server/tool "sample" (server/obj-schema nil {} []) handler :description "Sample"))
+        (server/add-prompt ctx (server/prompt "sample" handler :description "Sample"))
+        (server/add-resource ctx (server/resource-spec uri "sample" handler :description "Sample"))
         (let [response (streams/process ctx (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method method
                                                                        :params {:_meta metadata :name "sample" :uri uri}}))
               response (if async?
@@ -161,10 +159,9 @@
                                                     :description "p")
                      "resources/read" (c/resource-result [(c/resource in1 nil uri) (c/resource in2 nil uri)]))
             handler (constantly result)]
-        (server/add-tool ctx (server/tool "multi" "Multi" (server/obj-schema nil {} []) handler))
-        (server/add-prompt ctx (server/prompt "multi" "Multi" {} {} handler))
-        (server/set-resources-handler ctx (lookup/lookup-map false))
-        (lookup/add-resource ctx {:uri uri :name "multi" :description "Multi"} handler)
+        (server/add-tool ctx (server/tool "multi" (server/obj-schema nil {} []) handler :description "Multi"))
+        (server/add-prompt ctx (server/prompt "multi" handler :description "Multi"))
+        (server/add-resource ctx (server/resource-spec uri "multi" handler :description "Multi"))
         (let [response (streams/process ctx (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method method
                                                                        :params {:_meta metadata :name "multi" :uri uri}}))]
           (is (= {:error -32603 :closed #{:first :second}}
@@ -175,8 +172,8 @@
   (let [on-sub-calls (atom 0)
         ctx (context {::mcp/max-subscription-listeners 0
                       ::mcp/on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
-        _ (server/add-tool ctx (server/tool "ping" "Ping" (server/obj-schema nil {} []) (fn [_ _] "pong")))
-        handler (http/ring-handler ctx (legacy-http/memory-sessions-store) {})
+        _ (server/add-tool ctx (server/tool "ping" (server/obj-schema nil {} []) (fn [_ _] "pong") :description "Ping"))
+        handler (http/ring-handler ctx)
         body (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
                                         :params {:_meta metadata :notifications {:toolsListChanged true}}})
         resp (handler {:request-method :post
@@ -220,6 +217,6 @@
     {::mcp/max-subscription-uris -2}
     {::mcp/max-content-stream-bytes 2.5})
   (is (thrown? clojure.lang.ExceptionInfo
-               (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes false})))
+               (http/ring-handler (context {}) {:max-request-body-bytes false})))
   (is (thrown? clojure.lang.ExceptionInfo
                (server/start-server-on-streams (context {}) nil nil {:max-line-bytes 0}))))

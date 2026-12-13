@@ -16,7 +16,6 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
@@ -40,30 +39,32 @@
 (defn ask-tool
   "A tool that asks for the user's name via elicitation (MRTR)."
   []
-  (server/tool "ask" "Asks for a name" (server/obj-schema nil {} [])
+  (server/tool "ask" (server/obj-schema nil {} [])
                (fn [ex _]
                  (if-let [r (c/input-responses ex)]
                    (str "hello " (get-in r [:name :content :name]) " " (c/request-state ex))
                    (c/input-required {"name" (c/elicitation-input "Name?" {:type "object"
                                                                            :properties {:name {:type "string"}}})}
-                                     "state-1")))))
+                                     "state-1")))
+               :description "Asks for a name"))
 
 (defn make-session
   ([] (make-session {}))
   ([ctx]
    (let [sent (atom [])
-         session (server/make-session (-> (server/server-info "Modern" "1.0" "Use it well" :debug)
-                                          (server/server-info-ext :cache {:ttl-ms 60000 :scope "public"}))
-                                      (charred/serde {})
-                                      ctx)]
+         session (server/create-server (-> (server/server-info "Modern" "1.0" "Use it well" :debug)
+                                           (server/server-info-ext :cache {:ttl-ms 60000 :scope "public"}))
+                                       (charred/serde {})
+                                       ctx)]
      (swap! session assoc ::mcp/send-to-client #(swap! sent conj (json/read-json % :key-fn keyword)))
      (server/add-tool session (ask-tool))
-     (server/add-tool session (server/tool "echo" "Echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
+     (server/add-tool session (server/tool "echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
                                            (fn [ex {:keys [text]}]
                                              (c/log-msg ex :info "echo" "debugging" nil)
                                              (c/log-msg ex :debug "echo" "verbose" nil)
                                              (c/report-progress ex {:progress 1 :total 2})
-                                             text)))
+                                             text)
+                                           :description "Echo"))
      {:session session :sent sent :tracker (cancel/make-tracker)})))
 
 (defn call
@@ -113,7 +114,7 @@
 (deftest configured-versions-on-stdio-test
   (let [older "2025-06-18"
         newer "2025-11-25"
-        context #(hash-map :session (server/make-session
+        context #(hash-map :session (server/create-server
                                      (server/server-info "Versions" "1" nil)
                                      (charred/serde {})
                                      {::mcp/supported-versions %}))
@@ -169,12 +170,16 @@
 (deftest resources-list-result-decoration-test
   (let [{:keys [session] :as s} (make-session)
         call-list (fn [result async?]
-                    (server/set-resources-handler session
-                                                  (reify resources/Resources
-                                                    (list-resources [_ _ _]
-                                                      (if async?
-                                                        (CompletableFuture/completedFuture result)
-                                                        result))))
+                    (server/set-resources-provider session
+                                                   (reify
+                                                     resources/Resources
+                                                     (read-resource [_ _ _] nil)
+                                                     resources/ResourceListing
+                                                     (list-resources [_ _ _]
+                                                       (if async?
+                                                         (CompletableFuture/completedFuture result)
+                                                         result))
+                                                     (supports-list-changed? [_] false)))
                     (call s {:id 1 :method "resources/list" :params {:_meta (meta*)}}))
         result {:resources [] :nextCursor "next"
                 :_meta {:example/trace "listed"}
@@ -210,8 +215,9 @@
 (deftest unknown-input-request-method-test
   (let [s (make-session)]
     (server/add-tool (:session s)
-                     (server/tool "unknown-input" "d" (server/obj-schema nil {} [])
-                                  (fn [_ _] (c/input-required {"input" (c/->InputRequest "unknown/method" nil)}))))
+                     (server/tool "unknown-input" (server/obj-schema nil {} [])
+                                  (fn [_ _] (c/input-required {"input" (c/->InputRequest "unknown/method" nil)}))
+                                  :description "d"))
     (is (match? {:error {:code -32603
                          :data {:method "unknown/method"}}}
                 (call s {:id 1 :method "tools/call"
@@ -233,35 +239,32 @@
                 (call s {:id 2 :method "tools/call"
                          :params {:_meta (meta* {:elicitation {:url {}}}) :name "ask" :arguments {}}})))))
 
-(deftest resource-read-reuses-request-test
+(deftest resource-read-modern-mrtr-test
   (let [{:keys [session] :as s} (make-session)
-        resolved (atom nil)
-        same-request? (atom nil)]
-    (server/set-resources-handler session
-                                  (reify resources/Resources
-                                    (get-resource [_ request uri]
-                                      (reset! resolved request)
-                                      {:uri uri :handler (fn [read-request _]
-                                                           (reset! same-request? (identical? request read-request))
-                                                           (CompletableFuture/completedFuture (c/input-required nil "state")))})))
+        resolved (atom nil)]
+    (server/set-resources-provider session
+                                   (reify resources/Resources
+                                     (read-resource [_ request _uri]
+                                       (reset! resolved request)
+                                       (CompletableFuture/completedFuture (c/input-required nil "state")))))
     (let [response (call s {:id 1 :method "resources/read"
                             :params {:_meta (meta*) :uri "test://resource"}})]
-      (is (= {:same-request? true :modern? true :result-type "input_required" :state "state"}
-             {:same-request? @same-request?
-              :modern? (not (legacy/legacy-exchange? @resolved))
+      (is (= {:modern? true :result-type "input_required" :state "state"}
+             {:modern? (not (legacy/legacy-exchange? @resolved))
               :result-type (get-in response [:result :resultType])
               :state (get-in response [:result :requestState])})))))
 
 (deftest mrtr-sampling-and-roots-wire-test
   (let [s (make-session)]
     (server/add-tool (:session s)
-                     (server/tool "multi" "d" (server/obj-schema nil {} [])
+                     (server/tool "multi" (server/obj-schema nil {} [])
                                   (fn [_ _]
                                     (c/input-required
                                      {"s" (legacy/sampling-input (legacy/sampling-request [(c/message :user (c/text-content "Q?"))]
                                                                                           nil "sys" 10))
                                       "r" (legacy/roots-input)
-                                      "u" (c/elicitation-url-input "Log in" "https://example.com")}))))
+                                      "u" (c/elicitation-url-input "Log in" "https://example.com")}))
+                                  :description "d"))
     (is (match? {:result {:resultType "input_required"
                           :inputRequests {:s {:method "sampling/createMessage"
                                               :params {:messages [{:role "user" :content {:type "text" :text "Q?"}}]
@@ -305,13 +308,14 @@
   (let [s (make-session)
         captured (promise)]
     (server/add-tool (:session s)
-                     (server/tool "probe" "d" (server/obj-schema nil {} [])
+                     (server/tool "probe" (server/obj-schema nil {} [])
                                   (fn [ex _]
                                     (deliver captured
                                              {:legacy? (legacy/legacy-exchange? ex)
                                               :server (some? (::mcp/handlers @(c/context ex)))
                                               :client (c/client-spec ex)})
-                                    "ok")))
+                                    "ok")
+                                  :description "d"))
     (call s {:id 1 :method "tools/call" :params {:_meta (meta* {:sampling {}}) :name "probe" :arguments {}}})
     (is (match? {:legacy? false
                  :server true
@@ -322,13 +326,13 @@
 
 (deftest resource-not-found-code-test
   (let [s (make-session)]
-    (server/set-resources-handler (:session s) (lookup/lookup-map false))
+    (server/add-resource (:session s) (server/resource-spec "file:///other" "other" (constantly "x")))
     (is (match? {:error {:code -32602 :data {:uri "file:///nope"}}}
                 (call s {:id 1 :method "resources/read" :params {:_meta (meta*) :uri "file:///nope"}})))))
 
 (deftest subscriptions-listen-test
   (let [{:keys [session sent tracker] :as s} (make-session)
-        _ (server/set-resources-handler session (lookup/lookup-map true))
+        _ (server/add-resource session (server/resource-spec "file:///a" "a" (constantly "x")))
         fut (streams/process session (json/write-json-str
                                       {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
                                        :params {:_meta (meta*)
@@ -337,8 +341,8 @@
                                                                 :unknownThing true}}})
                              tracker)
         outcome (get (cancel/in-flight tracker) 7)]
-    (server/add-prompt session (server/prompt "p" "d" {} {} (fn [_ _] "x")))
-    (server/add-tool session (server/tool "t" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
+    (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
+    (server/add-tool session (server/tool "t" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d"))
     (server/notify-resource-changed session "file:///a")
     (server/notify-resource-changed session "file:///b")
     (call s {:method "notifications/cancelled" :params {:requestId 7}})
@@ -387,8 +391,13 @@
 (deftest discover-capabilities-follow-handlers-test
   (let [{:keys [session] :as s} (make-session)
         caps #(get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}}) [:result :capabilities])]
-    (server/add-prompt session (server/prompt "p" "d" {} {} (fn [_ _] "x")))
-    (server/set-resources-handler session (lookup/lookup-map false))
+    (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
+    (server/set-resources-provider session (reify
+                                             resources/Resources
+                                             (read-resource [_ _ _] nil)
+                                             resources/ResourceListing
+                                             (list-resources [_ _ _] {:resources []})
+                                             (supports-list-changed? [_] true)))
     (is (match? {:tools {:listChanged true}
                  :prompts {:listChanged true}
                  :resources {:listChanged true :subscribe false}}
@@ -399,22 +408,29 @@
     (is (= {} (discover/->capabilities {} {:completions {}}))))
   (testing "resource capability flags are booleans"
     (is (= {:resources {:subscribe false :listChanged false}}
-           (discover/->capabilities {} {:resources (reify resources/Resources
-                                                     (supports-subscriptions? [_] nil)
-                                                     (supports-list-changed? [_] nil))}))))
+           (discover/->capabilities {} {:resources-provider
+                                        (reify
+                                          resources/Resources
+                                          (read-resource [_ _ _] nil)
+                                          resources/ResourceListing
+                                          (list-resources [_ _ _] {:resources []})
+                                          (supports-list-changed? [_] nil)
+                                          resources/ResourceSubscriptions
+                                          (supports-subscriptions? [_] nil)
+                                          (filter-subscriptions [_ _ uris] uris))}))))
   (testing "resource templates advertise :resources even without a resource provider"
     (is (= {:legacy {:resources {:subscribe false :listChanged true}}
             :modern {:resources {:subscribe false :listChanged true}}
             :modern-no-subs {:resources {}}}
-           (let [handlers {:resource-templates [{:name "t" :uriTemplate "file:///{x}"}]}]
+           (let [handlers {:resource-templates {"t" {:name "t" :uriTemplate "file:///{x}"}}}]
              {:legacy (discover/->capabilities {} handlers false true)
               :modern (discover/->capabilities {} handlers true true)
               :modern-no-subs (discover/->capabilities {} handlers true false)}))))
   (testing "max-subscription-listeners 0 omits listChanged and subscribe on modern discover, not legacy initialize"
     (let [s (make-session {::mcp/max-subscription-listeners 0})
           session (:session s)]
-      (server/add-prompt session (server/prompt "p" "d" {} {} (fn [_ _] "x")))
-      (server/set-resources-handler session (lookup/lookup-map true))
+      (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
+      (server/add-resource session (server/resource-spec "file:///r" "r" (constantly "x")))
       (is (= {:modern {:logging {} :tools {} :prompts {} :resources {}}
               :legacy {:logging {}
                        :tools {:listChanged true}
@@ -431,9 +447,9 @@
 (deftest completions-capability-follows-handlers-test
   (let [{:keys [session] :as s} (make-session)
         caps #(get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}}) [:result :capabilities])]
-    (server/add-completion session "prompt" "p" (fn [_ _ _ _] nil))
+    (server/add-completion session (server/completion :prompt "p" (fn [_ _] nil)))
     (is (= {:logging {} :completions {} :tools {:listChanged true}} (caps)))
-    (server/remove-completion session "prompt" "p")
+    (server/remove-completion session :prompt "p")
     (is (= {:logging {} :tools {:listChanged true}} (caps)))))
 
 (deftest subscriptions-graceful-close-test
@@ -449,15 +465,15 @@
 (deftest custom-methods-test
   (testing "assoc-method adds to both tables with era middleware"
     (let [dispatch (server/assoc-method (server/make-dispatch) "x/hello" (fn [_ _ params] {:hi (:who params)}))
-          session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {} dispatch)]
+          session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {} dispatch)]
       (is (match? {:result {:hi "me" :resultType "complete"}}
                   (call {:session session} {:id 1 :method "x/hello" :params {:_meta (meta*) :who "me"}})))
       (testing "legacy table requires initialization"
         (is (match? {:error {:code -32602 :data "Session not initialized."}}
                     (call {:session session} {:id 2 :method "x/hello" :params {:who "me"}}))))))
   (testing "plain map dispatch is the legacy table, modern gets the default table"
-    (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {}
-                                       {"custom" (fn [_ _ _] {:custom true})})]
+    (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {}
+                                        {"custom" (fn [_ _ _] {:custom true})})]
       (testing "legacy entries require initialization"
         (is (match? {:error {:code -32602 :data "Session not initialized."}}
                     (call {:session session} {:id 1 :method "custom"}))))
@@ -467,7 +483,7 @@
                   (call {:session session} {:id 3 :method "server/discover" :params {:_meta (meta*)}}))))))
 
 (deftest x-mcp-header-annotation-validation-test
-  (let [tool (fn [props] (server/tool "t" "d" {:type "object" :properties props} (fn [_ _] nil)))
+  (let [tool (fn [props] (server/tool "t" {:type "object" :properties props} (fn [_ _] nil) :description "d"))
         add! #(server/add-tool (atom {}) (tool %))]
     (testing "valid annotations"
       (is (some? (add! {:region {:type "string" :x-mcp-header "Region"}
@@ -509,10 +525,10 @@
 (deftest legacy-input-required-test
   (testing "a legacy handler returning input-required (sync or async) gets an internal error"
     (let [{:keys [server stdout stdin] :as srv} (test-in/create-server)]
-      (server/add-tool server (server/tool "ask" "d" (server/obj-schema nil {} [])
-                                           (fn [_ _] (c/input-required nil "s"))))
-      (server/add-tool server (server/tool "ask-async" "d" (server/obj-schema nil {} [])
-                                           (fn [_ _] (CompletableFuture/completedFuture (c/input-required nil "s")))))
+      (server/add-tool server (server/tool "ask" (server/obj-schema nil {} [])
+                                           (fn [_ _] (c/input-required nil "s")) :description "d"))
+      (server/add-tool server (server/tool "ask-async" (server/obj-schema nil {} [])
+                                           (fn [_ _] (CompletableFuture/completedFuture (c/input-required nil "s"))) :description "d"))
       (test-in/initialize srv)
       (are [tool id] (match? {"id" id "error" {"code" -32603 "message" #"only supported under MCP 2026-07-28"}}
                              (do (test-in/print-req stdin "tools/call" {:name tool :arguments {}} id)
@@ -545,7 +561,7 @@
     (is (= [[:warn "feature is deprecated"]] @logged))))
 
 (deftest request-params-accessors-test
-  (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {})
+  (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})
         params {:name "t" :arguments {:a 1} :_meta {"x/y" 1}
                 :inputResponses {:k {:action "accept"}} :requestState "st"}]
     (testing "untracked request returns nil for cancelled-future"
@@ -616,7 +632,7 @@
          (c/map->JSONRPCError {:code -32099 :message "custom" :data {:a 1}}))))
 
 (deftest legacy-exchange?-test
-  (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {})]
+  (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})]
     (are [x expected] (= expected (legacy/legacy-exchange? x))
       (legacy/exchange session) true
       (h.modern/create-exchange session {} {}) false
@@ -639,10 +655,11 @@
   (let [{:keys [session] :as s} (make-session)
         contexts (atom [])]
     (server/add-tool session
-                     (server/tool "increment" "Increment shared state" (server/obj-schema nil {} [])
+                     (server/tool "increment" (server/obj-schema nil {} [])
                                   (fn [request _]
                                     (swap! contexts conj (c/context request))
-                                    (str (:counter (swap! (c/context request) update :counter (fnil inc 0)))))))
+                                    (str (:counter (swap! (c/context request) update :counter (fnil inc 0)))))
+                                  :description "Increment shared state"))
     (let [results (mapv (fn [id]
                           (get-in (call s {:id id :method "tools/call"
                                            :params {:_meta (meta*) :name "increment" :arguments {}}})

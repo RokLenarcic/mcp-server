@@ -13,7 +13,6 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -43,16 +42,20 @@
     (.write "\n")
     (.flush)))
 
-(defn add-some-resources [session]
-  (server/set-resources-handler session (lookup/lookup-map true))
-  (lookup/add-resource session
-                       (c/resource-desc "http://resource.txt" "My Resource" "A big file of works" "text/plain" nil)
-                       (fn [_ _] "Resource contents")))
+(defn add-some-resources [server]
+  (server/add-resource server
+                       (server/resource-spec "http://resource.txt" "My Resource"
+                                             (fn [_ _] "Resource contents")
+                                             :description "A big file of works"
+                                             :mime-type "text/plain")))
 
-(defn add-some-resource-templates [session]
-  (server/add-resource-template session "file:///{temp}.txt" "General file" "General file template" "text/plain"
-                                {:audience [:user :assistant]
-                                 :priority 3.4}))
+(defn add-some-resource-templates [server]
+  (server/add-resource-template server
+                                (server/resource-template "file:///{temp}.txt" "General file"
+                                                          :description "General file template"
+                                                          :mime-type "text/plain"
+                                                          :annotations {:audience [:user :assistant]
+                                                                        :priority 3.4})))
 
 ;; Helper function to perform a single request and read the response
 (defn request-and-read
@@ -222,9 +225,8 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
       (server/add-prompt server (server/prompt "code_review"
-                                               "Code review prompt"
-                                               {} {}
                                                (fn [_ _] (c/prompt-result "ok" :description "ok"))
+                                               :description "Code review prompt"
                                                :title "Code Review"))
       (test-in/print-req stdin "prompts/list" {})
       (.close stdin)
@@ -237,11 +239,12 @@
 
   (testing "Resource :title appears in resources/list"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
-      (server/set-resources-handler server (lookup/lookup-map true))
-      (lookup/add-resource server
-                           (c/resource-desc "file:///doc.txt" "doc" "Documentation" "text/plain" nil
-                                            :title "Friendly Docs")
-                           (fn [_ _] "hello"))
+      (server/add-resource server
+                           (server/resource-spec "file:///doc.txt" "doc"
+                                                 (fn [_ _] "hello")
+                                                 :description "Documentation"
+                                                 :mime-type "text/plain"
+                                                 :title "Friendly Docs"))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/list" {})
       (.close stdin)
@@ -255,8 +258,11 @@
 
   (testing "Resource template :title appears in resources/templates/list"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
-      (server/add-resource-template server "file:///{name}.txt" "general_file" "General file" "text/plain"
-                                    nil :title "General File Template")
+      (server/add-resource-template server
+                                    (server/resource-template "file:///{name}.txt" "general_file"
+                                                              :description "General file"
+                                                              :mime-type "text/plain"
+                                                              :title "General File Template"))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/templates/list" {})
       (.close stdin)
@@ -274,9 +280,9 @@
   (testing "Tool :_meta flows through tools/list verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (server/add-tool server (server/tool "echo"
-                                           "Echo tool"
                                            (server/obj-schema "P" {} [])
                                            (fn [_ _] "ok")
+                                           :description "Echo tool"
                                            :_meta {:com.example/tag-name "alpha"
                                                    :keep-as-is 1
                                                    :nested {:also-untouched "x"}}))
@@ -294,8 +300,9 @@
   (testing "Prompt :_meta flows through prompts/list verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
-      (server/add-prompt server (server/prompt "named_prompt" "desc" {} {}
+      (server/add-prompt server (server/prompt "named_prompt"
                                                (fn [_ _] (c/prompt-result "ok" :description "ok"))
+                                               :description "desc"
                                                :_meta {:com.example/owner "team-a"
                                                        :keep-as-is true}))
       (test-in/print-req stdin "prompts/list" {})
@@ -310,14 +317,14 @@
   (testing "A resource descriptor has the same wire shape in resources/list and as a resource link"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           uri "file:///doc.txt"
-          descriptor (c/resource-desc uri "doc" "Documentation" "text/plain"
-                                      {:audience :user :lastModified "2026-08-01T00:00:00Z"}
+          descriptor (c/resource-desc uri "doc" :description "Documentation" :mime-type "text/plain"
+                                      :annotations {:audience :user :lastModified "2026-08-01T00:00:00Z"}
                                       :title "Docs" :size 5 :icons [{:src "https://example.com/doc.png"}]
                                       :_meta {:com.example/source "wiki" :keep-as-is "v1"})]
-      (server/set-resources-handler server (lookup/lookup-map true))
-      (lookup/add-resource server descriptor (fn [_ _] "hello"))
-      (server/add-tool server (server/tool "link" "Link to the docs" (server/obj-schema nil {} [])
-                                           (fn [_ _] (c/resource-link descriptor))))
+      (server/add-resource server (assoc descriptor :handler (fn [_ _] "hello")))
+      (server/add-tool server (server/tool "link" (server/obj-schema nil {} [])
+                                           (fn [_ _] (c/resource-link descriptor))
+                                           :description "Link to the docs"))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/list" {})
       (test-in/print-req stdin "tools/call" {:name "link" :arguments {}})
@@ -338,15 +345,18 @@
           html "<html>Player</html>"
           domains ["https://paulrosen.github.io"]
           schema (server/obj-schema nil {} [])]
-      (server/set-resources-handler server (lookup/lookup-map true))
-      (lookup/add-resource server
-                           (c/resource-desc uri "player" "Soundfont player" apps/html-mime-type nil)
-                           (fn [_ _] (apps/html-resource uri html :connect-domains domains)))
-      (server/add-tool server (server/tool "show-player" "Open the soundfont player" schema
+      (server/add-resource server
+                           (server/resource-spec uri "player"
+                                                 (fn [_ _] (apps/html-resource uri html :connect-domains domains))
+                                                 :description "Soundfont player"
+                                                 :mime-type apps/html-mime-type))
+      (server/add-tool server (server/tool "show-player" schema
                                            (fn [_ _] "Soundfont player")
+                                           :description "Open the soundfont player"
                                            :_meta (apps/meta uri)))
-      (server/add-tool server (server/tool "refresh-player" "Refresh player data" schema
+      (server/add-tool server (server/tool "refresh-player" schema
                                            (fn [_ _] "Refreshed")
+                                           :description "Refresh player data"
                                            :_meta apps/app-only-meta))
       (test-in/initialize s)
       (test-in/print-req stdin "tools/list" {})
@@ -364,9 +374,12 @@
 
   (testing "Resource template :_meta flows through resources/templates/list verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
-      (server/add-resource-template server "file:///{name}.txt" "general_file" "General file" "text/plain"
-                                    nil :_meta {:com.example/family "filesystem"
-                                                :keep-as-is 99})
+      (server/add-resource-template server
+                                    (server/resource-template "file:///{name}.txt" "general_file"
+                                                              :description "General file"
+                                                              :mime-type "text/plain"
+                                                              :_meta {:com.example/family "filesystem"
+                                                                      :keep-as-is 99}))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/templates/list" {})
       (.close stdin)
@@ -410,14 +423,15 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
 
-      (server/add-prompt server (server/prompt "My Prompt" "Bigliest prompt, trust me folks"
-                                               {:nuts "Nut type"}
-                                               {:bolts "Bolt type"}
-                                               (fn [exchange arguments]
+      (server/add-prompt server (server/prompt "My Prompt"
+                                               (fn [_ arguments]
                                                  (c/prompt-result [(str arguments) (c/image-content (byte-array [1 2 3])
                                                                                                     "image/png"
                                                                                                     {:annotations {:priority 4.5 :audience :user}})]
-                                                                  :description "Great selection"))))
+                                                                  :description "Great selection"))
+                                               :description "Bigliest prompt, trust me folks"
+                                               :arguments [(server/prompt-arg "nuts" :description "Nut type" :required true)
+                                                           (server/prompt-arg "bolts" :description "Bolt type" :required false)]))
       (test-in/print-req stdin "prompts/list" {})
       (test-in/print-req stdin "prompts/get" {:name "My Prompt" :arguments {:nuts "Big nut" :bolts "Small bolt"}})
       (.close stdin)
@@ -444,32 +458,31 @@
                   (mapv json/read-json (line-seq stdout)))))))
 
 (def tool1 (server/tool "Sum tool"
-                        "Tool that sums two numbers"
                         (server/obj-schema "Params for tool" {:a (server/int-schema "First number")
                                                               :b (server/int-schema "Second number")}
                                            ["a" "b"])
-                        (fn [exchange params]
-                          (+ (:a params) (:b params)))))
+                        (fn [_ params]
+                          (+ (:a params) (:b params)))
+                        :description "Tool that sums two numbers"))
 
 (def tool2 (server/tool "Show image tool"
-                        "Tool that shows an image"
                         (server/obj-schema "Params for tool"
                                            {:funny? (server/bool-schema "Should the image be funny?")}
                                            [])
-                        (fn [exchange {:keys [funny?]}]
+                        (fn [_ {:keys [funny?]}]
                           (c/image-content (byte-array (range 400)) "image/png"
-                                           {:annotations {:priority 0 :audience :user}}))))
+                                           {:annotations {:priority 0 :audience :user}}))
+                        :description "Tool that shows an image"))
 
 (def tool3 (server/tool "Error tool"
-                        "Tool that has an error"
                         (server/obj-schema "Params for tool" {} [])
-                        (fn [exchange params]
-                          (throw (ex-info "A" {})))))
+                        (fn [_ _]
+                          (throw (ex-info "A" {})))
+                        :description "Tool that has an error"))
 
 (def tool4 (server/tool "Coll return tool"
-                        "Tool returns a lot of things"
                         (server/obj-schema "Params for tool" {} [])
-                        (fn [exchange _]
+                        (fn [_ _]
                           ["A"
                            "C"
                            (c/text-content "HI" {:annotations {:priority 1.5 :audience :user}})
@@ -481,12 +494,12 @@
                            (c/resource "Text as resource" "text/plain" "resource://example/text-direct")
                            (c/embedded-content (c/resource "{\"a\": 1}" "text/json" "https://localhost/x.json"
                                                            :_meta {"com.example/source" "resource"})
-                                               {:_meta {"com.example/source" "block"}})])))
+                                               {:_meta {"com.example/source" "block"}})])
+                        :description "Tool returns a lot of things"))
 
 (def tool5 (server/tool "Error return tool"
-                        nil
                         (server/obj-schema "Params for tool" {} [])
-                        (fn [exchange _] (c/tool-error "An error happened"))))
+                        (fn [_ _] (c/tool-error "An error happened"))))
 
 ;; List tools test
 (deftest tool-builder-compatibility-test
@@ -501,7 +514,7 @@
             :handler handler
             :annotations {:readOnlyHint false}
             :icons icons}
-           (server/tool "ids" nil schema handler
+           (server/tool "ids" schema handler
                         :annotations (server/tool-annotations :read-only-hint false)
                         :icons icons)))))
 
@@ -625,8 +638,9 @@
   (testing "Embedded resource without URI returns internal error without breaking stdio"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
-      (server/add-tool server (server/tool "bad-embed" "Bad" (server/obj-schema nil {} [])
-                                           (fn [_ _] (c/embedded-content "missing-uri"))))
+      (server/add-tool server (server/tool "bad-embed" (server/obj-schema nil {} [])
+                                           (fn [_ _] (c/embedded-content "missing-uri"))
+                                           :description "Bad"))
       (test-in/print-req stdin "tools/call" {:name "bad-embed" :arguments {}})
       (test-in/print-req stdin "ping" {})
       (.close stdin)
@@ -640,9 +654,9 @@
   (testing "Completion request"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
-      (server/add-completion server "ref/prompt" "test-prompt"
-                             (fn [exchange name value _context]
-                               (c/completion-result ["AAAA" "CCC"])))
+      (server/add-completion server (server/completion :prompt "test-prompt"
+                                                       (fn [_ _]
+                                                         (c/completion-result ["AAAA" "CCC"]))))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "test-prompt"}
                           :argument {:name "arg1" :value "test"}})
@@ -664,12 +678,12 @@
   (testing "Completion request with defaults"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
-      (server/add-completion server "ref/prompt" "test-prompt"
-                             (fn [exchange name value _context]
-                               (c/completion-result ["AAAA" "CCC"])))
+      (server/add-completion server (server/completion :prompt "test-prompt"
+                                                       (fn [_ _]
+                                                         (c/completion-result ["AAAA" "CCC"]))))
       (server/set-completion-handler server
-                                     (fn [exchange p1 p2 p3 p4 _context]
-                                       (c/completion-result [p1 p2 p3 p4])))
+                                     (fn [_ {:keys [ref argument]}]
+                                       (c/completion-result [(:type ref) (:name ref) (:name argument) (:value argument)])))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "test-prompt"}
                           :argument {:name "arg1" :value "test"}})
@@ -688,14 +702,14 @@
                                      "values" ["ref/prompt" "unknown-prompt" "arg1" "test"]}}
              "id" int?
              "jsonrpc" "2.0"}] (mapv json/read-json (line-seq stdout))))))
-  (testing "Completion :context is passed to specific handler as trailing positional arg"
+  (testing "Completion :context is passed to specific handler in params map"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])]
       (test-in/initialize s)
-      (server/add-completion server "ref/prompt" "ctx-prompt"
-                             (fn [_exchange _name _value context]
-                               (swap! captured conj context)
-                               (c/completion-result ["X"])))
+      (server/add-completion server (server/completion :prompt "ctx-prompt"
+                                                       (fn [_ {:keys [context]}]
+                                                         (swap! captured conj context)
+                                                         (c/completion-result ["X"]))))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "ctx-prompt"}
                           :argument {:name "arg2" :value "v2"}
@@ -708,12 +722,12 @@
                    {"id" int? "jsonrpc" "2.0" "result" {"completion" {"values" ["X"]}}}]
                   (mapv json/read-json (line-seq stdout))))
       (is (= [{:arguments {:arg1 "v1"}} nil] @captured))))
-  (testing "Completion :context is passed to general handler as trailing positional arg"
+  (testing "Completion :context is passed to general handler in params map"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])]
       (test-in/initialize s)
       (server/set-completion-handler server
-                                     (fn [_exchange _ref-type _ref-name _name _value context]
+                                     (fn [_ {:keys [context]}]
                                        (swap! captured conj context)
                                        (c/completion-result ["G"])))
       (test-in/print-req stdin "completion/complete"
@@ -732,11 +746,11 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])
           tool (server/tool "echo-meta"
-                            "Captures inbound :_meta"
                             (server/obj-schema "Args" {} [])
                             (fn [exchange _]
                               (swap! captured conj (c/request-meta exchange))
-                              "ok"))]
+                              "ok")
+                            :description "Captures inbound :_meta")]
       (server/add-tool server tool)
       (test-in/initialize s)
       ;; Call with custom :_meta (reverse-DNS keys must be preserved verbatim)
@@ -762,12 +776,12 @@
   (testing "listing roots"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           tool (server/tool "Test"
-                            "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (legacy/list-roots exchange)
                                   (.thenApply (fn [roots]
-                                                (str "Here's your roots " roots))))))]
+                                                (str "Here's your roots " roots)))))
+                            :description "Desc")]
       (server/add-tool server tool)
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "Test" :arguments {}})
@@ -788,12 +802,12 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           callback-results (atom [])
           tool (server/tool "Test"
-                            "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (legacy/list-roots exchange (fn [notif]
                                                                 (swap! callback-results conj notif)))
-                                  (.thenApply (fn [roots] (str "Here's your roots " roots))))))]
+                                  (.thenApply (fn [roots] (str "Here's your roots " roots)))))
+                            :description "Desc")]
       (server/add-tool server tool)
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "Test" :arguments {}})
@@ -840,11 +854,11 @@
   (testing "listing roots with cancel"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           tool (server/tool "Test"
-                            "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (.cancel (legacy/list-roots exchange) true)
-                              "Whatever"))]
+                              "Whatever")
+                            :description "Desc")]
       (server/add-tool server tool)
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "Test" :arguments {}})
@@ -885,12 +899,12 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           sreq (legacy/sampling-request "Hello" (legacy/model-preferences [{:name "claude-3"}] nil nil) nil nil)
           tool (server/tool "Test"
-                            "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (legacy/sampling exchange sreq)
                                   (.thenApply (fn [sampling]
-                                                (str "Here's your sampling " sampling))))))]
+                                                (str "Here's your sampling " sampling)))))
+                            :description "Desc")]
       (server/add-tool server tool)
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "Test" :arguments {}})
@@ -923,12 +937,12 @@
                                       :description "User's full name"}}
                   :required ["name"]}
           tool (server/tool "AskName"
-                            "Ask the user for their name"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (legacy/elicitation exchange "Please provide your name" schema)
                                   (.thenApply (fn [resp]
-                                                (str "Got " resp))))))]
+                                                (str "Got " resp)))))
+                            :description "Ask the user for their name")]
       (server/add-tool server tool)
       (test-in/initialize s)
       (test-in/print-req stdin "tools/call" {:name "AskName" :arguments {}})
@@ -955,12 +969,12 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           tool-result (atom ::unset)
           tool (server/tool "AskName"
-                            "Ask the user for their name"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (reset! tool-result
                                       (legacy/elicitation exchange "Please provide your name" {:type "object"}))
-                              "done"))]
+                              "done")
+                            :description "Ask the user for their name")]
       (server/add-tool server tool)
        ;; Initialize with capabilities that omit :elicitation
       (test-in/initialize s {:roots {} :sampling {}})
@@ -1069,8 +1083,8 @@
                 (request-and-read "logging/setLevel" {:level 123} true))))) ; Should be string
 
 (deftest stream-processing-fallback-test
-  (let [session (server/make-session (server/server-info "Test" "1.0" nil) (cheshire/serde {})
-                                     {::mcp/expose-error-messages? true})
+  (let [session (server/create-server (server/server-info "Test" "1.0" nil) (cheshire/serde {})
+                                      {::mcp/expose-error-messages? true})
         failure (ex-info "Transport failure detail" {:private true})
         req-msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
         notif-msg "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
@@ -1103,10 +1117,10 @@
             handler (fn [_ _ _]
                       (if async? (CompletableFuture/completedFuture {}) {}))
             dispatch (server/assoc-method (server/make-dispatch) "test/result" handler :legacy)
-            session (server/make-session (server/server-info "Serialize" "1" nil) serde
-                                         {::mcp/dispatch-table dispatch
-                                          ::mcp/initialized? true
-                                          ::mcp/expose-error-messages? true})
+            session (server/create-server (server/server-info "Serialize" "1" nil) serde
+                                          {::mcp/dispatch-table dispatch
+                                           ::mcp/initialized? true
+                                           ::mcp/expose-error-messages? true})
             input (ByteArrayInputStream.
                    (.getBytes (str "{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"method\":\"test/result\"}\n"
                                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n") "UTF-8"))
@@ -1124,8 +1138,8 @@
   (let [failure (IOException. "Broken stdout")
         pending (CompletableFuture.)
         dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] pending) :legacy)
-        session (server/make-session (server/server-info "Log" "1" nil) (cheshire/serde {})
-                                     {::mcp/dispatch-table dispatch})
+        session (server/create-server (server/server-info "Log" "1" nil) (cheshire/serde {})
+                                      {::mcp/dispatch-table dispatch})
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/pending\"}\n" "UTF-8"))
         failing-os (proxy [OutputStream] []
                      (write
@@ -1147,11 +1161,11 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           reason (promise)
           slow-tool (server/tool "test"
-                                 "Tool that runs slowly and checks for cancellation"
                                  (server/obj-schema "Parameters" {} [])
-                                 (fn [exchange arguments]
+                                 (fn [exchange _]
                                    (.thenApply (c/cancelled-future exchange)
-                                               #(deliver reason %))))]
+                                               #(deliver reason %)))
+                                 :description "Tool that runs slowly and checks for cancellation")]
 
       (server/add-tool server slow-tool)
       (test-in/initialize s)
@@ -1171,13 +1185,13 @@
   (testing "Progress notifications during tool execution with progress token"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           progress-tool (server/tool "Progress Tool"
-                                     "Tool that reports progress"
                                      (server/obj-schema "Parameters for progress tool" {} [])
-                                     (fn [exchange arguments]
+                                     (fn [exchange _]
                                        (c/report-progress exchange {:progress 25 :total 100 :message "Starting..."})
                                        (c/report-progress exchange {:progress 50 :total 100 :message "Halfway..."})
                                        (c/report-progress exchange {:progress 100 :total 100 :message "Complete!"})
-                                       "Tool execution finished"))]
+                                       "Tool execution finished")
+                                     :description "Tool that reports progress")]
       (server/add-tool server progress-tool)
       (test-in/initialize s)
 
@@ -1215,12 +1229,12 @@
   (testing "Tool execution without progress token should not send progress notifications"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           progress-tool (server/tool "Progress Tool"
-                                     "Tool that reports progress"
                                      (server/obj-schema "Parameters for progress tool" {} [])
-                                     (fn [exchange arguments]
+                                     (fn [exchange _]
                                        (c/report-progress exchange {:progress 50 :total 100 :message "Progress..."})
                                        (c/report-progress exchange {:progress 100 :total 100 :message "Done!"})
-                                       "Tool execution finished"))]
+                                       "Tool execution finished")
+                                     :description "Tool that reports progress")]
 
       (server/add-tool server progress-tool)
       (test-in/initialize s)
@@ -1423,7 +1437,7 @@
 ;; Test request timeout behavior
 (deftest request-timeout-test
   (let [pending (ConcurrentHashMap.)
-        session (server/make-session (server/server-info "Timeout" "1" nil) (cheshire/serde {}) {})
+        session (server/create-server (server/server-info "Timeout" "1" nil) (cheshire/serde {}) {})
         key (l.rpc/client-req-key session 99)
         result (CompletableFuture.)
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))]
@@ -1470,9 +1484,9 @@
       (with-redefs [rpc/wrap-executor (fn [handler service]
                                         (vreset! executor service)
                                         (wrap-executor handler service))]
-        (let [session (server/make-session (server/server-info "Async" "1" nil)
-                                           (cheshire/serde {})
-                                           {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)})]
+        (let [session (server/create-server (server/server-info "Async" "1" nil)
+                                            (cheshire/serde {})
+                                            {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)})]
           (swap! session assoc ::mcp/initialized? true)
           (let [reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")]
             (is (instance? CompletableFuture reply))
@@ -1490,7 +1504,7 @@
           progress-thread (promise)
           caller (Thread/currentThread)
           tracker (cancel/make-tracker)
-          session (server/make-session
+          session (server/create-server
                    (server/server-info "Bounded" "1" nil)
                    (cheshire/serde {})
                    {::mcp/dispatch-table dispatch
@@ -1498,19 +1512,21 @@
                     ::mcp/client-capabilities {:roots {}}
                     ::mcp/send-to-client #(deliver sent (json/read-json % :key-fn keyword))})]
       (server/add-tool session
-                       (server/tool "needs-roots" "Blocks waiting for list-roots"
+                       (server/tool "needs-roots"
                                     (server/obj-schema nil {} [])
                                     (fn [ex _]
                                       (let [roots (.get ^CompletableFuture (legacy/list-roots ex) 5 TimeUnit/SECONDS)]
-                                        (str "roots=" (count roots))))))
+                                        (str "roots=" (count roots))))
+                                    :description "Blocks waiting for list-roots"))
       (server/add-tool session
-                       (server/tool "waits-cancel" "Blocks waiting for cancellation"
+                       (server/tool "waits-cancel"
                                     (server/obj-schema nil {} [])
                                     (fn [ex _]
                                       (.countDown cancel-started)
                                       (deliver cancel-seen
                                                (.get ^CompletableFuture (c/cancelled-future ex) 5 TimeUnit/SECONDS))
-                                      "should-be-suppressed")))
+                                      "should-be-suppressed")
+                                    :description "Blocks waiting for cancellation"))
       (try
         ;; 1. Saturate the single worker thread with a handler waiting on :client-resp.
         (let [roots-reply (streams/process session
@@ -1572,10 +1588,10 @@
                       rpc/wrap-executor (fn [handler service]
                                           (vreset! executor service)
                                           (wrap-executor handler service))]
-          (let [session (server/make-session (server/server-info "Daemon" "1" nil)
-                                             (cheshire/serde {})
-                                             {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)
-                                              ::mcp/initialized? true})
+          (let [session (server/create-server (server/server-info "Daemon" "1" nil)
+                                              (cheshire/serde {})
+                                              {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)
+                                               ::mcp/initialized? true})
                 reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/daemon\"}")]
             (.get ^CompletableFuture reply 5 TimeUnit/SECONDS)
             (is (true? (.isDaemon ^Thread (deref worker-thread 5000 nil))))))
@@ -1599,8 +1615,8 @@
                            n)))))
             output (ByteArrayOutputStream.)
             dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] result) :legacy)
-            session (server/make-session (server/server-info "Drain" "1" nil) (cheshire/serde {})
-                                         {::mcp/dispatch-table dispatch})
+            session (server/create-server (server/server-info "Drain" "1" nil) (cheshire/serde {})
+                                          {::mcp/dispatch-table dispatch})
             thread (Thread. (fn []
                               (try (streams/run session input output {})
                                    (deliver stopped (.toString output "UTF-8"))
@@ -1651,8 +1667,8 @@
                                               (.thenAccept cf #(deliver cancel-reason %)))
                                             result)
                                           :legacy)
-            session (server/make-session (server/server-info "DrainAbort" "1" nil) (cheshire/serde {})
-                                         {::mcp/dispatch-table dispatch})
+            session (server/create-server (server/server-info "DrainAbort" "1" nil) (cheshire/serde {})
+                                          {::mcp/dispatch-table dispatch})
             thread (Thread. (fn []
                               (try (streams/run session input output {})
                                    (deliver stopped {:interrupted? (.isInterrupted (Thread/currentThread))
@@ -1732,7 +1748,7 @@
           os (PipedOutputStream. pipe-in)
           os2 (PipedOutputStream.)
           out (PipedInputStream. os2)
-          session (server/make-session
+          session (server/create-server
                    (server/server-info-ext
                     (server/server-info "MyServer" "2.0.0" "Help text" :debug)
                     :title "My Cool Server"
@@ -1771,9 +1787,9 @@
         handler (constantly nil)]
     (with-open [out stdout
                 in stdin]
-      (server/add-tool server (server/tool "tool" nil schema handler))
-      (server/add-prompt server (server/prompt "prompt" nil {} {} handler))
-      (server/add-resource-template server "file:///{path}" "files" nil nil)
+      (server/add-tool server (server/tool "tool" schema handler))
+      (server/add-prompt server (server/prompt "prompt" handler))
+      (server/add-resource-template server (server/resource-template "file:///{path}" "files"))
       (test-in/initialize s)
       (are [method expected] (= expected (do (test-in/print-req in method {})
                                              (get (first (read-responses out 1)) "result")))
@@ -1781,15 +1797,16 @@
                                 "inputSchema" {"type" "object"
                                                "properties" {"enabled" {"type" "boolean"}}
                                                "required" []}}]}
-        "prompts/list" {"prompts" [{"name" "prompt" "arguments" []}]}
+        "prompts/list" {"prompts" [{"name" "prompt"}]}
         "resources/templates/list" {"resourceTemplates" [{"uriTemplate" "file:///{path}" "name" "files"}]}))))
 
 (deftest icons-on-tools-test
   (testing "Icons appear in tools/list response"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
-          tool (server/tool "my-tool" "A tool"
+          tool (server/tool "my-tool"
                             (server/obj-schema "params" {} [])
                             (fn [_ _] "ok")
+                            :description "A tool"
                             :icons [(server/icon "https://example.com/tool.png"
                                                  :mime-type "image/png"
                                                  :sizes ["32x32"])])]
@@ -1806,8 +1823,9 @@
 (deftest icons-on-prompts-test
   (testing "Icons appear in prompts/list response"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
-          p (server/prompt "my-prompt" "A prompt" {} {}
+          p (server/prompt "my-prompt"
                            (fn [_ _] (c/prompt-result [(c/text-content "hello")] :description "desc"))
+                           :description "A prompt"
                            :icons [(server/icon "https://example.com/prompt.svg"
                                                 :mime-type "image/svg+xml"
                                                 :sizes ["any"])])]
@@ -1824,11 +1842,13 @@
 (deftest icons-on-resource-templates-test
   (testing "Icons appear in resources/templates/list response"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
-      (server/set-resources-handler server (org.clojars.roklenarcic.mcp-server.resource.lookup/lookup-map true))
-      (server/add-resource-template server "file:///{path}" "Files" "Project files" "application/octet-stream"
-                                    nil :icons [(server/icon "https://example.com/folder.png"
-                                                             :mime-type "image/png"
-                                                             :sizes ["48x48"])])
+      (server/add-resource-template server
+                                    (server/resource-template "file:///{path}" "Files"
+                                                              :description "Project files"
+                                                              :mime-type "application/octet-stream"
+                                                              :icons [(server/icon "https://example.com/folder.png"
+                                                                                   :mime-type "image/png"
+                                                                                   :sizes ["48x48"])]))
       (test-in/initialize s)
       (test-in/print-req stdin "resources/templates/list" {})
       (.close stdin)
@@ -1843,7 +1863,6 @@
   (testing "URL-mode elicitation sends correct params and returns client response"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           tool (server/tool "ConnectAPI"
-                            "Connect to external API"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (-> (legacy/elicitation-url exchange
@@ -1851,7 +1870,8 @@
                                                           "https://auth.example.com/connect"
                                                           "elicit-123")
                                   (.thenApply (fn [resp]
-                                                (str "Got " (:action resp)))))))]
+                                                (str "Got " (:action resp))))))
+                            :description "Connect to external API")]
       (server/add-tool server tool)
        ;; Initialize with URL-mode elicitation support
       (test-in/initialize s {:roots {} :sampling {} :elicitation {:form {} :url {}}})
@@ -1877,12 +1897,12 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           tool-result (atom ::unset)
           tool (server/tool "ConnectAPI"
-                            "Connect to external API"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (reset! tool-result
                                       (legacy/elicitation-url exchange "msg" "https://example.com" "id-1"))
-                              "done"))]
+                              "done")
+                            :description "Connect to external API")]
       (server/add-tool server tool)
        ;; Initialize with only form-mode elicitation (no :url sub-key)
       (test-in/initialize s {:roots {} :sampling {} :elicitation {:form {}}})

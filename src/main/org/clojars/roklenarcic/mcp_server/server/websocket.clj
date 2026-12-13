@@ -475,7 +475,7 @@
   "Creates a live WebSocket MCP connection bound to `session-template`.
 
    Parameters:
-   - session-template: server context atom from `server/make-session`
+   - server: server context atom from `server/create-server`
    - transport: map of WebSocket I/O callbacks:
      :send-async-fn (fn [text succeed fail]), :send-fn (fn [text]),
      optional :ping-async-fn / :ping-fn, :close-fn (fn [code reason]),

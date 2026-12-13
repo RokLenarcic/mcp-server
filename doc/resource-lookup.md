@@ -1,64 +1,54 @@
-# Lookup Map Resources
+# Static Resources & Custom Resource Providers
 
-This implementation provides a simple resource management system using an in-memory lookup map. It's suitable for servers with a known set of resources that don't change frequently.
+MCP servers can serve resources either through **built-in static resources** (`server/resource-spec` + `server/add-resource`) or through a **custom dynamic provider** (`server/set-resources-provider`). The two modes are mutually exclusive so static registrations are never silently ignored.
 
-## Setup
+## Built-In Static Resources
 
-Import the lookup namespace and configure the resource handler:
-
-```clojure
-(require '[org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup])
-
-(server/set-resources-handler session (lookup/lookup-map true))
-```
-
-The boolean parameter determines whether the server advertises subscription support to clients. Set it to `true` if you plan to notify clients about resource changes.
-
-## Managing Resources
+Static resources work out of the box—no separate lookup namespace or provider setup is required. Registering a static resource automatically advertises `{:subscribe true :listChanged true}` in server capabilities.
 
 ### Adding Resources
 
-Add resources to either template sessions (before starting the server) or live sessions (during runtime):
-
 ```clojure
-(lookup/add-resource session
-                     (core/resource-desc "file:///a-resource.txt" 
-                                         "My Resource" 
-                                         "A big file of works" 
-                                         "text/plain" 
-                                         nil)
-                     (fn [exchange uri]
-                       ;; Resource handler function
-                       "Resource content here"))
+(require '[org.clojars.roklenarcic.mcp-server.server :as server]
+         '[org.clojars.roklenarcic.mcp-server.core :as core])
+
+(server/add-resource server
+                     (server/resource-spec "file:///a-resource.txt" "My Resource"
+                                           (fn [request {:keys [uri]}]
+                                             ;; Resource handler function
+                                             "Resource content here")
+                                           :description "A big file of works"
+                                           :mime-type "text/plain"))
 ```
 
-The resource handler function receives:
-- `exchange`: The request context
-- `uri`: The requested resource URI
+The resource handler function uses the uniform 2-arity signature:
+- `request`: `core/Request`
+- `{:keys [uri]}`: map containing the requested resource URI
 
 ### Removing Resources
 
-Remove resources by their URI:
-
 ```clojure
-(lookup/remove-resource session "file:///a-resource.txt")
+(server/remove-resource server "file:///a-resource.txt")
 ```
 
 ### Automatic Notifications
 
-When you add or remove resources from a live session, the client automatically receives a notification about the resource list change.
+When you add or remove a static resource on a server context atom (or live legacy session atom), subscribed clients automatically receive `notifications/resources/list_changed` (unless `mcp/auto-notify-list-changes?` is set to `false`).
 
 ## Handler Response Types
 
-Resource handlers can return different types of responses:
+Resource handlers and `read-resource` implementations can return:
 
 ### Simple Responses
 
 ```clojure
+;; Plain string (defaults to "text/plain" and the request URI)
+"File content here"
+
 ;; String body with explicit MIME type
 (core/resource "File content here" "text/plain" nil)
 
-;; Binary data
+;; Binary data (byte[] or InputStream)
 (core/resource (byte-array [1 2 3 4]) "application/octet-stream" nil)
 
 ;; With custom URI (nil uses the request URI)
@@ -67,9 +57,6 @@ Resource handlers can return different types of responses:
 
 ### Plain Wire Maps
 
-Resource handlers can also return plain MCP `ResourceContents` maps (or
-`core/resource-result` envelopes) directly:
-
 ```clojure
 {:uri "file:///custom-uri.txt"
  :mimeType "text/plain"
@@ -77,83 +64,50 @@ Resource handlers can also return plain MCP `ResourceContents` maps (or
  :_meta {"com.example/source" "custom"}}
 ```
 
+Or wrap multiple items with envelope metadata via `(core/resource-result items :_meta {...})`.
+
 ## Resource Subscriptions
 
-If you enabled subscription support during setup, call this when a resource's
-contents change. The caller can be a background job or watcher; it does not need
-a request object.
+Notify subscribed clients when a resource's contents change:
 
 ```clojure
-(server/notify-resource-changed session "file:///a-resource.txt")
+(server/notify-resource-changed server "file:///a-resource.txt")
 ```
 
-For modern `subscriptions/listen`, pass the shared server context atom. The
-server sends the update to active subscriptions that accepted the exact URI
-string. Each HTTP subscription receives the update on the SSE response to its
-own listen request. On stdio the subscriptions share an output, and each update
-carries a subscription ID.
+For modern `subscriptions/listen`, pass the shared server context atom. The server sends the update to active subscriptions that accepted the exact URI string. For legacy sessions, pass the live client session atom.
 
-For legacy subscriptions, pass the live client session atom. The server checks
-the provider's `subscribed?` method before notifying that session's client.
+## Custom Dynamic Resource Providers
 
-### Proposed provider-owned delivery
+For dynamic backends (filesystems, databases, APIs), implement composable protocols from `org.clojars.roklenarcic.mcp-server.resources` and install the provider with `(server/set-resources-provider server provider)`.
 
-The current modern path uses the provider's `supports-subscriptions?` capability,
-but it doesn't call the provider's `subscribe` method or apply any per-request
-rules from `get-resource`. Filtering resource reads by user therefore does not
-filter modern subscription delivery.
-
-The proposed design puts individual resource subscriptions under the provider's
-control:
-
-1. When a client opens a subscription, the provider receives the requested URI
-   and the listen `Request`. The provider decides whether to accept it and retains
-   a notification target for that stream.
-2. A background change reaches the provider through an implementation-specific
-   entry point or event source. The producer needs access to the provider, not
-   the original request. The provider selects the registrations to notify and
-   sends through their retained targets. It decides when to check permissions
-   and how to route updates by URI, user, tenant, or other application context.
-3. When the stream ends, the provider removes that stream's registrations.
-   Another stream subscribed to the same URI has its own registration.
-
-The library would provide the stream-bound sender and termination signal, send
-the acknowledgment before any updates, and attach the subscription ID on the
-wire. The lookup provider would offer simple URI-based delivery for resources
-shared by all clients. Custom providers could supply their own routing and
-change sources. This provider-owned flow is a design proposal, not part of the
-current API.
-
-## Example Implementation
-
-Here's a complete example showing a file-based resource system:
+- **`resources/Resources`** (required): `(read-resource [this request uri])` — returns resource contents (or `nil` for Resource Not Found, a `JSONRPCError`, `core/input-required` under 2026-07-28, or a `CompletableFuture` of any of those).
+- **`resources/ResourceListing`** (optional): `(list-resources [this request cursor])` and `(supports-list-changed? [this])`. Providers that omit `ResourceListing` return `{:resources []}` on `resources/list` and advertise `:listChanged false`.
+- **`resources/ResourceSubscriptions`** (optional): `(supports-subscriptions? [this])` and `(filter-subscriptions [this request uris])` — lets the provider declare modern subscription support and filter or reject requested URIs during `subscriptions/listen`.
+- **`legacy/LegacyResourceSubscriptions`** (optional, in `org.clojars.roklenarcic.mcp-server.legacy`): `(subscribe [this exchange uri])`, `(unsubscribe [this exchange uri])`, and `(subscribed? [this exchange uri])` for legacy 2025-* `resources/subscribe`.
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
-         '[org.clojars.roklenarcic.mcp-server.core :as core]
-         '[clojure.string :as str])
+(require '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[org.clojars.roklenarcic.mcp-server.resources :as res]
+         '[org.clojars.roklenarcic.mcp-server.server :as server])
 
-(defn file-resource-handler [exchange uri]
-  (try
-    (let [content (slurp (str "/path/to/files/" (last (str/split uri #"/"))))]
-      (core/resource content "text/plain" uri))
-    (catch Exception e
-      (core/resource-not-found uri))))
+(def my-provider
+  (reify
+    res/Resources
+    (read-resource [_ _request uri]
+      (when (= uri "app://status")
+        (core/resource "ok" "text/plain" uri)))
 
-(defn setup-file-resources [session]
-  (let [files ["config.txt" "data.json" "readme.md"]]
-    (doseq [filename files]
-      (lookup/add-resource session
-                           (core/resource-desc (str "file:///" filename)
-                                               filename
-                                               (str "Content of " filename)
-                                               "text/plain"
-                                               nil)
-                           file-resource-handler))))
+    res/ResourceListing
+    (list-resources [_ _request _cursor]
+      {:resources [(core/resource-desc "app://status" "status"
+                                       :description "Service status"
+                                       :mime-type "text/plain")]})
+    (supports-list-changed? [_] false)
 
-;; Initialize with subscription support
-(server/set-resources-handler session (lookup/lookup-map true))
-(setup-file-resources session)
+    res/ResourceSubscriptions
+    (supports-subscriptions? [_] true)
+    (filter-subscriptions [_ _request uris]
+      (filterv #(= "app://status" %) uris))))
+
+(server/set-resources-provider server my-provider)
 ```
-
-This example creates a resource handler that serves files from a local directory and provides proper error handling for missing files.

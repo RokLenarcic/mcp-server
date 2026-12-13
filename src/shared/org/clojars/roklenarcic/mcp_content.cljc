@@ -166,16 +166,16 @@
    Parameters:
    - uri: URI of the resource
    - name: programmatic name of the resource
-   - description: description of the resource
-   - mime-type: MIME type of the resource
-   - annotations: optional MCP annotations map (e.g., :audience, :priority, :lastModified)
 
    Optional keyword arguments:
+   - :description - description of the resource
+   - :mime-type - MIME type of the resource
+   - :annotations - MCP annotations map (e.g., :audience, :priority, :lastModified)
    - :size - size of the raw resource content in bytes
    - :title - human-readable display name
    - :_meta - map of arbitrary metadata preserved verbatim on the wire
    - :icons - vector of icon maps for display in user interfaces"
-  [uri name description mime-type annotations & {:keys [title _meta icons size]}]
+  [uri name & {:keys [description mime-type annotations title _meta icons size]}]
   (?assoc {:uri uri :name name}
           :description description :mimeType mime-type :annotations (annotations->wire annotations)
           :title title :_meta _meta :icons icons :size size))
@@ -202,8 +202,10 @@
    (-> (assoc descriptor :type "resource_link")
        normalize-block-annotations))
   ([uri name & {:keys [title description mime-type annotations _meta icons size]}]
-   (resource-link (resource-desc uri name description mime-type annotations
-                                 :title title :_meta _meta :icons icons :size size))))
+   (resource-link (resource-desc uri name
+                                 :description description :mime-type mime-type
+                                 :annotations annotations :title title :_meta _meta
+                                 :icons icons :size size))))
 
 (defn- coerce-message-content [content]
   (cond

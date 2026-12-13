@@ -5,7 +5,6 @@
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (def ^:private ui-uri "ui://demo/melody.html")
@@ -47,20 +46,25 @@
       (throw (ex-info "Build the melody UI first with npm --prefix examples/apps/melody run build"
                       {:file (str file)})))
     (let [html (slurp file :encoding "UTF-8")
-          session (server/make-session (server/server-info "Melody Practice" "1.0.0" nil)
-                                       (json/serde {}) {})]
-      (server/set-resources-handler session (lookup/lookup-map false))
-      (lookup/add-resource session
-                           (core/resource-desc ui-uri "melody" "Melody practice UI" apps/html-mime-type nil)
-                           (fn [_ _] (apps/html-resource ui-uri html)))
-      (server/add-tool session (server/tool "show_melody" "Open the melody practice app"
-                                            (server/obj-schema nil {} [])
-                                            (fn [_ _] (melody-result (first melodies)))
-                                            :output-schema melody-schema
-                                            :_meta (apps/meta ui-uri)))
-      (server/add-tool session (server/tool "next_melody" "Get the next practice phrase"
-                                            (server/obj-schema nil {:id id-schema} ["id"])
-                                            next-melody
-                                            :output-schema melody-schema
-                                            :_meta apps/app-only-meta))
-      (server/start-server-on-streams session System/in System/out {}))))
+          server (-> (server/create-server (server/server-info "Melody Practice" "1.0.0" nil)
+                                           (json/serde {}) {})
+                     (server/add-resource
+                      (server/resource-spec ui-uri "melody"
+                                            (fn [_ _] (apps/html-resource ui-uri html))
+                                            :description "Melody practice UI"
+                                            :mime-type apps/html-mime-type))
+                     (server/add-tool
+                      (server/tool "show_melody"
+                                   (server/obj-schema nil {} [])
+                                   (fn [_ _] (melody-result (first melodies)))
+                                   :description "Open the melody practice app"
+                                   :output-schema melody-schema
+                                   :_meta (apps/meta ui-uri)))
+                     (server/add-tool
+                      (server/tool "next_melody"
+                                   (server/obj-schema nil {:id id-schema} ["id"])
+                                   next-melody
+                                   :description "Get the next practice phrase"
+                                   :output-schema melody-schema
+                                   :_meta apps/app-only-meta)))]
+      (server/start-server-on-streams server System/in System/out {}))))

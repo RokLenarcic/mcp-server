@@ -157,11 +157,12 @@
                                  :outputSchema {:type "object" :properties {:greeting {:type "string"}}}
                                  :annotations {:readOnlyHint true :openWorldHint false}
                                  :_meta {:example.org/source "iframe"}}
-                     tool (tools/tool "greet" "Greet by name"
+                     tool (tools/tool "greet"
                                       (tools/obj-schema nil {:name (tools/str-schema nil nil)} ["name"] false nil)
                                       (fn [{:keys [signal]} {:keys [name] :as arguments}]
                                         (swap! called conj [(instance? js/AbortSignal signal) arguments])
                                         (js/Promise.resolve (content/tool-result "Hello" :structured {:greeting (str name)})))
+                                      :description "Greet by name"
                                       :title "Greeting"
                                       :output-schema (tools/obj-schema nil {:greeting (tools/str-schema nil nil)} nil)
                                       :annotations (tools/tool-annotations :read-only-hint true :open-world-hint false)

@@ -1,6 +1,6 @@
-# Session Management
+# Server Context & Legacy Sessions
 
-`server/make-session` creates a mutable server context atom containing configuration,
+`server/create-server` creates a mutable server context atom containing configuration,
 handlers, and application data. Its scope depends on the protocol era and transport.
 
 Require `org.clojars.roklenarcic.mcp-server` as `mcp` to use the documented
@@ -39,7 +39,7 @@ HTTP and WebSocket handshake middleware data is available through
 
 ## Manual Configuration
 
-Use `server/make-session` for most servers: it sets up the dispatch tables,
+Use `server/create-server` for most servers: it sets up the dispatch tables,
 request tracking, and subscription registry. For a minimal server that only
 serves tools, you can also supply a context atom directly:
 
@@ -50,9 +50,10 @@ serves tools, you can also supply a context atom directly:
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (defn start []
-  (let [tool (server/tool "get_current_weather" "Report the current weather"
+  (let [tool (server/tool "get_current_weather"
                           (server/obj-schema nil {} [])
-                          (fn [_ _] "Sunny"))
+                          (fn [_ _] "Sunny")
+                          :description "Report the current weather")
         context (atom {mcp/server-info (server/server-info "Weather Service" "1.0.0" nil)
                        mcp/serde (json/serde {})
                        mcp/dispatch-table (server/make-dispatch)
@@ -63,20 +64,20 @@ serves tools, you can also supply a context atom directly:
 `server/make-dispatch` returns a `json-rpc/Dispatch` record with method tables
 for both eras. If you need subscriptions or want to customize the context without
 recreating the library's setup, pass your application data and optional dispatch
-table to `server/make-session` instead.
+table to `server/create-server` instead.
 
 ## Legacy Template vs Live Sessions
 
-Understanding the difference between template and live sessions is crucial for proper server configuration.
+Understanding the difference between the shared server context and legacy per-client sessions is crucial when serving legacy (2025-*) clients.
 
-### Template Sessions
+### Server Context (Template for Legacy)
 
-A template session is created by calling `server/make-session`. This session:
+The server context atom is created by calling `server/create-server`. For legacy clients it:
 - Is not connected to any client
-- Serves as a blueprint for creating live sessions
-- Contains default configuration that gets copied to new connections
+- Serves as a blueprint copied into new legacy sessions
+- Contains default configuration and registered handlers
 
-### Live Sessions
+### Live Legacy Sessions
 
 Live sessions are created when clients connect:
 - **Stream transport**: Uses the supplied atom directly; callers can explicitly copy the template
@@ -99,16 +100,16 @@ This design allows you to provide different tools, prompts, and resources for di
 
 ## Adding Dependencies
 
-The best time to add your application dependencies is during template session creation:
+The best time to add your application dependencies is during server creation:
 
 ```clojure
-(server/make-session server-info
-                     (json/serde {})
-                     ;; Add your dependencies here
-                     {:db-pool db-pool
-                      :email-sender email-sender
-                      :duct-system system
-                      :config config})
+(server/create-server server-info
+                      (json/serde {})
+                      ;; Add your dependencies here
+                      {:db-pool db-pool
+                       :email-sender email-sender
+                       :duct-system system
+                       :config config})
 ```
 
 Your handlers can access these dependencies through the exchange object:
@@ -161,15 +162,16 @@ pass a fresh copy: `(atom @session-template)`.
 ### Legacy HTTP Transport — Accessing Live Sessions
 
 For legacy HTTP, every initialized MCP session has its own session atom.
-Create and retain a store implementing the `Sessions` protocol to access all
-of them. `http/ring-handler` takes this store and returns the Ring handler:
+By default, `http/ring-handler` creates an in-memory `Sessions` store when
+legacy versions are enabled. Pass `:legacy-sessions` in `opts` to retain a
+handle to the store and access all live legacy sessions:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
          '[org.clojars.roklenarcic.mcp-server.server.http :as http])
 
 (let [sessions (legacy-http/memory-sessions-store)
-      handler (http/ring-handler session-template sessions opts)]
+      handler (http/ring-handler server (assoc opts :legacy-sessions sessions))]
   ;; Add the tool to every connected legacy session:
   (doseq [ss (legacy-http/all-sessions sessions)]
     (server/add-tool (:session ss) new-tool)))

@@ -14,7 +14,8 @@ The library follows a layered architecture:
 - **Shared content & result builders** (src/shared/org/clojars/roklenarcic/mcp_content.cljc) - Plain wire-map constructors for MCP content blocks, resources, messages, and results shared by JVM and CLJS
 - **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with unified `Request` protocol, MRTR (`input-required`), error helpers, and content/result helpers (aliasing `mcp-content`)
 - **Legacy API** (src/main/org/clojars/roklenarcic/mcp_server/legacy.clj) - Legacy (2025-11-25 and earlier) `LegacyExchange` server-to-client RPC (`sampling`, `elicitation`, `elicitation-url`, `list-roots`), `legacy-exchange?`, `exchange`, `notify-elicitation-complete`, `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers
-- **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Session management, handler registration, server lifecycle
+- **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Server context creation (`create-server`), spec builders (`tool`, `prompt`, `prompt-arg`, `resource-spec`, `resource-template`, `completion`), handler registration (`add-*`/`remove-*`, `set-resources-provider`, `set-completion-handler`), and server lifecycle
+- **Resource provider protocols** (src/main/org/clojars/roklenarcic/mcp_server/resources.clj) - Composable protocols for custom dynamic resource providers: `Resources` (`read-resource`), optional `ResourceListing` (`list-resources`, `supports-list-changed?`), and optional `ResourceSubscriptions` (`supports-subscriptions?`, `filter-subscriptions`); optional legacy per-session hooks live in `legacy/LegacyResourceSubscriptions`
 - **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `cold-handler`, `warm-handler`, and `warm-up!` (aliased in `server`) to defer namespace loading/handler construction past startup and warm queued handlers on a background daemon thread when transports start
 - **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS
 - **JSON-RPC layer** (src/main/org/clojars/roklenarcic/mcp_server/json_rpc.clj) - JSON-RPC protocol implementation
@@ -37,22 +38,21 @@ Shared handlers stay era neutral: they create requests via `handler.common/excha
 
 User handlers always receive a `core/Request` for era-neutral operations. Legacy exchanges additionally implement `legacy/LegacyExchange` (server-to-client requests: `sampling`, `elicitation`, `elicitation-url`, `list-roots`), while modern requests use MRTR via `core/input-required`. Handlers calling legacy client RPC branch on `legacy/legacy-exchange?`. There is no legacy MRTR emulation: legacy handlers returning `input-required` get an internal error. Progress reporting is implemented by each era's request object: legacy uses `legacy.handler.client/notify-progress`, modern uses its captured request-local sender.
 
-## Session Architecture
+## Server Context Architecture
 
-Sessions are the central abstraction - they're maps stored in atoms that represent client connections (legacy) or session templates. Sessions contain:
+Server contexts are mutable maps stored in atoms created by `server/create-server`. Modern requests share this atom directly; legacy HTTP sessions copy it into per-client session atoms at `initialize`. Server contexts contain:
 - Server info and capabilities
 - JSON serialization implementation
 - Dispatch (legacy + modern tables)
-- Tools, prompts, resources, and completion handlers
-- Application context shared by modern requests; legacy HTTP sessions copy the template into their own atoms
+- Tools, prompts, static resources (or a custom dynamic resources provider), resource templates, and completion handlers
+- Application context shared by modern requests; legacy HTTP sessions copy the server context into their own per-client atoms
 - `::mcp/subscriptions` registry for modern `subscriptions/listen` streams
 
-Each modern HTTP subscription has its own SSE response. The registry currently
-manages stream lifetime, list-change filters, and per-URI resource update
-matching. In the [proposed provider-owned design](doc/resource-lookup.md#proposed-provider-owned-delivery),
-the library would still manage the stream and list-change notifications, while
-the resource provider would own individual URI registrations, select recipients
-for content updates, and clean up its registrations when a stream ends.
+Each modern HTTP subscription has its own SSE response. The registry manages
+stream lifetime, list-change filters, and per-URI resource update matching.
+Custom providers implementing `resources/ResourceSubscriptions` can filter or
+reject requested resource URIs during `subscriptions/listen` via
+`filter-subscriptions` (in addition to `mcp/on-subscribe`).
 
 ## Development Commands
 
@@ -123,11 +123,12 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 - Function arguments are kebab-case; MCP data maps use protocol field names
   (camelCase) unconverted in both directions. There is no key conversion layer.
 
-- Use `server/make-session` to create session templates
-- Add tools, prompts, and resources to sessions using server namespace functions
+- Use `server/create-server` to create server context atoms
+- Register tools, prompts, static resources, resource templates, and completions using spec builders (`server/tool`, `server/prompt`, `server/prompt-arg`, `server/resource-spec`, `server/resource-template`, `server/completion`) and `server/add-*`
+- All application handlers share the uniform 2-arity signature `(fn [request params] ...)`
 - Handlers receive a `core/Request` parameter (which also implements `legacy/LegacyExchange` under legacy sessions)
 - Content objects are created using helper functions in the core namespace
-- Resource handling is protocol-based with pluggable implementations
+- Built-in static resources work out of the box via `server/add-resource`; custom dynamic backends implement composable protocols in `resources` (`Resources`, optional `ResourceListing`, optional `ResourceSubscriptions`) and `legacy/LegacyResourceSubscriptions` via `server/set-resources-provider`
 
 ## Authentication
 

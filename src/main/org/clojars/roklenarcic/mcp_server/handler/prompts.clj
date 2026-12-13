@@ -8,22 +8,8 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
-
-(defn ->prompt
-  "Preprocess spec into shape that corresponds to what we need to return on list request."
-  [{:keys [required-args optional-args] :as all}]
-  (let [ra (reduce-kv (fn [acc name description]
-                        (conj acc (?assoc {:name name :required true} :description description)))
-                      []
-                      required-args)
-        oa (reduce-kv (fn [acc name description]
-                        (conj acc (?assoc {:name name :required false} :description description)))
-                      []
-                      optional-args)]
-    (-> (dissoc all :required-args :optional-args)
-        (assoc :arguments (into ra oa)))))
 
 (defn- prompt-content-like? [o]
   (or (mc/content-block? o)

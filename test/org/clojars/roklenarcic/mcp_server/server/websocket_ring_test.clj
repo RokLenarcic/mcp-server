@@ -5,7 +5,6 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
             [org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
@@ -27,16 +26,17 @@
           extra)))
 
 (defn- make-template []
-  (let [ctx (server/make-session (server/server-info "Ring WS" "1.0" nil :debug) serde {})]
-    (server/set-resources-handler ctx (lookup/lookup-map true))
-    (server/add-tool ctx (server/tool "greet" "Greet"
+  (let [ctx (server/create-server (server/server-info "Ring WS" "1.0" nil :debug) serde {})]
+    (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))
+    (server/add-tool ctx (server/tool "greet"
                                       (server/obj-schema nil {:name (server/str-schema "Name" nil)} ["name"])
                                       (fn [ex {:keys [name]}]
                                         (if (legacy/legacy-exchange? ex)
                                           (let [roots @(legacy/list-roots ex)]
                                             (str "legacy:" name ":" (count roots)))
                                           (do (c/report-progress ex {:progress 1 :total 2})
-                                              (str "hello " name " (" (:identity (c/transport-meta ex)) ")"))))))
+                                              (str "hello " name " (" (:identity (c/transport-meta ex)) ")"))))
+                                      :description "Greet"))
     ctx))
 
 (defn- upgrade-req

@@ -5,7 +5,6 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.adapter.jetty :refer [run-jetty]]))
@@ -23,20 +22,20 @@
 
 (def tool (server/tool
            "get_rainfall"
-           "Reports last month's rainfall based on the location"
            (server/obj-schema nil
                               {:location (server/str-schema "Location of interest" nil)}
                               ["location"])
-           get-rainfall))
+           get-rainfall
+           :description "Reports last month's rainfall based on the location"))
 
 (defn start []
-  (let [session (-> (server/make-session
-                     server-info (json/serde {})
-                     {mcp/supported-versions #{"2025-11-25" "2025-06-18"}
-                      ;; Copied into a separate atom for each initialize handshake.
-                      :report-count 0})
-                    (server/add-tool tool))]
-    (run-jetty (http/ring-handler session (legacy-http/memory-sessions-store)
+  (let [server (-> (server/create-server
+                    server-info (json/serde {})
+                    {mcp/supported-versions #{"2025-11-25" "2025-06-18"}
+                     ;; Copied into a separate atom for each initialize handshake.
+                     :report-count 0})
+                   (server/add-tool tool))]
+    (run-jetty (http/ring-handler server
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})
                {:host "127.0.0.1" :port 5556})))

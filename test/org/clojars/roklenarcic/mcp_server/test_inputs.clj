@@ -64,7 +64,7 @@
 
         os2 (PipedOutputStream.)
         out (PipedInputStream. os2)
-        session (server/make-session
+        session (server/create-server
                  (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" :debug)
                   ;(charred/serde {})
                  (cheshire/serde {})

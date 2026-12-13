@@ -13,7 +13,7 @@ That said, every synchronous default in this library has specific ways a slow or
 | Deployment profile | Recommended mode | Key protections to configure |
 |---|---|---|
 | **Local stdio** (single trusted parent process) | **100% sync** | Keep default sync loop. Only return `CompletableFuture` from individual handlers if you need in-flight cancellation or legacy server-to-client requests (`elicitation`/`sampling`/`list-roots`). |
-| **Loopback / private HTTP** (single user or small trusted team, fast tools, no subscriptions) | **Sync Ring (1-arity) + sync handlers + `:sse-executor nil`** | Set `:allowed-hosts` and `:allowed-origins` (prevents browser DNS rebinding). Disable legacy (`mcp/supported-versions #{"2026-07-28"}`, `nil` sessions) if unused. Set `mcp/max-subscription-listeners 0` if you don't use subscriptions. |
+| **Loopback / private HTTP** (single user or small trusted team, fast tools, no subscriptions) | **Sync Ring (1-arity) + sync handlers + `:sse-executor nil`** | Set `:allowed-hosts` and `:allowed-origins` (prevents browser DNS rebinding). Disable legacy (`mcp/supported-versions #{"2026-07-28"}`) if unused. Set `mcp/max-subscription-listeners 0` if you don't use subscriptions. |
 | **Internal authenticated HTTP** (moderate concurrency, occasional slow tools or subscriptions) | **Sync Ring on JDK 21+ virtual threads**, *or* **3-arity async Ring** + `:sse-executor` | Set `:sse-executor` so stalled clients cannot block keep-alives or fan-out. Lower `:max-request-body-bytes`. Set HTTP server idle/read/write timeouts. Wire `:register-cancel` for slow tools. |
 | **Public / multi-tenant HTTP or WebSocket** | **Async Ring (3-arity)** + `:sse-executor` (HTTP) / `:inbound-executor` + `:outbound-executor` (WS) + **bounded** handler concurrency | Authenticate every request. Enforce reverse-proxy connection/rate limits and container timeouts. Never use 1-arity `server/add-async-to-dispatch` unbounded. Use stateless MRTR tokens (`aes-gcm-provider`) and per-user caps in `mcp/on-subscribe`. |
 
@@ -28,7 +28,7 @@ This library has five independent sync-vs-async axes. Know how each sync default
 In 1-arity synchronous Ring mode, every open HTTP response pins a server worker thread until the response finishes:
 
 - **Modern `subscriptions/listen` pins a thread indefinitely.** `server/discover` advertises `listChanged` automatically whenever tools or prompts are registered, and `mcp/max-subscription-listeners` defaults to **`1024`**—far larger than typical sync Jetty thread pools (50–200 threads). Fifty open `subscriptions/listen` POSTs completely lock out a 50-thread synchronous server, starving health checks, `server/discover`, and tool calls.
-  - **Staying sync?** Set `{mcp/max-subscription-listeners 0}` in `server/make-session` to reject `subscriptions/listen` with JSON-RPC `-32000` without blocking a thread.
+  - **Staying sync?** Set `{mcp/max-subscription-listeners 0}` in `server/create-server` to reject `subscriptions/listen` with JSON-RPC `-32000` without blocking a thread.
   - **Need subscriptions?** Use an async Ring adapter (3-arity) or run your sync Ring adapter on JDK 21+ virtual threads (and cap downstream DB/CPU concurrency separately).
 - **Legacy POSTs waiting on client input.** Legacy POST responses block the Ring thread until the handler finishes. If a handler calls `legacy/elicitation` or `legacy/sampling`, a client that never responds pins a worker thread for `:client-req-timeout-ms` (default **120 s**).
 - **Slowloris / slow-reader clients.** Slow POST body uploads (`parse-body` reads synchronously up to `:max-request-body-bytes`) and clients that stop reading responses pin worker threads until your HTTP server's read/write/idle timeouts fire.
@@ -40,7 +40,7 @@ Even when `:prefer-sse?` is `false` and you do not use subscriptions, **any mode
 With `:sse-executor nil`:
 
 - **Single shared keep-alive timer thread (`mcp-sse-keepalive`).** One daemon thread services keep-alives for *every* modern SSE stream in the JVM (`:sse-keep-alive-ms`, default 15 s). When an idle stream (such as a subscription or a tool running longer than 15 s) belongs to a client that stopped reading its TCP socket, the keep-alive write runs inline on that single thread—blocking keep-alives and disconnect detection for **all** other SSE streams until the container write timeout fires.
-- **Inline subscription fan-out and revocation.** `server/notify-resource-changed`, `server/notify-*-list-changed`, automatic `template-watcher` notifications (on `server/add-tool`, `remove-tool`, `lookup/add-resource`), `server/close-subscriptions`, and `server/stop-subscriptions` write inline on the caller's thread. One stalled subscriber stalls delivery to every subsequent listener, your event-bus consumer, or your revocation loop.
+- **Inline subscription fan-out and revocation.** `server/notify-resource-changed`, `server/notify-*-list-changed`, automatic `template-watcher` notifications (on `server/add-tool`, `remove-tool`, `server/add-resource`), `server/close-subscriptions`, and `server/stop-subscriptions` write inline on the caller's thread. One stalled subscriber stalls delivery to every subsequent listener, your event-bus consumer, or your revocation loop.
 
 **Mitigation:** For remote or unreliable clients, pass an `:sse-executor` (such as `(Executors/newVirtualThreadPerTaskExecutor)` on JDK 21+ or a sized thread pool) to `http/ring-handler` and tune `:sse-buffer-size` (default `256`; overflow cancels and closes the stalled stream). If `mcp/can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
 
@@ -81,7 +81,7 @@ Switching to async without bounding concurrency trades thread-pool exhaustion fo
 Apply these regardless of whether you run sync or async:
 
 1. **Disable legacy versions if you only serve modern clients.**
-   - `server/make-session` enables both modern and legacy versions by default. Pass `{mcp/supported-versions #{"2026-07-28"}}` and `nil` as the session store to `http/ring-handler` to eliminate stateful legacy sessions entirely.
+   - `server/create-server` enables both modern and legacy versions by default. Pass `{mcp/supported-versions #{"2026-07-28"}}` to eliminate stateful legacy sessions entirely (`http/ring-handler` skips creating a legacy session store automatically).
    - If you must serve legacy HTTP clients, configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout-ms`, default 30 minutes; `:init-timeout-ms`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
 2. **Tighten payload and output size limits.**
    - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).

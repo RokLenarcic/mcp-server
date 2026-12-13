@@ -15,22 +15,22 @@
 
 (def tool (server/tool
            "get_current_weather"
-           "Reports current weather based on the location"
            (server/obj-schema nil
                               {:location (server/str-schema "Location of interest" nil)}
                               ["location"])
-           get-weather))
+           get-weather
+           :description "Reports current weather based on the location"))
 
 (defn start []
-  ;; create primordial session
-  (let [session (-> (server/make-session
-                      ;; plug in some general server config
-                     server-info
-                      ;; pick a JSON serialization implementation
-                     (json/serde {})
-                      ;; additional context in the sessions
-                     {})
-                    ;; add a tool to that
-                    (server/add-tool tool))]
+  ;; create server context
+  (let [server (-> (server/create-server
+                     ;; plug in some general server config
+                    server-info
+                     ;; pick a JSON serialization implementation
+                    (json/serde {})
+                     ;; additional server context
+                    {})
+                   ;; add a tool to it
+                   (server/add-tool tool))]
     ;; start a STDIO server
-    (server/start-server-on-streams session System/in System/out {})))
+    (server/start-server-on-streams server System/in System/out {})))

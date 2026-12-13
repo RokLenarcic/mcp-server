@@ -8,14 +8,15 @@
 ;; Server configuration
 
 (def supported-versions
-  "Server context option for `server/make-session`. A non-empty set or sequence
+  "Server context option for `server/create-server`. A non-empty set or sequence
    of implemented MCP version strings. Defaults to all implemented versions.
    Applies to both HTTP and stdio, and `server/discover` advertises only the
-   enabled versions. For modern-only HTTP, pass nil as the legacy session store."
+   enabled versions. For modern-only HTTP, `server.http/ring-handler` skips
+   creating a legacy session store automatically."
   ::supported-versions)
 
 (def max-subscription-listeners
-  "Server context option for `server/make-session`. The maximum number of active
+  "Server context option for `server/create-server`. The maximum number of active
    modern `subscriptions/listen` requests sharing one registry, across all
    clients using it. Defaults to 1024. At capacity, new listeners receive a
    JSON-RPC error (-32000) without an acknowledgement.
@@ -27,7 +28,7 @@
   ::max-subscription-listeners)
 
 (def max-subscription-uris
-  "Server context option for `server/make-session`. The maximum number of
+  "Server context option for `server/create-server`. The maximum number of
    requested resource URI entries in one modern `subscriptions/listen` request,
    counting duplicates. Defaults to 1024. Larger lists are rejected with
    JSON-RPC Invalid Params (-32602) rather than partially accepted.
@@ -37,7 +38,7 @@
   ::max-subscription-uris)
 
 (def on-subscribe
-  "Server context option for `server/make-session`. Optional admission callback
+  "Server context option for `server/create-server`. Optional admission callback
    `(fn [request accepted] ...)` invoked before acknowledging a modern
    `subscriptions/listen` request. Receives the `core/Request` (or nil when
    invoked without modern request middleware) and the capability-filtered
@@ -46,7 +47,7 @@
   ::on-subscribe)
 
 (def can-receive-event?
-  "Server context option for `server/make-session`. Optional delivery-time
+  "Server context option for `server/create-server`. Optional delivery-time
    eligibility callback `(fn [listener event] ...)` invoked before enqueuing a
    modern subscription notification. `listener` is a map with `:request`,
    `:subscription-id`, and `:accepted`; `event` describes the notification
@@ -61,17 +62,15 @@
   ::can-receive-event?)
 
 (def auto-notify-list-changes?
-  "Server context option for `server/make-session`. When true (default),
-   mutations to tools, prompts, and resource templates on the session atom
-   automatically notify modern `subscriptions/listen` listeners. This option
-   also controls automatic list-change notifications from the lookup-map
-   resource provider. Set to false in multi-server setups where local
-   mutations are broadcast through an external event bus to avoid duplicate
-   notifications."
+  "Server context option for `server/create-server`. When true (default),
+   mutations to tools, prompts, static resources, and resource templates on the
+   server context atom automatically notify modern `subscriptions/listen`
+   listeners. Set to false in multi-server setups where local mutations are
+   broadcast through an external event bus to avoid duplicate notifications."
   ::auto-notify-list-changes?)
 
 (def max-content-stream-bytes
-  "Server context option for `server/make-session`. The maximum raw bytes read
+  "Server context option for `server/create-server`. The maximum raw bytes read
    from each binary InputStream returned in built-in tool, prompt, or resource
    results, before base64 encoding. An oversized stream is closed and the
    request fails with JSON-RPC Internal Error (-32603).
@@ -81,7 +80,7 @@
   ::max-content-stream-bytes)
 
 (def expose-error-messages?
-  "Server context option for `server/make-session`. Set to true to send uncaught
+  "Server context option for `server/create-server`. Set to true to send uncaught
    handler exception messages to JSON-RPC clients. Defaults to false. Intended
    for trusted development environments only. Transport fallback errors remain
    generic, and explicitly returned JSONRPCError values are unaffected."
@@ -89,11 +88,10 @@
 
 (def page-size
   "Context key set by `server/set-page-size`. A positive integer enables cursor
-   pagination for built-in tool, prompt, and resource-template lists. The
-   built-in lookup resource provider also uses it for `resources/list`; custom
-   providers control their own pagination. Defaults to nil (no pagination);
-   configure a page size if your server exposes large catalogs to avoid
-   unbounded list-response amplification."
+   pagination for built-in tool, prompt, static resource, and resource-template
+   lists. Custom `ResourceListing` providers control their own pagination.
+   Defaults to nil (no pagination); configure a page size if your server exposes
+   large catalogs to avoid unbounded list-response amplification."
   ::page-size)
 
 (def params-validator
@@ -116,28 +114,29 @@
 
 (def server-info
   "Context key holding the server information map created by `server/server-info`.
-   `server/make-session` populates it from its server-info argument; supply it
+   `server/create-server` populates it from its server-info argument; supply it
    explicitly when constructing a context atom by hand."
   ::server-info)
 
 (def serde
   "Context key holding the JSONSerialization instance used for wire messages.
-   `server/make-session` populates it from its json-serialization argument;
+   `server/create-server` populates it from its json-serialization argument;
    supply it explicitly when constructing a context atom by hand."
   ::serde)
 
 (def dispatch-table
   "Context key holding the JSON-RPC Dispatch record with `:legacy` and `:modern`
    method tables. Use `server/make-dispatch` and `server/assoc-method` to build
-   it. Pass it to `server/make-session` as the optional dispatch argument, or
+   it. Pass it to `server/create-server` as the optional dispatch argument, or
    supply it explicitly when constructing a context atom by hand."
   ::dispatch-table)
 
 (def handlers
-  "Context key holding registered application tools, prompts, resource providers
-   and templates, and completion handlers. Starts empty in a normal session.
-   Prefer the registration functions in `server` to modifying it directly;
-   supply a registry explicitly when constructing a context atom by hand."
+  "Context key holding registered application tools, prompts, static resources,
+   resource providers and templates, and completion handlers. Starts empty in a
+   normal server context. Prefer the registration functions in `server` to
+   modifying it directly; supply a registry explicitly when constructing a
+   context atom by hand."
   ::handlers)
 
 ;; Request metadata

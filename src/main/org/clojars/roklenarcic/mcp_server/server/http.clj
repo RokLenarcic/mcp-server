@@ -466,10 +466,15 @@
 
 ;; --- public API ------------------------------------------------------------
 
-(defn- validate-legacy-sessions! [template-map sessions]
-  (when (and (nil? sessions) (era/legacy-enabled? template-map))
-    (throw (ex-info "Legacy protocol versions are enabled, ring-handler needs a sessions store"
-                    {:versions (era/enabled-versions template-map)}))))
+(defn- resolve-legacy-sessions [context-map opts]
+  (let [legacy? (era/legacy-enabled? context-map)
+        sessions (if (contains? opts :legacy-sessions)
+                   (:legacy-sessions opts)
+                   (when legacy? (l.http/memory-sessions-store)))]
+    (when (and (nil? sessions) legacy?)
+      (throw (ex-info "Legacy protocol versions are enabled, ring-handler needs a :legacy-sessions store"
+                      {:versions (era/enabled-versions context-map)})))
+    sessions))
 
 (defn- validate-sse-executor! [sse-executor]
   (when (and (some? sse-executor) (not (instance? Executor sse-executor)))
@@ -480,43 +485,44 @@
   (when-not (or (nil? prefer-sse?) (boolean? prefer-sse?))
     (throw (ex-info ":prefer-sse? must be a boolean or nil" {:prefer-sse? prefer-sse?}))))
 
-(defn- validate-register-cancel! [template-map register-cancel]
-  (let [delegate (if (nil? register-cancel) (mcp/register-cancel template-map) register-cancel)]
+(defn- validate-register-cancel! [context-map register-cancel]
+  (let [delegate (if (nil? register-cancel) (mcp/register-cancel context-map) register-cancel)]
     (when (and (some? delegate) (not (ifn? delegate)))
       (throw (ex-info ":register-cancel must be callable or nil" {:register-cancel delegate})))))
 
-(defn- validate-ring-types! [template-map sessions {:keys [sse-executor prefer-sse? register-cancel]}]
-  (validate-legacy-sessions! template-map sessions)
+(defn- validate-ring-types! [context-map {:keys [sse-executor prefer-sse? register-cancel]}]
   (validate-sse-executor! sse-executor)
   (validate-prefer-sse! prefer-sse?)
-  (validate-register-cancel! template-map register-cancel))
+  (validate-register-cancel! context-map register-cancel))
 
 (defn- normalize-ring-opts
-  [template-map sessions
+  [context-map
    {:keys [allowed-hosts allowed-origins client-req-timeout-ms prefer-sse? max-request-body-bytes
            sse-queue-capacity sse-replay-capacity sse-keep-alive-ms sse-executor sse-buffer-size
            register-cancel]
     :or {max-request-body-bytes (* 4 1024 1024)
          sse-buffer-size mailbox/default-buffer-size}
     :as opts}]
-  (validate-ring-types! template-map sessions opts)
-  (let [capacity (or (bounded/validate-limit :sse-queue-capacity sse-queue-capacity) 1024)]
-    {:allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
-     :body-limit (bounded/validate-limit :max-request-body-bytes max-request-body-bytes)
-     :buffer-size (or (bounded/validate-limit :sse-buffer-size sse-buffer-size)
-                      mailbox/default-buffer-size)
-     :timeout (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1) 120000)
-     :capacity capacity
-     :replay-cap (or (bounded/validate-limit :sse-replay-capacity sse-replay-capacity) capacity)
-     :keep-alive (http-util/validate-ms :sse-keep-alive-ms sse-keep-alive-ms Long/MIN_VALUE)
-     :prefer-sse? (boolean prefer-sse?)
-     :sse-executor sse-executor
-     :register-cancel register-cancel}))
+  (let [sessions (resolve-legacy-sessions context-map opts)]
+    (validate-ring-types! context-map opts)
+    (let [capacity (or (bounded/validate-limit :sse-queue-capacity sse-queue-capacity) 1024)]
+      {:legacy-sessions sessions
+       :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
+       :body-limit (bounded/validate-limit :max-request-body-bytes max-request-body-bytes)
+       :buffer-size (or (bounded/validate-limit :sse-buffer-size sse-buffer-size)
+                        mailbox/default-buffer-size)
+       :timeout (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1) 120000)
+       :capacity capacity
+       :replay-cap (or (bounded/validate-limit :sse-replay-capacity sse-replay-capacity) capacity)
+       :keep-alive (http-util/validate-ms :sse-keep-alive-ms sse-keep-alive-ms Long/MIN_VALUE)
+       :prefer-sse? (boolean prefer-sse?)
+       :sse-executor sse-executor
+       :register-cancel register-cancel})))
 
-(defn- make-session-map-fn
-  [session-template {:keys [timeout prefer-sse? body-limit capacity replay-cap
-                            buffer-size keep-alive sse-executor register-cancel]}]
-  #(cond-> (assoc @session-template
+(defn- make-context-map-fn
+  [server {:keys [timeout prefer-sse? body-limit capacity replay-cap
+                  buffer-size keep-alive sse-executor register-cancel]}]
+  #(cond-> (assoc @server
                   ::mcp/timeout-ms timeout
                   ::mcp/prefer-sse? prefer-sse?
                   ::mcp/max-request-body-bytes body-limit
@@ -529,32 +535,36 @@
 
 (defn ring-handler
   "Creates a Ring handler implementing the MCP Streamable HTTP transport for
-   both MCP 2026-07-28 (stateless) and legacy (session based) clients.
+   both MCP 2026-07-28 (stateless) and legacy (session-based) clients.
 
    Parameters:
-   - session-template: mutable server context atom shared by modern requests
-     and copied for new legacy sessions
-   - sessions: Sessions store for legacy clients, or nil for modern-only servers
-   - opts: :allowed-hosts, :allowed-origins, :max-request-body-bytes (4 MiB),
-     :client-req-timeout-ms (120000), :sse-queue-capacity (1024),
-     :sse-replay-capacity, :prefer-sse? (false), :sse-keep-alive-ms (15000),
-     :sse-executor, :sse-buffer-size (256), :register-cancel.
+   - server: mutable server context atom from `server/create-server`, shared by
+     modern requests and copied into per-client sessions for legacy clients
+   - opts (optional): map with optional keys:
+     - :legacy-sessions: `legacy.server.http/Sessions` store for legacy HTTP
+       sessions. When omitted, defaults to `(legacy.server.http/memory-sessions-store)`
+       if legacy protocol versions are enabled, or `nil` when modern-only.
+     - :allowed-hosts, :allowed-origins, :max-request-body-bytes (4 MiB),
+       :client-req-timeout-ms (120000), :sse-queue-capacity (1024),
+       :sse-replay-capacity, :prefer-sse? (false), :sse-keep-alive-ms (15000),
+       :sse-executor, :sse-buffer-size (256), :register-cancel.
 
    Returns a Ring handler supporting 1-arity (sync) and 3-arity (async) modes.
    See doc/dos-mitigation.md for deployment guidance."
-  [session-template sessions opts]
-  (log/debug "Creating Ring handler for MCP Streamable HTTP")
-  (let [{:keys [allowed-request? timeout] :as norm} (normalize-ring-opts @session-template sessions opts)
-        session-map-of (make-session-map-fn session-template norm)]
-    (lazy/warm-up!)
-    (fn
-      ([req]
-       (when sessions (l.rpc/cleanup-requests timeout))
-       (let [resp (handle-common req allowed-request? sessions (session-map-of) session-template true)]
-         (if (instance? CompletableFuture resp) @resp resp)))
-      ([req respond raise]
-       (http-util/respond-async
-        (fn []
-          (when sessions (l.rpc/cleanup-requests timeout))
-          (handle-common req allowed-request? sessions (session-map-of) session-template false))
-        respond raise)))))
+  ([server] (ring-handler server {}))
+  ([server opts]
+   (log/debug "Creating Ring handler for MCP Streamable HTTP")
+   (let [{:keys [legacy-sessions allowed-request? timeout] :as norm} (normalize-ring-opts @server opts)
+         context-map-of (make-context-map-fn server norm)]
+     (lazy/warm-up!)
+     (fn
+       ([req]
+        (when legacy-sessions (l.rpc/cleanup-requests timeout))
+        (let [resp (handle-common req allowed-request? legacy-sessions (context-map-of) server true)]
+          (if (instance? CompletableFuture resp) @resp resp)))
+       ([req respond raise]
+        (http-util/respond-async
+         (fn []
+           (when legacy-sessions (l.rpc/cleanup-requests timeout))
+           (handle-common req allowed-request? legacy-sessions (context-map-of) server false))
+         respond raise))))))

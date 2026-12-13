@@ -109,10 +109,11 @@ discover and call tools that run in the iframe, not on the MCP server:
 (require '[org.clojars.roklenarcic.mcp-tools :as tools])
 
 (def greet-tool
-  (tools/tool "greet" "Greet someone by name"
+  (tools/tool "greet"
               (tools/obj-schema nil {:name (tools/str-schema nil nil)} ["name"])
               (fn [_ {:keys [name]}]
-                {:content [{:type "text" :text (str "Hello, " name "!")}]})))
+                {:content [{:type "text" :text (str "Hello, " name "!")}]})
+              :description "Greet someone by name"))
 
 (apps/start-page-app! {:name "Greeting App" :version "1.0.0"}
                       {:tools [greet-tool]})
