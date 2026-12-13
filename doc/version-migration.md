@@ -23,8 +23,10 @@ protocol's own field names, unconverted, in both directions.**
 ```
 
 Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
-`core/resource-desc`, `server/add-resource-template`, `core/completion-resp`, ...)
-return wire-shaped maps. Data received from the client (client info and
+`core/resource-desc`, `server/add-resource-template`, `core/text-content`,
+`core/tool-result`, `core/prompt-result`, `core/resource-result`,
+`core/completion-result`, ...) return plain wire-shaped maps. Data received from
+the client (client info and
 capabilities, roots, sampling and elicitation results, `modern/input-responses`,
 progress notifications, request `:_meta`) is returned exactly as sent. Application
 payloads (arguments, structured content, JSON Schema, `:_meta`) are never

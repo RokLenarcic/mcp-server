@@ -207,17 +207,23 @@
     (when (and (some? id) (not req-cancelled?))
       (make-response (exception-error cause (expose-error-messages? context)) id))))
 
+(defn- finish-response [id cancelled resp]
+  (when (some? id)
+    (cond
+      (cancelled? cancelled)
+      (do (log/debugf "Request %s cancelled, response ignored" id)
+          nil)
+
+      (and (map? resp) (= "2.0" (:jsonrpc resp)))
+      (assoc resp :id id)
+
+      :else
+      (make-response resp id))))
+
 (defn- invoke-resolved
   [resolved context req-meta {:keys [id params] :as parsed} cancelled]
   (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
-        finish (fn [resp]
-                 (when (some? id)
-                   (if (cancelled? cancelled)
-                     (do (log/debugf "Request %s cancelled, response ignored" id)
-                         nil)
-                     (if (and (map? resp) (= "2.0" (:jsonrpc resp)))
-                       (assoc resp :id id)
-                       (make-response resp id)))))]
+        finish (fn [resp] (finish-response id cancelled resp))]
     (try
       ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
       (let [result (if (or (nil? params) (map? params))
@@ -291,12 +297,11 @@
   ([dispatch-table middleware-stack era]
    (when-not (#{:legacy :modern} era)
      (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))
-   (if (dispatch? dispatch-table)
-     (update dispatch-table era with-middleware middleware-stack)
-     (if (= era :legacy)
-       (with-middleware dispatch-table middleware-stack)
-       (throw (ex-info "Cannot apply modern middleware to a legacy-only plain dispatch map"
-                       {:era era}))))))
+   (cond
+     (dispatch? dispatch-table) (update dispatch-table era with-middleware middleware-stack)
+     (= era :legacy) (with-middleware dispatch-table middleware-stack)
+     :else (throw (ex-info "Cannot apply modern middleware to a legacy-only plain dispatch map"
+                           {:era era})))))
 
 (defn send-notification
   "Sends notification to the client. Dropped when the session has no client transport."

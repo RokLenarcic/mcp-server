@@ -4,17 +4,16 @@
   This handler manages resource listing, reading, and templates. Legacy
   resource subscriptions live in legacy.handler.resources."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply pcompose ?assoc]])
-  (:import (java.util Map)
-           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn resources'
   "Retrieves the resources handler from a session.
@@ -116,13 +115,25 @@
                           (log/warn "Resource not found:" uri)
                           (c/resource-not-found uri))))))))))
 
+(defn- resource-item? [x]
+  (or (mc/resource-contents-map? x)
+      (string? x)
+      (mc/binary-body? x)))
+
+(defn- extract-resource-items [contents]
+  (cond
+    (resource-item? contents) [contents]
+    (and (coll? contents) (not (mc/map-like? contents))) contents
+    :else (throw (ex-info "Resource read contents must be a resource contents map, string, binary data, or collection of them"
+                          {:type (type contents)}))))
+
 (defn get-resource-result
-  "Converts a resource read result to MCP wire format.
+  "Converts a resource read result to outbound MCP wire format.
 
    Parameters:
-   - resp: resource read result. May be a JSONRPCError, a
-     ResourceReadResult wrapper (carries :_meta), a ResourceContents object,
-     or a collection of ResourceContents objects.
+   - resp: resource read result. May be a JSONRPCError, InputRequired, a plain
+     ReadResourceResult map (with :contents and optional :_meta), a resource
+     contents map, a String/byte[]/InputStream, or a collection of them.
    - req-uri: the URI that was requested
 
    Returns a map in MCP resource response format with :contents and
@@ -131,16 +142,13 @@
   ([resp req-uri stream-limit]
    (if (or (instance? JSONRPCError resp) (m/input-required? resp))
      resp
-     (let [wrapped? (satisfies? p/ResourceReadResult resp)
-           contents (if wrapped? (p/-read-contents resp) resp)
-           items (cond
-                   (satisfies? p/ResourceContents contents) [contents]
-                   (or (map? contents) (instance? Map contents))
-                   (throw (ex-info "Resource read contents must be ResourceContents or a collection of them"
-                                   {:type (type contents)}))
-                   :else contents)]
-       (cond-> {:contents (mapv #(content/proto->resource req-uri % stream-limit) items)}
-         wrapped? (?assoc :_meta (p/-read-meta resp)))))))
+     (let [envelope? (and (map? resp) (contains? resp :contents))
+           items (extract-resource-items (if envelope? (:contents resp) resp))
+           normalized (mapv #(content/normalize-resource req-uri % stream-limit) items)]
+       (if envelope?
+         (cond-> (assoc resp :contents normalized)
+           (nil? (:_meta resp)) (dissoc :_meta))
+         {:contents normalized})))))
 
 (defn resources-read
   "Handles resources/read requests from the client.

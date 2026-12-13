@@ -2,7 +2,6 @@
   (:require [clojure.test :refer [are deftest is]]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as core]
-            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.modern :as modern]))
 
 (deftest meta-test
@@ -36,7 +35,7 @@
   (let [uri "ui://example/app.html"
         html "<!doctype html><title>Example</title>"
         payload {:uri uri :text html :mimeType "text/html;profile=mcp-app"}]
-    (are [options expected] (= expected (content/proto->resource nil (apply apps/html-resource uri html options)))
+    (are [options expected] (= expected (apply apps/html-resource uri html options))
       [] payload
       [:connect-domains []
        :resource-domains ["https://static.example.com"]

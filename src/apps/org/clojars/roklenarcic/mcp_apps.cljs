@@ -59,6 +59,23 @@
     (run! #(register-app-tool! app params-validator %) tools)
     app))
 
+(defn- make-attempt-cleanup [^js app ^js controller listeners {:keys [started? stop-resize]}]
+  (delay
+    (.abort controller)
+    (when @started?
+      (run! (fn [[event handler]] (.removeEventListener app event handler)) listeners))
+    (.then (js/Promise.resolve)
+           (fn []
+             (when @started?
+               (when-let [stop @stop-resize] (stop))
+               (.close app))))))
+
+(defn- finish-attempt-connect! [^js app ^js signal {:keys [sdk-options stop-resize close resolve]}]
+  (when-not (.-aborted signal)
+    (when (and (not (false? (:autoResize sdk-options))) (exists? js/ResizeObserver))
+      (vreset! stop-resize (.setupSizeChangedNotifications app)))
+    (resolve {:app app :close close})))
+
 (defn- start-attempt! [^js app {:keys [handlers sdk-options transport]} previous-close]
   (let [controller (js/AbortController.)
         signal (.-signal controller)
@@ -66,29 +83,18 @@
         started? (volatile! false)
         stop-resize (volatile! nil)
         {:keys [promise resolve reject]} (promise/deferred)
-        cleanup (delay
-                  (.abort controller)
-                  (when @started?
-                    (run! (fn [[event handler]] (.removeEventListener app event handler)) listeners))
-                  (.then (js/Promise.resolve)
-                         (fn []
-                           (when @started?
-                             (when-let [stop @stop-resize] (stop))
-                             (.close app)))))
-        close (delay
-                (reject (abort-error))
-                @cleanup)
+        cleanup (make-attempt-cleanup app controller listeners {:started? started? :stop-resize stop-resize})
+        close (delay (reject (abort-error)) @cleanup)
         settled (-> (js/Promise.resolve previous-close)
+                    (.catch (constantly nil))
                     (.then (fn []
                              (when-not (.-aborted signal)
                                (vreset! started? true)
                                (run! (fn [[event handler]] (.addEventListener app event handler)) listeners)
                                (.connect app (or transport js/undefined) #js {:signal signal}))))
-                    (.then (fn []
-                             (when-not (.-aborted signal)
-                               (when (and (not (false? (:autoResize sdk-options))) (exists? js/ResizeObserver))
-                                 (vreset! stop-resize (.setupSizeChangedNotifications app)))
-                               (resolve {:app app :close close}))))
+                    (.then #(finish-attempt-connect! app signal
+                                                     {:sdk-options sdk-options :stop-resize stop-resize
+                                                      :close close :resolve resolve}))
                     (.catch (fn [error]
                               (let [reject-connection (fn [_] (reject error))]
                                 (.then ^js @cleanup reject-connection reject-connection)))))]
@@ -169,7 +175,8 @@
           (or raw-handlers {})
           (keys events)))
 
-(defn- observe-attempt! [attempt active? ^js sdk-app opening ready? early-context on-connection-state]
+(defn- observe-attempt!
+  [{:keys [attempt active? ^js sdk-app opening ready? early-context on-connection-state]}]
   (report-connection-state! on-connection-state :connecting nil)
   (-> ^js (:connection-promise attempt)
       (.then (fn []
@@ -183,6 +190,50 @@
       (.catch (fn [error]
                 (when (active?)
                   (report-connection-state! on-connection-state :failed error))))))
+
+(defn- suspend-page-attempt! [state]
+  (if-let [attempt (:attempt @state)]
+    (let [closed (disconnect! attempt)
+          settled (::settled attempt)
+          ;; Wait for handshake cleanup even if close rejects.
+          cleanup (-> (js/Promise.all #js [closed settled])
+                      (.finally (constantly settled)))]
+      (vreset! state {:cleanup cleanup})
+      cleanup)
+    (:cleanup @state)))
+
+(defn- open-page-attempt! [{:keys [^js sdk-app opening state opts]}]
+  (when-not (:attempt @state)
+    (let [{:keys [handlers on-connection-state]} opts
+          ready? (volatile! false)
+          early-context (volatile! nil)
+          attempt-opts (assoc opts :handlers (opening-handlers handlers opening ready? early-context))
+          attempt (start-attempt! sdk-app attempt-opts (:cleanup @state))]
+      (vswap! state assoc :attempt attempt :cleanup nil)
+      (observe-attempt! {:attempt attempt
+                         :active? #(identical? attempt (:attempt @state))
+                         :sdk-app sdk-app
+                         :opening opening
+                         :ready? ready?
+                         :early-context early-context
+                         :on-connection-state on-connection-state}))))
+
+(defn- make-page-events [{:keys [state opts] :as ctx}]
+  (let [on-connection-state (:on-connection-state opts)]
+    {:hide! (fn [_]
+              (when (:attempt @state)
+                (.catch ^js (suspend-page-attempt! state) #(js/console.error "Could not disconnect MCP app" %))
+                (report-connection-state! on-connection-state :suspended nil)))
+     :show! (fn [^js event]
+              (when (.-persisted event)
+                (open-page-attempt! ctx)))}))
+
+(defn- make-page-closer [^js page {:keys [hide! show!]} opening state]
+  (delay
+    (.removeEventListener page "pagehide" hide!)
+    (.removeEventListener page "pageshow" show!)
+    (opening/stop! opening (abort-error))
+    (or (suspend-page-attempt! state) (js/Promise.resolve nil))))
 
 (defn start-page-app!
   "Starts an iframe app and immediately returns a derefable app for tool calls.
@@ -201,52 +252,25 @@
    Raw :handlers still see events as they arrive. :on-connection-state is
    optional and reports transport status separately from opening stages."
   ([info] (start-page-app! info nil))
-  ([info {:keys [handlers on-state-change on-connection-state transport] :as opts}]
+  ([info {:keys [on-state-change transport] :as opts}]
    (when transport
      (throw (ex-info "Use start-connection! for a custom transport" {})))
    (let [;; Reuse the SDK App so request IDs aren't reused after restoring.
          ^js sdk-app (make-app info opts)
          opening (opening/create on-state-change)
          state (volatile! {})
-         current #(:attempt @state)
-         ^js page js/window]
-     (letfn [(open! []
-               (when-not (current)
-                 (let [ready? (volatile! false)
-                       early-context (volatile! nil)
-                       opts (assoc opts :handlers (opening-handlers handlers opening ready? early-context))
-                       attempt (start-attempt! sdk-app opts (:cleanup @state))]
-                   (vswap! state assoc :attempt attempt :cleanup nil)
-                   (observe-attempt! attempt #(identical? attempt (current)) sdk-app opening
-                                     ready? early-context on-connection-state))))
-             (suspend! []
-               (if-let [attempt (current)]
-                 (let [closed (disconnect! attempt)
-                       ;; A rejected SDK handshake also closes the SDK App. Let
-                       ;; it finish before opening a new transport on that App.
-                       cleanup (js/Promise.all #js [closed (::settled attempt)])]
-                   (vreset! state {:cleanup cleanup})
-                   cleanup)
-                 (:cleanup @state)))
-             (hide! [_]
-               (when (current)
-                 (.catch ^js (suspend!) #(js/console.error "Could not disconnect MCP app" %))
-                 (report-connection-state! on-connection-state :suspended nil)))
-             (show! [^js event]
-               (when (.-persisted event) (open!)))]
-       (let [close (delay
-                     (.removeEventListener page "pagehide" hide!)
-                     (.removeEventListener page "pageshow" show!)
-                     (opening/stop! opening (abort-error))
-                     (or (suspend!) (js/Promise.resolve nil)))]
-         (.addEventListener page "pagehide" hide!)
-         (.addEventListener page "pageshow" show!)
-         (try
-           (open!)
-           (PageApp. sdk-app opening current close)
-           (catch :default error
-             @close
-             (throw error))))))))
+         ^js page js/window
+         ctx {:sdk-app sdk-app :opening opening :state state :opts opts}
+         {:keys [hide! show!] :as events} (make-page-events ctx)
+         close (make-page-closer page events opening state)]
+     (.addEventListener page "pagehide" hide!)
+     (.addEventListener page "pageshow" show!)
+     (try
+       (open-page-attempt! ctx)
+       (PageApp. sdk-app opening #(:attempt @state) close)
+       (catch :default error
+         @close
+         (throw error))))))
 
 (defn- call-tool! [{:keys [^js app]} tool-name arguments]
   (let [params (cond-> {:name tool-name}

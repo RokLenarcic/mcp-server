@@ -9,21 +9,21 @@
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+            [org.clojars.roklenarcic.mcp-server.protocol :as p])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn map->tool-message
-  "Converts a tool execution result to MCP tool response format.
+  "Converts a tool execution result to outbound MCP tool response format.
 
    Parameters:
-   - resp: tool execution result. May be a JSONRPCError, a ToolErrorResponse,
-     a ToolResult (structured + displayable content, MCP 2025-06-18), or any
-     content value (single content object, collection of content, string,
-     etc.).
+   - resp: tool execution result. May be a JSONRPCError, an InputRequired
+     record, a plain CallToolResult wire map (containing :content, optional
+     :isError, :structuredContent, :_meta), a content block or resource
+     contents map, a sequential collection of content values, a non-map scalar,
+     or nil.
 
-   Returns a map in MCP tool response format with :content, optional
-   :structuredContent, optional :_meta, and :isError keys."
+   Returns a map in MCP tool response format with :content, :isError, and
+   optional :structuredContent and :_meta keys."
   ([resp] (map->tool-message resp nil))
   ([resp stream-limit]
    (cond
@@ -34,17 +34,13 @@
      (m/input-required? resp)
      resp
 
-     (satisfies? p/ToolErrorResponse resp)
-     (do (log/debug "Tool returned error response")
-         {:content (content/->content-vector resp stream-limit)
-          :isError true})
-
-     (satisfies? p/ToolResult resp)
-     (do (log/debug "Tool returned structured result")
-         (-> {:content (content/->content-vector (p/-result-content resp) stream-limit)
-              :isError false}
-             (?assoc :structuredContent (p/-result-structured resp)
-                     :_meta (p/-result-meta resp))))
+     (and (map? resp) (contains? resp :content) (not (contains? resp :role)))
+     (do (log/debug "Tool returned result envelope")
+         (cond-> (assoc resp
+                        :content (content/->content-vector (:content resp) stream-limit)
+                        :isError (boolean (:isError resp)))
+           (nil? (:structuredContent resp)) (dissoc :structuredContent)
+           (nil? (:_meta resp)) (dissoc :_meta)))
 
      :else
      (do (log/debug "Tool returned normal response")

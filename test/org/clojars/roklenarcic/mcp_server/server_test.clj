@@ -223,7 +223,7 @@
       (server/add-prompt server (server/prompt "code_review"
                                                "Code review prompt"
                                                {} {}
-                                               (fn [_ _] (c/prompt-resp "ok" "ok"))
+                                               (fn [_ _] (c/prompt-result "ok" :description "ok"))
                                                :title "Code Review"))
       (test-in/print-req stdin "prompts/list" {})
       (.close stdin)
@@ -294,7 +294,7 @@
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
       (test-in/initialize s)
       (server/add-prompt server (server/prompt "named_prompt" "desc" {} {}
-                                               (fn [_ _] (c/prompt-resp "ok" "ok"))
+                                               (fn [_ _] (c/prompt-result "ok" :description "ok"))
                                                :_meta {:com.example/owner "team-a"
                                                        :keep-as-is true}))
       (test-in/print-req stdin "prompts/list" {})
@@ -413,8 +413,10 @@
                                                {:nuts "Nut type"}
                                                {:bolts "Bolt type"}
                                                (fn [exchange arguments]
-                                                 (c/prompt-resp "Great selection" [(str arguments) (c/image-content (byte-array [1 2 3])
-                                                                                                                    "image/png" 4.5 :user)]))))
+                                                 (c/prompt-result [(str arguments) (c/image-content (byte-array [1 2 3])
+                                                                                                    "image/png"
+                                                                                                    {:annotations {:priority 4.5 :audience :user}})]
+                                                                  :description "Great selection"))))
       (test-in/print-req stdin "prompts/list" {})
       (test-in/print-req stdin "prompts/get" {:name "My Prompt" :arguments {:nuts "Big nut" :bolts "Small bolt"}})
       (.close stdin)
@@ -454,7 +456,8 @@
                                            {:funny? (server/bool-schema "Should the image be funny?")}
                                            [])
                         (fn [exchange {:keys [funny?]}]
-                          (c/image-content (byte-array (range 400)) "image/png" 0 :user))))
+                          (c/image-content (byte-array (range 400)) "image/png"
+                                           {:annotations {:priority 0 :audience :user}}))))
 
 (def tool3 (server/tool "Error tool"
                         "Tool that has an error"
@@ -468,8 +471,8 @@
                         (fn [exchange _]
                           ["A"
                            "C"
-                           (c/text-content "HI" 1.5 :user)
-                           (c/image-content (byte-array [1]) "image/jpeg" 1.5 [:user :assistant])
+                           (c/text-content "HI" {:annotations {:priority 1.5 :audience :user}})
+                           (c/image-content (byte-array [1]) "image/jpeg" {:annotations {:priority 1.5 :audience [:user :assistant]}})
                            (c/audio-content (byte-array [1]) "audio/mpeg")
                            (c/embedded-content (c/resource (byte-array [1]) "application/octet-stream" "resource://example/bytes"))
                            (c/resource (ByteArrayInputStream. (byte-array [1])) "application/octet-stream" "resource://example/stream")
@@ -638,7 +641,7 @@
       (test-in/initialize s)
       (server/add-completion server "ref/prompt" "test-prompt"
                              (fn [exchange name value _context]
-                               (c/completion-resp ["AAAA" "CCC"])))
+                               (c/completion-result ["AAAA" "CCC"])))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "test-prompt"}
                           :argument {:name "arg1" :value "test"}})
@@ -662,10 +665,10 @@
       (test-in/initialize s)
       (server/add-completion server "ref/prompt" "test-prompt"
                              (fn [exchange name value _context]
-                               (c/completion-resp ["AAAA" "CCC"])))
+                               (c/completion-result ["AAAA" "CCC"])))
       (server/set-completion-handler server
                                      (fn [exchange p1 p2 p3 p4 _context]
-                                       (c/completion-resp [p1 p2 p3 p4])))
+                                       (c/completion-result [p1 p2 p3 p4])))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "test-prompt"}
                           :argument {:name "arg1" :value "test"}})
@@ -691,7 +694,7 @@
       (server/add-completion server "ref/prompt" "ctx-prompt"
                              (fn [_exchange _name _value context]
                                (swap! captured conj context)
-                               (c/completion-resp ["X"])))
+                               (c/completion-result ["X"])))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "ctx-prompt"}
                           :argument {:name "arg2" :value "v2"}
@@ -711,7 +714,7 @@
       (server/set-completion-handler server
                                      (fn [_exchange _ref-type _ref-name _name _value context]
                                        (swap! captured conj context)
-                                       (c/completion-resp ["G"])))
+                                       (c/completion-result ["G"])))
       (test-in/print-req stdin "completion/complete"
                          {:ref {:type "ref/prompt" :name "any"}
                           :argument {:name "arg2" :value "v2"}
@@ -1803,7 +1806,7 @@
   (testing "Icons appear in prompts/list response"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           p (server/prompt "my-prompt" "A prompt" {} {}
-                           (fn [_ _] (c/prompt-resp "desc" [(c/text-content "hello")]))
+                           (fn [_ _] (c/prompt-result [(c/text-content "hello")] :description "desc"))
                            :icons [(server/icon "https://example.com/prompt.svg"
                                                 :mime-type "image/svg+xml"
                                                 :sizes ["any"])])]

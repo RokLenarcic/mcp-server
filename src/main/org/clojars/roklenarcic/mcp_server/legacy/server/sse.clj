@@ -278,6 +278,20 @@
   (.write os (.getBytes (str "id: " event-id "\ndata: " msg "\n\n")
                         StandardCharsets/UTF_8)))
 
+(defn- recover-failed-batch!
+  [^StreamableSession ss ^LinkedBlockingDeque q ^ArrayList batch ^long n]
+  (let [^LinkedBlockingDeque replay (:replay-buffer ss)
+        ambiguous (.subList batch 0 n)
+        unsent (.subList batch n (.size batch))]
+    ;; Attempted events go to the replay buffer only. We don't
+    ;; know whether the transport delivered them; reconnect via
+    ;; Last-Event-ID is the recovery path.
+    (run! #(offer-last-drop-oldest replay %) ambiguous)
+    ;; Not-yet-attempted events go back to the head of the queue
+    ;; in original order so the next attached stream delivers
+    ;; them first.
+    (run! #(offer-first-drop-newest q %) (reverse unsent))))
+
 (defn write-responses
   "Drains `q`, appends `record` when supplied, and writes the resulting
   batch to the SSE stream in a single try block.
@@ -327,19 +341,21 @@
             (throw e))
           (log/debug e "SSE stream write or flush failed; closing")
           (detach-and-close-os! ss os)
-          (let [n @attempted
-                size (.size batch)
-                ambiguous (.subList batch 0 n)
-                unsent (.subList batch n size)]
-            ;; Attempted events go to the replay buffer only. We don't
-            ;; know whether the transport delivered them; reconnect via
-            ;; Last-Event-ID is the recovery path.
-            (run! #(offer-last-drop-oldest replay %) ambiguous)
-            ;; Not-yet-attempted events go back to the head of the queue
-            ;; in original order so the next attached stream delivers
-            ;; them first.
-            (run! #(offer-first-drop-newest q %) (reverse unsent))))))
+          (recover-failed-batch! ss q batch @attempted))))
     nil))
+
+(defn- write-replay-batch!
+  [^StreamableSession ss ^OutputStream os events]
+  (log/debug "SSE replay - replaying events:" (count events))
+  (locking os
+    (try
+      (run! #(write-event os %) events)
+      (.flush os)
+      (catch Exception e
+        (when-not (stream-write-error? e)
+          (throw e))
+        (log/debug e "SSE replay write or flush failed; closing")
+        (detach-and-close-os! ss os)))))
 
 (defn replay-events
   "Writes events from the session's replay buffer with event-id strictly
@@ -349,22 +365,13 @@
   is detached and closed. The replay buffer is left intact so subsequent
   reconnects can attempt the same replay."
   [^StreamableSession ss ^OutputStream os last-event-id]
-  (let [^LinkedBlockingDeque replay (:replay-buffer ss)]
-    (when last-event-id
-      (let [events (->> (iterator-seq (.iterator replay))
-                        (filter (fn [[eid _ _]] (> eid last-event-id))))]
-        (when (seq events)
-          (log/debug "SSE replay - replaying events:" (count events))
-          (locking os
-            (try
-              (run! #(write-event os %) events)
-              (.flush os)
-              (catch Exception e
-                (when-not (stream-write-error? e)
-                  (throw e))
-                (log/debug e "SSE replay write or flush failed; closing")
-                (detach-and-close-os! ss os)))))))
-    nil))
+  (when last-event-id
+    (let [^LinkedBlockingDeque replay (:replay-buffer ss)
+          events (filter (fn [[eid _ _]] (> eid last-event-id))
+                         (iterator-seq (.iterator replay)))]
+      (when (seq events)
+        (write-replay-batch! ss os events))))
+  nil)
 
 (defn- write-to-post-stream
   "Writes one event without touching the queue or replay buffer. On failure,
@@ -381,6 +388,18 @@
       (when-let [close! (deregister-post-stream ss os)]
         (vswap! failed-streams conj close!))
       false)))
+
+(defn- write-final-post-event!
+  [^StreamableSession ss ^OutputStream os msg]
+  (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
+        record [event-id (System/currentTimeMillis) msg]]
+    (try
+      (write-event os record)
+      (.flush os)
+      (catch Exception e
+        (when-not (stream-write-error? e)
+          (throw e))
+        (log/debug e "POST-SSE response write or flush failed")))))
 
 (defn write-post-response-and-deregister
   "Writes the JSON-RPC response for an in-flight POST as a single SSE
@@ -409,16 +428,42 @@
   (when-not (closed? ss)
     (locking (:send-mutex ss)
       (when (and msg (contains? @(:post-streams ss) os) (not (closed? ss)))
-        (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-              record [event-id (System/currentTimeMillis) msg]]
-          (try
-            (write-event os record)
-            (.flush os)
-            (catch Exception e
-              (when-not (stream-write-error? e)
-                (throw e))
-              (log/debug e "POST-SSE response write or flush failed")))))
+        (write-final-post-event! ss os msg))
       (deregister-post-stream ss os))))
+
+(defn- cleanup-session-buffers!
+  [^StreamableSession ss ^LinkedBlockingDeque q timeout-ms]
+  (when timeout-ms
+    (cleanup-buffer q timeout-ms)
+    (cleanup-buffer (:replay-buffer ss) timeout-ms)))
+
+(defn- try-bound-post-stream!
+  [^StreamableSession ss record failed-streams]
+  (let [bound *post-stream*]
+    (and (contains? @(:post-streams ss) bound)
+         (write-to-post-stream ss bound record failed-streams))))
+
+(defn- try-fallback-post-streams!
+  [^StreamableSession ss record failed-streams]
+  (boolean (some #(when-not (closed? ss)
+                    (write-to-post-stream ss % record failed-streams))
+                 (keys @(:post-streams ss)))))
+
+(defn- route-after-bound-locked!
+  [^StreamableSession ss ^LinkedBlockingDeque q record failed-streams]
+  (when-not (closed? ss)
+    (if-let [os @(:os ss)]
+      (write-responses ss os q record)
+      (when-not (or (try-fallback-post-streams! ss record failed-streams)
+                    (closed? ss))
+        (offer-last-drop-oldest q record)))))
+
+(defn- route-event-locked!
+  [^StreamableSession ss ^LinkedBlockingDeque q msg failed-streams]
+  (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
+        record [event-id (System/currentTimeMillis) msg]]
+    (when-not (try-bound-post-stream! ss record failed-streams)
+      (route-after-bound-locked! ss q record failed-streams))))
 
 (defn send-to-client-fn
   "Returns a sender that tries the bound POST, GET, other POSTs, then the queue.
@@ -428,25 +473,11 @@
     (when (and msg (not (closed? ss)))
       (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)
             failed-streams (volatile! [])]
-        (when timeout-ms
-          (cleanup-buffer q timeout-ms)
-          (cleanup-buffer (:replay-buffer ss) timeout-ms))
+        (cleanup-session-buffers! ss q timeout-ms)
         (try
           (locking (:send-mutex ss)
             (when-not (closed? ss)
-              (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-                    record [event-id (System/currentTimeMillis) msg]
-                    bound *post-stream*]
-                (when-not (and (contains? @(:post-streams ss) bound)
-                               (write-to-post-stream ss bound record failed-streams))
-                  (when-not (closed? ss)
-                    (if-let [os @(:os ss)]
-                      (write-responses ss os q record)
-                      (when-not (some #(when-not (closed? ss)
-                                         (write-to-post-stream ss % record failed-streams))
-                                      (keys @(:post-streams ss)))
-                        (when-not (closed? ss)
-                          (offer-last-drop-oldest q record)))))))))
+              (route-event-locked! ss q msg failed-streams)))
           (finally
             (run! (fn [close!] (close! "POST-SSE stream write failed")) @failed-streams)))))))
 
@@ -472,6 +503,51 @@
     (swap! session assoc ::mcp/send-to-client (send-to-client-fn ss))
     ss))
 
+(defn- flush-initial-get-stream!
+  [^StreamableSession ss ^OutputStream os]
+  (try
+    (if (closed? ss)
+      (do (close-stream-quietly! os "Error closing late GET-SSE stream")
+          false)
+      (do
+        ;; Flush so the client sees the 200 + headers immediately.
+        (.flush os)
+        true))
+    (catch Throwable t
+      (close-stream-quietly! os "Error closing failed GET-SSE stream")
+      (if (stream-write-error? t)
+        (do (log/debug t "Initial GET-SSE flush failed; closing")
+            false)
+        (throw t)))))
+
+(defn- drain-attached-get-stream!
+  [^StreamableSession ss ^OutputStream os last-event-id]
+  (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)]
+    (cleanup-session-buffers! ss q timeout-ms)
+    (when (and last-event-id (not (closed? ss)))
+      (replay-events ss os last-event-id))
+    ;; The replay or teardown may have detached this stream.
+    (when (identical? os @(:os ss))
+      (write-responses ss os q nil))))
+
+(defn- attach-get-stream-locked!
+  [^StreamableSession ss ^OutputStream os sync? last-event-id]
+  (when (set-os! ss os)
+    (drain-attached-get-stream! ss os last-event-id)
+    (when sync?
+      (close-os ss os))
+    true))
+
+(defn- attach-get-stream!
+  [^StreamableSession ss ^OutputStream os sync? last-event-id]
+  (try
+    (when-not (locking (:send-mutex ss)
+                (attach-get-stream-locked! ss os sync? last-event-id))
+      (close-stream-quietly! os "Error closing late GET-SSE stream"))
+    (catch Throwable t
+      (detach-and-close-os! ss os)
+      (throw t))))
+
 (defn get-resp
   "Streamable response body for GET /mcp.
 
@@ -490,37 +566,5 @@
   [^StreamableSession ss sync? last-event-id]
   (reify ring/StreamableResponseBody
     (write-body-to-stream [_ _ os]
-      (let [flushed? (try
-                       (if (closed? ss)
-                         (close-stream-quietly! os "Error closing late GET-SSE stream")
-                         (do
-                            ;; Flush so the client sees the 200 + headers immediately.
-                           (.flush ^OutputStream os)
-                           true))
-                       (catch Throwable t
-                         (close-stream-quietly! os "Error closing failed GET-SSE stream")
-                         (if (stream-write-error? t)
-                           (do (log/debug t "Initial GET-SSE flush failed; closing")
-                               false)
-                           (throw t))))]
-        (when flushed?
-          (try
-            (let [attached? (locking (:send-mutex ss)
-                              (when (set-os! ss os)
-                                (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)]
-                                  (when timeout-ms
-                                    (cleanup-buffer q timeout-ms)
-                                    (cleanup-buffer (:replay-buffer ss) timeout-ms))
-                                  (when (and last-event-id (not (closed? ss)))
-                                    (replay-events ss os last-event-id))
-                                   ;; The replay or teardown may have detached this stream.
-                                  (when (identical? os @(:os ss))
-                                    (write-responses ss os q nil)))
-                                (when sync?
-                                  (close-os ss os))
-                                true))]
-              (when-not attached?
-                (close-stream-quietly! os "Error closing late GET-SSE stream")))
-            (catch Throwable t
-              (detach-and-close-os! ss os)
-              (throw t))))))))
+      (when (flush-initial-get-stream! ss os)
+        (attach-get-stream! ss os sync? last-event-id)))))

@@ -10,8 +10,9 @@ This is a Clojure library for building MCP (Model Context Protocol) servers. It 
 
 The library follows a layered architecture:
 
-- **Core protocols** (src/main/org/clojars/roklenarcic/mcp_server/protocol.clj) - Define contracts for content types and responses
-- **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with helper functions for creating MCP objects
+- **Core protocol** (src/main/org/clojars/roklenarcic/mcp_server/protocol.clj) - `SchemaValidator` protocol for tool argument validation
+- **Shared content & result builders** (src/shared/org/clojars/roklenarcic/mcp_content.cljc) - Plain wire-map constructors for MCP content blocks, resources, messages, and results shared by JVM and CLJS
+- **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with error/content/result helpers (aliasing `mcp-content`) and legacy `RequestExchange`
 - **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Session management, handler registration, server lifecycle
 - **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `cold-handler`, `warm-handler`, and `warm-up!` (aliased in `server`) to defer namespace loading/handler construction past startup and warm queued handlers on a background daemon thread when transports start
 - **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS

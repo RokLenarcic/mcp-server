@@ -155,9 +155,10 @@
             uri "file:///multi"
             result (case method
                      "tools/call" [(c/image-content in1 "image/png") (c/audio-content in2 "audio/mpeg")]
-                     "prompts/get" (c/prompt-resp "p" [(c/message :user (c/image-content in1 "image/png"))
-                                                       (c/message :user (c/embedded-content (c/resource in2 nil uri)))])
-                     "resources/read" (c/resource-read-result [(c/resource in1 nil uri) (c/resource in2 nil uri)]))
+                     "prompts/get" (c/prompt-result [(c/message :user (c/image-content in1 "image/png"))
+                                                     (c/message :user (c/embedded-content (c/resource in2 nil uri)))]
+                                                    :description "p")
+                     "resources/read" (c/resource-result [(c/resource in1 nil uri) (c/resource in2 nil uri)]))
             handler (constantly result)]
         (server/add-tool ctx (server/tool "multi" "Multi" (server/obj-schema nil {} []) handler))
         (server/add-prompt ctx (server/prompt "multi" "Multi" {} {} handler))

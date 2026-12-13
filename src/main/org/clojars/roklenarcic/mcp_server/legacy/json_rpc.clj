@@ -158,6 +158,17 @@
                    (fail-request! k (.getValue e) (ex-info message {:type :session-closed})))))
              (.entrySet client-req-pending))))))
 
+(defn- complete-client-response! [entry {:keys [id error result] :as params}]
+  (let [^CompletableFuture cb (pending-future entry)
+        error-response? (contains? params :error)]
+    (log/debug "Handling client response for id:" id "error:" error-response?)
+    (if error-response?
+      (let [{:keys [code message data]} (when (map? error) error)
+            message (if (string? message) message "Malformed client error response")]
+        (.completeExceptionally cb (ex-info message {:code code :type :jsonrpc-client-error :data data})))
+      (.complete cb result))
+    nil))
+
 (defn handle-client-response
   "Handles responses from the client to our requests.
 
@@ -174,22 +185,33 @@
    - `:id` that corresponds to a request issued on a different session
 
    Returns nil (this is a notification-shaped handler)."
-  [context _ {:keys [error result id] :as params}]
-  (if
-   (or (nil? params) (nil? id) (not (number? id)))
+  [context _ {:keys [id] :as params}]
+  (if (or (nil? params) (not (number? id)))
     (log/debug "Ignoring client response with missing id")
     (if-let [entry (remove-pending! (client-req-key context id))]
-      (let [^CompletableFuture cb (pending-future entry)
-            error-response? (contains? params :error)]
-        (log/debug "Handling client response for id:" id "error:" error-response?)
-        (if error-response?
-          (let [{:keys [code message data]} (when (map? error) error)
-                message (if (string? message) message "Malformed client error response")]
-            (.completeExceptionally cb (ex-info message {:code code :type :jsonrpc-client-error :data data})))
-          (.complete cb result))
-        nil)
+      (complete-client-response! entry params)
       (log/debug "Ignoring client response for unknown or wrong-session id:" id
                  "(no pending request for this session)"))))
+
+(defn- make-cancellable-future [pending-key id cancel-handler]
+  (proxy [CompletableFuture] []
+    (cancel [interrupt-if-running]
+      (let [transitioned? (.completeExceptionally ^CompletableFuture this (CancellationException.))]
+        (when transitioned?
+          (remove-pending! pending-key)
+          (when (and interrupt-if-running cancel-handler)
+            (cancel-handler id)))
+        transitioned?))))
+
+(defn- dispatch-pending-request! [send-to-client encoded pending-key entry id timeout-ms]
+  (try
+    (when timeout-ms
+      (schedule-timeout! pending-key entry timeout-ms))
+    (send-to-client encoded)
+    (log/debug "Request" id "queued, pending responses:" (.size client-req-pending))
+    (catch Throwable e
+      (fail-request! pending-key entry e)
+      (throw e))))
 
 (defn send-request
   "Sends a request to the client and returns a CompletableFuture for the response.
@@ -206,30 +228,15 @@
   (let [{::mcp/keys [send-to-client serde timeout-ms]} @rpc-session
         id (swap! client-req-cnt inc)
         pending-key (client-req-key rpc-session id)
-        req (?assoc {:jsonrpc "2.0" :id id :method method} :params params)
-        encoded (rpc/json-serialize serde req)
+        encoded (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :id id :method method} :params params))
         now (System/currentTimeMillis)
         deadline (when timeout-ms (+' now (long timeout-ms)))
-        fut (proxy [CompletableFuture] []
-              (cancel [interrupt-if-running]
-                (let [transitioned? (.completeExceptionally ^CompletableFuture this (CancellationException.))]
-                  (when transitioned?
-                    (remove-pending! pending-key)
-                    (when (and interrupt-if-running cancel-handler)
-                      (cancel-handler id)))
-                  transitioned?)))
+        fut (make-cancellable-future pending-key id cancel-handler)
         entry (->PendingRequest fut now deadline)]
     (log/debug "Sending request:" method "with id:" id "params:" (some? params))
     (put-pending! pending-key entry)
     ;; Teardown can clear the sender and sweep pending requests during serialization.
     (if (and send-to-client (identical? send-to-client (::mcp/send-to-client @rpc-session)))
-      (try
-        (when timeout-ms
-          (schedule-timeout! pending-key entry timeout-ms))
-        (send-to-client encoded)
-        (log/debug "Request" id "queued, pending responses:" (.size client-req-pending))
-        (catch Throwable e
-          (fail-request! pending-key entry e)
-          (throw e)))
+      (dispatch-pending-request! send-to-client encoded pending-key entry id timeout-ms)
       (fail-request! pending-key entry (ex-info "Session closed" {:type :session-closed})))
     fut))

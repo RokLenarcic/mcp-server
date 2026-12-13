@@ -13,13 +13,13 @@
                  {:location "The location to get weather for"}
                  {:units "Temperature units (optional)"}
                  (fn [exchange arguments]
-                   (c/prompt-resp
-                    (str "Weather for " (:location arguments))
+                   (c/prompt-result
                     [(c/text-content
                       (str "It's sunny in " (:location arguments)
                            (when (:units arguments)
                              (str " (units: " (:units arguments) ")")))
-                      1.0 :user)]))))
+                      {:annotations {:priority 1.0 :audience :user}})]
+                    :description (str "Weather for " (:location arguments))))))
 
 (deftest prompts-list-test
   (testing "List prompts when none exist"
@@ -48,7 +48,7 @@
 
 (deftest prompts-list-pagination-test
   (testing "prompts sorted and paginated when ::mcp/page-size is set"
-    (let [make-prompt (fn [n] (server/prompt n n {} {} (fn [_ _] (c/prompt-resp n n))))
+    (let [make-prompt (fn [n] (server/prompt n n {} {} (fn [_ _] (c/prompt-result n :description n))))
           session (atom {::mcp/page-size 1
                          ::mcp/handlers {:prompts {"zebra"  (#'prompts/->prompt (make-prompt "zebra"))
                                                    "ant"    (#'prompts/->prompt (make-prompt "ant"))
@@ -103,11 +103,11 @@
                                         {:optional-param "This is optional"
                                          :another-optional "Another optional"}
                                         (fn [exchange arguments]
-                                          (c/prompt-resp
-                                           "Complex response"
+                                          (c/prompt-result
                                            [(c/text-content
                                              (str "Required: " (:required-param arguments)
-                                                  ", Optional: " (:optional-param arguments)))])))
+                                                  ", Optional: " (:optional-param arguments)))]
+                                           :description "Complex response")))
           session (atom {::mcp/handlers {:prompts {"complex-prompt" complex-prompt}}
                          ::mcp/initialized? true})]
 
@@ -131,7 +131,7 @@
                                                                    "Complex prompt"
                                                                    {:req1 "Required 1" :req2 "Required 2"}
                                                                    {:opt1 "Optional 1" :opt2 "Optional 2"}
-                                                                   (fn [e a] (c/prompt-resp "test" []))))}}})
+                                                                   (fn [e a] (c/prompt-result [] :description "test"))))}}})
           result (prompts/prompts-list session {} {})]
       (is (= {:prompts [{:arguments [{:description "Required 1"
                                       :name :req1
@@ -156,12 +156,12 @@
                                      {}
                                      {}
                                      (fn [exchange arguments]
-                                       (c/prompt-resp
-                                        "Rich content response"
-                                        [(c/text-content "Text message" 1.0 :user)
-                                         (c/image-content (byte-array [1 2 3]) "image/png" 2.0 :assistant)
+                                       (c/prompt-result
+                                        [(c/text-content "Text message" {:annotations {:priority 1.0 :audience :user}})
+                                         (c/image-content (byte-array [1 2 3]) "image/png" {:annotations {:priority 2.0 :audience :assistant}})
                                          (c/text-content "Simple string")
-                                         (c/audio-content (byte-array [4 5 6]) "audio/mp3")])))
+                                         (c/audio-content (byte-array [4 5 6]) "audio/mp3")]
+                                        :description "Rich content response")))
           session (atom {::mcp/handlers {:prompts {"rich-prompt" rich-prompt}}
                          ::mcp/initialized? true})
           result (prompts/prompts-get session {} {:name "rich-prompt"
@@ -179,10 +179,10 @@
                                          {}
                                          {}
                                          (fn [exchange arguments]
-                                           (c/prompt-resp
-                                            "Resource response"
+                                           (c/prompt-result
                                             [(c/embedded-content (c/resource "JSON data" "text/plain" "resource://example/data")
-                                                                 1.0 :user)])))
+                                                                 {:annotations {:priority 1.0 :audience :user}})]
+                                            :description "Resource response")))
           session (atom {::mcp/handlers {:prompts {"resource-prompt" resource-prompt}}
                          ::mcp/initialized? true})
           result (prompts/prompts-get session {} {:name "resource-prompt"
@@ -217,16 +217,18 @@
 
 (deftest prompt-message-conversion-test
   (testing "Message extraction from various response types"
-    (let [text-content (c/text-content "Hello" 1.0 :user)]
+    (let [text-content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})]
       (are [arg result]
            (= result (#'prompts/get-prompt-result arg))
-        (c/prompt-resp "Test" [text-content])
+        (c/prompt-result [text-content] :description "Test")
         {:description "Test"
          :messages [{:role "user"
                      :content {:annotations {:audience ["user"]
                                              :priority 1.0}
                                :text "Hello"
                                :type "text"}}]}
+        {:description "Plain" :messages [{:role "user" :content {:type "text" :text "Plain"}}]}
+        {:description "Plain" :messages [{:role "user" :content {:type "text" :text "Plain"}}]}
         text-content
         {:messages [{:role "user"
                      :content {:annotations {:audience ["user"] :priority 1.0}
@@ -249,10 +251,11 @@
            (#'prompts/get-prompt-result (c/invalid-params "Test error")))))
 
   (testing ":_meta on prompt result envelope flows through verbatim"
-    (let [text-content (c/text-content "Hello" 1.0 :user)
-          resp (c/prompt-resp "Test" [text-content]
-                              :_meta {:com.example/trace-id "abc-123"
-                                      :other-key "v"})]
+    (let [text-content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})
+          resp (c/prompt-result [text-content]
+                                :description "Test"
+                                :_meta {:com.example/trace-id "abc-123"
+                                        :other-key "v"})]
       (is (= {:description "Test"
               :messages [{:role "user"
                           :content {:annotations {:audience ["user"]
@@ -319,7 +322,8 @@
       [{:a 1}]
       [:keyword]
       [[(c/text-content "nested")]]
-      (c/prompt-resp "desc" [1])))
+      {:description "desc" :messages [1]}
+      {:role "user" :content {:a 1}}))
 
   (testing "a map, a number or nil as the whole result is rejected"
     (are [result] (= (c/internal-error nil "Prompt handler returned an invalid result")

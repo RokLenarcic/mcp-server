@@ -3,12 +3,12 @@
   Prompts are reusable message templates that can be parameterized and
   invoked by clients. This handler manages prompt registration, listing, and execution."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -26,52 +26,70 @@
     (-> (dissoc all :required-args :optional-args)
         (assoc :arguments (into ra oa)))))
 
+(defn- prompt-content-like? [o]
+  (or (mc/content-block? o)
+      (mc/resource-contents-map? o)
+      (string? o)))
+
 (defn- message-like?
-  "Whether o can be returned as a prompt message, content block or resource."
+  "Whether o can be returned as a prompt message, content block, resource map, or string."
   [o]
-  (or (satisfies? p/Message o)
-      (satisfies? p/Content o)
-      (satisfies? p/ResourceContents o)))
+  (or (and (mc/message-map? o) (prompt-content-like? (:content o)))
+      (prompt-content-like? o)))
 
 (defn ->messages
   "Extracts messages from a prompt response.
    
    Parameters:
-   - resp: prompt response (PromptResponse, Message, Content, ResourceContents, or collection)
+   - resp: prompt response (plain GetPromptResult map with :messages, message
+     map, content block map, resource contents map, string, or collection)
    
-   Returns a collection of message objects, or a JSONRPCError when resp is not one of the supported shapes."
+   Returns a collection of message-like items, or a JSONRPCError when resp is
+   not one of the supported shapes."
   [resp]
   (log/trace "Extracting messages from response type:" (type resp))
   (cond
-    (satisfies? p/PromptResponse resp) (->messages (p/-prompt-msgs resp))
+    (and (map? resp) (contains? resp :messages))
+    (let [msgs (:messages resp)]
+      (cond
+        (message-like? msgs) [msgs]
+        (and (coll? msgs) (not (mc/map-like? msgs)) (every? message-like? msgs)) msgs
+        :else (do (log/warn "Prompt handler returned invalid :messages:" (type msgs))
+                  (c/internal-error nil "Prompt handler returned an invalid result"))))
+
     (message-like? resp) [resp]
-    (and (coll? resp) (not (map? resp)) (every? message-like? resp)) resp
+
+    (and (coll? resp) (not (mc/map-like? resp)) (every? message-like? resp)) resp
+
     :else (do (log/warn "Prompt handler returned an unsupported result:" (type resp))
               (c/internal-error nil "Prompt handler returned an invalid result"))))
 
 (defn get-prompt-result
-  "Converts a prompt execution result to MCP wire format.
+  "Converts a prompt execution result to outbound MCP wire format.
 
    Parameters:
-   - resp: prompt execution result (PromptResponse, JSONRPCError, or messages)
+   - resp: prompt execution result (plain GetPromptResult map, JSONRPCError,
+     InputRequired, or message/content values)
 
-   Returns a map in MCP prompt response format with :description, :messages,
-   and optional :_meta keys."
+   Returns a map in MCP prompt response format with :messages and optional
+   :description and :_meta keys."
   ([resp] (get-prompt-result resp nil))
   ([resp stream-limit]
    (if (or (instance? JSONRPCError resp) (m/input-required? resp))
      resp
-     (let [is-prompt-resp? (satisfies? p/PromptResponse resp)
-           description (when is-prompt-resp? (p/-prompt-desc resp))
-           _meta (when is-prompt-resp? (p/-prompt-meta resp))
+     (let [envelope? (and (map? resp) (contains? resp :messages))
            messages (->messages resp)]
        (if (instance? JSONRPCError messages)
          (do (content/close-streams! resp)
              messages)
          (do
            (log/trace "Creating prompt result with" (count messages) "messages")
-           (-> {:messages (mapv #(content/proto->message % stream-limit) messages)}
-               (?assoc :description description :_meta _meta))))))))
+           (let [normalized (mapv #(content/normalize-message % stream-limit) messages)]
+             (if envelope?
+               (cond-> (assoc resp :messages normalized)
+                 (nil? (:description resp)) (dissoc :description)
+                 (nil? (:_meta resp)) (dissoc :_meta))
+               {:messages normalized}))))))))
 
 (defn prompts-list
   "Handles prompts/list requests from the client.

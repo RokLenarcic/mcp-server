@@ -4,6 +4,7 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
@@ -91,6 +92,39 @@
       (lookup/remove-resource session "file:///nonexistent.txt")
       (is (= 0 (count (::mcp/resource-list @session)))))))
 
+(deftest automatic-resource-list-notifications-test
+  (let [uri "file:///test.txt"]
+    (are [config notifications]
+         (= notifications
+            (let [session (atom config)
+                  sent (atom [])]
+              (with-redefs [notify/resources-list-changed
+                            #(swap! sent conj (set (keys (::mcp/resource-list @%))))]
+                (lookup/add-resource session {:uri uri} (constantly nil))
+                (lookup/remove-resource session uri)
+                (lookup/remove-resource session uri)
+                @sent)))
+      {} [#{uri} #{}]
+      {::mcp/auto-notify-list-changes? false} [])))
+
+(deftest concurrent-removals-notify-once-test
+  (let [uri "file:///test.txt"
+        removing (CountDownLatch. 2)
+        session (atom {::mcp/resource-list {uri {:uri uri}}}
+                      :validator (fn [state]
+                                   (or (contains? (::mcp/resource-list state) uri)
+                                       ;; Both removals read the original state before either commits.
+                                       (do (.countDown removing)
+                                           (.await removing 5 TimeUnit/SECONDS)))))
+        sent (atom 0)]
+    (with-redefs [notify/resources-list-changed (fn [_] (swap! sent inc))]
+      (let [first-removal (future (lookup/remove-resource session uri))
+            second-removal (future (lookup/remove-resource session uri))]
+        (is (= {:returns [session session] :resources {} :notifications 1}
+               {:returns (mapv #(deref % 6000 ::timeout) [first-removal second-removal])
+                :resources (::mcp/resource-list @session)
+                :notifications @sent}))))))
+
 (deftest resource-protocol-implementation-test
   (testing "List resources when none exist"
     (let [lookup-impl (lookup/lookup-map false)
@@ -134,14 +168,15 @@
   (testing "Subscribe to resource"
     (let [lookup-impl (lookup/lookup-map true)
           session (atom {::mcp/resource-subscriptions #{}})
-          exchange (server/exchange session)]
-
-      (res/subscribe lookup-impl exchange "file:///test.txt")
-      (is (contains? (::mcp/resource-subscriptions @session) "file:///test.txt"))
-      (is (true? (res/subscribed? lookup-impl exchange "file:///test.txt")))
-      (res/unsubscribe lookup-impl exchange "file:///test.txt")
-      (is (false? (res/subscribed? lookup-impl exchange "file:///test.txt")))
-      (is (not (contains? (::mcp/resource-subscriptions @session) "file:///test.txt")))))
+          exchange (server/exchange session)
+          uri "file:///test.txt"
+          subscribed (res/subscribe lookup-impl exchange uri)
+          before-unsubscribe [(res/subscribed? lookup-impl exchange uri) (::mcp/resource-subscriptions @session)]
+          unsubscribed (res/unsubscribe lookup-impl exchange uri)]
+      (is (= {:returns-provider [true true] :subscribed [true #{uri}] :unsubscribed [false #{}]}
+             {:returns-provider (mapv #(identical? lookup-impl %) [subscribed unsubscribed])
+              :subscribed before-unsubscribe
+              :unsubscribed [(res/subscribed? lookup-impl exchange uri) (::mcp/resource-subscriptions @session)]}))))
 
   (testing "Subscription management with multiple resources"
     (let [lookup-impl (lookup/lookup-map true)

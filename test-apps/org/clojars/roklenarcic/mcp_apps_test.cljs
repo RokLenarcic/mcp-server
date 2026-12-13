@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-apps :as apps]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
             [org.clojars.roklenarcic.mcp-apps.schema :as schema]
+            [org.clojars.roklenarcic.mcp-content :as content]
             [org.clojars.roklenarcic.mcp-tools :as tools]))
 
 (defn- timeout [promise]
@@ -160,8 +161,7 @@
                                       (tools/obj-schema nil {:name (tools/str-schema nil nil)} ["name"] false nil)
                                       (fn [{:keys [signal]} {:keys [name] :as arguments}]
                                         (swap! called conj [(instance? js/AbortSignal signal) arguments])
-                                        (js/Promise.resolve {:content [{:type "text" :text "Hello"}]
-                                                             :structuredContent {:greeting (str name)}}))
+                                        (js/Promise.resolve (content/tool-result "Hello" :structured {:greeting (str name)})))
                                       :title "Greeting"
                                       :output-schema (tools/obj-schema nil {:greeting (tools/str-schema nil nil)} nil)
                                       :annotations (tools/tool-annotations :read-only-hint true :open-world-hint false)
@@ -183,7 +183,7 @@
                                                             #(re-find #"Expected name to be a string" (ex-message %)))))]
                          (is (= {:capabilities {:tools {:listChanged true}}
                                  :tools [descriptor]
-                                 :valid {:content [{:type "text" :text "Hello"}] :structuredContent {:greeting "Ada"}}
+                                 :valid {:content [{:type "text" :text "Hello"}] :isError false :structuredContent {:greeting "Ada"}}
                                  :invalid (if validate? "Expected name to be a string" "42")
                                  :called (cond-> [[true {:name "Ada"}]] (not validate?) (conj [true {:name 42}]))
                                  :checked (when validate? [[(:inputSchema descriptor) {:name "Ada"}]
@@ -197,6 +197,28 @@
                        (finally (await (apps/disconnect! connection)))))
                    (finally (await (.close host))))))))
           done)))
+
+(deftest shared-content-constructors-test
+  (is (= {:text {:type "text" :text "hi" :annotations {:audience ["user"] :priority 0.5}}
+          :image {:type "image" :data "AQ==" :mimeType "image/png"}
+          :resource {:uri "ui://demo/a.html" :mimeType "text/html" :text "<p>hi</p>"}
+          :embedded {:type "resource" :resource {:uri "ui://demo/a.html" :mimeType "text/html" :text "<p>hi</p>"}}
+          :link {:type "resource_link" :uri "file:///a" :name "a"}
+          :message {:role "assistant" :content {:type "text" :text "hi"}}
+          :tool-error {:content [{:type "text" :text "boom"}] :isError true :_meta {:code "E1"}}
+          :prompt {:messages [{:role "user" :content {:type "text" :text "hi"}}] :description "d"}
+          :res-result {:contents [{:text "hi" :mimeType "text/plain"}] :_meta {:k 1}}
+          :completion {:completion {:values ["a" "b"] :total 2 :hasMore false} :_meta {:k 2}}}
+         {:text (content/text-content "hi" {:annotations {:audience :user :priority 0.5}})
+          :image (content/image-content "AQ==" "image/png")
+          :resource (content/resource "<p>hi</p>" "text/html" "ui://demo/a.html")
+          :embedded (content/embedded-content (content/resource "<p>hi</p>" "text/html" "ui://demo/a.html"))
+          :link (content/resource-link "file:///a" "a")
+          :message (content/message :assistant "hi")
+          :tool-error (content/tool-error "boom" :_meta {:code "E1"})
+          :prompt (content/prompt-result "hi" :description "d")
+          :res-result (content/resource-result "hi" :_meta {:k 1})
+          :completion (content/completion-result ["a" "b"] :_meta {:k 2})})))
 
 (deftest disconnect-without-connection-test
   (async done
@@ -394,7 +416,8 @@
            [[:tool-input-partial "tool-input-partial" {:arguments {:city "Pa" :extra true}}]
             [:tool-input-partial "tool-input-partial" {:arguments {:city "Par"}}]
             [:tool-input "tool-input" {:arguments {:city "Paris"}}]
-            [:tool-result "tool-result" {:content [] :isError true}]]
+            [:tool-result "tool-result" {:content [] :isError true}]
+            [:tool-cancelled "tool-cancelled" {:reason "late cancellation"}]]
            (^:async fn [app changes notify context-update]
              (let [result (apps/initial-tool-result app)
                    outcome (await (timeout result))]
@@ -426,6 +449,21 @@
                        {:stage :cancelled :context {:theme "light" :locale "en"} :host-capabilities {} :input {:city "Par"}
                         :input-final? false :output nil :reason "user action"}]
                       [(mapv (comp :stage second) @changes) outcome])))))
+          done)))
+
+(deftest page-app-cancels-after-unmatched-tool-result-test
+  (async done
+         (finish-test!
+          (opening-tool-in-page
+           [[:tool-input-partial "tool-input-partial" {:arguments {:city "Par"}}]
+            [:tool-result "tool-result" {:content []}]
+            [:tool-cancelled "tool-cancelled" {:reason "user action"}]]
+           (^:async fn [app changes _ _]
+             (let [outcome (await (timeout (apps/initial-tool-result app)))
+                   cancelled {:stage :cancelled :context {:theme "light" :locale "en"} :host-capabilities {}
+                              :input {:city "Par"} :input-final? false :output nil :reason "user action"}]
+               (is (= [[:waiting-for-input :cancelled] cancelled cancelled]
+                      [(mapv (comp :stage second) @changes) outcome @app])))))
           done)))
 
 (deftest page-app-early-host-context-test
@@ -469,6 +507,48 @@
                         #js {:jsonrpc "2.0" :id (aget message "id")
                              :result #js {:protocolVersion "2026-01-26" :hostCapabilities #js {}
                                           :hostInfo #js {:name "Test Host" :version "1"} :hostContext #js {}}})))
+
+(deftest page-app-reconnects-after-close-rejection-test
+  (async done
+         (finish-test!
+          (in-page
+           (^:async fn [^js page]
+             (let [parent #js {}
+                   connected (promise/deferred)
+                   restored (promise/deferred)
+                   statuses (atom [])
+                   errors (atom [])
+                   console-error (.-error js/console)
+                   failure (js/Error. "Close failed")]
+               (aset parent "postMessage" #(serve-initialization! page parent %))
+               (aset page "parent" parent)
+               (let [app (apps/start-page-app! {:name "Score Player" :version "1"}
+                                               {:sdk-options {:autoResize false}
+                                                :on-connection-state
+                                                (fn [{:keys [status]}]
+                                                  (swap! statuses conj status)
+                                                  (when (#{:connected :failed} status)
+                                                    (let [outcome (if (some #{:suspended} @statuses) restored connected)]
+                                                      ((:resolve outcome)))))})
+                     ^js sdk-app (:app app)
+                     close (.-close sdk-app)]
+                 (set! (.-error js/console) (fn [message error] (swap! errors conj [message error])))
+                 (try
+                   (await (timeout (:promise connected)))
+                   (set! (.-close sdk-app)
+                         (fn []
+                           (set! (.-close sdk-app) close)
+                           (.then (.call close sdk-app) #(throw failure))))
+                   (page-event! page "pagehide" true)
+                   (page-event! page "pageshow" true)
+                   (await (timeout (:promise restored)))
+                   (is (= [[:connecting :connected :suspended :connecting :connected]
+                           [["Could not disconnect MCP app" failure]]]
+                          [@statuses @errors]))
+                   (finally
+                     (set! (.-error js/console) console-error)
+                     (await (apps/disconnect! app))))))))
+          done)))
 
 (deftest default-connect-and-auto-resize-test
   (async done

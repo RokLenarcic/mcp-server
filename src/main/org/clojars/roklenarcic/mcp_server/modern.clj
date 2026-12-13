@@ -226,11 +226,11 @@
 (defalias message c/message)
 
 ;; results
-(defalias prompt-resp c/prompt-resp)
-(defalias completion-resp c/completion-resp)
+(defalias prompt-result c/prompt-result)
+(defalias completion-result c/completion-result)
 (defalias tool-error c/tool-error)
 (defalias tool-result c/tool-result)
-(defalias resource-read-result c/resource-read-result)
+(defalias resource-result c/resource-result)
 
 ;; sampling (for sampling-input), deprecated in MCP 2026-07-28 (SEP-2577)
 (defalias ^{:deprecated "2026-07-28"} model-preferences c/model-preferences)

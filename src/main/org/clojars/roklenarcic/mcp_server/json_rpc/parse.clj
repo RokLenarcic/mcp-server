@@ -108,6 +108,27 @@
   ([data id]
    (->error INVALID_REQUEST "Invalid Request" data id)))
 
+(defn- valid-response? [msg has-id? has-result? has-error?]
+  (and has-id?
+       (not (contains? msg :method))
+       (not= has-result? has-error?)))
+
+(defn- parse-client-response [msg has-id? has-result? has-error? response-id]
+  (if (valid-response? msg has-id? has-result? has-error?)
+    (->notification :client-resp (select-keys msg [:id :result :error]))
+    (invalid-request "A response must have an ID and exactly one of result or error, with no method" response-id)))
+
+(defn- valid-params? [params]
+  ;; Treat explicit null params like omitted params for compatibility.
+  (or (nil? params) (vector? params) (map? params)))
+
+(defn- parse-call [{:keys [method id params]} has-id? response-id]
+  (cond
+    (not (string? method)) (invalid-request "Method must be a string" response-id)
+    (not (valid-params? params)) (invalid-request "Params must be an object or array" response-id)
+    has-id? (->request method params id)
+    :else (->notification method params)))
+
 (defn parse-request
   "Parses and validates a JSON-RPC message object.
 
@@ -115,7 +136,7 @@
   [msg]
   (if-not (map? msg)
     (invalid-request "Message must be a JSON object" nil)
-    (let [{:keys [jsonrpc method id params]} msg
+    (let [{:keys [jsonrpc id]} msg
           has-id? (contains? msg :id)
           has-result? (contains? msg :result)
           has-error? (contains? msg :error)
@@ -128,19 +149,10 @@
         (invalid-request "ID must be a string or integer" nil)
 
         (or has-result? has-error?)
-        (if (and has-id? (not (contains? msg :method)) (not (and has-result? has-error?)))
-          (->notification :client-resp (select-keys msg [:id :result :error]))
-          (invalid-request "A response must have an ID and exactly one of result or error, with no method" response-id))
+        (parse-client-response msg has-id? has-result? has-error? response-id)
 
-        (not (string? method))
-        (invalid-request "Method must be a string" response-id)
-
-        ;; Treat explicit null params like omitted params for compatibility.
-        (and (some? params) (not (or (vector? params) (map? params))))
-        (invalid-request "Params must be an object or array" response-id)
-
-        has-id? (->request method params id)
-        :else (->notification method params)))))
+        :else
+        (parse-call msg has-id? response-id)))))
 
 (defn object->requests
   "Creates a Parsed JSON-RPC message from a parsed JSON payload.

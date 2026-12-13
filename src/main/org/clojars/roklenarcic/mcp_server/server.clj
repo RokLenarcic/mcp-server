@@ -58,6 +58,11 @@
     (swap! session update-in [mcp/handlers :tools] assoc (:name tool) tool))
   session)
 
+(defn- remove-handler! [session kind label item-name]
+  (log/info (str "Removing " label ":") item-name)
+  (swap! session update-in [mcp/handlers kind] dissoc item-name)
+  session)
+
 (defn remove-tool
   "Removes a tool from a session and notifies the client.
    
@@ -67,9 +72,7 @@
    
    Returns the session atom."
   [session tool-name]
-  (log/info "Removing tool:" tool-name)
-  (swap! session update-in [mcp/handlers :tools] dissoc tool-name)
-  session)
+  (remove-handler! session :tools "tool" tool-name))
 
 (defn add-prompt
   "Adds a prompt to a session and notifies the client.
@@ -93,9 +96,7 @@
    
    Returns the updated session atom."
   [session prompt-name]
-  (log/info "Removing prompt:" prompt-name)
-  (swap! session update-in [mcp/handlers :prompts] dissoc prompt-name)
-  session)
+  (remove-handler! session :prompts "prompt" prompt-name))
 
 (defn set-roots-changed-callback
   "Sets (or unsets if nil) a callback that is called whenever the client's roots change.
@@ -173,7 +174,7 @@
    - ref-type: \"ref/resource\" or \"ref/prompt\"
    - ref-name: resource URI or prompt name
    - handler: completion handler function
-              (fn [exchange name value context] core/completion-resp).
+              (fn [exchange name value context] core/completion-result).
               context is the optional :context map sent by the client
               (MCP 2025-06-18) carrying previously-resolved arguments under
               :arguments, or nil if the client did not include one.
@@ -205,7 +206,7 @@
    Parameters:
    - session: the session atom
    - handler: general completion handler function
-              (fn [exchange ref-type ref-name name value context] core/completion-resp)
+              (fn [exchange ref-type ref-name name value context] core/completion-result)
               or nil to unset. context is the optional :context map sent by
               the client (MCP 2025-06-18) carrying previously-resolved
               arguments under :arguments, or nil if the client did not
@@ -351,6 +352,15 @@
     :else (do (log/warn "Plain map dispatch table is treated as the legacy table; the default modern (2026-07-28) table is used alongside it. Use make-dispatch and assoc-method to customize both.")
               (plain-dispatch dispatch))))
 
+(defn- check-optional-fn! [k v]
+  (when (and (some? v) (not (ifn? v)))
+    (throw (ex-info (str (name k) " must be a function or nil") {k v}))))
+
+(defn- session-limits [context]
+  {mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 1024) 0)
+   mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 1024))
+   mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context))})
+
 (defn make-session
   "Creates a mutable server context atom. Modern requests share this atom;
    HTTP legacy sessions copy its current map into their own atoms at initialization.
@@ -368,23 +378,16 @@
   ([server-info json-serialization context]
    (make-session server-info json-serialization context nil))
   ([server-info json-serialization context dispatch]
-   (let [on-sub (mcp/on-subscribe context)
-         can-recv (mcp/can-receive-event? context)
-         auto-notify? (get context mcp/auto-notify-list-changes? true)]
-     (when (and (some? on-sub) (not (ifn? on-sub)))
-       (throw (ex-info "on-subscribe must be a function or nil" {:on-subscribe on-sub})))
-     (when (and (some? can-recv) (not (ifn? can-recv)))
-       (throw (ex-info "can-receive-event? must be a function or nil" {:can-receive-event? can-recv})))
-     (let [session (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
-                       (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context)))
-                       (assoc mcp/max-subscription-listeners (bounded/validate-limit mcp/max-subscription-listeners (get context mcp/max-subscription-listeners 1024) 0)
-                              mcp/max-subscription-uris (bounded/validate-limit mcp/max-subscription-uris (get context mcp/max-subscription-uris 1024))
-                              mcp/max-content-stream-bytes (bounded/validate-limit mcp/max-content-stream-bytes (mcp/max-content-stream-bytes context)))
-                       (assoc ::mcp/subscriptions (h.subscriptions/registry))
-                       (atom))]
-       (when auto-notify?
-         (add-watch session ::subscriptions h.subscriptions/template-watcher))
-       session))))
+   (check-optional-fn! :on-subscribe (mcp/on-subscribe context))
+   (check-optional-fn! :can-receive-event? (mcp/can-receive-event? context))
+   (let [session (-> (rpc/base-session context server-info json-serialization (normalize-dispatch dispatch))
+                     (assoc mcp/supported-versions (era/normalize-supported-versions (era/enabled-versions context))
+                            ::mcp/subscriptions (h.subscriptions/registry))
+                     (merge (session-limits context))
+                     (atom))]
+     (when (get context mcp/auto-notify-list-changes? true)
+       (add-watch session ::subscriptions h.subscriptions/template-watcher))
+     session)))
 
 (defn set-page-size
   "Enables cursor-based pagination for list operations (tools/list, prompts/list,

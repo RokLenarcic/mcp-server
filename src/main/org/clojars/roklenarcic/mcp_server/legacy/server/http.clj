@@ -33,6 +33,7 @@
            (java.util.concurrent CompletableFuture ConcurrentHashMap LinkedBlockingDeque)
            (java.util.concurrent.atomic AtomicBoolean AtomicLong)
            (java.util.concurrent.locks ReentrantLock)
+           (java.util.function BiConsumer)
            (org.clojars.roklenarcic.mcp_server.legacy.server.sse StreamableSession)))
 
 ;; --- session id generation -------------------------------------------------
@@ -144,12 +145,15 @@
 (defn- mono-ns ^long []
   (System/nanoTime))
 
+(defn- valid-ms-value? [v min-val]
+  (and (integer? v) (<= min-val v Long/MAX_VALUE)))
+
 (defn- validate-ms! [option v min-val]
   (when (some? v)
-    (when-not (and (integer? v) (<= min-val v Long/MAX_VALUE))
-      (throw (ex-info (str option " must be " (if (zero? min-val) "a non-negative" "a positive")
-                           " integer up to " Long/MAX_VALUE " or nil")
-                      {option v})))
+    (when-not (valid-ms-value? v min-val)
+      (let [kind (if (zero? min-val) "a non-negative" "a positive")]
+        (throw (ex-info (str option " must be " kind " integer up to " Long/MAX_VALUE " or nil")
+                        {option v}))))
     (long v)))
 
 (defrecord MemorySessionStore [^ConcurrentHashMap storage
@@ -331,6 +335,77 @@
     :else
     (json-resp 200 resp serde)))
 
+(defn- close-post-os! [^OutputStream os]
+  (try (.close os)
+       (catch Throwable e
+         (log/debug e "POST-SSE OS close failed"))))
+
+(defn- make-post-stream-closer
+  [^OutputStream os ^AtomicBoolean closed? ^CompletableFuture stream-closed]
+  (fn []
+    (when (.compareAndSet closed? false true)
+      (try (close-post-os! os)
+           (finally
+             (when stream-closed (.complete stream-closed nil)))))))
+
+(defn- write-post-sse-result!
+  [{:keys [ss os serde id]} resp error]
+  (let [resp (if error (http-util/internal-error-response id error) resp)]
+    (sse/write-post-response-and-deregister
+     ss os (when resp (http-util/serialize-response serde resp id)))))
+
+(defn- make-post-sse-completer
+  [{:keys [ss os ^AtomicBoolean closed? close-stream] :as ctx}]
+  (fn [resp error]
+    (try
+      (when (and (not (.get closed?)) (not (sse/closed? ss)))
+        (write-post-sse-result! ctx resp error))
+      (catch Throwable e
+        (log/error e "POST-SSE write failed"))
+      (finally
+        (sse/deregister-post-stream ss os)
+        (close-stream)))))
+
+(defn- make-post-close-cb [tracker id cancelled close-stream]
+  (fn [reason]
+    (try
+      (when reason
+        (cancel/cancel-request! tracker id cancelled reason))
+      (finally
+        (close-stream)))))
+
+(defn- dispatch-post-sse [{:keys [ss os dispatch id close-stream]}]
+  (let [tracker (:cancel-tracker ss)]
+    (cancel/track-dispatch
+     tracker id
+     (fn [cancelled]
+       (let [close-post (make-post-close-cb tracker id cancelled close-stream)]
+         (when (and (sse/register-post-stream ss os close-post)
+                    (not (sse/closed? ss))
+                    (not (rpc/cancelled? cancelled)))
+           (binding [sse/*post-stream* os]
+             (dispatch cancelled))))))))
+
+(defn- finish-post-sse! [result complete sync? stream-closed]
+  (if (instance? CompletableFuture result)
+    (do
+      (.whenComplete ^CompletableFuture result
+                     (reify BiConsumer
+                       (accept [_ resp err] (complete resp err))))
+      (when sync? @stream-closed))
+    (complete result nil)))
+
+(defn- run-post-sse-stream!
+  [{:keys [ss ^OutputStream os sync? stream-closed close-stream] :as ctx}]
+  (let [complete (make-post-sse-completer ctx)]
+    (if (sse/closed? ss)
+      (close-stream)
+      (try
+        (.flush os)
+        (finish-post-sse! (dispatch-post-sse ctx) complete sync? stream-closed)
+        (catch Throwable e
+          (complete nil (when-not (instance? IOException e) e)))))))
+
 (defn- post-sse-resp
   "Streamable response body for a POST whose parsed item is a JSON-RPC
   request.
@@ -365,52 +440,34 @@
     (write-body-to-stream [_ _ os]
       (let [closed? (AtomicBoolean.)
             stream-closed (when sync? (CompletableFuture.))
-            close-stream (fn []
-                           (when (.compareAndSet closed? false true)
-                             (try (.close ^OutputStream os)
-                                  (catch Throwable e
-                                    (log/debug e "POST-SSE OS close failed"))
-                                  (finally
-                                    (when stream-closed (.complete stream-closed nil))))))
-            complete (fn [resp error]
-                       (try
-                         (when (and (not (.get closed?)) (not (sse/closed? ss)))
-                           (let [resp (if error (http-util/internal-error-response id error) resp)]
-                             (sse/write-post-response-and-deregister
-                              ss os (when resp (http-util/serialize-response serde resp id)))))
-                         (catch Throwable e
-                           (log/error e "POST-SSE write failed"))
-                         (finally
-                           (sse/deregister-post-stream ss os)
-                           (close-stream))))]
-        (if (sse/closed? ss)
-          (close-stream)
-          (try
-            (.flush ^OutputStream os)
-            (let [tracker (:cancel-tracker ss)
-                  result (cancel/track-dispatch
-                          tracker id
-                          (fn [cancelled]
-                            (let [close-post (fn [reason]
-                                               (try
-                                                 (when reason
-                                                   (cancel/cancel-request! tracker id cancelled reason))
-                                                 (finally
-                                                   (close-stream))))]
-                              (when (and (sse/register-post-stream ss os close-post)
-                                         (not (sse/closed? ss))
-                                         (not (rpc/cancelled? cancelled)))
-                                (binding [sse/*post-stream* os]
-                                  (dispatch cancelled))))))]
-              (if (instance? CompletableFuture result)
-                (do
-                  (.whenComplete ^CompletableFuture result complete)
-                  (when sync? @stream-closed))
-                (complete result nil)))
-            (catch Throwable e
-              (if (instance? IOException e)
-                (complete nil nil)
-                (complete nil e)))))))))
+            close-stream (make-post-stream-closer os closed? stream-closed)]
+        (run-post-sse-stream! {:ss ss :os os :dispatch dispatch :serde serde
+                               :sync? sync? :id id :closed? closed?
+                               :stream-closed stream-closed :close-stream close-stream})))))
+
+(defn- serialize-init-response [r id serde]
+  (try
+    [(json-resp 200 r serde) (and (map? r) (not (:error r)))]
+    (catch Exception e
+      [(json-resp 200 (http-util/internal-error-response id e) serde) false])))
+
+(defn- register-initialized-session [{:keys [sessions ss id serde]} response]
+  (try
+    (add-session sessions ss)
+    (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @(:session ss)))
+    (catch clojure.lang.ExceptionInfo e
+      (when-not (= ::session-store-full (:type (ex-data e)))
+        (throw e))
+      (teardown-session! ss "Session capacity reached")
+      (error-resp 503 -32000 "Session capacity reached"
+                  {:limit (:limit (ex-data e))} id serde))))
+
+(defn- finalize-init-post [{:keys [ss id serde] :as ctx} r]
+  (let [[response success?] (serialize-init-response r id serde)]
+    (if success?
+      (register-initialized-session ctx response)
+      (do (teardown-session! ss "Session initialization failed")
+          response))))
 
 (defn handle-init-post
   "Handles a POST that arrived without an Mcp-Session-Id header; the only
@@ -430,26 +487,9 @@
       (and (= :request (:item-type parsed))
            (= "initialize" (:method parsed)))
       (let [ss (create-session session-map)
-            session (:session ss)]
-        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (mcp/dispatch-table session-map) false) session req)
-                (fn [r]
-                  (let [[response success?]
-                        (try
-                          [(json-resp 200 r serde) (and (map? r) (not (:error r)))]
-                          (catch Exception e
-                            [(json-resp 200 (http-util/internal-error-response (:id parsed) e) serde) false]))]
-                    (if success?
-                      (try
-                        (add-session sessions ss)
-                        (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @session))
-                        (catch clojure.lang.ExceptionInfo e
-                          (if (= ::session-store-full (:type (ex-data e)))
-                            (do (teardown-session! ss "Session capacity reached")
-                                (error-resp 503 -32000 "Session capacity reached"
-                                            {:limit (:limit (ex-data e))} (:id parsed) serde))
-                            (throw e))))
-                      (do (teardown-session! ss "Session initialization failed")
-                          response))))))
+            ctx {:sessions sessions :ss ss :id (:id parsed) :serde serde}]
+        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (mcp/dispatch-table session-map) false) (:session ss) req)
+                #(finalize-init-post ctx %)))
 
       :else
       (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
@@ -516,37 +556,43 @@
     (when-not (sse/closed? ss)
       ss)))
 
+(defn- unsupported-protocol-version-resp [req serde]
+  (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
+              (str "Unsupported MCP-Protocol-Version: "
+                   (header req "mcp-protocol-version"))
+              serde))
+
+(defn- missing-session-id-resp [serde]
+  (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
+              "Mcp-Session-Id header required" serde))
+
+(defn- with-valid-session [req sessions serde on-session]
+  (if-let [ss (open-session sessions (header req "mcp-session-id"))]
+    (if (protocol-version-ok? req)
+      (on-session ss)
+      (unsupported-protocol-version-resp req serde))
+    (session-not-found serde)))
+
 (defn route-post
   "Routes a legacy POST. `parsed` is the parsed body; header validation
   (Content-Type, Accept) has already been done."
   [req parsed sessions {::mcp/keys [serde] :as session-map} sync?]
-  (if-let [session-id (header req "mcp-session-id")]
-    (if-let [ss (open-session sessions session-id)]
-      (if (protocol-version-ok? req)
-        (handle-session-post req parsed ss sync?)
-        (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                    (str "Unsupported MCP-Protocol-Version: "
-                         (header req "mcp-protocol-version"))
-                    serde))
-      (session-not-found serde))
+  (if (header req "mcp-session-id")
+    (with-valid-session req sessions serde #(handle-session-post req parsed % sync?))
     (handle-init-post req parsed sessions session-map)))
 
 (defn route-get
   [req sessions {::mcp/keys [serde]} sync?]
-  (if (accepts? (header req "accept") "text/event-stream")
-    (if-let [session-id (header req "mcp-session-id")]
-      (if-let [ss (open-session sessions session-id)]
-        (if (protocol-version-ok? req)
-          (handle-get req ss sync?)
-          (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                      (str "Unsupported MCP-Protocol-Version: "
-                           (header req "mcp-protocol-version"))
-                      serde))
-        (session-not-found serde))
-      (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                  "Mcp-Session-Id header required" serde))
+  (cond
+    (not (accepts? (header req "accept") "text/event-stream"))
     (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
-                "Accept must include text/event-stream" serde)))
+                "Accept must include text/event-stream" serde)
+
+    (nil? (header req "mcp-session-id"))
+    (missing-session-id-resp serde)
+
+    :else
+    (with-valid-session req sessions serde #(handle-get req % sync?))))
 
 (defn route-delete
   [req sessions {::mcp/keys [serde]}]
@@ -555,5 +601,4 @@
       (do (teardown-session! ss "Session deleted")
           (empty-resp 200))
       (session-not-found serde))
-    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
-                "Mcp-Session-Id header required" serde)))
+    (missing-session-id-resp serde)))

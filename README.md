@@ -848,22 +848,23 @@ schema root through `properties` only. `server/add-tool` checks these rules.
 
 ### Tool Return Values
 
-Tools return one or more Content objects. You can return a single object or a collection:
+Tools return plain MCP wire-shaped maps (or ergonomic shorthands like strings,
+numbers, or vectors of content blocks). All constructors (`text-content`,
+`image-content`, `audio-content`, `embedded-content`, `resource`,
+`resource-link`, `tool-result`, `tool-error`) return plain maps that can be
+inspected, compared with `=`, or modified with `assoc`.
 
 `text-content`, `image-content`, `audio-content`, and `embedded-content`
 accept an options map with `:annotations` and `:_meta`. Use
-`modern/content-annotations` (also available in `core`) to build the
-annotations map with `:audience`, `:priority`, or `:last-modified`.
-
-Custom `Content` implementations return these maps through
-`-con-annotations` and `-con-meta` (or return `nil` for either). A custom
-embedded block implements `EmbeddedResourceContent` and returns its
-`ResourceContents` payload through `-embedded-resource`.
+`modern/content-annotations` (also available in `core` and the shared
+`org.clojars.roklenarcic.mcp-content` namespace) to build the annotations map
+with `:audience`, `:priority`, or `:last-modified`.
 
 ```clojure
-;; Simple text response
+;; Simple text response (string shorthand or plain wire map)
 "ABC"
 ["ABC"]
+{:type "text" :text "ABC"}
 
 ;; Text with annotations and block metadata
 (modern/text-content "ABC"
@@ -871,7 +872,8 @@ embedded block implements `EmbeddedResourceContent` and returns its
    :_meta {"com.example/source" "generated"}})
 
 ;; Other content types
-(core/image-content (byte-array [1]) "image/jpeg" 1.5 [:user :assistant])
+(core/image-content (byte-array [1]) "image/jpeg"
+                    {:annotations {:priority 1.5 :audience [:user :assistant]}})
 (core/audio-content (byte-array [1]) "audio/mpeg")
 
 ;; Embedded resources (must carry a non-empty URI via core/resource)
@@ -929,7 +931,7 @@ return both displayable content and a structured payload. Use
           (format "Weather at %s: %s, %d°C"
                   location (:condition result) (:temperature result))
           ;; Structured payload conforming to :output-schema
-          result
+          :structured result
           ;; Optional :_meta on the result envelope
           :_meta {"com.example/source" "weather.com"})))
     :output-schema (server/obj-schema
@@ -979,24 +981,25 @@ Prompts work similarly to tools - they can be added or removed from sessions wit
 
 ### Prompt Return Values
 
-Prompt handlers return a description and one or more messages:
+Prompt handlers return a plain wire map (`core/prompt-result`) or one or more
+messages / content blocks / strings:
 
 ```clojure
-;; Full response object
-(core/prompt-resp "Our special review prompt"
-                  [(core/message nil (core/text-content "Here's the prompt"))])
+;; Full response map
+(core/prompt-result [(core/message :user (core/text-content "Here's the prompt"))]
+                    :description "Our special review prompt")
 
 ;; Simplified forms (all equivalent)
-(core/prompt-resp "Our special review prompt" [(core/text-content "Here's the prompt")])
-;; For simple text content you can skip wrapping in content objects, and you can skip the vector for a single message
-(core/prompt-resp "Our special review prompt" "Here's the prompt")
-(core/prompt-resp "Our special review prompt" ["Here's the prompt"])
-;; these all produce same thing
+(core/prompt-result [(core/text-content "Here's the prompt")]
+                    :description "Our special review prompt")
+;; For simple text content you can skip wrapping in content maps, and you can skip the vector for a single message
+(core/prompt-result "Here's the prompt" :description "Our special review prompt")
+(core/prompt-result ["Here's the prompt"] :description "Our special review prompt")
 
 ;; Attach :_meta to the prompt result envelope (MCP 2025-06-18)
-(core/prompt-resp "Our special review prompt"
-                  "Here's the prompt"
-                  :_meta {"com.example/version" "v2"})
+(core/prompt-result "Here's the prompt"
+                    :description "Our special review prompt"
+                    :_meta {"com.example/version" "v2"})
 ```
 
 ## Resources
@@ -1034,24 +1037,25 @@ specify `:size` in bytes and `:icons`, and reuse the descriptor with
 
 ### Resource Read Results
 
-A `resources/read` handler can return a `ResourceContents` object (or a
-collection of them) directly. For per-resource metadata, use
-`modern/resource` (or `core/resource`) with `:_meta`.
+A `resources/read` handler can return a plain resource contents map (from
+`modern/resource`, `core/resource`, or written directly as `{:uri ... :text ...}`),
+a `String`/`byte[]`/`InputStream`, or a collection of them directly. For
+per-resource metadata, pass `:_meta` to `core/resource` or `assoc` it on the map.
 
 When you embed a resource with `core/embedded-content`, the nested resource
 keeps its `:_meta`. The options map to `core/embedded-content` can attach a
 different `:_meta` to the outer block.
 
 To attach `:_meta` to the read-result envelope itself (MCP 2025-06-18),
-wrap the contents with `core/resource-read-result`:
+use `core/resource-result`:
 
 ```clojure
-(core/resource-read-result
+(core/resource-result
   (core/resource "Hello" "text/plain" "file:///hello.txt")
   :_meta {"com.example/cache" "hit"})
 
-;; Or wrap a collection of ResourceContents objects
-(core/resource-read-result
+;; Or wrap a collection of resource contents maps
+(core/resource-result
   [(core/resource part-1 "text/plain" uri-1)
    (core/resource part-2 "text/plain" uri-2)]
   :_meta {"com.example/source" "db"})
@@ -1253,7 +1257,7 @@ Completions provide autocomplete functionality:
 
 ```clojure
 (defn completion [exchange name value context]
-  (core/completion-resp ["completion 1" "completion 2"]))
+  (core/completion-result ["completion 1" "completion 2"]))
 
 ;; Add completion for specific prompts or resources
 (server/add-completion session "ref/prompt" "test-prompt" completion)
@@ -1266,7 +1270,7 @@ You can also set a general completion handler for unmatched requests:
 (server/set-completion-handler
   session
   (fn [exchange ref-type ref-name name value context]
-    (core/completion-resp ["completion 1" "completion 2"])))
+    (core/completion-result ["completion 1" "completion 2"])))
 ```
 
 ### Completion Context
@@ -1280,7 +1284,7 @@ client did not include one). It is shaped like
 ```clojure
 (defn city-completion [exchange name value context]
   (let [country (get-in context [:arguments :country])]
-    (core/completion-resp (cities-in country value))))
+    (core/completion-result (cities-in country value))))
 ```
 
 ## Titles and Metadata
@@ -1307,9 +1311,10 @@ and additional metadata. Some results also support metadata:
 | Text, image, audio content blocks  | `core/*-content`                    | n/a      | yes      |
 | Embedded resource block          | `core/embedded-content`             | n/a      | yes      |
 | Resource content item            | `core/resource`                     | n/a      | yes      |
-| Tool result envelope             | `core/tool-result`                  | n/a      | yes      |
-| Prompt result envelope           | `core/prompt-resp`                  | n/a      | yes      |
-| Resource read result envelope    | `core/resource-read-result`         | n/a      | yes      |
+| Tool result envelope             | `core/tool-result` / `core/tool-error` | n/a      | yes      |
+| Prompt result envelope           | `core/prompt-result`                   | n/a      | yes      |
+| Resource read result envelope    | `core/resource-result`                 | n/a      | yes      |
+| Completion result envelope       | `core/completion-result`               | n/a      | yes      |
 
 ### Verbatim wire encoding for `:_meta`
 

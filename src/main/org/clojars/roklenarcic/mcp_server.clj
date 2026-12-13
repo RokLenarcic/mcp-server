@@ -63,9 +63,11 @@
 (def auto-notify-list-changes?
   "Server context option for `server/make-session`. When true (default),
    mutations to tools, prompts, and resource templates on the session atom
-   automatically notify modern `subscriptions/listen` listeners. Set to false
-   in multi-server setups where local mutations are broadcast through an
-   external event bus to avoid duplicate notifications."
+   automatically notify modern `subscriptions/listen` listeners. This option
+   also controls automatic list-change notifications from the lookup-map
+   resource provider. Set to false in multi-server setups where local
+   mutations are broadcast through an external event bus to avoid duplicate
+   notifications."
   ::auto-notify-list-changes?)
 
 (def max-content-stream-bytes

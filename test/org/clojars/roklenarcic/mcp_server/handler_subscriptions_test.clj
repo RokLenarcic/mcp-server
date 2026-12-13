@@ -14,9 +14,7 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
-           (java.util HashMap)
-           (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)
-           (java.util.concurrent.locks ReentrantLock)))
+           (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)))
 
 (defn- context
   ([] (context {}))
@@ -104,7 +102,7 @@
            {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
     (let [done (invoke {"resourceSubscriptions" [uri uri]
                         :other/resourceSubscriptions ["file:///ignored" uri uri]})]
-      (is (= {:admitted? true :uris [uri uri]}
+      (is (= {:admitted? true :uris [uri]}
              {:admitted? (instance? CompletableFuture done)
               :uris (get-in (rpc/json-deserialize (::mcp/serde @ctx) (first @sent))
                             [:params :notifications :resourceSubscriptions])})))
@@ -214,46 +212,42 @@
 
 (deftest cancellation-during-registration-test
   (let [ctx (context)
+        reg (::mcp/subscriptions @ctx)
         cancelled (CompletableFuture.)
-        backing (HashMap.)
-        entries (proxy [HashMap] []
-                  (put [k v]
-                    (.complete cancelled "Disconnected")
-                    (.put backing k v))
-                  (remove [k] (.remove backing k))
-                  (values [] (.values backing))
-                  (size [] (.size backing)))
-        reg (subscriptions/->Registry (ReentrantLock.) entries (HashMap.) (HashMap.))
+        orig-add @#'subscriptions/index-add-locked!
         sent (atom [])]
-    (swap! ctx assoc ::mcp/subscriptions reg)
-    (let [done (listen ctx #(swap! sent conj %) cancelled)]
-      (is (= {:result nil :listeners [] :sent []}
-             {:result (deref done 1000 ::timeout)
-              :listeners (subscriptions/listeners reg)
-              :sent @sent})))))
+    (with-redefs-fn {#'subscriptions/index-add-locked!
+                     (fn [r k l]
+                       (.complete cancelled "Disconnected")
+                       (orig-add r k l))}
+      (fn []
+        (let [done (listen ctx #(swap! sent conj %) cancelled)]
+          (is (= {:result nil :listeners [] :sent []}
+                 {:result (deref done 1000 ::timeout)
+                  :listeners (subscriptions/listeners reg)
+                  :sent @sent})))))))
 
 (deftest cancellation-before-registration-never-registers-test
   (testing "request cancelled during on-subscribe never touches registry or mailbox"
     (let [cancelled (CompletableFuture.)
           puts (atom 0)
-          backing (HashMap.)
-          entries (proxy [HashMap] []
-                    (put [k v] (swap! puts inc) (.put backing k v))
-                    (remove [k] (.remove backing k))
-                    (values [] (.values backing))
-                    (size [] (.size backing)))
-          reg (subscriptions/->Registry (ReentrantLock.) entries (HashMap.) (HashMap.))
+          orig-add @#'subscriptions/index-add-locked!
           ctx (context {::mcp/on-subscribe (fn [_ accepted]
                                              (.complete cancelled "Disconnected")
                                              accepted)})
+          reg (::mcp/subscriptions @ctx)
           sent (atom [])]
-      (swap! ctx assoc ::mcp/subscriptions reg)
-      (let [done (listen ctx #(swap! sent conj %) cancelled)]
-        (is (= {:result nil :puts 0 :listeners [] :sent []}
-               {:result (deref done 1000 ::timeout)
-                :puts @puts
-                :listeners (subscriptions/listeners reg)
-                :sent @sent})))))
+      (with-redefs-fn {#'subscriptions/index-add-locked!
+                       (fn [r k l]
+                         (swap! puts inc)
+                         (orig-add r k l))}
+        (fn []
+          (let [done (listen ctx #(swap! sent conj %) cancelled)]
+            (is (= {:result nil :puts 0 :listeners [] :sent []}
+                   {:result (deref done 1000 ::timeout)
+                    :puts @puts
+                    :listeners (subscriptions/listeners reg)
+                    :sent @sent})))))))
 
   (testing "already-closed shared mailbox is never registered"
     (let [ctx (context)
@@ -422,11 +416,13 @@
     (server/notify-resource-changed ctx "file:///doc" {:meta {:visibility :public}})
     (let [dave-done? (.isDone ^CompletableFuture (:dave futs))
           carol-done? (.isDone ^CompletableFuture (:carol futs))
-          remaining (count (subscriptions/listeners (::mcp/subscriptions @ctx)))]
+          remaining (into {} (map (juxt :subscription-id :accepted)) (server/subscription-listeners ctx))]
       (server/stop-subscriptions ctx)
       (is (= {:dave-closed? true
               :carol-still-open? true
-              :remaining-before-stop 3
+              :remaining-before-stop {1 {"resourceSubscriptions" ["file:///doc"]}
+                                      2 {"resourceSubscriptions" ["file:///doc"]}
+                                      3 {"resourceSubscriptions" []}}
               :counts {:alice 3 :bob 2 :carol 1 :dave 1}}
              {:dave-closed? dave-done?
               :carol-still-open? (not carol-done?)
@@ -796,16 +792,19 @@
     (server/unsubscribe-resource ctx (constantly true) "file:///secret")
     (server/notify-tools-list-changed ctx)
     (server/notify-tools-list-changed ctx {:can-receive-event? (constantly :unsubscribe)})
-    (drain-all!)
-    (server/stop-subscriptions ctx)
-    (is (= {:done {:_meta {era/meta-subscription-id "evict"}}
-            :events [{:method "notifications/subscriptions/acknowledged"
-                      :notifications {:toolsListChanged true
-                                      :resourceSubscriptions ["file:///secret" "file:///public"]}}
-                     {:method "notifications/resources/updated"
-                      :uri "file:///public"}]}
-           {:done (deref done 1000 ::timeout)
-            :events (decode-methods ctx @written)}))))
+    (let [accepted (mapv :accepted (server/subscription-listeners ctx))]
+      (drain-all!)
+      (server/stop-subscriptions ctx)
+      (is (= {:done {:_meta {era/meta-subscription-id "evict"}}
+              :accepted [{"resourceSubscriptions" ["file:///public"]}]
+              :events [{:method "notifications/subscriptions/acknowledged"
+                        :notifications {:toolsListChanged true
+                                        :resourceSubscriptions ["file:///secret" "file:///public"]}}
+                       {:method "notifications/resources/updated"
+                        :uri "file:///public"}]}
+             {:done (deref done 1000 ::timeout)
+              :accepted accepted
+              :events (decode-methods ctx @written)})))))
 
 (deftest shared-mailbox-drain-does-not-succeed-when-serialization-throws-test
   (let [base-serde (json/serde {})

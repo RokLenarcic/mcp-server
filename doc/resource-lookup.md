@@ -65,17 +65,16 @@ Resource handlers can return different types of responses:
 (core/resource "File content here" "text/plain" "file:///custom-path.txt")
 ```
 
-### Custom Response Objects
+### Plain Wire Maps
 
-For advanced use cases, implement `ResourceContents` (formerly
-`ResourceResponse`). Return `nil` from `-res-meta` to omit `:_meta`:
+Resource handlers can also return plain MCP `ResourceContents` maps (or
+`core/resource-result` envelopes) directly:
 
 ```clojure
-(reify org.clojars.roklenarcic.mcp-server.protocol/ResourceContents
-  (-res-body [this] "Response body")
-  (-res-mime [this] "text/plain")
-  (-res-uri [this] "file:///custom-uri.txt")
-  (-res-meta [this] {"com.example/source" "custom"}))
+{:uri "file:///custom-uri.txt"
+ :mimeType "text/plain"
+ :text "Response body"
+ :_meta {"com.example/source" "custom"}}
 ```
 
 ## Resource Subscriptions

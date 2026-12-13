@@ -118,8 +118,9 @@ discover and call tools that run in the iframe, not on the MCP server:
                       {:tools [greet-tool]})
 ```
 
-The `mcp-tools` builders work on both JVM and CLJS; the existing JVM
-`server/tool` and schema helpers still work. You can also supply plain maps.
+The `mcp-tools` and `mcp-content` builders work on both JVM and CLJS; the
+existing JVM `server/tool` and `core/*` helpers alias them. You can also supply
+plain wire maps directly.
 Use the same descriptor keys as on the server: `:name`, `:description`,
 `:inputSchema`, and optionally `:title`, `:outputSchema`, `:annotations`, and
 `:_meta`. The handler receives a request map with `:app` (the SDK instance),

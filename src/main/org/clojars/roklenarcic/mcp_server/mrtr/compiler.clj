@@ -173,10 +173,11 @@
    The rest of the computation is placed inline inside that scope unless it
    mentions one of names, which the scope would shadow; then it becomes a join
    step defined outside the scope."
-  [k node names context f]
+  [k node context f]
   (if (identical? k identity)
     (f k)
-    (let [value (hinted (gensym "value__mrtr__") node)
+    (let [names (map form (:bindings node))
+          value (hinted (gensym "value__mrtr__") node)
           rest (k value)]
       (if (some (symbols rest) (map #(with-meta % nil) names))
         (let [join (gensym "join__mrtr__")]
@@ -191,23 +192,28 @@
   (or (#{:const :quote :local :the-var} (:op node))
       (and (= :fn (:op node)) (not (parking? node)))))
 
+(defn- portable-var-suspension? [node more-nodes]
+  (when (= :var (:op node))
+    (let [later-awaits (filter await? (mapcat ast/nodes more-nodes))
+          portable? (boolean (some portable-await? later-awaits))]
+      (when (and portable? (some (complement portable-await?) later-awaits))
+        (throw (ex-info "A global reference cannot span both => and =*> in one expression; split the expression with let"
+                        {:type :org.clojars.roklenarcic.mcp-server.mrtr/mixed-suspension
+                         :form (:form node)})))
+      portable?)))
+
 (defn- cps-values
   "Evaluates nodes in order, then calls k with a vector of forms naming their values."
   [nodes k context]
   (if-let [node (first nodes)]
-    (let [later-awaits (when (= :var (:op node))
-                         (filter await? (mapcat ast/nodes (next nodes))))
-          portable? (some portable-await? later-awaits)]
-      (when (and portable? (some #(not (portable-await? %)) later-awaits))
-        (throw (ex-info "A global reference cannot span both => and =*> in one expression; split the expression with let"
-                        {:type :org.clojars.roklenarcic.mcp-server.mrtr/mixed-suspension
-                         :form (:form node)})))
+    (let [more (next nodes)
+          portable? (portable-var-suspension? node more)]
       (if (or (deferrable? node) portable?)
-        (cps-values (next nodes) #(k (into [(if portable? (form node) (raw node))] %)) context)
+        (cps-values more #(k (into [(if portable? (form node) (raw node))] %)) context)
         (cps node (fn [value]
                     (let [saved (hinted (gensym "value__mrtr__") node)]
                       `(let [~saved ~value]
-                         ~(cps-values (next nodes) #(k (into [saved] %)) context)))) context)))
+                         ~(cps-values more #(k (into [saved] %)) context)))) context)))
     (k [])))
 
 (defn- expression-with-values
@@ -269,74 +275,111 @@
 (defn- strip-form-meta [node]
   (update node :form #(if (instance? IObj %) (with-meta % nil) %)))
 
+(defn- cps-await [node k context]
+  (cps (first (:args node))
+       (fn [requests]
+         (let [answer (gensym "answer__mrtr__")]
+           `(~(if (portable-await? node) `portable-suspension `suspension)
+             ~(next-id context "input") ~requests (fn [~answer] ~(k answer)))))
+       context))
+
+(defn- cps-let [node k context]
+  ;; The rest of the expression stays inline unless these bindings would
+  ;; shadow a name it references; then it becomes a join defined outside.
+  (with-scope k node context
+    (fn [k] (cps-bindings (:bindings node) (:body node) k context))))
+
+(defn- cps-letfn [node k context]
+  (if (some parking? (map :init (:bindings node)))
+    (unsupported! node)
+    (with-scope k node context
+      (fn [k] `(letfn* [~@(mapcat (fn [b] [(form b) (raw (:init b))]) (:bindings node))]
+                       ~(cps (:body node) k context))))))
+
+(defn- cps-with-meta [node k context]
+  (if (parking? (:meta node))
+    (unsupported! node)
+    (let [source-meta (select-keys (meta (:form node)) [:line :column :end-line :end-column :file])]
+      (cps-values [(strip-form-meta (:expr node)) (:meta node)]
+                  (fn [[expr meta]]
+                    (k (cond-> (hinted `(with-meta ~expr ~meta) node)
+                         (seq source-meta) (vary-meta merge source-meta))))
+                  context))))
+
+(defn- cps-do [node k context]
+  (reduce (fn [tail statement] (cps statement (fn [value] `(do ~value ~tail)) context))
+          (cps (:ret node) k context)
+          (reverse (:statements node))))
+
+(defn- cps-if [node k context]
+  (cps (:test node)
+       (fn [test]
+         (with-join k node context
+           (fn [k] `(if ~test ~(cps (:then node) k context) ~(cps (:else node) k context)))))
+       context))
+
+(defn- cps-case [node k context]
+  (cps (:test node)
+       (fn [test]
+         (with-join k node context
+           (fn [k]
+             (let [sym (gensym "case__mrtr__")
+                   result (assoc node
+                                 :test {:op :local :name sym :form sym :children []}
+                                 :default {:op :const :form (cps (:default node) k context) :children []}
+                                 :thens (mapv #(assoc % :then {:op :const :form (cps (:then %) k context) :children []})
+                                              (:thens node)))]
+               ;; case* hashes and collision handling stay as the analyzer chose them.
+               `(let [~sym ~test] ~(form result))))))
+       context))
+
+(defn- cps-method-recur [node k context]
+  (cps-values (:exprs node) (fn [values] `(method-recur ~@values)) context))
+
+(def ^:private cps-op-handlers
+  {:let cps-let
+   :letfn cps-letfn
+   :with-meta cps-with-meta
+   :do cps-do
+   :if cps-if
+   :case cps-case
+   :loop cps-loop
+   ::method-recur cps-method-recur})
+
+(def ^:private value-expression-ops
+  #{:invoke :prim-invoke :protocol-invoke :keyword-invoke :static-call
+    :instance-call :instance-field :host-call :host-field :host-interop
+    :instance? :new :vector :map :set :throw})
+
+(defn- cps-op [node k context]
+  (let [op (:op node)]
+    (if-let [handler (get cps-op-handlers op)]
+      (handler node k context)
+      (if (value-expression-ops op)
+        (expression-with-values node k context)
+        (unsupported! node)))))
+
+(defn- current-loop-recur? [node context]
+  (and (:loop-id context) (= :recur (:op node)) (= (:loop-id node) (:loop-id context))))
+
+(defn- unsupported-node? [node]
+  (or (#{:monitor-enter :monitor-exit} (:op node))
+      (and (= :fn (:op node)) (parking? node))))
+
 (defn- cps [node k context]
   (cond
-    (and (= :fn (:op node)) (parking? node)) (unsupported! node)
+    (unsupported-node? node) (unsupported! node)
 
-    (#{:monitor-enter :monitor-exit} (:op node)) (unsupported! node)
-
-    (await? node)
-    (cps (first (:args node))
-         (fn [requests]
-           (let [answer (gensym "answer__mrtr__")]
-             `(~(if (portable-await? node) `portable-suspension `suspension)
-               ~(next-id context "input") ~requests (fn [~answer] ~(k answer)))))
-         context)
+    (await? node) (cps-await node k context)
 
     ;; Recur of the transformed loop, even inside a subtree without suspensions.
-    (and (:loop-id context) (= :recur (:op node)) (= (:loop-id node) (:loop-id context)))
+    (current-loop-recur? node context)
     (cps-values (:exprs node) (fn [values] `(runtime/jump ~(:step context) [~@values])) context)
 
     (and (not (parking? node)) (not (loop-recur? node context)))
     (k (raw node))
 
-    :else
-    (case (:op node)
-      ;; The rest of the expression stays inline unless these bindings would
-      ;; shadow a name it references; then it becomes a join defined outside.
-      :let (with-scope k node (map form (:bindings node)) context
-             (fn [k] (cps-bindings (:bindings node) (:body node) k context)))
-      :letfn (if (some parking? (map :init (:bindings node)))
-               (unsupported! node)
-               (with-scope k node (map form (:bindings node)) context
-                 (fn [k] `(letfn* [~@(mapcat (fn [b] [(form b) (raw (:init b))]) (:bindings node))]
-                                  ~(cps (:body node) k context)))))
-      :with-meta (if (parking? (:meta node))
-                   (unsupported! node)
-                   (let [source-meta (select-keys (meta (:form node)) [:line :column :end-line :end-column :file])]
-                     (cps-values [(strip-form-meta (:expr node)) (:meta node)]
-                                 (fn [[expr meta]]
-                                   (k (cond-> (hinted `(with-meta ~expr ~meta) node)
-                                        (seq source-meta) (vary-meta merge source-meta))))
-                                 context)))
-      :do (reduce (fn [tail statement] (cps statement (fn [value] `(do ~value ~tail)) context))
-                  (cps (:ret node) k context)
-                  (reverse (:statements node)))
-      :if (cps (:test node)
-               (fn [test]
-                 (with-join k node context
-                   (fn [k] `(if ~test ~(cps (:then node) k context) ~(cps (:else node) k context)))))
-               context)
-      :case (cps (:test node)
-                 (fn [test]
-                   (with-join k node context
-                     (fn [k]
-                       (let [sym (gensym "case__mrtr__")
-                             result (assoc node
-                                           :test {:op :local :name sym :form sym :children []}
-                                           :default {:op :const :form (cps (:default node) k context) :children []}
-                                           :thens (mapv #(assoc % :then {:op :const :form (cps (:then %) k context) :children []})
-                                                        (:thens node)))]
-                         ;; case* hashes and collision handling stay as the analyzer chose them.
-                         `(let [~sym ~test] ~(form result))))))
-                 context)
-      :loop (cps-loop node k context)
-      ::method-recur (cps-values (:exprs node) (fn [values] `(method-recur ~@values)) context)
-      (:invoke :prim-invoke :protocol-invoke :keyword-invoke :static-call
-               :instance-call :instance-field :host-call :host-field :host-interop
-               :instance? :new :vector :map :set :throw)
-      (expression-with-values node k context)
-      (unsupported! node))))
+    :else (cps-op node k context)))
 
 (defmethod emit/-emit-form ::method-recur
   [{:keys [exprs]} opts]
@@ -463,6 +506,21 @@
       `loop-entry `(runtime/->Jump ~id ~references ~(rewrite value captures registered in-step?))
       `join-entry [id references])))
 
+(defn- rewrite-method-recur [form rw in-step?]
+  (when in-step?
+    (throw (ex-info "recur to the function after an MRTR suspension (=>) is not supported; use loop/recur"
+                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension :op :recur})))
+  `(recur ~@(map rw (rest form))))
+
+(defn- rewrite-seq [form captures registered in-step?]
+  (let [head (first form)
+        rw #(rewrite % captures registered in-step?)]
+    (cond
+      (= 'quote head) form
+      (= `method-recur head) (rewrite-method-recur form rw in-step?)
+      (#{`suspension `portable-suspension `loop-entry `join-entry} head) (lift form captures registered in-step?)
+      :else (with-meta (apply list (map rw form)) (meta form)))))
+
 (defn- rewrite
   "Walks the transformed form, lifting callbacks and turning method recur
    markers left in the function body back into recur. Rejects those markers
@@ -470,16 +528,7 @@
   [form captures registered in-step?]
   (let [rw #(rewrite % captures registered in-step?)]
     (cond
-      (seq? form) (let [head (first form)]
-                    (cond
-                      (= 'quote head) form
-                      (= `method-recur head)
-                      (if in-step?
-                        (throw (ex-info "recur to the function after an MRTR suspension (=>) is not supported; use loop/recur"
-                                        {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension :op :recur}))
-                        `(recur ~@(map rw (rest form))))
-                      (#{`suspension `portable-suspension `loop-entry `join-entry} head) (lift form captures registered in-step?)
-                      :else (with-meta (apply list (map rw form)) (meta form))))
+      (seq? form) (rewrite-seq form captures registered in-step?)
       (record? form) form
       (vector? form) (with-meta (mapv rw form) (meta form))
       (map? form) (with-meta (into (or (empty form) {}) (map (fn [[k v]] [(rw k) (rw v)])) form) (meta form))
@@ -517,6 +566,32 @@
                                     :atom (atom {:tag (or tag Object)})}]))
                        local-tags)))
 
+(defn- check-no-suspension! [{:keys [where op form expr]} local-tags]
+  (when (parking? (analyzer/analyze expr (analysis-env local-tags)))
+    (throw (ex-info (str "MRTR suspension (=>) is not supported inside " where
+                         "; move the suspension into the function body")
+                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
+                     :op op :form form}))))
+
+(defn- check-arity-assertions! [params attr-map local-tags]
+  (let [{:keys [pre post]} attr-map]
+    (when (and (sequential? pre) (seq pre))
+      (check-no-suspension! {:where ":pre" :op :pre :form pre
+                             :expr `(clojure.core/fn ~params ~@pre)}
+                            local-tags))
+    (when (and (sequential? post) (seq post))
+      (check-no-suspension! {:where ":post" :op :post :form post
+                             :expr `(clojure.core/fn ~params (clojure.core/fn [~'%] ~@post))}
+                            local-tags))))
+
+(defn- check-arity! [[params & body] local-tags]
+  (when (not-every? symbol? params)
+    (check-no-suspension! {:where "parameter destructuring" :op :params :form params
+                           :expr `(clojure.core/fn ~params nil)}
+                          local-tags))
+  (when (and (map? (first body)) (next body))
+    (check-arity-assertions! params (first body) local-tags)))
+
 (defn- check-definition!
   "Rejects return type hints and suspensions in non-body positions of mrtr/defn
    (parameter destructuring and :pre/:post assertions)."
@@ -528,25 +603,7 @@
       (throw (ex-info "mrtr/defn does not support return type hints; a suspension returns an input-required value"
                       {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-return-hint})))
     (binding [*compiling* true]
-      (run! (fn [[params & body]]
-              (when (and (not-every? symbol? params)
-                         (parking? (analyzer/analyze `(clojure.core/fn ~params nil) (analysis-env local-tags))))
-                (throw (ex-info "MRTR suspension (=>) is not supported inside parameter destructuring; move the suspension into the function body"
-                                {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
-                                 :op :params :form params})))
-              (when (and (map? (first body)) (next body))
-                (let [{:keys [pre post]} (first body)]
-                  (when (and (sequential? pre) (seq pre)
-                             (parking? (analyzer/analyze `(clojure.core/fn ~params ~@pre) (analysis-env local-tags))))
-                    (throw (ex-info "MRTR suspension (=>) is not supported inside :pre; move the suspension into the function body"
-                                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
-                                     :op :pre :form pre})))
-                  (when (and (sequential? post) (seq post)
-                             (parking? (analyzer/analyze `(clojure.core/fn ~params (clojure.core/fn [~'%] ~@post)) (analysis-env local-tags))))
-                    (throw (ex-info "MRTR suspension (=>) is not supported inside :post; move the suspension into the function body"
-                                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/unsupported-suspension
-                                     :op :post :form post}))))))
-            arities))))
+      (run! #(check-arity! % local-tags) arities))))
 
 (defn compile-definition
   "Expands mrtr/defn. macro-env is the enclosing macro &env map."

@@ -12,17 +12,21 @@
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn completion-result
-  "Wraps a completion handler return value into the MCP wire format.
+  "Normalizes a completion handler return value into the MCP wire CompleteResult
+   format ({:completion {...}} with optional top-level :_meta).
 
-   MCP requires the result to be shaped as {:completion {...}}.
-   JSONRPCError values are passed through unchanged so the caller
-   receives a proper error response. InputRequired is rejected because
-   completion/complete does not support multi round-trip requests."
+   Accepts a full wire CompleteResult map (containing :completion), an inner
+   completion map (containing :values), or a sequential collection of strings.
+   JSONRPCError values are passed through unchanged. InputRequired is rejected
+   because completion/complete does not support multi round-trip requests."
   [resp]
   (cond
     (instance? JSONRPCError resp) resp
     (m/input-required? resp) (c/internal-error nil "completion/complete does not support input-required")
-    :else {:completion resp}))
+    (and (map? resp) (contains? resp :completion)) resp
+    (and (map? resp) (contains? resp :values)) {:completion resp}
+    (sequential? resp) (c/completion-result resp)
+    :else (throw (ex-info "Completion handler returned an invalid result" {:type (type resp)}))))
 
 (defn do-completion
   "Processes a completion request by routing to the appropriate completion handler.

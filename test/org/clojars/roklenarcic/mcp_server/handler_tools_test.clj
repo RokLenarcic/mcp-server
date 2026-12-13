@@ -151,8 +151,7 @@
                                                                 :title "Project Notes"
                                                                 :description "Top-level notes"
                                                                 :mime-type "text/markdown"
-                                                                :priority 0.7
-                                                                :audience :user)])))
+                                                                :annotations {:priority 0.7 :audience :user})])))
       (is (= {:content [{:type "resource_link"
                          :uri "file:///tmp/notes.md"
                          :name "notes"
@@ -168,7 +167,7 @@
                                             (fn [_ _]
                                               (c/tool-result
                                                [(c/text-content "Sum is 7")]
-                                               {:result 7 :note "added"}))
+                                               :structured {:result 7 :note "added"}))
                                             :output-schema {:type "object"
                                                             :properties {:result {:type "number"}
                                                                          :note {:type "string"}}}))
@@ -182,7 +181,7 @@
                                             (fn [_ _]
                                               (c/tool-result
                                                [(c/text-content "ok")]
-                                               {:result 42}
+                                               :structured {:result 42}
                                                :_meta {:com.example/trace-id "abc-123"
                                                        :other-key "v"}))
                                             :output-schema {:type "object"
@@ -318,6 +317,29 @@
       (tools/tools-call session {} {:name "t" :arguments {:x 1}})
       (is (= [{} {:x 1}] @seen)))))
 
-(deftest structured-result-omits-nil-fields-test
-  (is (= {:content [{:type "text" :text "ok"}] :isError false}
-         (tools/map->tool-message (c/tool-result [(c/text-content "ok")] nil)))))
+(deftest structured-result-and-plain-maps-test
+  (are [input expected] (= expected (tools/map->tool-message input))
+    (c/tool-result [(c/text-content "ok")] :structured nil)
+    {:content [{:type "text" :text "ok"}] :isError false}
+
+    (c/tool-result "ok" :_meta {:trace "t"})
+    {:content [{:type "text" :text "ok"}] :isError false :_meta {:trace "t"}}
+
+    (c/tool-error "boom" :structured {:code "E1"} :_meta {:trace "err"})
+    {:content [{:type "text" :text "boom"}] :isError true :structuredContent {:code "E1"} :_meta {:trace "err"}}
+
+    {:content [{:type "text" :text "Hello"}]}
+    {:content [{:type "text" :text "Hello"}] :isError false}
+
+    {:type "text" :text "Single block"}
+    {:content [{:type "text" :text "Single block"}] :isError false}
+
+    nil
+    {:content [] :isError false})
+
+  (testing "unrecognized maps are rejected rather than stringified"
+    (are [bad] (thrown? clojure.lang.ExceptionInfo (tools/map->tool-message bad))
+      {}
+      {:foo 1}
+      {:role "user" :content {:type "text" :text "hi"}}
+      [{:foo 1}])))

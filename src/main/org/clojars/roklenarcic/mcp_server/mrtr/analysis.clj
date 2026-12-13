@@ -61,21 +61,25 @@
   [step values]
   (->Jump (nth step 0) (nth step 1) values))
 
-(defn suspend [id captures requests]
+(defn- wire-key [k]
+  (if (keyword? k) (subs (str k) 1) k))
+
+(defn- invalid-input! [msg]
+  (throw (ex-info msg {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-input})))
+
+(defn- validate-input-requests! [requests]
   (when-not (and (map? requests) (every? #(instance? InputRequest %) (vals requests)))
-    (throw (ex-info "=> expects a map of input request keys to InputRequest objects"
-                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-input})))
+    (invalid-input! "=> expects a map of input request keys to InputRequest objects"))
   (when-not (every? #(or (string? %) (keyword? %)) (keys requests))
-    (throw (ex-info "=> input request keys must be strings or keywords"
-                    {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-input})))
-  (let [wire-keys (map #(if (keyword? %) (subs (str %) 1) %) (keys requests))]
-    (when-not (= (count requests) (count (set wire-keys)))
-      (throw (ex-info "=> input request keys must be unique after conversion to strings"
-                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-input}))))
-  (modern/input-required (not-empty requests)
-                         (->Continuation id captures
-                                         (mapv (fn [key] [(keyword? key) (if (keyword? key) (subs (str key) 1) key)])
-                                               (keys requests)))))
+    (invalid-input! "=> input request keys must be strings or keywords"))
+  (when-not (= (count requests) (count (set (map wire-key (keys requests)))))
+    (invalid-input! "=> input request keys must be unique after conversion to strings")))
+
+(defn suspend [id captures requests]
+  (validate-input-requests! requests)
+  (let [input-keys (mapv (fn [k] [(keyword? k) (wire-key k)]) (keys requests))]
+    (modern/input-required (not-empty requests)
+                           (->Continuation id captures input-keys))))
 
 (defn- portable-value! [capture path value]
   (let [visit #(portable-value! capture %1 %2)]
@@ -108,7 +112,7 @@
   (suspend id captures requests))
 
 (defn- string-map [m]
-  (into {} (map (fn [[k v]] [(if (keyword? k) (subs (str k) 1) k) v])) m))
+  (into {} (map (fn [[k v]] [(wire-key k) v])) m))
 
 (defn- field [m k] (if (contains? m k) (get m k) (get m (name k))))
 
@@ -158,34 +162,55 @@
 
       :else result)))
 
+(defn- require-operation! [request]
+  (let [operation (mcp/operation (modern/transport-meta request))]
+    (when-not (and (map? operation) (string? (:method operation)))
+      (throw (ex-info "MRTR handler requires ::mcp/operation metadata with :method on the request"
+                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/missing-operation
+                       :operation operation})))
+    operation))
+
+(defn- invalid-continuation! []
+  (throw (ex-info "Malformed MRTR continuation"
+                  {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-continuation})))
+
+(defn- extract-continuation! [descriptor]
+  (when-not (map? descriptor)
+    (invalid-continuation!))
+  (let [id (field descriptor :continuation)
+        captures (field descriptor :captures)
+        input-keys (field descriptor :input-keys)]
+    (when-not (and (string? id) (sequential? captures) (valid-input-keys? input-keys))
+      (invalid-continuation!))
+    [id (vec captures) input-keys]))
+
+(defn- decode-answers [responses input-keys]
+  (let [by-name (string-map responses)]
+    (into {}
+          (map (fn [[keyword-key? k]]
+                 [(if keyword-key? (keyword k) k) (get by-name k)]))
+          input-keys)))
+
+(defn- resume-continuation [provider state-binding token responses]
+  (let [descriptor (state/recall-state provider state-binding token)
+        [id captures input-keys] (extract-continuation! descriptor)]
+    (invoke-entry id captures (decode-answers responses input-keys))))
+
+(defn- run-mrtr-request [{:keys [f provider additional-binding]} request args responses]
+  (let [operation (require-operation! request)
+        token (modern/request-state request)]
+    (binding [*current-request* request]
+      (let [state-binding {:operation operation
+                           :additional (when additional-binding (apply additional-binding request args))}
+            result (if (nil? token)
+                     (apply f args)
+                     (resume-continuation provider state-binding token responses))]
+        (finish request provider state-binding result)))))
+
 (defn make-handler [f provider additional-binding]
-  (fn [request & args]
-    (let [responses (modern/input-responses request)]
-      (if-not (or (nil? responses) (map? responses))
-        (modern/invalid-params "inputResponses must be an object or null")
-        (let [operation (mcp/operation (modern/transport-meta request))
-              _ (when-not (and (map? operation) (string? (:method operation)))
-                  (throw (ex-info "MRTR handler requires ::mcp/operation metadata with :method on the request"
-                                  {:type :org.clojars.roklenarcic.mcp-server.mrtr/missing-operation
-                                   :operation operation})))
-              token (modern/request-state request)]
-          (binding [*current-request* request]
-            (let [state-binding {:operation operation
-                                 :additional (when additional-binding (apply additional-binding request args))}
-                  result (if (nil? token)
-                           (apply f args)
-                           (let [descriptor (state/recall-state provider state-binding token)
-                                 _ (when-not (map? descriptor)
-                                     (throw (ex-info "Malformed MRTR continuation"
-                                                     {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-continuation})))
-                                 id (field descriptor :continuation)
-                                 captures (field descriptor :captures)
-                                 input-keys (field descriptor :input-keys)]
-                             (when-not (and (string? id) (sequential? captures) (valid-input-keys? input-keys))
-                               (throw (ex-info "Malformed MRTR continuation"
-                                               {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-continuation})))
-                             (let [responses (string-map responses)
-                                   answers (into {} (map (fn [[keyword-key? key]] [(if keyword-key? (keyword key) key) (get responses key)]))
-                                                 input-keys)]
-                               (invoke-entry id (vec captures) answers))))]
-              (finish request provider state-binding result))))))))
+  (let [ctx {:f f :provider provider :additional-binding additional-binding}]
+    (fn [request & args]
+      (let [responses (modern/input-responses request)]
+        (if (or (nil? responses) (map? responses))
+          (run-mrtr-request ctx request args responses)
+          (modern/invalid-params "inputResponses must be an object or null"))))))

@@ -56,14 +56,29 @@
 (defn update-context! [opening patch]
   (publish! opening (update (snapshot opening) :context merge patch)))
 
+(defn- cancelled-outcome? [outcome]
+  (= :cancelled (:stage outcome)))
+
+(defn- cancel-blocked? [{:keys [input outcome]}]
+  ;; An unmatched result must not prevent cancellation before final input.
+  (or (cancelled-outcome? outcome) (boolean (and input outcome))))
+
+(defn- buffer-tool-input [{:keys [input outcome] :as pending} params]
+  (if (or input (cancelled-outcome? outcome))
+    pending
+    (assoc pending :input (or (:arguments params) {}))))
+
+(defn- buffer-tool-cancelled [pending params]
+  (if (cancel-blocked? pending)
+    pending
+    (assoc pending :outcome {:stage :cancelled :reason (:reason params)})))
+
 (defn- buffer-event [{:keys [input outcome] :as pending} event params]
   (case event
     :tool-input-partial (if (or input outcome) pending (assoc pending :preview (:arguments params)))
-    :tool-input (if (or input (= :cancelled (:stage outcome)))
-                  pending
-                  (assoc pending :input (or (:arguments params) {})))
+    :tool-input (buffer-tool-input pending params)
     :tool-result (if outcome pending (assoc pending :outcome {:stage :completed :output params}))
-    :tool-cancelled (if outcome pending (assoc pending :outcome {:stage :cancelled :reason (:reason params)}))))
+    :tool-cancelled (buffer-tool-cancelled pending params)))
 
 (defn receive! [{:keys [state] :as opening} connected? event params]
   (when-not (or (:stopped? @state) (terminal? (:stage (snapshot opening))))

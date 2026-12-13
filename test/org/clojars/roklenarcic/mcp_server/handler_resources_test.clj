@@ -266,17 +266,30 @@
                                :mimeType "text/plain"}]}
                   result))))
 
-  (testing "Plain maps are not resource read contents"
-    (are [response] (thrown-with-msg? ExceptionInfo #"must (be|implement) ResourceContents"
-                                      (resources/get-resource-result response "file:///test.txt"))
-      {}
+  (testing "Plain wire resource maps are accepted directly"
+    (are [response expected] (= expected (resources/get-resource-result response "file:///test.txt"))
       {:text "body"}
-      (HashMap.)
-      (c/resource-read-result {})
-      [{:text "body"}]))
+      {:contents [{:uri "file:///test.txt" :text "body"}]}
 
-  (testing "ResourceReadResult wrapper attaches :_meta verbatim (single ResourceContents item)"
-    (let [wrapped (c/resource-read-result
+      [{:text "body" :mimeType "text/markdown"}]
+      {:contents [{:uri "file:///test.txt" :text "body" :mimeType "text/markdown"}]}
+
+      {:contents [{:uri "file:///custom.txt" :text "body"}] :_meta {:k "v"}}
+      {:contents [{:uri "file:///custom.txt" :text "body"}] :_meta {:k "v"}}))
+
+  (testing "Invalid maps and non-resource values are rejected"
+    (are [response] (thrown? ExceptionInfo
+                             (resources/get-resource-result response "file:///test.txt"))
+      {}
+      {:foo "bar"}
+      {:type "text" :text "not a resource"}
+      {:text "a" :blob "b"}
+      (HashMap.)
+      {:contents [{}]}
+      [{:foo "bar"}]))
+
+  (testing "resource-result attaches :_meta verbatim (single resource item)"
+    (let [wrapped (c/resource-result
                    (c/resource "Hello, World!" "text/plain" nil)
                    :_meta {:com.example/cache-id "abc-123"
                            :other-key "v"})
@@ -288,8 +301,8 @@
                       :other-key "v"}}
              result))))
 
-  (testing "ResourceReadResult wrapper keeps per-item metadata separate from envelope metadata"
-    (let [wrapped (c/resource-read-result
+  (testing "resource-result keeps per-item metadata separate from envelope metadata"
+    (let [wrapped (c/resource-result
                    [(c/resource "A" "text/plain" nil)
                     (c/resource (byte-array [1]) nil nil :_meta {"com.example/source" "asset"})]
                    :_meta {:trace "x"})
@@ -304,8 +317,8 @@
               :_meta {:trace "x"}}
              result))))
 
-  (testing "ResourceReadResult wrapper without :_meta omits the key"
-    (let [wrapped (c/resource-read-result
+  (testing "resource-result without :_meta omits the key"
+    (let [wrapped (c/resource-result
                    (c/resource "X" "text/plain" nil))
           result (#'resources/get-resource-result wrapped "file:///test.txt")]
       (is (= {:contents [{:uri "file:///test.txt"

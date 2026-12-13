@@ -374,6 +374,10 @@
       {:tools {:listChanged true} :resources {:subscribe true}}
       {:toolsListChanged true :promptsListChanged true}
       {"toolsListChanged" true}
+      ;; duplicate URIs are acknowledged once in request order
+      {:resources {:subscribe true}}
+      {"resourceSubscriptions" ["file:///b" "file:///a" "file:///b"]}
+      {"resourceSubscriptions" ["file:///b" "file:///a"]}
       ;; malformed values are ignored
       {:tools {:listChanged true} :resources {:subscribe true}}
       {"toolsListChanged" "yes" "resourceSubscriptions" ["ok" 1]}

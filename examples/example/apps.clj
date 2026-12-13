@@ -33,7 +33,7 @@
 
 (defn- melody-result [{:keys [id title notes]}]
   (modern/tool-result (str title ": " (str/join " " notes))
-                      {:id id :title title :notes (mapv #(hash-map :name % :hz (frequencies %)) notes)}))
+                      :structured {:id id :title title :notes (mapv #(hash-map :name % :hz (frequencies %)) notes)}))
 
 (defn- next-melody [_ {:keys [id]}]
   ;; The iframe holds the selected phrase; the server only supplies the catalog.

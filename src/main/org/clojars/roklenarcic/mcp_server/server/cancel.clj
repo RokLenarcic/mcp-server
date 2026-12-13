@@ -85,6 +85,17 @@
   ([id default-reason]
    (->RequestCancellation id default-reason (atom {:fut (CompletableFuture.)}))))
 
+(defn- wrap-completion-error [error]
+  (if (instance? CompletionException error)
+    error
+    (CompletionException. ^Throwable error)))
+
+(defn- handle-async-completion [cancellation resp error]
+  (cond
+    (not (claim-finish! cancellation)) nil
+    error (throw (wrap-completion-error error))
+    :else resp))
+
 (defn run-cancellable
   "Runs `(dispatch-fn)` arbitrated by `cancellation`.
 
@@ -99,14 +110,9 @@
                    (throw t)))]
     (if (instance? CompletableFuture result)
       (.handle ^CompletableFuture result
-               (fn [resp error]
-                 (let [finished? (claim-finish! cancellation)]
-                   (cond
-                     (not finished?) nil
-                     error (throw (if (instance? CompletionException error)
-                                    error
-                                    (CompletionException. ^Throwable error)))
-                     :else resp))))
+               (reify BiFunction
+                 (apply [_ resp error]
+                   (handle-async-completion cancellation resp error))))
       (when (claim-finish! cancellation)
         result))))
 

@@ -101,18 +101,26 @@
 
 (defn- expires-at [ttl-ms] (+ (now) (or ttl-ms default-ttl-ms)))
 
+(defn- check!
+  ([ok? msg] (check! ok? msg {}))
+  ([ok? msg data]
+   (when-not ok? (throw (ex-info msg data)))))
+
 (defn- check-required [v what]
-  (when (nil? v) (throw (ex-info (str what " is required") {}))))
+  (check! (some? v) (str what " is required")))
 
 (defn- check-ttl [ttl-ms]
-  (when (and (some? ttl-ms) (not (pos-int? ttl-ms)))
-    (throw (ex-info ":ttl-ms must be a positive integer" {:ttl-ms ttl-ms}))))
+  (check! (or (nil? ttl-ms) (pos-int? ttl-ms)) ":ttl-ms must be a positive integer" {:ttl-ms ttl-ms}))
+
+(defn- valid-token-limit? [limit]
+  (and (pos-int? limit) (<= limit Integer/MAX_VALUE)))
 
 (defn- resolve-max-token-bytes [opts]
   (let [limit (get opts :max-token-bytes default-max-token-bytes)]
-    (when-not (or (nil? limit) (and (pos-int? limit) (<= limit Integer/MAX_VALUE)))
-      (throw (ex-info (str ":max-token-bytes must be nil or a positive integer up to " Integer/MAX_VALUE)
-                      {:max-token-bytes limit})))
+    (when (some? limit)
+      (when-not (valid-token-limit? limit)
+        (throw (ex-info (str ":max-token-bytes must be nil or a positive integer up to " Integer/MAX_VALUE)
+                        {:max-token-bytes limit}))))
     limit))
 
 (defn- check-emitted-token ^String [^String token max-token-bytes]
@@ -171,16 +179,16 @@
     (throw (ex-info (str what " must be 1-64 ASCII letters, digits, underscores, or hyphens")
                     {:kid k}))))
 
+(defn- key-entry-validator [key-pred key-desc opt-name]
+  (fn [acc k v]
+    (check-kid k (str opt-name " key ID"))
+    (check! (key-pred v) (str "Invalid " key-desc " for key ID " (pr-str k)) {:kid k})
+    (assoc acc k v)))
+
 (defn- validate-key-map [m key-pred key-desc opt-name]
-  (when-not (and (map? m) (seq m))
-    (throw (ex-info (str opt-name " must be a non-empty map of key ID to " key-desc) {})))
-  (reduce-kv (fn [acc k v]
-               (check-kid k (str opt-name " key ID"))
-               (when-not (key-pred v)
-                 (throw (ex-info (str "Invalid " key-desc " for key ID " (pr-str k)) {:kid k})))
-               (assoc acc k v))
-             {}
-             m))
+  (check! (and (map? m) (seq m))
+          (str opt-name " must be a non-empty map of key ID to " key-desc))
+  (reduce-kv (key-entry-validator key-pred key-desc opt-name) {} m))
 
 (defn- resolve-symmetric-keys [key-or-config auto-fn key-pred key-desc]
   (cond
@@ -201,6 +209,13 @@
        (when-let [encoded (.getEncoded ^SecretKey key)]
          (valid-size? (alength encoded)))))
 
+(defn- valid-token-parts? [parts prefix n]
+  (and (= n (count parts))
+       (= prefix (nth parts 0))
+       (let [kid (nth parts 1)]
+         (or (empty? kid) (valid-kid? kid)))
+       (every? seq (subvec parts 2))))
+
 (defn- split-token
   "Splits token into its parts if it is within max-token-bytes, starts with
    prefix, has n parts, has an empty or valid key ID in part 1, and has
@@ -210,11 +225,7 @@
   (when (and max-token-bytes (> (.length ^String token) (long max-token-bytes)))
     (invalid :malformed))
   (let [parts (vec (.split ^String token "\\." -1))]
-    (when-not (and (= n (count parts))
-                   (= prefix (nth parts 0))
-                   (let [kid (nth parts 1)]
-                     (or (empty? kid) (valid-kid? kid)))
-                   (every? seq (subvec parts 2)))
+    (when-not (valid-token-parts? parts prefix n)
       (invalid :malformed))
     parts))
 
@@ -229,7 +240,7 @@
 (defn- signed-provider
   "Provider for tokens of the form prefix.kid.payload.signature, where
    signature covers \"prefix.kid.payload\"."
-  [^String prefix active-kid sign verify serializer ttl-ms max-token-bytes]
+  [{:keys [^String prefix active-kid sign verify serializer ttl-ms max-token-bytes]}]
   (reify StateProvider
     (emit-state [_ binding value]
       (let [signed (str prefix "." active-kid "." (b64 (utf8 (envelope serializer ttl-ms binding value))))]
@@ -248,16 +259,20 @@
   ^SecretKey []
   (SecretKeySpec. (random-bytes 32) "HmacSHA256"))
 
+(defn- hmac-key-bytes ^bytes [k]
+  (cond
+    (string? k) (utf8 k)
+    (bytes? k) k
+    :else (throw (ex-info "HMAC key must be a string, byte array, or :auto" {}))))
+
 (defn hmac-key
   "Creates an HMAC-SHA256 key from a string or byte array of at least 32 bytes,
    or generates a random 256-bit key when passed :auto."
   ^SecretKey [k]
   (if (= :auto k)
     (generate-hmac-key)
-    (let [^bytes b (cond (string? k) (utf8 k)
-                         (bytes? k) k
-                         :else (throw (ex-info "HMAC key must be a string, byte array, or :auto" {})))]
-      (when (< (alength ^bytes b) 32)
+    (let [b (hmac-key-bytes k)]
+      (when (< (alength b) 32)
         (throw (ex-info "HMAC key must be at least 32 bytes" {})))
       (SecretKeySpec. b "HmacSHA256"))))
 
@@ -294,14 +309,16 @@
     (check-ttl ttl-ms)
     (let [max-token-bytes (resolve-max-token-bytes opts)
           ^SecretKey active-key (get keys kid)]
-      (signed-provider "h1"
-                       kid
-                       #(hmac active-key %)
-                       (fn [token-kid ^bytes data ^bytes sig]
-                         (if-let [^SecretKey k (get keys token-kid)]
-                           (MessageDigest/isEqual (hmac k data) sig)
-                           false))
-                       serializer ttl-ms max-token-bytes))))
+      (signed-provider {:prefix "h1"
+                        :active-kid kid
+                        :sign #(hmac active-key %)
+                        :verify (fn [token-kid ^bytes data ^bytes sig]
+                                  (if-let [^SecretKey k (get keys token-kid)]
+                                    (MessageDigest/isEqual (hmac k data) sig)
+                                    false))
+                        :serializer serializer
+                        :ttl-ms ttl-ms
+                        :max-token-bytes max-token-bytes}))))
 
 ;; --- Ed25519 ---------------------------------------------------------------------
 
@@ -323,37 +340,77 @@
          true
          (catch InvalidKeyException _ false))))
 
+(defn- init-ed25519-signer! ^Signature [active-kid ^PrivateKey private-key]
+  (try
+    (ed25519-signer private-key)
+    (catch InvalidKeyException e
+      (throw (ex-info "Invalid Ed25519 private key" {:kid active-kid} e)))))
+
+(defn- verify-key-match! [active-kid ^Signature signer ^PublicKey public-key]
+  ;; Sign and verify an empty message to check the pair at construction.
+  (check! (.verify (ed25519-verifier public-key) (.sign signer))
+          "Ed25519 private key does not match the active public key"
+          {:kid active-kid}))
+
+(defn- check-ed25519-key-pair! [active-kid ^PrivateKey private-key public-keys]
+  (when private-key
+    (let [signer (init-ed25519-signer! active-kid private-key)]
+      (when-let [public-key (get public-keys active-kid)]
+        (verify-key-match! active-kid signer public-key)))))
+
+(defn- ed25519-sign-fn [^PrivateKey private-key]
+  (fn [^bytes data]
+    (when-not private-key
+      (throw (ex-info "Ed25519 provider has no private key" {})))
+    (let [s (ed25519-signer private-key)]
+      (.update s data)
+      (.sign s))))
+
+(defn- verify-ed25519-sig [^PublicKey public-key ^bytes data ^bytes sig]
+  (let [s (ed25519-verifier public-key)]
+    (.update s data)
+    (try (.verify s sig)
+         (catch SignatureException _ false))))
+
+(defn- ed25519-verify-fn [public-keys]
+  (fn [token-kid ^bytes data ^bytes sig]
+    (when (empty? public-keys)
+      (throw (ex-info "Ed25519 provider has no public key" {})))
+    (if-let [public-key (get public-keys token-kid)]
+      (verify-ed25519-sig public-key data sig)
+      false)))
+
 (defn- ed25519-provider*
   [active-kid ^PrivateKey private-key public-keys {:keys [serializer ttl-ms] :as opts}]
   (check-required serializer ":serializer option")
   (check-ttl ttl-ms)
-  (when private-key
-    (let [^Signature signer (try (ed25519-signer private-key)
-                                 (catch InvalidKeyException e
-                                   (throw (ex-info "Invalid Ed25519 private key" {:kid active-kid} e))))]
-      (when-let [public-key (get public-keys active-kid)]
-        ;; Sign and verify an empty message to check the pair at construction.
-        (when-not (.verify (ed25519-verifier public-key) (.sign signer))
-          (throw (ex-info "Ed25519 private key does not match the active public key" {:kid active-kid}))))))
-  (let [max-token-bytes (resolve-max-token-bytes opts)]
-    (signed-provider "s1"
-                     active-kid
-                     (fn [^bytes data]
-                       (when-not private-key
-                         (throw (ex-info "Ed25519 provider has no private key" {})))
-                       (let [s (ed25519-signer private-key)]
-                         (.update s data)
-                         (.sign s)))
-                     (fn [token-kid ^bytes data ^bytes sig]
-                       (when (empty? public-keys)
-                         (throw (ex-info "Ed25519 provider has no public key" {})))
-                       (if-let [^PublicKey public-key (get public-keys token-kid)]
-                         (let [s (ed25519-verifier public-key)]
-                           (.update s data)
-                           (try (.verify s sig)
-                                (catch SignatureException _ false)))
-                         false))
-                     serializer ttl-ms max-token-bytes)))
+  (check-ed25519-key-pair! active-kid private-key public-keys)
+  (signed-provider {:prefix "s1"
+                    :active-kid active-kid
+                    :sign (ed25519-sign-fn private-key)
+                    :verify (ed25519-verify-fn public-keys)
+                    :serializer serializer
+                    :ttl-ms ttl-ms
+                    :max-token-bytes (resolve-max-token-bytes opts)}))
+
+(defn- check-ed25519-signing-config! [kid private-key pubs]
+  (check! (= (some? kid) (some? private-key))
+          ":kid and :private-key must both be provided or both omitted")
+  (when (some? kid)
+    (check-kid kid ":kid")
+    (check! (instance? PrivateKey private-key) ":private-key must be a PrivateKey")
+    (check! (contains? pubs kid) ":kid must be present in :public-keys" {:kid kid})))
+
+(defn- resolve-ed25519-ring [{:keys [kid private-key public-keys]} opts]
+  (let [pubs (validate-key-map public-keys ed25519-public-key? "Ed25519 public key" ":public-keys")]
+    (check-ed25519-signing-config! kid private-key pubs)
+    (ed25519-provider* kid private-key pubs opts)))
+
+(defn- check-ed25519-single-keys! [private-key public-key]
+  (check! (or (nil? private-key) (instance? PrivateKey private-key))
+          "Ed25519 private key must be a PrivateKey or nil")
+  (check! (or (nil? public-key) (ed25519-public-key? public-key))
+          "Public key must be an Ed25519 public key or nil"))
 
 (defn ed25519-provider
   "State provider that signs the serialized state with Ed25519. The state is
@@ -385,24 +442,11 @@
        (ed25519-provider* "" (.getPrivate kp) {"" (.getPublic kp)} opts))
 
      (map? key-or-config)
-     (let [{:keys [kid private-key public-keys]} key-or-config
-           pubs (validate-key-map public-keys ed25519-public-key? "Ed25519 public key" ":public-keys")]
-       (when (not= (some? kid) (some? private-key))
-         (throw (ex-info ":kid and :private-key must both be provided or both omitted" {})))
-       (when (some? kid)
-         (check-kid kid ":kid")
-         (when-not (instance? PrivateKey private-key)
-           (throw (ex-info ":private-key must be a PrivateKey" {})))
-         (when-not (contains? pubs kid)
-           (throw (ex-info ":kid must be present in :public-keys" {:kid kid}))))
-       (ed25519-provider* kid private-key pubs opts))
+     (resolve-ed25519-ring key-or-config opts)
 
      :else (throw (ex-info "Ed25519 provider requires :auto or a key-ring map" {}))))
   ([private-key public-key opts]
-   (when (and (some? private-key) (not (instance? PrivateKey private-key)))
-     (throw (ex-info "Ed25519 private key must be a PrivateKey or nil" {})))
-   (when (and (some? public-key) (not (ed25519-public-key? public-key)))
-     (throw (ex-info "Public key must be an Ed25519 public key or nil" {})))
+   (check-ed25519-single-keys! private-key public-key)
    (ed25519-provider* "" private-key (when public-key {"" public-key}) opts)))
 
 ;; --- AES-GCM ---------------------------------------------------------------------
@@ -545,21 +589,52 @@
           (vswap! n inc))))
     @n))
 
+(defn- run-sweep-with-latch! [^ConcurrentHashMap m cleanup-state ^CountDownLatch latch]
+  (try
+    (sweep! m)
+    (finally
+      (reset! cleanup-state (mono-ns))
+      (.countDown latch))))
+
+(defn- cleanup-due? [^long last-ns ^long interval-ns]
+  (>= (unchecked-subtract (long (mono-ns)) last-ns) interval-ns))
+
 (defn- maybe-cleanup!
   [^ConcurrentHashMap m cleanup-state ^long interval-ns]
   (loop []
     (let [s @cleanup-state]
-      (if (instance? CountDownLatch s)
+      (cond
+        (instance? CountDownLatch s)
         (.await ^CountDownLatch s)
-        (when (>= (unchecked-subtract (long (mono-ns)) (long s)) interval-ns)
-          (let [latch (CountDownLatch. 1)]
-            (if (compare-and-set! cleanup-state s latch)
-              (try
-                (sweep! m)
-                (finally
-                  (reset! cleanup-state (mono-ns))
-                  (.countDown latch)))
-              (recur))))))))
+
+        (not (cleanup-due? (long s) interval-ns))
+        nil
+
+        :else
+        (let [latch (CountDownLatch. 1)]
+          (if (compare-and-set! cleanup-state s latch)
+            (run-sweep-with-latch! m cleanup-state latch)
+            (recur)))))))
+
+(defn- validate-memory-store-opts! [max-entries cleanup-interval-ms]
+  (check! (pos-int? max-entries)
+          ":max-entries must be a positive integer" {:max-entries max-entries})
+  (check! (nat-int? cleanup-interval-ms)
+          ":cleanup-interval-ms must be a non-negative integer"
+          {:cleanup-interval-ms cleanup-interval-ms}))
+
+(defn- put-memory-entry! [^ConcurrentHashMap m max-entries key ^StoreEntry v]
+  (when (nil? (.replace m key v))
+    ;; Capacity is best-effort: concurrent inserts can pass the size check
+    ;; before either is visible. Avoid locking writes just to enforce an exact cap.
+    (check! (< (.size m) max-entries) "Request state store is full" {:type ::store-full})
+    (.put m key v)))
+
+(defn- lookup-memory-entry! [^ConcurrentHashMap m key]
+  (when-let [^StoreEntry e (.get m key)]
+    (when (expired-entry? e)
+      (.remove m key e))
+    (.-entry e)))
 
 (defn memory-store
   "In-memory KVStore. Expired entries are removed lazily on lookup (which still
@@ -576,11 +651,7 @@
   ([] (memory-store nil))
   ([{:keys [max-entries cleanup-interval-ms]
      :or {max-entries 10000 cleanup-interval-ms 1000}}]
-   (when-not (pos-int? max-entries)
-     (throw (ex-info ":max-entries must be a positive integer" {:max-entries max-entries})))
-   (when-not (nat-int? cleanup-interval-ms)
-     (throw (ex-info ":cleanup-interval-ms must be a non-negative integer"
-                     {:cleanup-interval-ms cleanup-interval-ms})))
+   (validate-memory-store-opts! max-entries cleanup-interval-ms)
    (let [^ConcurrentHashMap m (ConcurrentHashMap.)
          cleanup-state (atom (mono-ns))
          interval-ns (long (min (* (bigint cleanup-interval-ms) 1000000N) Long/MAX_VALUE))]
@@ -588,19 +659,9 @@
        KVStore
        (store! [_ key entry expires-at]
          (maybe-cleanup! m cleanup-state interval-ns)
-         (let [v (StoreEntry. entry expires-at)]
-           (when (nil? (.replace m key v))
-             ;; Capacity is best-effort: concurrent inserts can pass the size check
-             ;; before either is visible. Avoid locking writes just to enforce an exact cap.
-             (when (>= (.size m) max-entries)
-               (throw (ex-info "Request state store is full" {:type ::store-full})))
-             (.put m key v)))
+         (put-memory-entry! m max-entries key (StoreEntry. entry expires-at))
          nil)
-       (lookup [_ key]
-         (when-let [^StoreEntry e (.get m key)]
-           (when (expired-entry? e)
-             (.remove m key e))
-           (.-entry e)))
+       (lookup [_ key] (lookup-memory-entry! m key))
        (delete! [_ key] (.remove m key) nil)
        Cleanable
        (cleanup! [_] (sweep! m))))))

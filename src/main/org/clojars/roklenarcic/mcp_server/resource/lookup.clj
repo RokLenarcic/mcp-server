@@ -39,9 +39,11 @@
   (get-resource [this exchange uri]
     (get-in (session-of exchange) [::mcp/resource-list uri]))
   (subscribe [this exchange uri]
-    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions (fnil conj #{}) uri))
+    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions (fnil conj #{}) uri)
+    this)
   (unsubscribe [this exchange uri]
-    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions disj uri))
+    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions disj uri)
+    this)
   (subscribed? [this exchange uri]
     (contains? (::mcp/resource-subscriptions (session-of exchange)) uri)))
 
@@ -62,12 +64,16 @@
   [support-subscriptions?]
   (->LookupMapResources support-subscriptions?))
 
+(defn- notify-list-change! [session state]
+  (when (get state mcp/auto-notify-list-changes? true)
+    (notify/resources-list-changed session)
+    (log/debug "Resource list change notification sent")))
+
 (defn add-resource
-  "Adds a resource to the session's resource list and notifies clients.
-   
+  "Adds a resource to the session's resource list.
+
    This function assumes you're using the lookup-map resources implementation.
-   The resource will be stored in the session and clients will be notified
-   of the resource list change.
+   Clients are notified of the change unless mcp/auto-notify-list-changes? is disabled.
    
    Parameters:
    - session: the session atom
@@ -77,8 +83,8 @@
    Returns the updated session atom.
    
    The handler function will be called when clients request the resource content.
-   It can return a ResourceContents object, a collection of them, or a
-   ResourceReadResult wrapper.
+   It can return a resource contents map (or String/byte[]/InputStream), a
+   collection of them, or a resource-result map ({:contents [...] :_meta ...}).
    
    Example:
    (add-resource session
@@ -96,22 +102,18 @@
     (when-not uri
       (throw (ex-info "Resource must have a :uri" {:resource resource})))
 
-    (let [res (assoc resource :handler handler)]
-      (swap! session update ::mcp/resource-list assoc uri res)
+    (let [res (assoc resource :handler handler)
+          state (swap! session update ::mcp/resource-list assoc uri res)]
       (log/trace "Resource added to session map")
-
-      ;; Notify clients that the resource list has changed
-      (notify/resources-list-changed session)
-      (log/debug "Resource list change notification sent")
-
+      (notify-list-change! session state)
       session)))
 
 (defn remove-resource
-  "Removes a resource from the session's resource list and notifies clients.
-   
+  "Removes a resource from the session's resource list.
+
    This function assumes you're using the lookup-map resources implementation.
-   The resource will be removed from the session and clients will be notified
-   of the resource list change.
+   Clients are notified only if the resource was present and
+   mcp/auto-notify-list-changes? is enabled (the default).
    
    Parameters:
    - session: the session atom
@@ -124,17 +126,13 @@
   [session uri]
   (log/info "Removing resource from session:" uri)
 
-  (let [existing-resource (get-in @session [::mcp/resource-list uri])]
-    (if existing-resource
-      (do
-        (swap! session update ::mcp/resource-list dissoc uri)
-        (log/trace "Resource removed from session map")
-
-        ;; Notify clients that the resource list has changed
-        (notify/resources-list-changed session)
-        (log/debug "Resource list change notification sent")
-
-        session)
-      (do
-        (log/warn "Attempted to remove non-existent resource:" uri)
-        session))))
+  (let [[before after] (swap-vals! session
+                                   (fn [state]
+                                     (if (contains? (::mcp/resource-list state) uri)
+                                       (update state ::mcp/resource-list dissoc uri)
+                                       state)))]
+    (if (identical? before after)
+      (log/warn "Attempted to remove non-existent resource:" uri)
+      (do (log/trace "Resource removed from session map")
+          (notify-list-change! session after)))
+    session))
