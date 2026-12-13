@@ -389,7 +389,7 @@
         sent-id (atom nil)]
     (swap! session assoc ::mcp/send-to-client
            (fn [text]
-             (let [id (:id (rpc/json-deserialize test-serde text))]
+             (let [id (:id (ser/deserialize test-serde text))]
                (reset! sent-id id)
                (l.rpc/handle-client-response session nil {:id id :result {:immediate true}}))))
     (let [result (l.rpc/send-request session "test" {} identity)]
@@ -400,9 +400,9 @@
 (deftest legacy-send-failure-cleanup-test
   (doseq [failure-point [:serialize :send]]
     (let [error (ex-info "failed" {:at failure-point})
-          serde (reify rpc/JSONSerialization
-                  (json-serialize [_ value]
-                    (if (= :serialize failure-point) (throw error) (rpc/json-serialize test-serde value))))
+          serde (reify ser/Serializer
+                  (serialize [_ value]
+                    (if (= :serialize failure-point) (throw error) (ser/serialize test-serde value))))
           session (atom {:serde serde ::mcp/send-to-client (fn [_] (throw error))})
           pending-before (set (.keySet l.rpc/client-req-pending))]
       (is (= {:error error :pending pending-before}
@@ -428,10 +428,10 @@
   (doseq [payload [nil false "oops" 42 [] {:code -1 :message 42} {:code -1}]]
     (let [sent (atom nil)
           session (atom {:serde test-serde
-                         ::mcp/send-to-client #(reset! sent (rpc/json-deserialize test-serde %))})
+                         ::mcp/send-to-client #(reset! sent (ser/deserialize test-serde %))})
           result (l.rpc/send-request session "roots/list" nil nil)
           id (:id @sent)
-          parsed (rpc/parse-string (rpc/json-serialize test-serde {:jsonrpc "2.0" :id id :error payload}) test-serde)]
+          parsed (rpc/parse-string (ser/serialize test-serde {:jsonrpc "2.0" :id id :error payload}) test-serde)]
       (try
         (l.rpc/handle-client-response session nil (:params parsed))
         (let [failure (try (.getNow result ::pending)
@@ -839,7 +839,7 @@
     (testing "cancel(false) removes pending entry without calling cancel-handler"
       (let [sent-id (atom nil)
             session (atom {:serde test-serde
-                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
+                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (ser/deserialize test-serde s))))})
             cancelled-ids (atom [])
             fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
         (is (= {:res true :cancelled? true :calls [] :pending? false}
@@ -851,7 +851,7 @@
     (testing "cancelling an already-completed future is a no-op"
       (let [sent-id (atom nil)
             session (atom {:serde test-serde
-                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
+                           ::mcp/send-to-client (fn [s] (reset! sent-id (:id (ser/deserialize test-serde s))))})
             cancelled-ids (atom [])
             fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
         (l.rpc/handle-client-response session nil {:id @sent-id :result {:done true}})

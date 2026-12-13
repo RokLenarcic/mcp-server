@@ -1,7 +1,7 @@
 (ns example.cfworker-schema
   "Example adapter for @cfworker/json-schema."
   (:require ["@cfworker/json-schema" :refer [Validator]]
-            [org.clojars.roklenarcic.mcp-apps.schema :as schema]))
+            [org.clojars.roklenarcic.mcp-schema :as schema]))
 
 (defn- ->js [data]
   (clj->js data :keyword-fn #(subs (str %) 1)))

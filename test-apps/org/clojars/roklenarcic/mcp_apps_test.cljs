@@ -4,8 +4,8 @@
             [cljs.test :refer [async deftest is]]
             [org.clojars.roklenarcic.mcp-apps :as apps]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
-            [org.clojars.roklenarcic.mcp-apps.schema :as schema]
             [org.clojars.roklenarcic.mcp-content :as content]
+            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-tools :as tools]))
 
 (defn- timeout [promise]

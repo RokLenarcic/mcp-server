@@ -1,6 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.json.clj-data
   (:require [clojure.data.json :as json]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.common :as common]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
   (:import (java.util Map Collection)))
@@ -30,11 +29,8 @@
                                                  preserve-namespaces
                                                  (write-value value))))))
         read-options (merge {:key-fn (common/safe-key-fn)} (dissoc options :encode-key-fn))]
-    (reify ser/Serialization
-      (serialize [this o] (rpc/json-serialize this o))
-      (deserialize [this s] (rpc/json-deserialize this s))
-      rpc/JSONSerialization
-      (json-serialize [this o]
+    (reify ser/Serializer
+      (serialize [_ o]
         (json/write-str (write-value o) write-options))
-      (json-deserialize [this s]
+      (deserialize [_ s]
         (common/read-json #(json/read-str % read-options) s)))))

@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -41,12 +42,12 @@
                                           :clientInfo {:name "c" :version "1"}}]
                            ["server/discover" {:_meta metadata}]]]
     (testing (str method " async=" async?)
-      (let [text (rpc/json-serialize serde {:jsonrpc "2.0" :id "é" :method method :params params})
+      (let [text (ser/serialize serde {:jsonrpc "2.0" :id "é" :method method :params params})
             size (alength (utf8 text))
             parsed (atom 0)
-            serializer (reify rpc/JSONSerialization
-                         (json-serialize [_ value] (rpc/json-serialize serde value))
-                         (json-deserialize [_ input] (swap! parsed inc) (rpc/json-deserialize serde input)))
+            serializer (reify ser/Serializer
+                         (serialize [_ value] (ser/serialize serde value))
+                         (deserialize [_ input] (swap! parsed inc) (ser/deserialize serde input)))
             ctx (context {} serializer)
             sessions (legacy-http/memory-sessions-store)
             req {:request-method :post
@@ -97,7 +98,7 @@
             :http-code -32700
             :stdio-code -32700}
            {:http-status (:status http-resp)
-            :http-code (get-in (rpc/json-deserialize serde (:body http-resp)) [:error :code])
+            :http-code (get-in (ser/deserialize serde (:body http-resp)) [:error :code])
             :stdio-code (get-in stdio-resp [:error :code])}))))
 
 (deftest stdio-line-limit-test
@@ -135,8 +136,8 @@
         (server/add-tool ctx (server/tool "sample" (server/obj-schema nil {} []) handler :description "Sample"))
         (server/add-prompt ctx (server/prompt "sample" handler :description "Sample"))
         (server/add-resource ctx (server/resource-spec uri "sample" handler :description "Sample"))
-        (let [response (streams/process ctx (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method method
-                                                                       :params {:_meta metadata :name "sample" :uri uri}}))
+        (let [response (streams/process ctx (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
+                                                                  :params {:_meta metadata :name "sample" :uri uri}}))
               response (if async?
                          (do (.complete completion result) (.get ^CompletableFuture response 2 TimeUnit/SECONDS))
                          response)]
@@ -165,8 +166,8 @@
         (server/add-tool ctx (server/tool "multi" (server/obj-schema nil {} []) handler :description "Multi"))
         (server/add-prompt ctx (server/prompt "multi" handler :description "Multi"))
         (server/add-resource ctx (server/resource-spec uri "multi" handler :description "Multi"))
-        (let [response (streams/process ctx (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method method
-                                                                       :params {:_meta metadata :name "multi" :uri uri}}))]
+        (let [response (streams/process ctx (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
+                                                                  :params {:_meta metadata :name "multi" :uri uri}}))]
           (is (= {:error -32603 :closed #{:first :second}}
                  {:error (get-in response [:error :code])
                   :closed (set @closed)})))))))
@@ -177,8 +178,8 @@
                       :on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
         _ (server/add-tool ctx (server/tool "ping" (server/obj-schema nil {} []) (fn [_ _] "pong") :description "Ping"))
         handler (http/ring-handler ctx)
-        body (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
-                                        :params {:_meta metadata :notifications {:toolsListChanged true}}})
+        body (ser/serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
+                                   :params {:_meta metadata :notifications {:toolsListChanged true}}})
         resp (handler {:request-method :post
                        :headers {"content-type" "application/json"
                                  "accept" "text/event-stream"
@@ -188,16 +189,16 @@
         out (ByteArrayOutputStream.)]
     (ring.core.protocols/write-body-to-stream (:body resp) resp out)
     (let [line (first (filter #(.startsWith ^String % "data: ") (.split (.toString out "UTF-8") "\n")))
-          payload (when line (rpc/json-deserialize serde (subs line 6)))
-          discover-body (rpc/json-serialize serde {:jsonrpc "2.0" :id 2 :method "server/discover"
-                                                   :params {:_meta metadata}})
+          payload (when line (ser/deserialize serde (subs line 6)))
+          discover-body (ser/serialize serde {:jsonrpc "2.0" :id 2 :method "server/discover"
+                                              :params {:_meta metadata}})
           discover-resp (handler {:request-method :post
                                   :headers {"content-type" "application/json"
                                             "accept" "application/json"
                                             "mcp-method" "server/discover"
                                             "mcp-protocol-version" version}
                                   :body (ByteArrayInputStream. (utf8 discover-body))})
-          discover-payload (rpc/json-deserialize serde (:body discover-resp))]
+          discover-payload (ser/deserialize serde (:body discover-resp))]
       (is (= {:status 200
               :on-sub-calls 0
               :payload {:jsonrpc "2.0" :id 1

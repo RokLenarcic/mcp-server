@@ -488,8 +488,9 @@ non-admin receives a tool error without invoking the underlying handler.
 ## JSON Serializers
 
 You can write your own integration by implementing
-`org.clojars.roklenarcic.mcp-server.json-rpc/JSONSerialization`, with
-`json-serialize` and `json-deserialize` methods. The provided adapters are:
+`org.clojars.roklenarcic.mcp-server.serialization/Serializer`, with
+`serialize` and `deserialize` methods (`deserialize` throws an `Exception` on
+parse failure). The provided JSON adapters are:
 
 - org.clojars.roklenarcic.mcp-server.json.babashka/serde
 - org.clojars.roklenarcic.mcp-server.json.charred/serde
@@ -497,10 +498,7 @@ You can write your own integration by implementing
 - org.clojars.roklenarcic.mcp-server.json.clj-data/serde
 - org.clojars.roklenarcic.mcp-server.json.jsonista/serde
 
-Each JSON adapter implements both `json-rpc/JSONSerialization` and the generic
-`serialization/Serialization` protocol on the same object. JSON-RPC transports
-and schema validators use the explicit JSON protocol; state providers use the
-generic `serialize` and `deserialize` methods.
+All JSON adapters work for both JSON-RPC wire messages and request state.
 By default, qualified Clojure keywords and symbols are encoded as `"namespace/name"`.
 On deserialization, JSON object keys that are simple ASCII identifiers
 (`[A-Za-z_][A-Za-z0-9_-]*`, covering all JSON-RPC/MCP fields and standard tool
@@ -510,18 +508,19 @@ paths, URLs, keys with spaces, or `""`—stay strings so parsed maps remain vali
 Override decoding with `:key-fn` in `babashka`, `charred`, and `clj-data`, or
 `:decode-key-fn` in `jsonista`. Use `:encode-key-fn` to customize
 writing keys in `clj-data`, the Babashka data.json fallback, or `jsonista`.
-The JSON adapters return an exception value for empty or whitespace-only input.
+The JSON adapters throw on empty or whitespace-only input.
 An encoded JSON `null` is valid and deserializes to Clojure `nil`.
 
-Non-JSON adapters implement only the generic protocol, e.g. for
-[request state](#multi-round-trip-requests); these cannot be used for JSON-RPC:
+Non-JSON adapters implement the same `serialization/Serializer` protocol for
+[request state](#multi-round-trip-requests) (they are rejected if passed as
+`:serde` to `server/create-server`):
 
 - org.clojars.roklenarcic.mcp-server.serialization.edn/serde (no extra dependency)
 - org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde (io.github.tonsky/fast-edn)
 - org.clojars.roklenarcic.mcp-server.serialization.nippy/serde (com.taoensso/nippy, base64url encoded)
 
-Passing Clojure `nil` as the input to any built-in deserializer returns an
-exception value; serialize `nil` first if you want to round-trip it. The EDN
+Passing Clojure `nil` as the input to any built-in deserializer throws an
+`EOFException`; serialize `nil` first if you want to round-trip it. The EDN
 adapters round-trip EDN data, not arbitrary JVM objects, and do not preserve
 metadata. Only thaw trusted or authenticated Nippy data: base64url is not
 authentication, and a permissive `:serializable-allowlist` in `thaw-opts` is unsafe.
@@ -1174,7 +1173,7 @@ The library can validate tool arguments against `:inputSchema` before invoking t
 
 The schema is the second argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
 
-You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters use the session's `JSONSerialization` instance; no separate JSON configuration is required. Each validator caches up to 128 compiled schemas, keyed by the schema and its JSON serializer. Invalid argument errors include the instance's JSON Pointer (`#` denotes the root).
+You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). Each adapter converts Clojure schema and argument data directly to the validator's native node representation without a JSON string round-trip, and caches up to 128 compiled schemas. Invalid argument errors include the instance's JSON Pointer (`#` denotes the root).
 
 ### Using networknt/json-schema-validator (recommended)
 
@@ -1223,12 +1222,11 @@ metaschemas only; it never fetches external schemas.
 
 ### Using harrel/json-schema
 
-Harrel defaults to Draft 2020-12 when `$schema` is absent. The adapter uses Jackson 2.
+Harrel defaults to Draft 2020-12 when `$schema` is absent. No Jackson dependency is required — pass your JSON `Serializer` so Harrel can parse its bundled metaschemas while wrapping Clojure schema and argument maps directly.
 
 ```clojure
 ;; deps.edn
-{dev.harrel/json-schema {:mvn/version "1.9.1"}
- com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.21.1"}}
+{dev.harrel/json-schema {:mvn/version "1.9.1"}}
 ```
 
 ```clojure
@@ -1237,7 +1235,7 @@ Harrel defaults to Draft 2020-12 when `$schema` is absent. The adapter uses Jack
 (server/create-server
   {:server-info info
    :serde serde
-   :params-validator (harrel/validator)
+   :params-validator (harrel/validator serde)
    :tools [my-tool]})
 ```
 
@@ -1261,14 +1259,14 @@ To remove the validator at runtime, pass `nil` to `server/configure!`:
 
 ### Custom validators
 
-Any object satisfying the `SchemaValidator` protocol works. The `json-impl` parameter is the session's `JSONSerialization` instance — use `json-rpc/json-serialize` to serialise to JSON strings if needed, or inspect the Clojure data directly:
+Any object satisfying the portable `org.clojars.roklenarcic.mcp-schema/SchemaValidator` protocol works (shared between `mcp-server` and `mcp-apps`):
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server.protocol :as p])
+(require '[org.clojars.roklenarcic.mcp-schema :as schema])
 
 (def my-validator
-  (reify p/SchemaValidator
-    (-validate [_ json-impl schema data]
+  (reify schema/SchemaValidator
+    (-validate [_ schema-map data]
       ;; return nil if valid, or a seq of error strings if invalid
       (when-not (contains? data :required-field)
         ["required-field is missing"]))))
@@ -1635,12 +1633,14 @@ dependencies from their runtime classpath. Keep it on the AOT build classpath.
 
 Define suspending functions with `mrtr/defn` (taking only the domain arguments;
 call `(mrtr/current-request)` to access the active round's `core/Request`) and
-use `mrtr/=>` with automatic lexical capture. `(mrtr/handler f)` adapts the
-function into a standard MCP handler and supplies a process-local memory store
-and secure random handles, supporting arbitrary captured objects.
-For serialization-backed storage, `mrtr/=*>` checks captures for plain data and
-leaves direct global references (including higher-order function arguments)
-late-bound on resume. `mrtr/=>` retains unrestricted value-capture semantics.
+use `mrtr/=>` with automatic lexical capture (direct global Var reads in an
+enclosing expression are late-bound on resume; use `let` to snapshot a Var
+before suspending). `(mrtr/handler f)` adapts the function into a standard MCP
+handler with a process-local memory store and secure random handles, supporting
+arbitrary captured objects. With serialization-backed providers
+(`request-state/aes-gcm-provider`, `hmac-provider`, `ed25519-provider`),
+`mrtr/handler` automatically validates portable plain-data captures at
+suspension time (override via `:check-portable?`).
 See [Storage and portability](doc/mrtr.md#storage-and-portability).
 
 ```clojure
@@ -1651,8 +1651,8 @@ See [Storage and portability](doc/mrtr.md#storage-and-portability).
 (def handler (mrtr/handler confirm))
 ```
 
-When serving authenticated callers, pass a shared `additional-binding` callback
-`(fn [request & _args] ...)` as the third argument to `mrtr/handler`, reading
+When serving authenticated callers, pass a shared `:additional-binding` callback
+`(fn [request & _args] ...)` in the options map to `mrtr/handler`, reading
 verified identity from `core/transport-meta` (never `core/request-meta`) and
 failing when required identity is missing. See
 [Binding Tokens to Callers](doc/mrtr.md#binding-tokens-to-callers) and the

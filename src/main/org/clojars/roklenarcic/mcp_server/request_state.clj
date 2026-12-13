@@ -66,7 +66,11 @@
   (recall-state [provider binding token]
     "Returns the value of a requestState string created with emit-state with an
      equal binding. Throws ex-info with message \"Invalid request state\", :type
-     ::invalid-state, and :reason in ex-data otherwise."))
+     ::invalid-state, and :reason in ex-data otherwise.")
+  (serialized? [provider]
+    "Returns true when the provider serializes state values (so MRTR defaults
+     to validating portable plain-data captures), false for process-local
+     in-memory storage."))
 
 (defprotocol KVStore
   "Storage for kv-provider. Implementations are responsible for physically
@@ -82,6 +86,11 @@
 (def default-ttl-ms (* 15 60 1000))
 
 (def default-max-token-bytes (* 512 1024))
+
+(def default-kid
+  "Default key ID used by single-key and :auto providers, enabling zero-downtime
+   rotation by upgrading to a key ring containing {\"default\" old-key \"k2\" new-key}."
+  "default")
 
 (def ^:private ^SecureRandom random (SecureRandom.))
 
@@ -151,7 +160,8 @@
 (defn- open-envelope
   "Deserializes and checks a verified envelope string, returns the value."
   [serializer binding ^String s]
-  (let [m (ser/deserialize serializer s)]
+  (let [m (try (ser/deserialize serializer s)
+               (catch Exception _ (invalid :malformed)))]
     (when-not (map? m)
       (invalid :malformed))
     (let [v (envelope-field m :v "v")
@@ -192,8 +202,8 @@
 
 (defn- resolve-symmetric-keys [key-or-config auto-fn key-pred key-desc]
   (cond
-    (= :auto key-or-config) {:kid "" :keys {"" (auto-fn)}}
-    (key-pred key-or-config) {:kid "" :keys {"" key-or-config}}
+    (= :auto key-or-config) {:kid default-kid :keys {default-kid (auto-fn)}}
+    (key-pred key-or-config) {:kid default-kid :keys {default-kid key-or-config}}
     (map? key-or-config)
     (let [keys (validate-key-map (:keys key-or-config) key-pred key-desc ":keys")
           kid (:kid key-or-config)]
@@ -212,14 +222,13 @@
 (defn- valid-token-parts? [parts prefix n]
   (and (= n (count parts))
        (= prefix (nth parts 0))
-       (let [kid (nth parts 1)]
-         (or (empty? kid) (valid-kid? kid)))
+       (valid-kid? (nth parts 1))
        (every? seq (subvec parts 2))))
 
 (defn- split-token
   "Splits token into its parts if it is within max-token-bytes, starts with
-   prefix, has n parts, has an empty or valid key ID in part 1, and has
-   non-empty remaining parts."
+   prefix, has n parts, has a valid key ID in part 1, and has non-empty
+   remaining parts."
   [token ^String prefix n max-token-bytes]
   (when-not (string? token) (invalid :missing))
   (when (and max-token-bytes (> (.length ^String token) (long max-token-bytes)))
@@ -250,7 +259,8 @@
             payload-bytes (decode payload)]
         (when-not (verify kid (utf8 (str prefix "." kid "." payload)) (decode sig))
           (invalid :verification-failed))
-        (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))))
+        (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))
+    (serialized? [_] true)))
 
 ;; --- HMAC-SHA256 -----------------------------------------------------------------
 
@@ -287,17 +297,17 @@
 
    key-or-config can be:
    - an HmacSHA256 SecretKey with at least 32 encoded bytes (single-key mode,
-     tokens use an empty key ID: h1..<payload>.<sig>)
+     tokens use key ID \"default\": h1.default.<payload>.<sig>)
    - :auto (generates a random 256-bit key once for this provider instance;
      construct once and reuse; restarting or another process invalidates tokens)
-   - a key-ring map {:kid \"k2\" :keys {\"k1\" old-key \"k2\" new-key}} for
-     rotation (tokens use h1.<kid>.<payload>.<sig>; key IDs must be 1-64 ASCII
-     letters, digits, underscores, or hyphens). Distribute a new key to all
-     readers before activating its :kid, and keep retired keys until their
-     tokens expire (remove compromised keys immediately).
+   - a key-ring map {:kid \"k2\" :keys {\"default\" old-key \"k2\" new-key}} for
+     zero-downtime rotation (tokens use h1.<kid>.<payload>.<sig>; key IDs must
+     be 1-64 ASCII letters, digits, underscores, or hyphens). Distribute a new
+     key to all readers before activating its :kid, and keep retired keys until
+     their tokens expire (remove compromised keys immediately).
 
    Options:
-   - :serializer - a serialization/Serialization (required)
+   - :serializer - a serialization/Serializer (required)
    - :ttl-ms - validity period, default 15 minutes
    - :max-token-bytes - maximum encoded token length in bytes, default 512 KiB
      (524288); pass nil to opt out"
@@ -353,15 +363,11 @@
           {:kid active-kid}))
 
 (defn- check-ed25519-key-pair! [active-kid ^PrivateKey private-key public-keys]
-  (when private-key
-    (let [signer (init-ed25519-signer! active-kid private-key)]
-      (when-let [public-key (get public-keys active-kid)]
-        (verify-key-match! active-kid signer public-key)))))
+  (let [signer (init-ed25519-signer! active-kid private-key)]
+    (verify-key-match! active-kid signer (get public-keys active-kid))))
 
 (defn- ed25519-sign-fn [^PrivateKey private-key]
   (fn [^bytes data]
-    (when-not private-key
-      (throw (ex-info "Ed25519 provider has no private key" {})))
     (let [s (ed25519-signer private-key)]
       (.update s data)
       (.sign s))))
@@ -374,8 +380,6 @@
 
 (defn- ed25519-verify-fn [public-keys]
   (fn [token-kid ^bytes data ^bytes sig]
-    (when (empty? public-keys)
-      (throw (ex-info "Ed25519 provider has no public key" {})))
     (if-let [public-key (get public-keys token-kid)]
       (verify-ed25519-sig public-key data sig)
       false)))
@@ -393,61 +397,50 @@
                     :ttl-ms ttl-ms
                     :max-token-bytes (resolve-max-token-bytes opts)}))
 
-(defn- check-ed25519-signing-config! [kid private-key pubs]
-  (check! (= (some? kid) (some? private-key))
-          ":kid and :private-key must both be provided or both omitted")
-  (when (some? kid)
-    (check-kid kid ":kid")
-    (check! (instance? PrivateKey private-key) ":private-key must be a PrivateKey")
-    (check! (contains? pubs kid) ":kid must be present in :public-keys" {:kid kid})))
-
 (defn- resolve-ed25519-ring [{:keys [kid private-key public-keys]} opts]
   (let [pubs (validate-key-map public-keys ed25519-public-key? "Ed25519 public key" ":public-keys")]
-    (check-ed25519-signing-config! kid private-key pubs)
+    (check-kid kid ":kid")
+    (check! (instance? PrivateKey private-key) ":private-key must be a PrivateKey")
+    (check! (contains? pubs kid) ":kid must be present in :public-keys" {:kid kid})
     (ed25519-provider* kid private-key pubs opts)))
-
-(defn- check-ed25519-single-keys! [private-key public-key]
-  (check! (or (nil? private-key) (instance? PrivateKey private-key))
-          "Ed25519 private key must be a PrivateKey or nil")
-  (check! (or (nil? public-key) (ed25519-public-key? public-key))
-          "Public key must be an Ed25519 public key or nil"))
 
 (defn ed25519-provider
   "State provider that signs the serialized state with Ed25519. The state is
    readable by the client; do not put secrets in it.
 
-   2-arity: (ed25519-provider key-or-config opts)
-   - :auto generates an Ed25519 KeyPair once for this provider instance
-     (construct once and reuse; restarting or another process invalidates tokens)
+   key-or-config can be:
+   - a java.security.KeyPair (single-key mode, tokens use key ID \"default\":
+     s1.default.<payload>.<sig>)
+   - :auto (generates an Ed25519 KeyPair once for this provider instance;
+     construct once and reuse; restarting or another process invalidates tokens)
    - a key-ring map {:kid \"k2\" :private-key signing-key
-     :public-keys {\"k1\" old-pub \"k2\" new-pub}} for rotation (tokens use
-     s1.<kid>.<payload>.<sig>). The private key must match the public key for
-     :kid. Omit both :kid and :private-key for a verify-only ring.
-
-   3-arity: (ed25519-provider private-key public-key opts)
-   - single-key mode (tokens use an empty key ID: s1..<payload>.<sig>).
-     private-key is needed to emit states, public-key to recall them; pass nil
-     private-key for a verify-only provider. When both are supplied, the keys
-     must match.
+     :public-keys {\"default\" old-pub \"k2\" new-pub}} for zero-downtime
+     rotation (tokens use s1.<kid>.<payload>.<sig>). The private key must match
+     the public key for :kid.
 
    Options:
-   - :serializer - a serialization/Serialization (required)
+   - :serializer - a serialization/Serializer (required)
    - :ttl-ms - validity period, default 15 minutes
    - :max-token-bytes - maximum encoded token length in bytes, default 512 KiB
      (524288); pass nil to opt out"
-  ([key-or-config opts]
-   (cond
-     (= :auto key-or-config)
-     (let [kp (ed25519-key-pair)]
-       (ed25519-provider* "" (.getPrivate kp) {"" (.getPublic kp)} opts))
+  [key-or-config opts]
+  (cond
+    (= :auto key-or-config)
+    (let [kp (ed25519-key-pair)]
+      (ed25519-provider* default-kid (.getPrivate kp) {default-kid (.getPublic kp)} opts))
 
-     (map? key-or-config)
-     (resolve-ed25519-ring key-or-config opts)
+    (instance? KeyPair key-or-config)
+    (let [^KeyPair kp key-or-config
+          priv (.getPrivate kp)
+          pub (.getPublic kp)]
+      (check! (instance? PrivateKey priv) "Ed25519 KeyPair must contain a PrivateKey")
+      (check! (ed25519-public-key? pub) "Ed25519 KeyPair must contain an Ed25519 PublicKey")
+      (ed25519-provider* default-kid priv {default-kid pub} opts))
 
-     :else (throw (ex-info "Ed25519 provider requires :auto or a key-ring map" {}))))
-  ([private-key public-key opts]
-   (check-ed25519-single-keys! private-key public-key)
-   (ed25519-provider* "" private-key (when public-key {"" public-key}) opts)))
+    (map? key-or-config)
+    (resolve-ed25519-ring key-or-config opts)
+
+    :else (throw (ex-info "Ed25519 provider requires a KeyPair, :auto, or a key-ring map" {}))))
 
 ;; --- AES-GCM ---------------------------------------------------------------------
 
@@ -487,12 +480,13 @@
 
    key-or-config can be:
    - an AES SecretKey with 16 or 32 encoded bytes (single-key mode, tokens use
-     an empty key ID: e1..<body>)
+     key ID \"default\": e1.default.<body>)
    - :auto (generates a random AES-128 key once for this provider instance;
      construct once and reuse; restarting or another process invalidates tokens)
-   - a key-ring map {:kid \"k2\" :keys {\"k1\" old-key \"k2\" new-key}} for
-     rotation (tokens use e1.<kid>.<body> with \"e1.<kid>\" authenticated as
-     GCM associated data; 128- and 256-bit keys can be mixed in the same ring).
+   - a key-ring map {:kid \"k2\" :keys {\"default\" old-key \"k2\" new-key}} for
+     zero-downtime rotation (tokens use e1.<kid>.<body> with \"e1.<kid>\"
+     authenticated as GCM associated data; 128- and 256-bit keys can be mixed
+     in the same ring).
 
    With random 96-bit GCM nonces, rotate well before 2^32 encryptions under a
    single key across all writers sharing that key. Distribute a new key to all
@@ -500,7 +494,7 @@
    tokens expire (remove compromised keys immediately).
 
    Options:
-   - :serializer - a serialization/Serialization (required)
+   - :serializer - a serialization/Serializer (required)
    - :ttl-ms - validity period, default 15 minutes
    - :max-token-bytes - maximum encoded token length in bytes, default 512 KiB
      (524288); pass nil to opt out"
@@ -531,7 +525,8 @@
                                       b 12 (- (alength b) 12))
                             (catch javax.crypto.AEADBadTagException _ (invalid :verification-failed)))]
                 (open-envelope serializer binding (String. ^bytes pt StandardCharsets/UTF_8)))
-              (invalid :verification-failed))))))))
+              (invalid :verification-failed))))
+        (serialized? [_] true)))))
 
 ;; --- KV store --------------------------------------------------------------------
 
@@ -551,25 +546,33 @@
    until they expire.
 
    Options:
-   - :ttl-ms - validity period, default 15 minutes"
-  [store {:keys [ttl-ms]}]
-  (check-required store "KVStore")
-  (check-ttl ttl-ms)
-  (reify StateProvider
-    (emit-state [_ binding value]
-      (let [handle (b64 (random-bytes 32))
-            exp (expires-at ttl-ms)]
-        (store! store handle {:value value :binding binding :expires-at exp} exp)
-        (str kv-prefix handle)))
-    (recall-state [_ binding token]
-      (let [handle (kv-handle token)
-            entry (lookup store handle)
-            expires-at (:expires-at entry)]
-        (when-not entry (invalid :not-found))
-        (when-not (= binding (:binding entry)) (invalid :binding-mismatch))
-        (when-not (integer? expires-at) (invalid :malformed))
-        (when-not (< (now) expires-at) (invalid :expired))
-        (:value entry)))))
+   - :ttl-ms - validity period, default 15 minutes
+   - :serialized? - boolean returned by StateProvider/serialized? (default false;
+     set true when backing KVStore serializes entries to an external store)"
+  ([store] (kv-provider store nil))
+  ([store {:keys [ttl-ms serialized?]}]
+   (check-required store "KVStore")
+   (check-ttl ttl-ms)
+   (check! (or (nil? serialized?) (boolean? serialized?))
+           ":serialized? must be a boolean or nil"
+           {:serialized? serialized?})
+   (let [serialized? (boolean serialized?)]
+     (reify StateProvider
+       (emit-state [_ binding value]
+         (let [handle (b64 (random-bytes 32))
+               exp (expires-at ttl-ms)]
+           (store! store handle {:value value :binding binding :expires-at exp} exp)
+           (str kv-prefix handle)))
+       (recall-state [_ binding token]
+         (let [handle (kv-handle token)
+               entry (lookup store handle)
+               expires-at (:expires-at entry)]
+           (when-not entry (invalid :not-found))
+           (when-not (= binding (:binding entry)) (invalid :binding-mismatch))
+           (when-not (integer? expires-at) (invalid :malformed))
+           (when-not (< (now) expires-at) (invalid :expired))
+           (:value entry)))
+       (serialized? [_] serialized?)))))
 
 (defprotocol Cleanable
   (cleanup! [store] "Removes expired entries, returns the number removed."))

@@ -8,7 +8,8 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.resources :as resources])
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
   (:import (java.io IOException)
            (java.util.concurrent CancellationException CompletableFuture ExecutionException TimeUnit)))
 
@@ -20,7 +21,7 @@
         session (atom {::mcp/initialized? true
                        :serde serde
                        ::mcp/send-to-client (fn [message]
-                                              (let [method (:method (rpc/json-deserialize serde message))]
+                                              (let [method (:method (ser/deserialize serde message))]
                                                 (swap! attempted conj method)
                                                 (when (= "notifications/tools/list_changed" method)
                                                   (throw (IOException. "Broken pipe")))))})
@@ -48,7 +49,7 @@
                             :serde serde
                             :handlers (cond-> {} res (assoc :resources-provider res))
                             ::mcp/send-to-client (fn [msg]
-                                                   (swap! sent conj (:method (rpc/json-deserialize serde msg))))})]
+                                                   (swap! sent conj (:method (ser/deserialize serde msg))))})]
          (add-watch session ::list-changes client/change-watcher)
          (swap! session assoc-in [:handlers :resource-templates] {"t" {:name "t" :uriTemplate "file:///{x}"}})
          (= expected @sent))
@@ -86,7 +87,7 @@
                          ::mcp/client-info {:name "old-client" :version "1.0"}
                          ::mcp/client-capabilities {:roots {}}
                          ::mcp/protocol-version "2025-11-25"
-                         ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
+                         ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
           exchange (legacy/create-req-session session
                                               {:ring :req
                                                ::mcp/request-id 7
@@ -158,7 +159,7 @@
     (let [sent (atom [])
           session (atom {::mcp/initialized? true
                          :serde serde
-                         ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
+                         ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
           progress-events (atom [])
           fut (client/send-request session "sampling/createMessage" {} #(swap! progress-events conj %))
           req (first @sent)
@@ -201,7 +202,7 @@
                            ::mcp/client-capabilities {:roots {:listChanged true}}})]
         (swap! session assoc ::mcp/send-to-client
                (fn [msg]
-                 (let [parsed (rpc/json-deserialize serde msg)]
+                 (let [parsed (ser/deserialize serde msg)]
                    (when (= "roots/list" (:method parsed))
                      (let [n (swap! attempt inc)]
                        (cond
@@ -232,7 +233,7 @@
   (let [sent (atom [])
         session (atom {:serde serde
                        ::mcp/client-capabilities {:roots {:listChanged true}}
-                       ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
+                       ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
         roots [{:uri "file:///ok" :name "ok"}]
         ^CompletableFuture first-caller (client/list-roots session nil)
         ^CompletableFuture second-caller (client/list-roots session nil)]

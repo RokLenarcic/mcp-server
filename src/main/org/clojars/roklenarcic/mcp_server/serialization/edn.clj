@@ -10,12 +10,14 @@
     (pr-str value)))
 
 (defn serde
-  "Creates an EDN Serialization. opts are passed to clojure.edn/read-string
+  "Creates an EDN Serializer. opts are passed to clojure.edn/read-string
    (e.g. :readers). Serialize only EDN data or tagged values with matching
    readers. Arbitrary JVM objects (including functions) may print as unreadable
    #object forms and will not round-trip. Metadata is not preserved."
   ([] (serde {}))
   ([opts]
-   (reify ser/Serialization
-     (serialize [_ o] (write-edn o))
-     (deserialize [_ s] (ser/read-value #(edn/read-string (or opts {}) %) s)))))
+   (with-meta
+     (reify ser/Serializer
+       (serialize [_ o] (write-edn o))
+       (deserialize [_ s] (ser/read-value #(edn/read-string (or opts {}) %) s)))
+     {::ser/format :edn})))

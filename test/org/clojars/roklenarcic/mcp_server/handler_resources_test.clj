@@ -11,6 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server])
   (:import (clojure.lang ExceptionInfo)
            (java.util HashMap)
@@ -242,7 +243,7 @@
               :legacy-caps (discover/->capabilities {} (:handlers @srv) false true)
               :banned banned-res
               :ok-async? (instance? CompletableFuture ok-fut)
-              :acked-uris (get-in (org.clojars.roklenarcic.mcp-server.json-rpc/json-deserialize
+              :acked-uris (get-in (ser/deserialize
                                    (:serde @srv) (first @sent))
                                   [:params :notifications :resourceSubscriptions])})))))
 

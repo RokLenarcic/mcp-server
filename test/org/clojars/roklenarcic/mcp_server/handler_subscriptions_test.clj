@@ -9,6 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
@@ -105,7 +106,7 @@
                         :other/resourceSubscriptions ["file:///ignored" uri uri]})]
       (is (= {:admitted? true :uris [uri]}
              {:admitted? (instance? CompletableFuture done)
-              :uris (get-in (rpc/json-deserialize (:serde @ctx) (first @sent))
+              :uris (get-in (ser/deserialize (:serde @ctx) (first @sent))
                             [:params :notifications :resourceSubscriptions])})))
     (testing "non-sequential or non-string resourceSubscriptions is rejected with -32602"
       (let [before (count @sent)]
@@ -364,7 +365,7 @@
 (defn- decode-methods [ctx messages]
   (let [serde (mcp/serde @ctx)]
     (mapv (fn [m]
-            (let [{:keys [method params]} (rpc/json-deserialize serde m)]
+            (let [{:keys [method params]} (ser/deserialize serde m)]
               (cond-> {:method method}
                 (:uri params) (assoc :uri (:uri params))
                 (:notifications params) (assoc :notifications (:notifications params)))))
@@ -578,7 +579,7 @@
     (subscriptions/close-where reg #(= "sub-1" (:subscription-id %)) {:drop-pending? true})
     (.complete cancel-2 "client cancelled")
     (drain-all!)
-    (let [decoded (mapv #(rpc/json-deserialize (:serde @ctx) %) @written)
+    (let [decoded (mapv #(ser/deserialize (:serde @ctx) %) @written)
           sub-events (mapv (fn [m] [(:method m) (era/meta-get (get-in m [:params :_meta]) era/meta-subscription-id)])
                            (filter :method decoded))
           rpc-frames (filterv :rpc decoded)]
@@ -645,7 +646,7 @@
         (subscriptions/notify-list-changed reg :tools)
         (drain-all!)
         (subscriptions/close-listener! reg (first (subscriptions/listeners reg)) {:drop-pending? false})
-        (let [decoded-batches (mapv (fn [b] (mapv #(:method (rpc/json-deserialize (:serde @ctx) %)) b))
+        (let [decoded-batches (mapv (fn [b] (mapv #(:method (ser/deserialize (:serde @ctx) %)) b))
                                     @batches)]
           (is (= {:batches [["notifications/subscriptions/acknowledged"]
                             ["notifications/resources/updated"
@@ -812,12 +813,12 @@
 (deftest shared-mailbox-drain-does-not-succeed-when-serialization-throws-test
   (let [base-serde (json/serde {})
         serialize-calls (atom 0)
-        failing-serde (reify rpc/JSONSerialization
-                        (json-serialize [_ v]
+        failing-serde (reify ser/Serializer
+                        (serialize [_ v]
                           (if (> (swap! serialize-calls inc) 1)
                             (throw (ex-info "Serialization failed" {}))
-                            (rpc/json-serialize base-serde v)))
-                        (json-deserialize [_ s] (rpc/json-deserialize base-serde s)))
+                            (ser/serialize base-serde v)))
+                        (deserialize [_ s] (ser/deserialize base-serde s)))
         ctx (server/create-server {:server-info (server/server-info "S" "1")
                                    :serde failing-serde
                                    :tools [(server/tool "t" (server/obj-schema nil {} []) (fn [_ _] "ok"))]})

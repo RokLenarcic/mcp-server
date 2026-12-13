@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -21,18 +22,18 @@
   {:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}})
 
 (defn failing-serde [fail-errors?]
-  (reify rpc/JSONSerialization
-    (json-serialize [_ value]
+  (reify ser/Serializer
+    (serialize [_ value]
       (if (and (:error value) (not fail-errors?))
-        (rpc/json-serialize serde value)
+        (ser/serialize serde value)
         (throw (ex-info "Cannot serialize response" {}))))
-    (json-deserialize [_ text] (rpc/json-deserialize serde text))))
+    (deserialize [_ text] (ser/deserialize serde text))))
 
 (defn request [method]
   {:request-method :post
    :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
    :body (ByteArrayInputStream.
-          (.getBytes (rpc/json-serialize serde {:jsonrpc "2.0" :id 7 :method method :params {}}) "UTF-8"))})
+          (.getBytes (ser/serialize serde {:jsonrpc "2.0" :id 7 :method method :params {}}) "UTF-8"))})
 
 (deftest legacy-get-accepts-a-missing-body-test
   (let [sessions (legacy/memory-sessions-store)
@@ -80,11 +81,11 @@
                        :serialization (failing-serde false)
                        :fallback-failure (failing-serde true)
                        serde)
-            serializer (reify rpc/JSONSerialization
-                         (json-serialize [_ value]
+            serializer (reify ser/Serializer
+                         (serialize [_ value]
                            (swap! during-serialization conj (count (legacy/all-sessions sessions)))
-                           (rpc/json-serialize delegate value))
-                         (json-deserialize [_ text] (rpc/json-deserialize serde text)))
+                           (ser/serialize delegate value))
+                         (deserialize [_ text] (ser/deserialize serde text)))
             result (CompletableFuture.)
             context (atom {:serde serializer
                            :dispatch {"initialize" [(fn [& _] result) :request]}})
@@ -109,11 +110,11 @@
                   :session-header? (some? (get-in resp [:headers "Mcp-Session-Id"]))
                   :transport-error? (instance? Throwable resp)}))
           (when (= outcome :serialization)
-            (is (= internal-error (rpc/json-deserialize serde (:body resp)))))
+            (is (= internal-error (ser/deserialize serde (:body resp)))))
           (when (= outcome :handler-error)
             (is (= {:jsonrpc "2.0" :id 7
                     :error {:code -32602 :message "Invalid Params" :data "Rejected"}}
-                   (rpc/json-deserialize serde (:body resp))))))
+                   (ser/deserialize serde (:body resp))))))
         (deref run 2000 ::timeout)))))
 
 (deftest post-sse-completion-test
@@ -171,7 +172,7 @@
                   :close-count @close-count :streams @(:post-streams ss)
                   :events (->> (str/split-lines (.toString os "UTF-8"))
                                (filter #(str/starts-with? % "data: "))
-                               (mapv #(rpc/json-deserialize serde (subs % 6))))})))))))
+                               (mapv #(ser/deserialize serde (subs % 6))))})))))))
 
 (deftest route-delete-cleanup-test
   (let [sessions (legacy/memory-sessions-store)
@@ -373,7 +374,7 @@
               :r1-has-sid? (some? sid1)
               :r2-status (:status r2)
               :r2-has-sid? (some? (get-in r2 [:headers "Mcp-Session-Id"]))
-              :r2-body (rpc/json-deserialize serde (:body r2))
+              :r2-body (ser/deserialize serde (:body r2))
               :stored (count (legacy/all-sessions sessions))}))
       ;; Replacing an existing session ID succeeds even at capacity.
       (is (some? (legacy/add-session sessions (legacy/get-session sessions sid1))))))

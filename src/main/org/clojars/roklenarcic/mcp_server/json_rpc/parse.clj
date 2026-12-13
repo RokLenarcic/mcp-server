@@ -161,18 +161,12 @@
    array payload is rejected with an Invalid Request error.
 
    Parameters:
-   - parsed-json: a parsed JSON value or an Exception from parsing
+   - parsed-json: a parsed JSON value
 
    Returns a Parsed record."
   [parsed-json]
-  (cond
-    (sequential? parsed-json)
+  (if (sequential? parsed-json)
     (do
       (log/debug "Rejecting JSON-RPC batch payload (not supported by MCP 2025-06-18)")
       (invalid-request "Batch requests are not supported" nil))
-
-    (instance? Exception parsed-json)
-    (parse-error parsed-json)
-
-    :else
     (parse-request parsed-json)))

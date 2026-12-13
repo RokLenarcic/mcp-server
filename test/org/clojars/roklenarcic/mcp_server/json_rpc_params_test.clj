@@ -3,6 +3,7 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (def ^:private serde (cheshire/serde {}))
@@ -15,7 +16,7 @@
                                         :serde serde
                                         :dispatch dispatch})]
      (swap! session assoc ::mcp/initialized? true)
-     (rpc/handle-parsed (rpc/parse-string (rpc/json-serialize serde message) serde)
+     (rpc/handle-parsed (rpc/parse-string (ser/serialize serde message) serde)
                         (rpc/dispatch-for (:dispatch @session) false)
                         session
                         {}))))

@@ -4,7 +4,8 @@
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse])
+            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
   (:import (java.io Closeable InputStream Reader)
            (java.nio.charset StandardCharsets)
            (java.util Collection Locale)
@@ -124,7 +125,7 @@
   "Builds a Ring response with `body` serialized as JSON."
   [status body serde]
   {:status status
-   :body (rpc/json-serialize serde body)
+   :body (ser/serialize serde body)
    :headers {"Content-Type" "application/json"}})
 
 (defn internal-error-response
@@ -139,9 +140,9 @@
   ([serde response] (serialize-response serde response (:id response)))
   ([serde response id]
    (try
-     (rpc/json-serialize serde response)
+     (ser/serialize serde response)
      (catch Exception e
-       (rpc/json-serialize serde (internal-error-response id e))))))
+       (ser/serialize serde (internal-error-response id e))))))
 
 (defn empty-resp [status]
   {:status status :body "" :headers {}})

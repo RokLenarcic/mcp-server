@@ -17,7 +17,7 @@
 
 (def serde
   "Required option for `server/create-server` (also accepted by `server/configure!`).
-   A `json-rpc/JSONSerialization` instance used for wire messages."
+   A JSON `serialization/Serializer` instance used for wire messages."
   :serde)
 
 ;; Application state & dispatch

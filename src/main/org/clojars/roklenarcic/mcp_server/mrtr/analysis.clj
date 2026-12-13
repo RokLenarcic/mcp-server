@@ -96,20 +96,27 @@
                            (visit (conj path k) v))
                          value)
       ;; PersistentQueue implements IPersistentList (list? is true) but not ISeq
-      ;; and does not round-trip as EDN.
-      (or (vector? value) (and (list? value) (seq? value)) (set? value))
+      ;; and does not round-trip as EDN. Allow finite realized seqs produced by
+      ;; variadic args (ArraySeq), (seq vec) (ChunkedSeq), and cons (Cons),
+      ;; while still rejecting LazySeq and potentially infinite seqs.
+      (or (vector? value)
+          (set? value)
+          (and (list? value) (seq? value))
+          (contains? #{clojure.lang.Cons
+                       clojure.lang.ArraySeq
+                       clojure.lang.PersistentVector$ChunkedSeq}
+                     (class value)))
       (run! (fn [[i v]] (visit (conj path i) v)) (map-indexed vector value))
       :else (throw (ex-info (str "Non-portable MRTR capture " capture " at " (pr-str path)
-                                 "; construct it after suspension or use => with process-local storage")
+                                 "; construct it after suspension, use process-local storage, or set :check-portable? false")
                             {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
                              :capture capture :path path :class (class value)})))))
 
-(defn suspend-portable [id captures requests]
+(defn- check-portable-captures! [id captures]
   (let [names (or (get-in @registry [:captures id])
                   (map #(symbol (str "capture-" %)) (range (count captures))))]
     (run! (fn [[capture value]] (portable-value! capture [] value))
-          (map vector names captures)))
-  (suspend id captures requests))
+          (map vector names captures))))
 
 (defn- string-map [m]
   (into {} (map (fn [[k v]] [(wire-key k) v])) m))
@@ -144,7 +151,7 @@
   "Runs pending steps and encodes a suspension into a provider token. A
    CompletableFuture result is finished when it completes; its value may itself
    be a pending step or another future."
-  [request provider state-binding result]
+  [request provider state-binding check-portable? result]
   (let [result (run-steps result)]
     (cond
       (instance? CompletableFuture result)
@@ -152,11 +159,13 @@
                     (reify Function
                       (apply [_ value]
                         (binding [*current-request* request]
-                          (let [r (finish request provider state-binding value)]
+                          (let [r (finish request provider state-binding check-portable? value)]
                             (if (instance? CompletableFuture r) r (CompletableFuture/completedFuture r)))))))
 
       (and (c/input-required? result) (instance? Continuation (:request-state result)))
       (let [{:keys [id captures input-keys]} (:request-state result)]
+        (when check-portable?
+          (check-portable-captures! id captures))
         (assoc result :request-state
                (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys})))
 
@@ -196,7 +205,7 @@
         [id captures input-keys] (extract-continuation! descriptor)]
     (invoke-entry id captures (decode-answers responses input-keys))))
 
-(defn- run-mrtr-request [{:keys [f provider additional-binding]} request args responses]
+(defn- run-mrtr-request [{:keys [f provider additional-binding check-portable?]} request args responses]
   (let [operation (require-operation! request)
         token (c/request-state request)]
     (binding [*current-request* request]
@@ -205,10 +214,10 @@
             result (if (nil? token)
                      (apply f args)
                      (resume-continuation provider state-binding token responses))]
-        (finish request provider state-binding result)))))
+        (finish request provider state-binding check-portable? result)))))
 
-(defn make-handler [f provider additional-binding]
-  (let [ctx {:f f :provider provider :additional-binding additional-binding}]
+(defn make-handler [f provider additional-binding check-portable?]
+  (let [ctx {:f f :provider provider :additional-binding additional-binding :check-portable? check-portable?}]
     (fn [request & args]
       (let [responses (c/input-responses request)]
         (if (or (nil? responses) (map? responses))

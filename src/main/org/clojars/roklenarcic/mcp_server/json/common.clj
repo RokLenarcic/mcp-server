@@ -1,6 +1,5 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-server.json.common
-  (:require [clojure.string :as str]
-            [clojure.tools.logging :as log])
+  (:require [clojure.string :as str])
   (:import (java.io EOFException)))
 
 (def ^:private ^:const default-max-key-cache-entries 4096)
@@ -52,12 +51,8 @@
     (when (or (nil? s) (and (instance? CharSequence s) (str/blank? s)))
       (throw (EOFException. "Expected a JSON value")))
     (parse s)
-    (catch Exception e
-      (log/debug "JSON Parse error" (ex-message e))
-      e)
     (catch Error e
       ;; Babashka does not resolve StackOverflowError as a catch type.
       (if (= "java.lang.StackOverflowError" (.getName (class e)))
-        (do (log/debug "JSON Parse error: maximum nesting depth exceeded")
-            (ex-info "JSON nesting depth exceeded" {:type :json-nesting-depth-exceeded} e))
+        (throw (ex-info "JSON nesting depth exceeded" {:type :json-nesting-depth-exceeded} e))
         (throw e)))))

@@ -15,6 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -1110,13 +1111,13 @@
           fallback-fails? [false true]]
     (testing (str {:async? async? :fallback-fails? fallback-fails?})
       (let [delegate (cheshire/serde {})
-            serde (reify rpc/JSONSerialization
-                    (json-serialize [_ response]
+            serde (reify ser/Serializer
+                    (serialize [_ response]
                       (when (and (= "first" (:id response))
                                  (or fallback-fails? (contains? response :result)))
                         (throw (ex-info "Serialization failure detail" {})))
-                      (rpc/json-serialize delegate response))
-                    (json-deserialize [_ text] (rpc/json-deserialize delegate text)))
+                      (ser/serialize delegate response))
+                    (deserialize [_ text] (ser/deserialize delegate text)))
             handler (fn [_ _ _]
                       (if async? (CompletableFuture/completedFuture {}) {}))
             dispatch (server/assoc-method (server/make-dispatch) "test/result" handler :legacy)

@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
             [org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
@@ -153,7 +154,7 @@
                    (onText [_ web-socket data last?]
                      (.append buf data)
                      (when last?
-                       (.offer inbox (rpc/json-deserialize serde (.toString buf)))
+                       (.offer inbox (ser/deserialize serde (.toString buf)))
                        (.setLength buf 0))
                      (.request web-socket 1)
                      nil)
@@ -166,7 +167,7 @@
     (run! (fn [[k v]] (.header builder k v)) headers)
     (let [^WebSocket ws @(.buildAsync builder (URI/create uri) listener)]
       {:ws ws
-       :send! (fn [m] @(.sendText ws (rpc/json-serialize serde m) true))
+       :send! (fn [m] @(.sendText ws (ser/serialize serde m) true))
        :recv! (fn [] (.poll inbox 3 TimeUnit/SECONDS))
        :closed closed
        :close! (fn [] @(.sendClose ws WebSocket/NORMAL_CLOSURE "done"))})))

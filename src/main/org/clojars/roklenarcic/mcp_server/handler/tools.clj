@@ -4,11 +4,11 @@
   This handler manages tool registration, listing, and execution."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
-            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p])
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn map->tool-message
@@ -89,7 +89,7 @@
           (let [validator (mcp/params-validator session)
                 schema (:inputSchema tool)
                 errors (when (some? schema)
-                         (p/-validate validator (mcp/serde session) schema arguments))]
+                         (schema/-validate validator schema arguments))]
             (if (seq errors)
               (do (log/debug "Tool argument validation failed:" name errors)
                   (c/invalid-params (str "Schema validation failed: " (str/join "; " errors))))

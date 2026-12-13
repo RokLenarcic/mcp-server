@@ -8,6 +8,7 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
   (:import (java.util Map$Entry)
            (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)
@@ -228,7 +229,7 @@
   (let [{:keys [serde] ::mcp/keys [send-to-client timeout-ms]} @rpc-session
         id (swap! client-req-cnt inc)
         pending-key (client-req-key rpc-session id)
-        encoded (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :id id :method method} :params params))
+        encoded (ser/serialize serde (?assoc {:jsonrpc "2.0" :id id :method method} :params params))
         now (System/currentTimeMillis)
         deadline (when timeout-ms (+' now (long timeout-ms)))
         fut (make-cancellable-future pending-key id cancel-handler)

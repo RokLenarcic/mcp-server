@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.core.protocols :as ring])
@@ -278,7 +279,7 @@
                            "mcp-method" "subscriptions/listen"}
                  :body (ByteArrayInputStream.
                         (.getBytes
-                         (rpc/json-serialize
+                         (ser/serialize
                           serde
                           {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
                            :params {:_meta {era/meta-protocol-version "2026-07-28"
@@ -434,12 +435,12 @@
                    :id 7
                    :cancel (fn [_] (swap! cancelled inc))
                    :serde (if (= outcome :serialization)
-                            (reify rpc/JSONSerialization
-                              (json-serialize [_ response]
+                            (reify ser/Serializer
+                              (serialize [_ response]
                                 (if (:error response)
-                                  (rpc/json-serialize (json/serde {}) response)
+                                  (ser/serialize (json/serde {}) response)
                                   (throw (ex-info "Serialization failed" {}))))
-                              (json-deserialize [_ _]))
+                              (deserialize [_ _]))
                             (json/serde {}))
                    :sync? sync? :keep-alive-ms 10})
             run (fn [] (ring/write-body-to-stream body nil os) nil)]

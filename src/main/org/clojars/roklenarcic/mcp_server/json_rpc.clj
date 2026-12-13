@@ -3,15 +3,11 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as p]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
   (:import (clojure.lang IDeref)
            (java.util.concurrent CompletableFuture CompletionException)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
-
-(defprotocol JSONSerialization
-  "Protocol for JSON serialization implementations."
-  (json-serialize [this o] "Serializes an object to a JSON string.")
-  (json-deserialize [this s] "Deserializes JSON to Clojure data. Returns an Exception instance on parse error."))
 
 (defn base-session
   "Creates a base server context map with core configuration.
@@ -300,7 +296,12 @@
             :else
             (invoke-resolved resolved context req-meta parsed cancelled)))))))
 
-(defn parse-string [msg serde] (-> serde (json-deserialize msg) p/object->requests))
+(defn parse-string [msg serde]
+  (try
+    (p/object->requests (ser/deserialize serde msg))
+    (catch Exception e
+      (log/debug "JSON Parse error" (ex-message e))
+      (p/parse-error e))))
 
 (defn apply-middleware
   "Applies middleware to a handler. Middleware is Reitit style vectors."
@@ -347,6 +348,6 @@
   (let [{:keys [serde] ::mcp/keys [send-to-client]} @rpc-session]
     (if send-to-client
       (do (log/debug "Sending notification:" method "with params:" (some? params))
-          (send-to-client (json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))
+          (send-to-client (ser/serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))
       (log/debug "No client transport, dropping notification:" method))
     nil))

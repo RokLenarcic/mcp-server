@@ -17,6 +17,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -622,9 +623,9 @@
                  context {::mcp/send-to-client sender} {})
         without-channel (h.modern/create-exchange
                          context {::mcp/send-to-client nil} {})
-        notification (rpc/json-serialize (charred/serde {})
-                                         {:jsonrpc "2.0" :method "notifications/progress"
-                                          :params {:progressToken "t" :progress 1}})]
+        notification (ser/serialize (charred/serde {})
+                                    {:jsonrpc "2.0" :method "notifications/progress"
+                                     :params {:progressToken "t" :progress 1}})]
     ((c/notification-sender request) "notifications/progress" {:progressToken "t" :progress 1})
     (is (= {:sent [notification] :no-channel nil}
            {:sent @sent :no-channel (c/notification-sender without-channel)}))

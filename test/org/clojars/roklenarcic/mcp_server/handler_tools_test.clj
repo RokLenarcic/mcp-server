@@ -2,12 +2,12 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
+            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as tools]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
@@ -187,11 +187,10 @@
              (tools/tools-call ctx {} {:name "meta-tool" :arguments {}}))))))
 
 (defn- mock-validator
-  [errors & {:keys [json-impl-atom schema-atom data-atom]}]
-  (reify p/SchemaValidator
-    (-validate [_ json-impl schema data]
-      (when json-impl-atom (reset! json-impl-atom json-impl))
-      (when schema-atom (reset! schema-atom schema))
+  [errors & {:keys [schema-atom data-atom]}]
+  (reify schema/SchemaValidator
+    (-validate [_ schema-map data]
+      (when schema-atom (reset! schema-atom schema-map))
       (when data-atom (reset! data-atom data))
       (seq errors))))
 
@@ -205,21 +204,19 @@
       (is (true? @called?))))
 
   (testing "Validator returns nil (valid) → tool handler is invoked"
-    (let [ctx (atom {:serde :test-serde})
+    (let [ctx (atom {})
           called? (atom false)
-          json-impl-got (atom nil)
           schema-got (atom nil)
           data-got (atom nil)
           validator (mock-validator nil
-                                    :json-impl-atom json-impl-got
                                     :schema-atom schema-got
                                     :data-atom data-got)]
       (server/add-tool ctx (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
                                         (fn [_ _] (reset! called? true) "ok") :description "desc"))
       (server/configure! ctx {:params-validator validator})
       (tools/tools-call ctx {} {:name "t" :arguments {:x 42}})
-      (is (= {:called? true :serde :test-serde :has-x? true :data {:x 42}}
-             {:called? @called? :serde @json-impl-got :has-x? (contains? (:properties @schema-got) :x) :data @data-got}))))
+      (is (= {:called? true :has-x? true :data {:x 42}}
+             {:called? @called? :has-x? (contains? (:properties @schema-got) :x) :data @data-got}))))
 
   (testing "Validator returns errors → invalid-params returned, handler not called"
     (let [ctx (atom {})
@@ -255,8 +252,9 @@
 
 (deftest tools-call-schema-validation-exception-test
   (let [called? (atom false)
+        serde (charred/serde {})
         ctx (doto (server/create-server {:server-info (server/server-info "Test" "1")
-                                         :serde (charred/serde {})})
+                                         :serde serde})
               (swap! assoc ::mcp/initialized? true))
         dispatch (rpc/dispatch-for (:dispatch @ctx) false)
         invoke (fn [validator expose?]
@@ -265,8 +263,8 @@
                  (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
                                              :params {:name "t" :arguments {}}}
                                             dispatch ctx {})))
-        exploding (reify p/SchemaValidator
-                    (-validate [_ _ _ _]
+        exploding (reify schema/SchemaValidator
+                    (-validate [_ _ _]
                       (throw (ex-info "boom" {:reason :test}))))]
     (server/add-tool ctx (server/tool "t" {:type "object" :required "invalid"}
                                       (fn [_ _] (reset! called? true) "ok") :description "desc"))
@@ -274,8 +272,8 @@
                                               (invoke validator expose?))
       exploding false "Internal server error"
       exploding true  "boom"
-      (harrel/validator) false "Internal server error"
-      (harrel/validator) true  #"^Invalid JSON Schema: ")
+      (harrel/validator serde) false "Internal server error"
+      (harrel/validator serde) true  #"^Invalid JSON Schema: ")
     (is (false? @called?))))
 
 (deftest tools-call-arguments-shape-test
@@ -293,8 +291,8 @@
       (is (= [{}] @seen)))
 
     (testing "an empty error list from the validator is not a failure"
-      (server/configure! ctx {:params-validator (reify p/SchemaValidator
-                                                  (-validate [_ _ _ _] []))})
+      (server/configure! ctx {:params-validator (reify schema/SchemaValidator
+                                                  (-validate [_ _ _] []))})
       (tools/tools-call ctx {} {:name "t" :arguments {:x 1}})
       (is (= [{} {:x 1}] @seen)))))
 

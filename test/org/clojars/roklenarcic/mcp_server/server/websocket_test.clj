@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws])
@@ -21,8 +22,8 @@
            era/meta-client-capabilities {}}
           extra)))
 
-(defn- encode [m] (rpc/json-serialize serde m))
-(defn- decode [s] (rpc/json-deserialize serde s))
+(defn- encode [m] (ser/serialize serde m))
+(defn- decode [s] (ser/deserialize serde s))
 
 (defn- make-template
   ([] (make-template {}))
@@ -209,12 +210,12 @@
         roots-fut-ref (atom nil)
         {:keys [conn decoded send!]} (harness ctx)]
     (swap! ctx assoc :serde
-           (reify rpc/JSONSerialization
-             (json-serialize [_ value]
+           (reify ser/Serializer
+             (serialize [_ value]
                (when (= "roots/list" (:method value))
                  ((:on-close conn)))
                (encode value))
-             (json-deserialize [_ text] (decode text))))
+             (deserialize [_ text] (decode text))))
     (add-roots-tool! ctx roots-fut-ref)
     (initialize-legacy! send!)
     (send! {:jsonrpc "2.0" :id 2 :method "tools/call" :params {:name "ask-roots" :arguments {}}})
@@ -654,9 +655,9 @@
   (let [in-exec (Executors/newSingleThreadExecutor)
         parse-threads (atom [])
         reply-dispatch-thread (promise)
-        tracking-serde (reify rpc/JSONSerialization
-                         (json-serialize [_ v] (encode v))
-                         (json-deserialize [_ s]
+        tracking-serde (reify ser/Serializer
+                         (serialize [_ v] (encode v))
+                         (deserialize [_ s]
                            (swap! parse-threads conj (Thread/currentThread))
                            (decode s)))
         dispatch (server/make-dispatch
@@ -757,9 +758,9 @@
             roots-fut (atom nil)
             parse-thread (promise)
             caller (Thread/currentThread)
-            tracking-serde (reify rpc/JSONSerialization
-                             (json-serialize [_ v] (encode v))
-                             (json-deserialize [_ s]
+            tracking-serde (reify ser/Serializer
+                             (serialize [_ v] (encode v))
+                             (deserialize [_ s]
                                (let [message (decode s)]
                                  (when (contains? (:result message) :roots)
                                    (deliver parse-thread (Thread/currentThread)))

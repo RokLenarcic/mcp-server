@@ -4,6 +4,7 @@
    and server lifecycle management."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
@@ -20,8 +21,8 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -428,13 +429,11 @@
   info)
 
 (defn- check-serde! [serde]
-  (when-not (satisfies? rpc/JSONSerialization serde)
-    (throw (ex-info ":serde must satisfy json-rpc/JSONSerialization" {:serde serde})))
-  serde)
+  (ser/check-json-serializer! serde ":serde"))
 
 (defn- check-params-validator! [v]
-  (when (and (some? v) (not (satisfies? p/SchemaValidator v)))
-    (throw (ex-info ":params-validator must satisfy protocol/SchemaValidator or be nil"
+  (when (and (some? v) (not (satisfies? schema/SchemaValidator v)))
+    (throw (ex-info ":params-validator must satisfy mcp-schema/SchemaValidator or be nil"
                     {:params-validator v})))
   v)
 
@@ -530,7 +529,7 @@
 
    Required keys:
    - `:server-info` — map created with `server/server-info`
-   - `:serde`       — `json-rpc/JSONSerialization` instance
+   - `:serde`       — JSON `serialization/Serializer` instance
 
    Optional configuration keys:
    - `:state`                      — application state: a map/record (wrapped in an

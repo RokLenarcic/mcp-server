@@ -115,11 +115,12 @@ default if omitted), and remains uncompleted otherwise.
 
 ## Serialization
 
-- JSON adapters implement both `json-rpc/JSONSerialization`
-  (`json-serialize`/`json-deserialize`) and the generic
-  `serialization/Serialization` protocol. Custom JSON serializers need only
-  `JSONSerialization`; `serialization/Serialization` is used for request state
-  and other non-JSON-RPC payloads.
+- All JSON and non-JSON adapters implement the single
+  `org.clojars.roklenarcic.mcp-server.serialization/Serializer` protocol
+  (`serialize` / `deserialize`), throwing on parse failure. Built-in non-JSON
+  serializers (`serialization.edn`, `serialization.fast-edn`,
+  `serialization.nippy`) are rejected if accidentally passed as `:serde` to
+  `server/create-server` or `harrel/validator`.
 - Built-in JSON adapters now only keywordize simple ASCII identifier keys
   (`[A-Za-z_][A-Za-z0-9_-]*`) when decoding. Reverse-DNS `_meta` / extension
   keys (e.g. `"io.modelcontextprotocol/..."`, `"com.example/trace-id"`) and

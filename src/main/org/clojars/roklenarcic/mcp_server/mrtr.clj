@@ -22,7 +22,7 @@
 
    Because this reads a dynamic binding, call it in the round where you need
    it rather than capturing the returned request (or its cancellation/progress
-   hooks) across `=>` or `=*>`. When handing work off to another thread (such as
+   hooks) across `=>`. When handing work off to another thread (such as
    `CompletableFuture/supplyAsync` or `.thenApplyAsync`), propagate the binding
    with `bound-fn`, `mrtr/with-request`, or capture the value locally within
    that single round."
@@ -33,10 +33,28 @@
   "Evaluates `body` with `request` bound as `(current-request)`. Useful when
    calling a `mrtr/defn` directly in unit tests or propagating a round's request
    into an async callback on another thread. Like `binding`, cannot wrap a
-   suspension (`=>` / `=*>`)."
+   suspension (`=>`)."
   [request & body]
   `(binding [runtime/*current-request* ~request]
      ~@body))
+
+(def ^:private handler-option-keys
+  #{:provider :additional-binding :check-portable?})
+
+(clojure.core/defn- validate-handler-opts! [opts]
+  (when (some? opts)
+    (when-not (map? opts)
+      (throw (ex-info "mrtr/handler expects an options map" {:opts opts})))
+    (let [unknown (remove handler-option-keys (keys opts))]
+      (when (seq unknown)
+        (throw (ex-info (str "Unknown mrtr/handler option(s): " (pr-str (vec unknown)))
+                        {:unknown (vec unknown)}))))
+    (when-some [ab (:additional-binding opts)]
+      (when-not (ifn? ab)
+        (throw (ex-info ":additional-binding must be a function or nil" {:additional-binding ab}))))
+    (when-some [cp (:check-portable? opts)]
+      (when-not (boolean? cp)
+        (throw (ex-info ":check-portable? must be a boolean or nil" {:check-portable? cp}))))))
 
 (clojure.core/defn handler
   "Adapts a function `(fn [& args] result)`—typically defined with `mrtr/defn`—
@@ -49,41 +67,45 @@
    is a terminal adapter, place standard `[request & args]` middleware (auth,
    logging, rate limiting) outside `(mrtr/handler ...)`.
 
-   With one argument, uses a process-local memory KV provider (15-minute TTL,
-   10000 entries). Its store is `::store` in function metadata; call
-   `request-state/cleanup!` periodically. Captures may be arbitrary objects.
-   Note: the 1-arity memory store is shared across all callers of this handler,
-   so one client invoking the initial step repeatedly can fill its capacity and
-   block other users until expiry. For multi-tenant or public HTTP endpoints,
-   prefer a stateless provider (e.g. `request-state/aes-gcm-provider` with
-   `mrtr/=*>`) or a custom `request-state/KVStore` enforcing per-user limits
-   using `:binding` from `additional-binding`.
-
-   With two arguments, uses the supplied StateProvider. Serialization-backed
-   providers require serializable captures and the same definitions on every
-   server that resumes tokens. Continuations are ephemeral, not durable workflows.
-
-   With three arguments, `additional-binding` receives `(request & args)` once
-   per invocation and returns a value (e.g. a map) that must remain equal across
-   retries. Read verified caller identity from auth middleware in
-   `core/transport-meta`, not client-controlled `core/request-meta`
-   (`params._meta`); if identity is required, fail when it is missing rather
-   than binding all unauthenticated callers to nil. Tokens are automatically
-   bound to the dispatched operation (from `mcp/operation` in
-   `core/transport-meta`). Arguments are not compared automatically; captures
-   preserve original values.
+   Options map (all keys optional):
+   - :provider - `request-state/StateProvider` used to emit and recall
+     continuation tokens. Defaults to a process-local memory KV provider
+     (15-minute TTL, 10000 entries). Construct and pass `(request-state/kv-provider store)`
+     directly when you need to manage store capacity or call `request-state/cleanup!`.
+     Note: the default memory store is shared across all callers of this handler,
+     so one client invoking the initial step repeatedly can fill its capacity and
+     block other users until expiry. For multi-tenant or public HTTP endpoints,
+     prefer a stateless provider (e.g. `request-state/aes-gcm-provider`) or a
+     custom `request-state/KVStore` enforcing per-user limits using `:binding`
+     from `:additional-binding`.
+   - :additional-binding - `(fn [request & args] ...)` called once per
+     invocation; must return a value that stays equal across retries. Read
+     verified caller identity from auth middleware in `core/transport-meta`,
+     not client-controlled `core/request-meta` (`params._meta`); if identity is
+     required, fail when it is missing rather than binding all unauthenticated
+     callers to nil. Tokens are automatically bound to the dispatched operation
+     (from `mcp/operation` in `core/transport-meta`).
+   - :check-portable? - boolean controlling plain-data capture validation at
+     suspension time. Defaults to `(request-state/serialized? provider)` (true
+     for signed/encrypted providers, false for in-memory `kv-provider`). Set
+     true to verify portability even with an in-memory store, or false to opt
+     out when using a serializer configured for custom types.
 
    Retries invoke the continuation instead of the initial function. Missing
    input responses bind to nil; decline/cancel remain ordinary result maps.
    No inputs are automatically reissued or accumulated. Invalid tokens fail
    without restarting. Tokens are reusable until expiry. Plain values and
    CompletableFuture results work on initial and resumed invocations."
-  ([f]
-   (let [store (state/memory-store)]
-     (with-meta (handler f (state/kv-provider store nil)) {::store store})))
-  ([f provider] (handler f provider nil))
-  ([f provider additional-binding]
-   (runtime/make-handler f provider additional-binding)))
+  ([f] (handler f nil))
+  ([f opts]
+   (validate-handler-opts! opts)
+   (let [provider (or (:provider opts) (state/kv-provider (state/memory-store)))
+         _ (when-not (satisfies? state/StateProvider provider)
+             (throw (ex-info ":provider must satisfy request-state/StateProvider" {:provider provider})))
+         check-portable? (if (some? (:check-portable? opts))
+                           (:check-portable? opts)
+                           (boolean (state/serialized? provider)))]
+     (runtime/make-handler f provider (:additional-binding opts) check-portable?))))
 
 (defmacro =>
   "Suspend for client input within mrtr/defn. Takes a map of string or keyword
@@ -95,12 +117,19 @@
 
    Ordinary expressions, let, letfn bodies, do, if/case and loop/recur may
    contain suspension. Locals and intermediate expression values are saved
-   automatically, including var values and callees evaluated before
-   suspension. Inline fn and #'var expressions are not saved; they are
-   evaluated after suspension, capturing their free locals instead. Captures
-   must round-trip through the chosen provider. Locals surrounding the
-   definition are captured too, preserving their values when the definition
-   is evaluated again.
+   automatically. Direct global Var reads in an enclosing expression (such as
+   global callees and function arguments) are late-bound on resume; use a `let`
+   binding to snapshot a Var's value before suspending. Inline `fn` and `#'var`
+   expressions are not saved; they are evaluated after suspension, capturing
+   their free locals instead. Locals surrounding the definition are captured
+   too, preserving their values when the definition is evaluated again.
+
+   When `:check-portable?` is enabled on `mrtr/handler` (the default for
+   serialization-backed providers), captures are validated at suspension time
+   against plain portable data: nil, booleans, strings, characters, keywords,
+   symbols, standard Clojure numbers, and maps, vectors, lists, and sets of
+   those values. Records, functions, lazy sequences, queues, and other objects
+   are rejected with `::non-portable-capture` including capture name and path.
 
    Inferred type hints of saved values are kept, so interop on them does not
    reflect. A provider must therefore preserve their classes: a lossy
@@ -113,28 +142,10 @@
    function after a suspension. Ordinary helper calls do not suspend their
    callers."
   [requests]
-  ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/expand-suspension) requests false))
-
-(defmacro =*>
-  "Checked, data-only suspension within mrtr/defn, with the same map-in/map-out
-   interface as =>. Direct global Var reads in an enclosing expression are
-   deferred across this suspension, including global callees and function
-   arguments. Explicit locals and computed values retain their evaluated values.
-
-   Captures are checked at suspension time, even with memory storage. Allowed:
-   nil, booleans, strings, characters, keywords, symbols, standard Clojure numbers,
-   maps, vectors, lists and sets containing only these values. Records, functions,
-   lazy sequences and other objects are rejected with capture name and path.
-   Metadata and concrete collection identity are not part of this contract.
-   Choose a serializer that preserves the types you use; JSON is lossy.
-
-   A global reference spanning both => and =*> in one expression is rejected;
-   use let to separate the boundaries. Other control-flow restrictions match =>."
-  [requests]
-  ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/expand-suspension) requests true))
+  ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/expand-suspension) requests))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/defn} defn
-  "Defines a function containing => or =*> continuations with automatic lexical capture.
+  "Defines a function containing => continuations with automatic lexical capture.
    Accepts core/defn declarations and arities, except return type hints.
    Primitive parameter hints are supported. Generated continuations register
    when the namespace loads, including AOT loading, so another process can resume

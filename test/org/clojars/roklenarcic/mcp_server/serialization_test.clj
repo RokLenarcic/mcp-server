@@ -12,6 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
             [org.clojars.roklenarcic.mcp-server.serialization.fast-edn :as fast-edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
+            [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]))
 
 (def value {:a 1 :b "x" :c [1 2 {:d #{:e}}] :f nil :g 1.5 :h 'sym :i false})
@@ -20,16 +21,24 @@
   {:babashka (babashka/serde {}) :charred (charred/serde {}) :cheshire (cheshire/serde {})
    :clj-data (clj-data/serde {}) :jsonista (jsonista/serde {})})
 
-(deftest dual-json-protocol-test
-  (doseq [[_ serde] json-adapters]
-    (let [v {:text "hello" :items [1 false nil]}
-          encoded (rpc/json-serialize serde v)]
-      (is (= {:protocols [true true] :same-output? true :decoded [v v] :parse-errors [true true]}
-             {:protocols [(satisfies? rpc/JSONSerialization serde) (satisfies? ser/Serialization serde)]
-              :same-output? (= encoded (ser/serialize serde v))
-              :decoded [(rpc/json-deserialize serde encoded) (ser/deserialize serde encoded)]
-              :parse-errors [(instance? Exception (rpc/json-deserialize serde "{\"a\""))
-                             (instance? Exception (ser/deserialize serde "{\"a\""))]})))))
+(deftest json-protocol-test
+  (doseq [[adapter serde] json-adapters]
+    (testing (name adapter)
+      (let [v {:text "hello" :items [1 false nil]}
+            encoded (ser/serialize serde v)]
+        (is (= {:serializer? true :decoded v :throws? true}
+               {:serializer? (satisfies? ser/Serializer serde)
+                :decoded (ser/deserialize serde encoded)
+                :throws? (try (ser/deserialize serde "{\"a\"") false
+                              (catch Exception _ true))}))))))
+
+(deftest non-json-serializers-rejected-as-server-serde-test
+  (are [serde] (thrown? clojure.lang.ExceptionInfo
+                        (server/create-server {:server-info (server/server-info "t" "1")
+                                               :serde serde}))
+    (edn/serde)
+    (fast-edn/serde)
+    (nippy/serde)))
 
 (deftest json-preserves-namespaces-test
   (doseq [[adapter serde] json-adapters]
@@ -104,7 +113,7 @@
                   :x-mcp-header "v"}]
     (doseq [[adapter serde] json-adapters]
       (testing (name adapter)
-        (let [decoded (rpc/json-deserialize serde raw-json)]
+        (let [decoded (ser/deserialize serde raw-json)]
           (is (= {:decoded expected
                   :edn-round-trip expected
                   :fast-edn-round-trip expected}
@@ -114,7 +123,7 @@
 
 (deftest json-key-fn-override-test
   (let [raw "{\"city\":\"Paris\",\"io.modelcontextprotocol/ui\":1}"]
-    (are [serde expected] (= expected (rpc/json-deserialize serde raw))
+    (are [serde expected] (= expected (ser/deserialize serde raw))
       (charred/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
       (charred/serde {:key-fn keyword}) {:city "Paris" :io.modelcontextprotocol/ui 1}
       (clj-data/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
@@ -141,36 +150,40 @@
             value {:example/city "Malmö"}
             codec (make-serde opts)]
         (is (= ["{\"example/city\":\"Malmö\"}" value "{\"city\":\"Malmö\"}"]
-               [(rpc/json-serialize codec value)
-                (rpc/json-deserialize codec "{\"example/city\":\"Malmö\"}")
-                (rpc/json-serialize (make-serde (assoc opts :encode-key-fn name)) value)]))))))
+               [(ser/serialize codec value)
+                (ser/deserialize codec "{\"example/city\":\"Malmö\"}")
+                (ser/serialize (make-serde (assoc opts :encode-key-fn name)) value)]))))))
 
 (deftest json-parse-edge-cases-test
   (doseq [[adapter serde] json-adapters]
     (testing (name adapter)
-      (are [input] (instance? Exception (rpc/json-deserialize serde input))
+      (are [input] (thrown? Exception (ser/deserialize serde input))
         nil "" " \n\r\t" "[1," "{\"k\":")
-      (is (= [nil "" []] (mapv #(rpc/json-deserialize serde %) [" null " "\"\"" "[]"]))))))
+      (is (= [nil "" []] (mapv #(ser/deserialize serde %) [" null " "\"\"" "[]"]))))))
 
-(deftest charred-catches-key-conversion-exceptions-test
+(deftest charred-propagates-key-conversion-exceptions-and-parse-string-handles-them-test
   (let [failure (IllegalArgumentException. "bad key")
         serde (charred/serde {:key-fn (fn [_] (throw failure))})]
-    (is (identical? failure (rpc/json-deserialize serde "{\"x\":1}")))))
+    (is (= [true :error -32700 "bad key"]
+           [(try (ser/deserialize serde "{\"x\":1}") false
+                 (catch Exception e (identical? failure e)))
+            (:item-type (rpc/parse-string "{\"x\":1}" serde))
+            (get-in (rpc/parse-string "{\"x\":1}" serde) [:error :code])
+            (get-in (rpc/parse-string "{\"x\":1}" serde) [:error :data])]))))
 
-(deftest json-only-implementation-test
+(deftest custom-serializer-implementation-test
   (let [delegate (charred/serde {})
-        serde (reify rpc/JSONSerialization
-                (json-serialize [_ value] (rpc/json-serialize delegate value))
-                (json-deserialize [_ text] (rpc/json-deserialize delegate text)))]
-    (is (= {:generic? false :method "tools/list" :response {:ok true} :notification {:method "notifications/test"}}
-           {:generic? (satisfies? ser/Serialization serde)
-            :method (:method (rpc/parse-string "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" serde))
-            :response (rpc/json-deserialize serde (:body (http-util/json-resp 200 {:ok true} serde)))
+        serde (reify ser/Serializer
+                (serialize [_ value] (ser/serialize delegate value))
+                (deserialize [_ text] (ser/deserialize delegate text)))]
+    (is (= {:method "tools/list" :response {:ok true} :notification {:method "notifications/test"}}
+           {:method (:method (rpc/parse-string "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" serde))
+            :response (ser/deserialize serde (:body (http-util/json-resp 200 {:ok true} serde)))
             :notification (let [sent (atom nil)]
                             (rpc/send-notification (atom {:serde serde
                                                           :org.clojars.roklenarcic.mcp-server/send-to-client #(reset! sent %)})
                                                    "notifications/test" nil)
-                            (select-keys (rpc/json-deserialize serde @sent) [:method]))}))))
+                            (select-keys (ser/deserialize serde @sent) [:method]))}))))
 
 (deftest round-trip-test
   (are [serde] (= value (ser/deserialize serde (ser/serialize serde value)))
@@ -180,7 +193,8 @@
 
 (deftest nil-value-test
   (doseq [serde (concat (vals json-adapters) [(edn/serde) (fast-edn/serde) (nippy/serde)])]
-    (is (= [true nil] [(instance? Exception (ser/deserialize serde nil))
+    (is (= [true nil] [(try (ser/deserialize serde nil) false
+                            (catch Exception _ true))
                        (ser/deserialize serde (ser/serialize serde nil))]))))
 
 (deftest nippy-base64url-test
@@ -212,7 +226,7 @@
            (ser/deserialize (charred/serde {}) (ser/serialize (charred/serde {}) {:a 1 :c [1 2 {:d #{:e}}]}))))))
 
 (deftest malformed-input-test
-  (are [serde s] (instance? Exception (ser/deserialize serde s))
+  (are [serde s] (thrown? Exception (ser/deserialize serde s))
     (edn/serde) "{:a"
     (fast-edn/serde) "{:a"
     (nippy/serde) "not-nippy"
@@ -222,7 +236,6 @@
 (deftest edn-nil-opts-test
   (is (= {:a 1} (ser/deserialize (edn/serde nil) "{:a 1}"))))
 
-(deftest deeply-nested-edn-returns-a-parse-exception-test
-  (let [nested (str (apply str (repeat 50000 "[")) (apply str (repeat 50000 "]")))
-        result (ser/deserialize (edn/serde) nested)]
-    (is (instance? Exception result))))
+(deftest deeply-nested-edn-throws-parse-exception-test
+  (let [nested (str (apply str (repeat 50000 "[")) (apply str (repeat 50000 "]")))]
+    (is (thrown? clojure.lang.ExceptionInfo (ser/deserialize (edn/serde) nested)))))

@@ -3,7 +3,7 @@
   (:require ["@modelcontextprotocol/ext-apps" :refer [App]]
             [org.clojars.roklenarcic.mcp-apps.opening :as opening]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
-            [org.clojars.roklenarcic.mcp-apps.schema :as schema]))
+            [org.clojars.roklenarcic.mcp-schema :as schema]))
 
 (def ^:private events
   {:tool-input "toolinput"

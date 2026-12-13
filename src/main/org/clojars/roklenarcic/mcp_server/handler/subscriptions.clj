@@ -26,6 +26,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (java.util LinkedHashMap Map$Entry)
            (java.util.concurrent CompletableFuture ConcurrentHashMap Executor)
@@ -79,9 +80,9 @@
    :accepted (if (instance? clojure.lang.IDeref accepted) @accepted accepted)})
 
 (defn- serialize-notification [serde subscription-id method params]
-  (rpc/json-serialize serde {:jsonrpc "2.0"
-                             :method method
-                             :params (assoc-in (or params {}) [:_meta era/meta-subscription-id] subscription-id)}))
+  (ser/serialize serde {:jsonrpc "2.0"
+                        :method method
+                        :params (assoc-in (or params {}) [:_meta era/meta-subscription-id] subscription-id)}))
 
 (defn- clear-listener-closed!
   [{:keys [^LinkedHashMap pending state scheduled?] :as listener}]

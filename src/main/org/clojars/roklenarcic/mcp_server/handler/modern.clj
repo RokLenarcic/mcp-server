@@ -20,6 +20,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -38,7 +39,7 @@
                     (.copy fut))
         send (fn [method params]
                (when sender
-                 (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
+                 (sender (ser/serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
         transport-meta (rpc/sanitize-transport-meta req-meta)]
     (reify c/Request

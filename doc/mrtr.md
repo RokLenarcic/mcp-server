@@ -42,7 +42,7 @@ MCP handler with `mrtr/handler`:
   on either the initial call or a retry (throws `::mrtr/no-current-request`
   when called outside an active invocation). Call it in the round where you
   need it—do not capture the returned request or its per-round hooks
-  (`cancelled-future`, `notification-sender`, etc.) across `=>` or `=*>`.
+  (`cancelled-future`, `notification-sender`, etc.) across `=>`.
 - `inputResponses` must be an object, `null`, or omitted. Missing answers become
   `nil`, and unexpected response keys are ignored. Decline and cancel responses
   are ordinary maps—inspect them and decide how to proceed (or prompt again
@@ -91,18 +91,18 @@ Arbitrary Clojure/JVM values and closures can be captured with `=>`.
 
 Expired entries are evicted lazily on lookup and during periodic automatic
 sweeps on writes (`:cleanup-interval-ms`, default 1000 ms). No background thread
-is started, so call `request-state/cleanup!` explicitly if an idle store needs
-reclaiming (or configure a custom `memory-store`):
+is started; pass your own `memory-store` via `request-state/kv-provider` when
+you want to configure capacity/TTL or call `request-state/cleanup!` explicitly:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.request-state :as rs])
 
-(rs/cleanup! (::mrtr/store (meta booking-handler)))
-
-;; Or configure capacity, cleanup throttle, and TTL explicitly:
 (def store (rs/memory-store {:max-entries 1000 :cleanup-interval-ms 1000}))
 (def booking-handler
-  (mrtr/handler book-flight (rs/kv-provider store {:ttl-ms 600000})))
+  (mrtr/handler book-flight {:provider (rs/kv-provider store {:ttl-ms 600000})}))
+
+;; Reclaim idle expired entries when needed:
+(rs/cleanup! store)
 ```
 
 ### Serialized Tokens & Multiple Servers
@@ -123,7 +123,7 @@ For a single process where restarting may reset in-flight flows, start with
 (def states
   (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
 
-(def booking-handler (mrtr/handler book-flight states))
+(def booking-handler (mrtr/handler book-flight {:provider states}))
 ```
 
 Use a **shared persistent key** when retries can land on a different server
@@ -141,10 +141,12 @@ Use a **key ring** when you also need zero-downtime key rotation (see
 
 HMAC and Ed25519 tokens are signed but readable by the client; AES-GCM encrypts
 them. `rs/aes-key` accepts 16 or 32 bytes (or `:auto` for a random AES-128 key),
-and `rs/hmac-key` accepts a string or byte array of at least 32 bytes (or
-`:auto` for a random 256-bit key). `rs/generate-aes-key` defaults to 128 bits;
-use `(rs/generate-aes-key 256)` to opt in to AES-256. EDN and Nippy preserve
-more Clojure types than JSON (which is lossy for keywords, symbols, sets, etc.).
+`rs/hmac-key` accepts a string or byte array of at least 32 bytes (or `:auto`
+for a random 256-bit key), and `rs/ed25519-provider` accepts `:auto`, a
+`java.security.KeyPair` (e.g. from `rs/ed25519-key-pair`), or a key-ring map.
+`rs/generate-aes-key` defaults to 128 bits; use `(rs/generate-aes-key 256)` to
+opt in to AES-256. EDN and Nippy preserve more Clojure types than JSON (which
+is lossy for keywords, symbols, sets, etc.).
 
 Token-size, expiry, and replay behavior:
 
@@ -165,35 +167,33 @@ Token-size, expiry, and replay behavior:
 
 ### Key Rotation & Nonce Limits
 
-To rotate persistent keys without breaking in-flight retries, pass a key-ring
-map with an active `:kid` (1–64 ASCII letters, digits, underscores, or hyphens)
-and all currently accepted keys:
+Single-key and `:auto` providers embed the default key ID `"default"`
+(`rs/default-kid`), so upgrading from a single persistent key to a key ring
+rotates with **zero invalidated in-flight tokens**:
 
 ```clojure
 (def states
   (rs/aes-gcm-provider
-    {:kid "k2" :keys {"k1" old-aes-key "k2" new-aes-key}}
+    {:kid "k2" :keys {"default" old-aes-key "k2" new-aes-key}}
     {:serializer (edn/serde) :ttl-ms 600000}))
 
-;; Ed25519 ring (omit both :kid and :private-key for a verify-only ring):
+;; Ed25519 ring:
 (def ed-states
   (rs/ed25519-provider
     {:kid "k2"
      :private-key new-private-key
-     :public-keys {"k1" old-public-key "k2" new-public-key}}
+     :public-keys {"default" old-public-key "k2" new-public-key}}
     {:serializer (edn/serde)}))
 ```
 
-Each token embeds its key ID and authenticates it with the signature or GCM
-associated data; recall selects strictly that key and treats unknown IDs as
-`:verification-failed`. Single-key and `:auto` providers use an empty key ID, so
-switching from a single key to a key ring invalidates in-flight tokens—start
-with a one-key ring if you plan to rotate later.
+Each token embeds its key ID (1–64 ASCII letters, digits, underscores, or
+hyphens) and authenticates it with the signature or GCM associated data; recall
+selects strictly that key and treats unknown IDs as `:verification-failed`.
 
 For a rolling rotation:
 
 1. Distribute the new key in `:keys` / `:public-keys` to all readers while
-   writers still emit under the old `:kid`.
+   writers still emit under the old `:kid` (or `"default"`).
 2. Switch writers to the new `:kid` once every reader accepts it.
 3. Retain retired keys until the last token issued with them has expired
    (remove a compromised key immediately instead of waiting for expiry).
@@ -202,29 +202,34 @@ With random 96-bit AES-GCM nonces, rotate well before `2^32` encryptions under a
 single key, counting all writers sharing that key. AES-128 and AES-256 keys can
 be mixed in the same ring.
 
-For serialized storage, prefer **`mrtr/=*>`** over `mrtr/=>`:
+### Globals and Portable Captures
+
+With `mrtr/=>`:
 
 ```clojure
 (mrtr/defn describe-items [config]
   (let [prefix (compute-prefix config)]
-    (str prefix (mapv inc (:items (mrtr/=*> {:items (items-input)}))))))
+    (str prefix (mapv inc (:items (mrtr/=> {:items (items-input)}))))))
 ```
 
-| Macro | Globals in enclosing expression | Captured values |
-| --- | --- | --- |
-| `=>` | Evaluated before suspension and captured (including functions) | Unrestricted; provider must support them |
-| `=*>` | Direct global Var references resolve after resumption | Checked plain data only |
-
-With `=*>`:
-
-- Direct global references (`str`, `mapv`, `inc`, or data vars) are not
-  serialized; they resolve again after resumption. Use a `let` binding when you
-  want to snapshot a var's value before suspending (like `prefix` above).
-- Every captured value is validated at suspension time (even with memory
-  storage). Allowed types are `nil`, booleans, strings, characters, keywords,
-  symbols, standard Clojure numbers, and maps, vectors, lists, and sets of those
-  values. Records, queues, lazy sequences, functions, Vars, and other objects
-  are rejected with `::mrtr/non-portable-capture`.
+- **Direct global references** (`str`, `mapv`, `inc`, or data vars) in an
+  enclosing expression are late-bound after resumption rather than captured.
+  Use a `let` binding when you want to snapshot a var's value before suspending
+  (like `prefix` above).
+- **Portable capture validation** is controlled by `:check-portable?` on
+  `mrtr/handler`, which defaults to `(request-state/serialized? provider)` —
+  `true` for `hmac-provider`, `ed25519-provider`, and `aes-gcm-provider`, and
+  `false` for in-memory `kv-provider`.
+- When enabled, every captured value is validated at suspension time. Allowed
+  types are `nil`, booleans, strings, characters, keywords, symbols, standard
+  Clojure numbers, and maps, vectors, lists, concrete realized seqs (such as
+  variadic rest args), and sets of those values. Records, queues, lazy
+  sequences, functions, Vars, and other objects are rejected with
+  `::mrtr/non-portable-capture`.
+- Pass `{:check-portable? true}` with the default memory store to catch
+  non-portable captures in development/tests, or `{:check-portable? false}` on
+  a serialized provider when using custom EDN readers or Nippy serializable
+  types.
 
 Keep captured data focused, and note that continuations are ephemeral rather
 than durable workflows: all servers must run the same definitions, and deploying
@@ -236,11 +241,11 @@ Continuation tokens are automatically bound to the MCP operation (method plus
 tool/prompt name or resource URI), so a token cannot be replayed against a
 different operation.
 
-When your server authenticates users, define a reusable `additional-binding`
-callback and pass it as the third argument to `mrtr/handler` across your
-tools, prompts, and resources. It receives `(request & args)` once per
-invocation and must return a value that stays equal across retries (mismatches
-fail with `:binding-mismatch`).
+When your server authenticates users, define a reusable `:additional-binding`
+callback and pass it in the options map to `mrtr/handler` across your tools,
+prompts, and resources. It receives `(request & args)` once per invocation and
+must return a value that stays equal across retries (mismatches fail with
+`:binding-mismatch`).
 
 Read verified caller identity attached by your auth middleware from
 `core/transport-meta` (the Ring request map on HTTP)—**never** from
@@ -257,7 +262,7 @@ all unauthenticated callers to the same value):
      :tenant (:tenant principal)}))
 
 (defn bound-mrtr-handler [f]
-  (mrtr/handler f states caller-binding))
+  (mrtr/handler f {:provider states :additional-binding caller-binding}))
 
 (def booking-handler (bound-mrtr-handler book-flight))
 (def cancel-handler (bound-mrtr-handler cancel-flight))
@@ -297,20 +302,17 @@ testing notes.
 
 - **Request map keys:** Keys must be strings or keywords and unique after
   conversion to strings (`:x` and `"x"` cannot appear in the same request map).
-- **Mixing `=>` and `=*>`:** Both can be used in the same function, but a direct
-  global reference spanning both in a single expression fails compilation with
-  `::mrtr/mixed-suspension`; split the expression with `let`.
-- **`=*>`, metadata, and errors:** Collection metadata and concrete collection
-  identity are not part of the `=*>` contract. Capture errors carry `:capture`,
-  `:path`, and `:class` in `ex-data`.
+- **Portable check, metadata, and errors:** Collection metadata and concrete
+  collection identity are not part of the portable capture contract. Capture
+  errors carry `:capture`, `:path`, and `:class` in `ex-data`.
 - **Surrounding locals:** `mrtr/defn` inside a `let` captures referenced outer
   locals into each token; redefining the function with different outer locals
   does not alter in-flight flows.
-- **Unrestricted `=>` across JVMs:** If you need closures/objects with `=>`
-  across JVMs, running identical AOT artifacts with Nippy's Java serialization
-  allowlist configured for the captured classes can work, provided the full
-  object graph is serializable and class-compatible. This library does not
-  configure Nippy's allowlist, and `=*>` always enforces its plain-data check.
+- **Custom serializable types across JVMs:** If you need records or custom
+  serializable objects across JVMs, pass `{:check-portable? false}` to
+  `mrtr/handler` alongside an EDN serializer with `:readers` or Nippy with its
+  allowlist configured for the captured classes. This library does not configure
+  Nippy's allowlist.
 
 ### Token Lifecycle & Direct Testing
 

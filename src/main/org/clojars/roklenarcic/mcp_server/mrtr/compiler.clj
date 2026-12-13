@@ -34,17 +34,15 @@
 ;; the second pass of compile-definition.
 (defn- uncompiled [& _] (throw (ex-info "Uncompiled MRTR form" {})))
 (def await-input uncompiled)
-(def await-portable-input uncompiled)
 (def suspension uncompiled)
-(def portable-suspension uncompiled)
 (def loop-entry uncompiled)
 (def join-entry uncompiled)
 (def method-recur uncompiled)
 
-(defn expand-suspension [requests portable?]
+(defn expand-suspension [requests]
   (when-not *compiling*
     (throw (ex-info "MRTR suspension must occur inside mrtr/defn" {})))
-  (if portable? `(await-portable-input ~requests) `(await-input ~requests)))
+  `(await-input ~requests))
 
 ;; --- compile helpers -------------------------------------------------------------
 
@@ -109,10 +107,7 @@
       sym)))
 
 (defn- await? [node]
-  (and (= :invoke (:op node)) (#{#'await-input #'await-portable-input} (get-in node [:fn :var]))))
-
-(defn- portable-await? [node]
-  (and (await? node) (= #'await-portable-input (get-in node [:fn :var]))))
+  (and (= :invoke (:op node)) (= #'await-input (get-in node [:fn :var]))))
 
 (defn- parking? [node] (boolean (some await? (ast/nodes node))))
 
@@ -192,24 +187,21 @@
   (or (#{:const :quote :local :the-var} (:op node))
       (and (= :fn (:op node)) (not (parking? node)))))
 
-(defn- portable-var-suspension? [node more-nodes]
-  (when (= :var (:op node))
-    (let [later-awaits (filter await? (mapcat ast/nodes more-nodes))
-          portable? (boolean (some portable-await? later-awaits))]
-      (when (and portable? (some (complement portable-await?) later-awaits))
-        (throw (ex-info "A global reference cannot span both => and =*> in one expression; split the expression with let"
-                        {:type :org.clojars.roklenarcic.mcp-server.mrtr/mixed-suspension
-                         :form (:form node)})))
-      portable?)))
+(defn- deferred-var?
+  "True for direct global Var reads followed by a suspension in the same
+   expression; these are late-bound on resume as fully-qualified symbols."
+  [node more-nodes]
+  (and (= :var (:op node))
+       (boolean (some parking? more-nodes))))
 
 (defn- cps-values
   "Evaluates nodes in order, then calls k with a vector of forms naming their values."
   [nodes k context]
   (if-let [node (first nodes)]
     (let [more (next nodes)
-          portable? (portable-var-suspension? node more)]
-      (if (or (deferrable? node) portable?)
-        (cps-values more #(k (into [(if portable? (form node) (raw node))] %)) context)
+          deferred-var (deferred-var? node more)]
+      (if (or (deferrable? node) deferred-var)
+        (cps-values more #(k (into [(if deferred-var (form node) (raw node))] %)) context)
         (cps node (fn [value]
                     (let [saved (hinted (gensym "value__mrtr__") node)]
                       `(let [~saved ~value]
@@ -279,8 +271,7 @@
   (cps (first (:args node))
        (fn [requests]
          (let [answer (gensym "answer__mrtr__")]
-           `(~(if (portable-await? node) `portable-suspension `suspension)
-             ~(next-id context "input") ~requests (fn [~answer] ~(k answer)))))
+           `(suspension ~(next-id context "input") ~requests (fn [~answer] ~(k answer)))))
        context))
 
 (defn- cps-let [node k context]
@@ -414,9 +405,9 @@
 (defn- marker [node]
   (when (= :invoke (:op node)) (get-in node [:fn :var])))
 
-(def ^:private lifted #{#'suspension #'portable-suspension #'loop-entry #'join-entry})
+(def ^:private lifted #{#'suspension #'loop-entry #'join-entry})
 
-(defn- suspension-marker? [v] (contains? #{#'suspension #'portable-suspension} v))
+(defn- suspension-marker? [v] (= #'suspension v))
 
 (defn- capture-info
   "Analyzes the transformed code and returns, for every suspension, loop and
@@ -475,7 +466,6 @@
   [[head id a b] captures registered in-step?]
   (let [[callback value] (condp = head
                            `suspension [b a]
-                           `portable-suspension [b a]
                            `loop-entry [a b]
                            `join-entry [a nil])
         [_ & more] callback
@@ -496,13 +486,12 @@
                     ~@(when self [self [id saved]])
                     ~param ~arg]
                 ~@body)))
-    (when (= head `portable-suspension)
+    (when (= head `suspension)
       ;; Diagnostic capture names live in the registry rather than at the call
       ;; site, so raw macro gensyms never appear as quoted literals in step bodies.
       (swap! registered assoc-in [:captures id] `'~references))
     (condp = head
       `suspension `(runtime/suspend ~id ~references ~(rewrite value captures registered in-step?))
-      `portable-suspension `(runtime/suspend-portable ~id ~references ~(rewrite value captures registered in-step?))
       `loop-entry `(runtime/->Jump ~id ~references ~(rewrite value captures registered in-step?))
       `join-entry [id references])))
 
@@ -518,7 +507,7 @@
     (cond
       (= 'quote head) form
       (= `method-recur head) (rewrite-method-recur form rw in-step?)
-      (#{`suspension `portable-suspension `loop-entry `join-entry} head) (lift form captures registered in-step?)
+      (#{`suspension `loop-entry `join-entry} head) (lift form captures registered in-step?)
       :else (with-meta (apply list (map rw form)) (meta form)))))
 
 (defn- rewrite

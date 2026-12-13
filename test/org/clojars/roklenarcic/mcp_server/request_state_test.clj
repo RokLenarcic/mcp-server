@@ -8,7 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy])
   (:import (java.nio.charset StandardCharsets)
-           (java.security KeyPairGenerator)
+           (java.security KeyPair KeyPairGenerator)
            (java.util Base64)
            (javax.crypto Mac SecretKey)
            (javax.crypto.spec SecretKeySpec)))
@@ -23,7 +23,7 @@
   ([opts]
    (let [o (merge {:serializer (edn/serde)} opts)]
      {:hmac (rs/hmac-provider hmac-k o)
-      :ed25519 (rs/ed25519-provider (.getPrivate ed-kp) (.getPublic ed-kp) o)
+      :ed25519 (rs/ed25519-provider ed-kp o)
       :aes-gcm (rs/aes-gcm-provider aes-k o)
       :kv (rs/kv-provider (rs/memory-store) o)})))
 
@@ -173,6 +173,16 @@
     {:expires-at "tomorrow"}
     {:expires-at ##Inf}))
 
+(deftest serialized-flag-test
+  (let [ps (providers)]
+    (is (= {:hmac true :ed25519 true :aes-gcm true :kv false :kv-1arity false :kv-serialized true}
+           {:hmac (rs/serialized? (:hmac ps))
+            :ed25519 (rs/serialized? (:ed25519 ps))
+            :aes-gcm (rs/serialized? (:aes-gcm ps))
+            :kv (rs/serialized? (:kv ps))
+            :kv-1arity (rs/serialized? (rs/kv-provider (rs/memory-store)))
+            :kv-serialized (rs/serialized? (rs/kv-provider (rs/memory-store) {:serialized? true}))}))))
+
 (deftest wrong-key-test
   (let [o {:serializer (edn/serde)}
         other-ed (rs/ed25519-key-pair)]
@@ -180,8 +190,7 @@
          (= :verification-failed (reason #(rs/recall-state recaller binding* (rs/emit-state emitter binding* 1))))
       (rs/hmac-provider hmac-k o) (rs/hmac-provider (rs/hmac-key (apply str (repeat 32 "z"))) o)
       (rs/aes-gcm-provider aes-k o) (rs/aes-gcm-provider (rs/generate-aes-key) o)
-      (rs/ed25519-provider (.getPrivate ed-kp) (.getPublic ed-kp) o)
-      (rs/ed25519-provider nil (.getPublic other-ed) o))))
+      (rs/ed25519-provider ed-kp o) (rs/ed25519-provider other-ed o))))
 
 (deftest signed-payload-tamper-test
   (testing "a re-encoded payload with a valid structure but no matching signature is rejected"
@@ -190,12 +199,6 @@
           forged (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
                                   (.getBytes (pr-str {:v 1 :d {:admin true} :e Long/MAX_VALUE :b binding*}) "UTF-8"))]
       (is (= :verification-failed (reason #(rs/recall-state p binding* (str prefix "." kid "." forged "." sig))))))))
-
-(deftest ed25519-verify-only-test
-  (let [verifier (rs/ed25519-provider nil (.getPublic ed-kp) {:serializer (edn/serde)})
-        signer (rs/ed25519-provider (.getPrivate ed-kp) (.getPublic ed-kp) {:serializer (edn/serde)})]
-    (is (= 1 (rs/recall-state verifier binding* (rs/emit-state signer binding* 1))))
-    (is (thrown? clojure.lang.ExceptionInfo (rs/emit-state verifier binding* 1)))))
 
 (deftest aes-key-sizes-test
   (let [opts {:serializer (edn/serde)}]
@@ -206,7 +209,7 @@
                recaller (rs/aes-gcm-provider (rs/aes-key key-bytes) opts)
                token (rs/emit-state emitter binding* :state)]
            (= [n true :state]
-              [(alength key-bytes) (str/starts-with? token "e1..")
+              [(alength key-bytes) (str/starts-with? token "e1.default.")
                (rs/recall-state recaller binding* token)]))
       16 rs/generate-aes-key
       16 #(rs/generate-aes-key 128)
@@ -231,7 +234,7 @@
                 :a1-len (alength (.getEncoded a1)) :a1-alg (.getAlgorithm a1)
                 :a2-len (alength (.getEncoded a2)) :a2-alg (.getAlgorithm a2)
                 :aes-distinct? (not= (vec (.getEncoded a1)) (vec (.getEncoded a2)))}))))
-    (testing ":auto providers recall their own tokens, use empty key IDs, and reject other instances' tokens"
+    (testing ":auto providers recall their own tokens, use default key ID, and reject other instances' tokens"
       (are [prefix make-provider]
            (let [p1 (make-provider)
                  p2 (make-provider)
@@ -243,8 +246,8 @@
                  :p2-own {:instance 2}
                  :p1-other :verification-failed
                  :p2-other :verification-failed}
-                {:t1-prefix (str/starts-with? t1 (str prefix ".."))
-                 :t2-prefix (str/starts-with? t2 (str prefix ".."))
+                {:t1-prefix (str/starts-with? t1 (str prefix ".default."))
+                 :t2-prefix (str/starts-with? t2 (str prefix ".default."))
                  :p1-own (rs/recall-state p1 binding* t1)
                  :p2-own (rs/recall-state p2 binding* t2)
                  :p1-other (reason #(rs/recall-state p1 binding* t2))
@@ -255,101 +258,78 @@
 
 (deftest key-ring-rotation-test
   (let [opts {:serializer (edn/serde)}]
-    (testing "HMAC rotation, retirement, and isolation from single-key tokens"
+    (testing "HMAC zero-downtime rotation from single-key default kid and retirement"
       (let [k1 (rs/generate-hmac-key)
             k2 (rs/generate-hmac-key)
             single (rs/hmac-provider k1 opts)
-            r1 (rs/hmac-provider {:kid "k1" :keys {"k1" k1}} opts)
-            r2 (rs/hmac-provider {:kid "k2" :keys {"k1" k1 "k2" k2}} opts)
+            r2 (rs/hmac-provider {:kid "k2" :keys {"default" k1 "k2" k2}} opts)
             r3 (rs/hmac-provider {:kid "k2" :keys {"k2" k2}} opts)
             t-single (rs/emit-state single binding* :single)
-            t1 (rs/emit-state r1 binding* :v1)
             t2 (rs/emit-state r2 binding* :v2)]
-        (is (= {:t1-prefix true
+        (is (= {:t-single-prefix true
                 :t2-prefix true
-                :r2-recalls-t1 :v1
+                :r2-recalls-single :single
                 :r2-recalls-t2 :v2
                 :r3-recalls-t2 :v2
-                :r3-rejects-retired-t1 :verification-failed
-                :ring-rejects-single :verification-failed
-                :single-rejects-ring :verification-failed}
-               {:t1-prefix (str/starts-with? t1 "h1.k1.")
+                :r3-rejects-retired-single :verification-failed
+                :single-rejects-k2 :verification-failed}
+               {:t-single-prefix (str/starts-with? t-single "h1.default.")
                 :t2-prefix (str/starts-with? t2 "h1.k2.")
-                :r2-recalls-t1 (rs/recall-state r2 binding* t1)
+                :r2-recalls-single (rs/recall-state r2 binding* t-single)
                 :r2-recalls-t2 (rs/recall-state r2 binding* t2)
                 :r3-recalls-t2 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-t1 (reason #(rs/recall-state r3 binding* t1))
-                :ring-rejects-single (reason #(rs/recall-state r1 binding* t-single))
-                :single-rejects-ring (reason #(rs/recall-state single binding* t1))}))))
-    (testing "AES-GCM rotation, retirement, mixed AES-128/AES-256 keys, and isolation from single-key tokens"
+                :r3-rejects-retired-single (reason #(rs/recall-state r3 binding* t-single))
+                :single-rejects-k2 (reason #(rs/recall-state single binding* t2))}))))
+    (testing "AES-GCM zero-downtime rotation from single-key default kid, mixed AES-128/AES-256, and retirement"
       (let [k128 (rs/generate-aes-key 128)
             k256 (rs/generate-aes-key 256)
             single (rs/aes-gcm-provider k128 opts)
-            r1 (rs/aes-gcm-provider {:kid "k128" :keys {"k128" k128}} opts)
-            r2 (rs/aes-gcm-provider {:kid "k256" :keys {"k128" k128 "k256" k256}} opts)
+            r2 (rs/aes-gcm-provider {:kid "k256" :keys {"default" k128 "k256" k256}} opts)
             r3 (rs/aes-gcm-provider {:kid "k256" :keys {"k256" k256}} opts)
-            t-single (rs/emit-state single binding* :single)
-            t1 (rs/emit-state r1 binding* :from-128)
+            t-single (rs/emit-state single binding* :from-128)
             t2 (rs/emit-state r2 binding* :from-256)]
-        (is (= {:t1-prefix true
+        (is (= {:t-single-prefix true
                 :t2-prefix true
                 :r2-recalls-128 :from-128
                 :r2-recalls-256 :from-256
                 :r3-recalls-256 :from-256
                 :r3-rejects-retired-128 :verification-failed
-                :ring-rejects-single :verification-failed
-                :single-rejects-ring :verification-failed}
-               {:t1-prefix (str/starts-with? t1 "e1.k128.")
+                :single-rejects-k256 :verification-failed}
+               {:t-single-prefix (str/starts-with? t-single "e1.default.")
                 :t2-prefix (str/starts-with? t2 "e1.k256.")
-                :r2-recalls-128 (rs/recall-state r2 binding* t1)
+                :r2-recalls-128 (rs/recall-state r2 binding* t-single)
                 :r2-recalls-256 (rs/recall-state r2 binding* t2)
                 :r3-recalls-256 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-128 (reason #(rs/recall-state r3 binding* t1))
-                :ring-rejects-single (reason #(rs/recall-state r1 binding* t-single))
-                :single-rejects-ring (reason #(rs/recall-state single binding* t1))}))))
-    (testing "Ed25519 rotation, retirement, verify-only ring, and isolation from single-key tokens"
+                :r3-rejects-retired-128 (reason #(rs/recall-state r3 binding* t-single))
+                :single-rejects-k256 (reason #(rs/recall-state single binding* t2))}))))
+    (testing "Ed25519 zero-downtime rotation from single-key default kid and retirement"
       (let [kp1 (rs/ed25519-key-pair)
             kp2 (rs/ed25519-key-pair)
-            single (rs/ed25519-provider (.getPrivate kp1) (.getPublic kp1) opts)
-            r1 (rs/ed25519-provider {:kid "k1"
-                                     :private-key (.getPrivate kp1)
-                                     :public-keys {"k1" (.getPublic kp1)}}
-                                    opts)
+            single (rs/ed25519-provider kp1 opts)
             r2 (rs/ed25519-provider {:kid "k2"
                                      :private-key (.getPrivate kp2)
-                                     :public-keys {"k1" (.getPublic kp1) "k2" (.getPublic kp2)}}
+                                     :public-keys {"default" (.getPublic kp1) "k2" (.getPublic kp2)}}
                                     opts)
-            verify-only (rs/ed25519-provider {:public-keys {"k1" (.getPublic kp1) "k2" (.getPublic kp2)}} opts)
             r3 (rs/ed25519-provider {:kid "k2"
                                      :private-key (.getPrivate kp2)
                                      :public-keys {"k2" (.getPublic kp2)}}
                                     opts)
             t-single (rs/emit-state single binding* :single)
-            t1 (rs/emit-state r1 binding* :v1)
             t2 (rs/emit-state r2 binding* :v2)]
-        (is (= {:t1-prefix true
+        (is (= {:t-single-prefix true
                 :t2-prefix true
-                :r2-recalls-t1 :v1
+                :r2-recalls-single :single
                 :r2-recalls-t2 :v2
-                :verify-only-t1 :v1
-                :verify-only-t2 :v2
-                :verify-only-cannot-emit true
                 :r3-recalls-t2 :v2
-                :r3-rejects-retired-t1 :verification-failed
-                :ring-rejects-single :verification-failed
-                :single-rejects-ring :verification-failed}
-               {:t1-prefix (str/starts-with? t1 "s1.k1.")
+                :r3-rejects-retired-single :verification-failed
+                :single-rejects-k2 :verification-failed}
+               {:t-single-prefix (str/starts-with? t-single "s1.default.")
                 :t2-prefix (str/starts-with? t2 "s1.k2.")
-                :r2-recalls-t1 (rs/recall-state r2 binding* t1)
+                :r2-recalls-single (rs/recall-state r2 binding* t-single)
                 :r2-recalls-t2 (rs/recall-state r2 binding* t2)
-                :verify-only-t1 (rs/recall-state verify-only binding* t1)
-                :verify-only-t2 (rs/recall-state verify-only binding* t2)
-                :verify-only-cannot-emit (try (rs/emit-state verify-only binding* :x) false
-                                              (catch clojure.lang.ExceptionInfo _ true))
                 :r3-recalls-t2 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-t1 (reason #(rs/recall-state r3 binding* t1))
-                :ring-rejects-single (reason #(rs/recall-state r1 binding* t-single))
-                :single-rejects-ring (reason #(rs/recall-state single binding* t1))}))))))
+                :r3-rejects-retired-single (reason #(rs/recall-state r3 binding* t-single))
+                :single-rejects-k2 (reason #(rs/recall-state single binding* t2))}))))))
 
 (deftest key-id-authentication-and-format-test
   (let [opts {:serializer (edn/serde)}
@@ -368,7 +348,7 @@
                  :aliased-kid :verification-failed
                  :unknown-kid :verification-failed
                  :unknown-max-len-kid :verification-failed
-                 :empty-kid :verification-failed
+                 :empty-kid :malformed
                  :invalid-char-kid :malformed
                  :overlong-kid :malformed
                  :missing-kid-segment :malformed}
@@ -420,10 +400,13 @@
       #(rs/hmac-provider {:kid "active" :keys {"active" hmac-k "old" hmac-short}} opts)
       #(rs/aes-gcm-provider aes-192 opts)
       #(rs/aes-gcm-provider {:kid "active" :keys {"active" aes-k "old" aes-192}} opts)
-      #(rs/ed25519-provider (.getPrivate ed448) nil opts)
-      #(rs/ed25519-provider nil (.getPublic ed448) opts)
-      #(rs/ed25519-provider {:public-keys {"active" (.getPublic ed-kp) "old" (.getPublic ed448)}} opts)
-      #(rs/ed25519-provider (.getPrivate ed-kp) (.getPublic other-ed25519) opts)
+      #(rs/ed25519-provider ed448 opts)
+      #(rs/ed25519-provider (KeyPair. (.getPublic other-ed25519) (.getPrivate ed-kp)) opts)
+      #(rs/ed25519-provider (KeyPair. nil (.getPrivate ed-kp)) opts)
+      #(rs/ed25519-provider (KeyPair. (.getPublic ed-kp) nil) opts)
+      #(rs/ed25519-provider {:kid "active" :private-key (.getPrivate ed-kp)
+                             :public-keys {"active" (.getPublic ed-kp) "old" (.getPublic ed448)}}
+                            opts)
       #(rs/ed25519-provider {:kid "active" :private-key (.getPrivate ed-kp)
                              :public-keys {"active" (.getPublic other-ed25519) "old" (.getPublic ed-kp)}}
                             opts))))
@@ -457,8 +440,10 @@
       #(rs/hmac-provider hmac-k (assoc o :max-token-bytes (inc Integer/MAX_VALUE)))
       #(rs/ed25519-provider nil o)
       #(rs/ed25519-provider (.getPublic ed-kp) o)
+      #(rs/ed25519-provider (.getPrivate ed-kp) o)
       #(rs/ed25519-provider {} o)
       #(rs/ed25519-provider {:public-keys {}} o)
+      #(rs/ed25519-provider {:public-keys {"k1" (.getPublic ed-kp)}} o)
       #(rs/ed25519-provider {:public-keys {"" (.getPublic ed-kp)}} o)
       #(rs/ed25519-provider {:public-keys {"bad/id" (.getPublic ed-kp)}} o)
       #(rs/ed25519-provider {:public-keys {kid-65 (.getPublic ed-kp)}} o)
@@ -467,13 +452,9 @@
       #(rs/ed25519-provider {:private-key (.getPrivate ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
       #(rs/ed25519-provider {:kid "k2" :private-key (.getPrivate ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
       #(rs/ed25519-provider {:kid "k1" :private-key (.getPublic ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider nil nil {})
-      #(rs/ed25519-provider "not-a-key" (.getPublic ed-kp) o)
-      #(rs/ed25519-provider (.getPrivate ed-kp) "not-a-key" o)
-      #(rs/ed25519-provider nil (.getPublic ed-kp) {:serializer nil})
-      #(rs/ed25519-provider nil (.getPublic ed-kp) (assoc o :max-token-bytes 0))
-      #(rs/ed25519-provider nil (.getPublic ed-kp) (assoc o :max-token-bytes -5))
-      #(rs/recall-state (rs/ed25519-provider nil nil o) binding* "s1..YQ.YQ")
+      #(rs/ed25519-provider ed-kp {:serializer nil})
+      #(rs/ed25519-provider ed-kp (assoc o :max-token-bytes 0))
+      #(rs/ed25519-provider ed-kp (assoc o :max-token-bytes -5))
       #(rs/aes-gcm-provider nil o)
       #(rs/aes-gcm-provider hmac-k o)
       #(rs/aes-gcm-provider {:kid "k1" :keys {}} o)
@@ -486,6 +467,7 @@
       #(rs/aes-gcm-provider aes-k (assoc o :max-token-bytes 0))
       #(rs/aes-gcm-provider aes-k (assoc o :max-token-bytes "512"))
       #(rs/kv-provider nil {:ttl-ms -1})
+      #(rs/kv-provider (rs/memory-store) {:serialized? "yes"})
       #(rs/memory-store {:max-entries 0})
       #(rs/memory-store {:max-entries nil})
       #(rs/memory-store {:cleanup-interval-ms -1})
@@ -791,10 +773,10 @@
                       :over-emit (:data (invalid-error #(rs/emit-state smaller-p binding* {:step 1})))
                       :over-recall (invalid-error #(rs/recall-state smaller-p binding* emitted))}))))))
       (testing "oversized recall rejects as :malformed before crypto verification"
-        (let [no-key-verifier (rs/ed25519-provider nil nil {:serializer (edn/serde) :max-token-bytes 10})]
+        (let [p (rs/ed25519-provider ed-kp {:serializer (edn/serde) :max-token-bytes 10})]
           (is (= {:message "Invalid request state"
                   :data {:type ::rs/invalid-state :reason :malformed}}
-                 (invalid-error #(rs/recall-state no-key-verifier binding* "s1..AAA.AAA"))))))
+                 (invalid-error #(rs/recall-state p binding* "s1.default.AAA.AAA"))))))
       (testing "default 512 KiB limit rejects oversized tokens while explicit nil opts out"
         (let [large-value {:blob (apply str (repeat (* 400 1024) "a"))}]
           (doseq [[k default-p] (crypto-providers nil)]
@@ -814,7 +796,7 @@
   "Builds a validly signed h1 token with an arbitrary raw UTF-8 envelope payload."
   [^SecretKey key ^String payload-str]
   (let [enc (.withoutPadding (Base64/getUrlEncoder))
-        signed (str "h1.." (.encodeToString enc (.getBytes payload-str StandardCharsets/UTF_8)))
+        signed (str "h1.default." (.encodeToString enc (.getBytes payload-str StandardCharsets/UTF_8)))
         mac (doto (Mac/getInstance "HmacSHA256") (.init key))
         sig (.doFinal mac (.getBytes signed StandardCharsets/UTF_8))]
     (str signed "." (.encodeToString enc sig))))

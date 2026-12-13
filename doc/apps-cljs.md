@@ -134,11 +134,11 @@ tools to the model.
 
 Schemas are advertised as plain JSON Schema. **By default no schema
 validation runs**, and no validator dependency or import is needed. To check
-inputs, require `org.clojars.roklenarcic.mcp-apps.schema` and pass an
+inputs, require `org.clojars.roklenarcic.mcp-schema` and pass an
 implementation of its `SchemaValidator` protocol as `:params-validator`:
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-apps.schema :as schema])
+(require '[org.clojars.roklenarcic.mcp-schema :as schema])
 
 (def greet-validator
   (reify schema/SchemaValidator
