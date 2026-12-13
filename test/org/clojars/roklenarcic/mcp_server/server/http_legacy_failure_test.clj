@@ -113,7 +113,7 @@
             (is (= internal-error (ser/deserialize serde (:body resp)))))
           (when (= outcome :handler-error)
             (is (= {:jsonrpc "2.0" :id 7
-                    :error {:code -32602 :message "Invalid Params" :data "Rejected"}}
+                    :error {:code -32602 :message "Rejected"}}
                    (ser/deserialize serde (:body resp))))))
         (deref run 2000 ::timeout)))))
 

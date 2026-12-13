@@ -37,9 +37,9 @@
             result (if async? @result result)]
         (is (= {:invocation {:legacy? (not modern?) :params wire-params}
                 :result (if input-required?
-                          (c/internal-error nil (if modern?
-                                                  "completion/complete does not support input-required"
-                                                  "input-required is only supported under MCP 2026-07-28"))
+                          (c/internal-error (if modern?
+                                              "completion/complete does not support input-required"
+                                              "input-required is only supported under MCP 2026-07-28"))
                           response)}
                {:invocation @seen :result result}))))))
 

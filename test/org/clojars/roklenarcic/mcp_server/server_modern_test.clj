@@ -475,14 +475,14 @@
       (is (match? {:result {:hi "me" :resultType "complete"}}
                   (call {:session session} {:id 1 :method "x/hello" :params {:_meta (meta*) :who "me"}})))
       (testing "legacy table requires initialization"
-        (is (match? {:error {:code -32602 :data "Session not initialized."}}
+        (is (match? {:error {:code -32602 :message "Session not initialized."}}
                     (call {:session session} {:id 2 :method "x/hello" :params {:who "me"}}))))))
   (testing "plain map dispatch is the legacy table, modern gets the default table"
     (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                          :serde (charred/serde {})
                                          :dispatch {"custom" (fn [_ _ _] {:custom true})}})]
       (testing "legacy entries require initialization"
-        (is (match? {:error {:code -32602 :data "Session not initialized."}}
+        (is (match? {:error {:code -32602 :message "Session not initialized."}}
                     (call {:session session} {:id 1 :method "custom"}))))
       (swap! session assoc ::mcp/initialized? true)
       (is (match? {:result {:custom true}} (call {:session session} {:id 2 :method "custom"})))
@@ -570,7 +570,7 @@
 (deftest request-params-accessors-test
   (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                        :serde (charred/serde {})})
-        params {:name "t" :arguments {:a 1} :_meta {"x/y" 1}
+        params {:name "t" :arguments {:a 1} :_meta {"x/y" 1 :progressToken "tok" :com.example/nested {:a 1}}
                 :inputResponses {:k {:action "accept"}} :requestState "st"}]
     (testing "untracked request returns nil for cancelled-future"
       (let [req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
@@ -579,7 +579,7 @@
             explicit-nil (h.modern/create-exchange
                           session (assoc req-meta ::mcp/cancelled-future nil) params)]
         (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
-                :_meta {"x/y" 1}
+                :_meta {"x/y" 1 "progressToken" "tok" "com.example/nested" {:a 1}}
                 :input-responses {:k {:action "accept"}}
                 :request-state "st"
                 :cancelled-fut nil

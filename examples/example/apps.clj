@@ -38,7 +38,7 @@
   ;; The iframe holds the selected phrase; the server only supplies the catalog.
   (if-some [index (first (keep-indexed #(when (= id (:id %2)) %1) melodies))]
     (melody-result (nth melodies (mod (inc index) (count melodies))))
-    (core/invalid-params {:id id} "Unknown phrase ID")))
+    (core/invalid-params "Unknown phrase ID" {:id id})))
 
 (defn start []
   (let [file (io/file "target/apps-example/melody.html")]

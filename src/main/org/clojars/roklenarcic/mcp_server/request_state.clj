@@ -620,17 +620,21 @@
             (recur)))))))
 
 (defn- validate-memory-store-opts! [max-entries cleanup-interval-ms]
-  (check! (pos-int? max-entries)
-          ":max-entries must be a positive integer" {:max-entries max-entries})
-  (check! (nat-int? cleanup-interval-ms)
-          ":cleanup-interval-ms must be a non-negative integer"
-          {:cleanup-interval-ms cleanup-interval-ms}))
+  (when (some? max-entries)
+    (check! (and (pos-int? max-entries) (<= max-entries Integer/MAX_VALUE))
+            (str ":max-entries must be nil or a positive integer up to " Integer/MAX_VALUE)
+            {:max-entries max-entries}))
+  (when (some? cleanup-interval-ms)
+    (check! (and (pos-int? cleanup-interval-ms) (<= cleanup-interval-ms Long/MAX_VALUE))
+            (str ":cleanup-interval-ms must be a positive integer up to " Long/MAX_VALUE " or nil")
+            {:cleanup-interval-ms cleanup-interval-ms})))
 
 (defn- put-memory-entry! [^ConcurrentHashMap m max-entries key ^StoreEntry v]
   (when (nil? (.replace m key v))
     ;; Capacity is best-effort: concurrent inserts can pass the size check
     ;; before either is visible. Avoid locking writes just to enforce an exact cap.
-    (check! (< (.size m) max-entries) "Request state store is full" {:type ::store-full})
+    (when max-entries
+      (check! (< (.size m) max-entries) "Request state store is full" {:type ::store-full}))
     (.put m key v)))
 
 (defn- lookup-memory-entry! [^ConcurrentHashMap m key]
@@ -645,29 +649,34 @@
    and periodically by automatic cleanup! on store! calls. No background thread
    is started; call cleanup! explicitly if an idle store needs reclaiming.
 
-   Options:
-   - :max-entries - soft maximum number of entries, default 10000; store! throws
-     ex-info with :type ::store-full when inserting a new key at or above the
-     limit (concurrent inserts may briefly exceed it)
+   Options (omitted = library default, nil = disabled/unlimited, positive
+   integer = active bound/interval):
+   - :max-entries - soft maximum number of entries, default 10000 (nil disables
+     the cap); store! throws ex-info with :type ::store-full when inserting a
+     new key at or above the limit (concurrent inserts may briefly exceed it)
    - :cleanup-interval-ms - minimum milliseconds between automatic cleanup!
-     scans on store!, default 1000; 0 disables the interval throttle"
+     scans on store!, default 1000 (nil disables the interval throttle)"
   ([] (memory-store nil))
-  ([{:keys [max-entries cleanup-interval-ms]
-     :or {max-entries 10000 cleanup-interval-ms 1000}}]
-   (validate-memory-store-opts! max-entries cleanup-interval-ms)
-   (let [^ConcurrentHashMap m (ConcurrentHashMap.)
-         cleanup-state (atom (mono-ns))
-         interval-ns (long (min (* (bigint cleanup-interval-ms) 1000000N) Long/MAX_VALUE))]
-     (reify
-       KVStore
-       (store! [_ key entry expires-at]
-         (maybe-cleanup! m cleanup-state interval-ns)
-         (put-memory-entry! m max-entries key (StoreEntry. entry expires-at))
-         nil)
-       (lookup [_ key] (lookup-memory-entry! m key))
-       (delete! [_ key] (.remove m key) nil)
-       Cleanable
-       (cleanup! [_] (sweep! m))))))
+  ([opts]
+   (let [opts (or opts {})
+         max-entries (get opts :max-entries 10000)
+         cleanup-interval-ms (get opts :cleanup-interval-ms 1000)]
+     (validate-memory-store-opts! max-entries cleanup-interval-ms)
+     (let [^ConcurrentHashMap m (ConcurrentHashMap.)
+           cleanup-state (atom (mono-ns))
+           interval-ns (if cleanup-interval-ms
+                         (long (min (* (bigint cleanup-interval-ms) 1000000N) Long/MAX_VALUE))
+                         0)]
+       (reify
+         KVStore
+         (store! [_ key entry expires-at]
+           (maybe-cleanup! m cleanup-state interval-ns)
+           (put-memory-entry! m max-entries key (StoreEntry. entry expires-at))
+           nil)
+         (lookup [_ key] (lookup-memory-entry! m key))
+         (delete! [_ key] (.remove m key) nil)
+         Cleanable
+         (cleanup! [_] (sweep! m)))))))
 
 ;; --- misc --------------------------------------------------------------------------
 

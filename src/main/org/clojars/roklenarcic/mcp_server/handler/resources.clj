@@ -49,7 +49,7 @@
                   (fn [result]
                     (cond
                       (instance? JSONRPCError result) result
-                      (c/input-required? result) (c/internal-error nil "resources/list does not support input-required")
+                      (c/input-required? result) (c/internal-error "resources/list does not support input-required")
                       :else (?assoc {:resources (:resources result)}
                                     :nextCursor (:nextCursor result)
                                     :_meta (:_meta result)

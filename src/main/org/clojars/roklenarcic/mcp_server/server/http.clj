@@ -385,9 +385,9 @@
                        [version body-version])
         requested (or disabled (get-in parsed [:params :protocolVersion]))]
     (when (or disabled (not (era/legacy-enabled? session-map)))
-      (c/invalid-request (cond-> {:supported (era/enabled-versions session-map)}
-                           requested (assoc :requested requested))
-                         (if disabled "Unsupported protocol version" "Legacy protocol versions are disabled")))))
+      (c/invalid-request (if disabled "Unsupported protocol version" "Legacy protocol versions are disabled")
+                         (cond-> {:supported (era/enabled-versions session-map)}
+                           requested (assoc :requested requested))))))
 
 (defn- parse-post-body [req serde max-bytes]
   (try

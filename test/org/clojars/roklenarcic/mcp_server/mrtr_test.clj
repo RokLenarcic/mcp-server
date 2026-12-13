@@ -1940,7 +1940,7 @@
               (call "other" token accept)]))
       (are [state responses]
            (= {:jsonrpc "2.0" :id 2
-               :error {:code -32602 :message "Invalid Params" :data "inputResponses must be an object or null"}}
+               :error {:code -32602 :message "inputResponses must be an object or null"}}
               (call "first" state responses))
         nil []
         token [[:answer {:action "accept"}]]

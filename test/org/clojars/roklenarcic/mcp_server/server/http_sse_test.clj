@@ -294,7 +294,7 @@
         (server/notify-resource-changed template "file:///a")
         (server/notify-resource-changed template "file:///b")
         (server/notify-resource-changed template "file:///a")
-        (server/notify-tools-list-changed template)
+        (server/notify-list-changed template :tools)
         (.countDown release-ack)
         (is (.await batch-flushed 2 TimeUnit/SECONDS))
         ;; All 3 conflated events must have been written in a single flush (1 for ack + 1 for batch = 2).

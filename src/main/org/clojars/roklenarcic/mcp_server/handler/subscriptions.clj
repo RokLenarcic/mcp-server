@@ -182,7 +182,7 @@
     (let [res (mailbox/offer! mailbox #(pull-from-listener! r listener))]
       (case res
         :overflow (fail-listener! r listener
-                                  (c/internal-error nil "Failed to deliver subscription notification"))
+                                  (c/internal-error "Failed to deliver subscription notification"))
         :closed (when-not own-mailbox?
                   (fail-listener! r listener nil))
         nil)
@@ -190,7 +190,7 @@
     (catch Exception e
       (log/debug e "Failed to deliver subscription notification")
       (fail-listener! r listener
-                      (c/internal-error nil "Failed to deliver subscription notification"))
+                      (c/internal-error "Failed to deliver subscription notification"))
       :error)))
 
 (defn- enqueue-event!
@@ -402,7 +402,7 @@
 
     (and (nil? shared-mb) (nil? send))
     {:status :error
-     :error (c/internal-error nil "Subscriptions are not available on this transport")}
+     :error (c/internal-error "Subscriptions are not available on this transport")}
 
     (and limit (>= (reg/entries-count r) limit))
     {:status :error
@@ -415,7 +415,7 @@
                      (when-let [err (:error failure)]
                        (log/debug err "Failed to deliver subscription notification"))
                      (fail-listener! r listener
-                                     (c/internal-error nil "Failed to deliver subscription notification"))))))
+                                     (c/internal-error "Failed to deliver subscription notification"))))))
 
 (defn- register-listener
   [r {:keys [rpc-session req-meta key listener shared-mb] :as opts}]
@@ -491,23 +491,23 @@
   (cond
     (nil? uris) nil
     (not (sequential? uris))
-    (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")
+    (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")
     (and max-uris (> (bounded-count (inc max-uris) uris) max-uris))
-    (c/invalid-params {:limit max-uris} "Too many resource URIs in subscription")
+    (c/invalid-params "Too many resource URIs in subscription" {:limit max-uris})
     (not (every? string? uris))
-    (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")))
+    (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")))
 
 (defn- validate-listen-params
   [{:keys [subscriptions? max-subscription-uris] ::mcp/keys [subscriptions]} notifications]
   (cond
     (nil? subscriptions)
-    (c/internal-error nil "Subscriptions are not available on this transport")
+    (c/internal-error "Subscriptions are not available on this transport")
 
     (false? subscriptions?)
     (c/->JSONRPCError -32000 "Subscriptions are disabled" nil)
 
     (not (or (nil? notifications) (map? notifications)))
-    (c/invalid-params nil "Subscription notifications must be an object")
+    (c/invalid-params "Subscription notifications must be an object")
 
     :else
     (validate-subscription-uris (get-key notifications "resourceSubscriptions")

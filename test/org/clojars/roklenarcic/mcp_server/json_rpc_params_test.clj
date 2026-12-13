@@ -23,14 +23,12 @@
 
 (deftest array-params-rejected-test
   (testing "a request with array params gets invalid params, before the handler runs"
-    (is (= {:jsonrpc "2.0"
-            :id 1
-            :error {:code -32602 :message "Invalid Params" :data "Params must be an object"}}
-           (call {:jsonrpc "2.0" :id 1 :method "ping" :params []})))
-    (is (= {:jsonrpc "2.0"
-            :id 1
-            :error {:code -32602 :message "Invalid Params" :data "Params must be an object"}}
-           (call {:jsonrpc "2.0" :id 1 :method "ping" :params [1]})))))
+    (are [params] (= {:jsonrpc "2.0"
+                      :id 1
+                      :error {:code -32602 :message "Params must be an object"}}
+                     (call {:jsonrpc "2.0" :id 1 :method "ping" :params params}))
+      []
+      [1])))
 
 (deftest ping-params-test
   (testing "ping without params or with an object is unaffected"

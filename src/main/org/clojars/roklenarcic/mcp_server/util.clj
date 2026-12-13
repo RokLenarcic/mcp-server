@@ -84,6 +84,20 @@
           (keyword? k) (get m (subs (str k) 1)))
         v))))
 
+(defn stringify-meta-keys
+  "Normalizes top-level keys of a `_meta` map to strings (preserving keyword
+   namespaces, e.g. `:com.example/trace-id` -> `\"com.example/trace-id\"`,
+   `:progressToken` -> `\"progressToken\"`). Nested values are left untouched.
+   Returns `m` as-is when `m` is nil or not a map."
+  [m]
+  (if (map? m)
+    (persistent!
+     (reduce-kv (fn [acc k v]
+                  (assoc! acc (if (keyword? k) (subs (str k) 1) (str k)) v))
+                (transient {})
+                m))
+    m))
+
 (defn to-role-list
   "Converts a role, sequential collection, or set of roles to a vector of
    wire strings, or nil. Keywords are converted to their unqualified names."

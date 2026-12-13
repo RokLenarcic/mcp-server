@@ -101,3 +101,24 @@
                   (content/convert-result result (fn [_] (throw original)))
                   (catch Throwable t t))]
     (is (= [original [:good]] [failure @closed]))))
+
+(deftest sampling-params-wire-map-test
+  (testing "raw wire sampling maps work unchanged while still normalizing :messages"
+    (is (= {:messages [{:role "user" :content {:type "text" :text "Hello"}}
+                       {:role "assistant" :content {:type "text" :text "World"}}]
+            :modelPreferences {:hints [{:name "claude-3"}] :costPriority 0.5 :intelligencePriority 0.9}
+            :systemPrompt "Be concise"
+            :maxTokens 256
+            :temperature 0.2
+            :stopSequences ["END"]}
+           (content/sampling-params
+            {:messages ["Hello" {:role :assistant :content {:type "text" :text "World"}}]
+             :modelPreferences {:hints [{:name "claude-3"}] :costPriority 0.5 :intelligencePriority 0.9}
+             :systemPrompt "Be concise"
+             :maxTokens 256
+             :temperature 0.2
+             :stopSequences ["END"]}))))
+  (testing "nil optional wire keys and empty :modelPreferences are omitted"
+    (is (= {:messages [{:role "user" :content {:type "text" :text "Hi"}}]}
+           (content/sampling-params
+            {:messages "Hi" :modelPreferences {} :systemPrompt nil :maxTokens nil})))))

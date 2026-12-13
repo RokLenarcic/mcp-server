@@ -60,7 +60,7 @@
                           (close-streams! response)
                           (if (and (instance? clojure.lang.ExceptionInfo t)
                                    (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data t))))
-                            (c/internal-error nil "Binary content stream exceeds the configured size limit")
+                            (c/internal-error "Binary content stream exceeds the configured size limit")
                             (throw t)))))))
 
 (defn- require-resource-uri! [base-uri item-uri]
@@ -202,13 +202,10 @@
       :content (normalize-content o stream-limit)})))
 
 (defn sampling-params
-  "Converts a sampling request to wire-shaped sampling/createMessage params."
-  [{:keys [messages model-preferences system-prompt max-tokens]}]
-  (let [{:keys [hints intelligence-priority speed-priority]} model-preferences]
-    (?assoc {:messages (mapv normalize-message (if (sequential? messages) messages [messages]))}
-            :modelPreferences (?assoc nil
-                                      :hints hints
-                                      :intelligencePriority intelligence-priority
-                                      :speedPriority speed-priority)
-            :systemPrompt system-prompt
-            :maxTokens max-tokens)))
+  "Normalizes a wire-shaped sampling/createMessage params map, converting
+   `:messages` items via `normalize-message` and preserving all other wire keys."
+  [{:keys [messages modelPreferences] :as req}]
+  (cond-> (assoc req :messages (mapv normalize-message (if (sequential? messages) messages [messages])))
+    (and (contains? req :modelPreferences) (empty? modelPreferences)) (dissoc :modelPreferences)
+    (and (contains? req :systemPrompt) (nil? (:systemPrompt req))) (dissoc :systemPrompt)
+    (and (contains? req :maxTokens) (nil? (:maxTokens req))) (dissoc :maxTokens)))

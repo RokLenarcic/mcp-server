@@ -57,5 +57,5 @@
       (->wire input-required))
     (catch clojure.lang.ExceptionInfo e
       (if (= ::unsupported-input-request-method (:type (ex-data e)))
-        (c/internal-error {:method (:method (ex-data e))} (ex-message e))
+        (c/internal-error (ex-message e) {:method (:method (ex-data e))})
         (throw e)))))

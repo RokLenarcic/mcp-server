@@ -176,8 +176,7 @@
 
   (testing "Error response with JSONRPCError"
     (is (= {:error {:code -32602
-                    :data "test error"
-                    :message "Invalid Params"}
+                    :message "test error"}
             :id 456
             :jsonrpc "2.0"}
            (rpc/make-response (c/invalid-params "test error") 456))))
@@ -282,7 +281,7 @@
                          :error {:code -32603 :message "Try again" :data {:retry true}}}
               :cancellation-outcome ::pending
               :logged []}
-             (run (atom {}) (constantly (c/internal-error {:retry true} "Try again"))))))))
+             (run (atom {}) (constantly (c/internal-error "Try again" {:retry true}))))))))
 
 (deftest failed-notification-and-cancelled-request-test
   (let [failure (ex-info "Handler failed" {})
@@ -558,7 +557,7 @@
         dev {:expose-error-messages? true}
         generic "Internal server error"]
     (are [handler context options async? message]
-         (= {:response (c/internal-error nil message) :async? async? :logged [[:error failure]]}
+         (= {:response (c/internal-error message) :async? async? :logged [[:error failure]]}
             (run handler context options))
       throwing {} [] false generic
       failed {} [] true generic
@@ -568,7 +567,7 @@
       throwing dev [{:expose-message? nil}] false generic)
     (testing "the opt-in still returns a generic string for missing or empty exception messages"
       (doseq [cause [(NullPointerException.) (Exception. "") (CompletionException. nil nil)]]
-        (is (= {:response (c/internal-error nil generic) :async? false :logged [[:error cause]]}
+        (is (= {:response (c/internal-error generic) :async? false :logged [[:error cause]]}
                (run (fn [& _] (throw cause)) dev [])))))))
 
 (deftest method-not-found-handler-test

@@ -111,16 +111,27 @@
                                    :clientInfo {:name "Test Client" :version "1.0.0"}}))))
 
   (testing "Initialize rejects invalid params"
-    (are [params] (match? {"jsonrpc" "2.0"
-                           "error" {"code" -32602 "message" "Invalid Params"}
-                           "id" int?}
-                          (request-and-read "initialize" params))
+    (are [params expected-msg] (match? {"jsonrpc" "2.0"
+                                        "error" {"code" -32602 "message" expected-msg}
+                                        "id" int?}
+                                       (request-and-read "initialize" params))
       {:protocolVersion "" :capabilities {} :clientInfo {:name "Test" :version "1"}}
+      "Param 'protocolVersion' must be a non-empty string"
+
       {:protocolVersion 123 :capabilities {} :clientInfo {:name "Test" :version "1"}}
+      "Param 'protocolVersion' must be a non-empty string"
+
       {:protocolVersion init/server-protocol-version :capabilities [] :clientInfo {:name "Test" :version "1"}}
+      "Param 'capabilities' must be an object"
+
       {:protocolVersion init/server-protocol-version :clientInfo {:name "Test" :version "1"}}
+      "Param 'capabilities' must be an object"
+
       {:protocolVersion init/server-protocol-version :capabilities {} :clientInfo {:name "Test"}}
-      {:protocolVersion init/server-protocol-version :capabilities {} :clientInfo "Test"})))
+      "Param 'clientInfo' must be an object with string 'name' and 'version'"
+
+      {:protocolVersion init/server-protocol-version :capabilities {} :clientInfo "Test"}
+      "Param 'clientInfo' must be an object with string 'name' and 'version'")))
 ;; Initialized notification test
 (deftest initialized-test
   (let [{:keys [stdin stdout server]} (test-in/create-server)]
@@ -131,8 +142,7 @@
                         :clientInfo {:name "Test Client" :version "1.0.0"}})
     ;; Read initialize response
     (is (match? {"error" {"code" -32602
-                          "data" "Param 'capabilities' must be an object"
-                          "message" "Invalid Params"}
+                          "message" "Param 'capabilities' must be an object"}
                  "id" int?
                  "jsonrpc" "2.0"}
                 (json/read-json (first (line-seq stdout)))))
@@ -410,7 +420,7 @@
       (test-in/print-req stdin "prompts/list" {:cursor "next-page"})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "error" {"code" -32602 "message" "Invalid Params" "data" "Invalid cursor"}
+                   "error" {"code" -32602 "message" "Invalid cursor"}
                    "id" int?}
                   (json/read-json (first (line-seq stdout))))))))
 
@@ -551,7 +561,7 @@
       (test-in/print-req stdin "tools/list" {:cursor "page-2"})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "error" {"code" -32602 "message" "Invalid Params" "data" "Invalid cursor"}
+                   "error" {"code" -32602 "message" "Invalid cursor"}
                    "id" int?}
                   (json/read-json (first (line-seq stdout))))))))
 
@@ -674,8 +684,7 @@
                                      "total" 2
                                      "values" ["AAAA" "CCC"]}}}
             {"error" {"code" -32602
-                      "data" "Completion ref/prompt/unknown-prompt not found"
-                      "message" "Invalid Params"}
+                      "message" "Completion ref/prompt/unknown-prompt not found"}
              "id" int?
              "jsonrpc" "2.0"}] (mapv json/read-json (line-seq stdout))))))
   (testing "Completion request with defaults"
@@ -745,7 +754,7 @@
                    {"id" int? "jsonrpc" "2.0" "result" {"completion" {"values" ["G"]}}}]
                   (mapv json/read-json (line-seq stdout))))
       (is (= [{:arguments {:arg1 "v1"}} nil] @captured))))
-  (testing "Inbound request :_meta is exposed to handlers via core/request-meta verbatim"
+  (testing "Inbound request :_meta is exposed via core/request-meta with consistent string keys"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])
           tool (server/tool "echo-meta"
@@ -756,7 +765,7 @@
                             :description "Captures inbound :_meta")]
       (server/add-tool server tool)
       (test-in/initialize s)
-      ;; Call with custom :_meta (reverse-DNS keys must be preserved verbatim)
+      ;; Call with custom :_meta (all top-level keys become strings)
       (test-in/print-req stdin "tools/call"
                          {:name "echo-meta"
                           :arguments {}
@@ -772,7 +781,7 @@
                    {"id" int? "jsonrpc" "2.0"
                     "result" {"content" [{"type" "text" "text" "ok"}] "isError" false}}]
                   (mapv json/read-json (line-seq stdout))))
-      (is (= [{"com.example/trace-id" "abc-123" :other-key "v"} nil] @captured)))))
+      (is (= [{"com.example/trace-id" "abc-123" "other-key" "v"} nil] @captured)))))
 
 ;; List roots test
 (deftest list-roots-test

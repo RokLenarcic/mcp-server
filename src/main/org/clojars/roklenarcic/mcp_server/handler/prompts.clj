@@ -40,14 +40,14 @@
         (message-like? msgs) [msgs]
         (and (coll? msgs) (not (mc/map-like? msgs)) (every? message-like? msgs)) msgs
         :else (do (log/warn "Prompt handler returned invalid :messages:" (type msgs))
-                  (c/internal-error nil "Prompt handler returned an invalid result"))))
+                  (c/internal-error "Prompt handler returned an invalid result"))))
 
     (message-like? resp) [resp]
 
     (and (coll? resp) (not (mc/map-like? resp)) (every? message-like? resp)) resp
 
     :else (do (log/warn "Prompt handler returned an unsupported result:" (type resp))
-              (c/internal-error nil "Prompt handler returned an invalid result"))))
+              (c/internal-error "Prompt handler returned an invalid result"))))
 
 (defn get-prompt-result
   "Converts a prompt execution result to outbound MCP wire format.
@@ -122,7 +122,7 @@
           (c/invalid-params "Prompt arguments must be an object")
 
           missing
-          (c/invalid-params {:missing (vec missing)} "Missing required prompt arguments")
+          (c/invalid-params "Missing required prompt arguments" {:missing (vec missing)})
 
           :else
           (do

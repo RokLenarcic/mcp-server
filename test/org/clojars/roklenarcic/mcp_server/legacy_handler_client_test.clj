@@ -103,7 +103,7 @@
               :legacy? true
               :same-server? true
               :transport-meta {:ring :req ::mcp/request-id 7}
-              :request-meta {"com.example/trace" "abc" :progressToken "p1"}
+              :request-meta {"com.example/trace" "abc" "progressToken" "p1"}
               :client-spec {:clientInfo {:name "old-client" :version "1.0"}
                             :capabilities {:roots {}}
                             :protocolVersion "2025-11-25"}

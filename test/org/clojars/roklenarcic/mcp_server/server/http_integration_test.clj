@@ -921,7 +921,7 @@ before dispatch() is invoked."
                   :session-id (get-in response [:headers "mcp-session-id"])
                   :sessions (count (legacy-http/all-sessions (:sessions server-info)))}))
           (is (match? {"jsonrpc" "2.0"
-                       "error" {"code" -32602 "message" "Invalid Params"}
+                       "error" {"code" -32602 "message" "Param 'capabilities' must be an object"}
                        "id" 1}
                       (json/read-json (:body response)))))
         (finally

@@ -49,7 +49,7 @@
                                  (fail)
                                  nil)))]
         (when-not fail-ack? (subscriptions/notify-list-changed reg :tools))
-        (is (= {:result (c/internal-error nil "Failed to deliver subscription notification")
+        (is (= {:result (c/internal-error "Failed to deliver subscription notification")
                 :listeners []}
                {:result (deref done 1000 ::timeout) :listeners (subscriptions/listeners reg)}))))))
 
@@ -100,7 +100,7 @@
         invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/send-to-client (fn [event] (swap! sent conj event))}
                                       {:notifications %})]
     (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
-    (is (= {:result (c/invalid-params {:limit 2} "Too many resource URIs in subscription") :sent []}
+    (is (= {:result (c/invalid-params "Too many resource URIs in subscription" {:limit 2}) :sent []}
            {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
     (let [done (invoke {"resourceSubscriptions" [uri uri]
                         :other/resourceSubscriptions ["file:///ignored" uri uri]})]
@@ -110,7 +110,7 @@
                             [:params :notifications :resourceSubscriptions])})))
     (testing "non-sequential or non-string resourceSubscriptions is rejected with -32602"
       (let [before (count @sent)]
-        (are [bad-uris] (= (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")
+        (are [bad-uris] (= (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")
                            (invoke {:resourceSubscriptions bad-uris}))
           "file:///a"
           123
@@ -176,7 +176,7 @@
                       :calls (if (= outcome :cancelled) 1 2)
                       :result (case outcome
                                 :delivered {:_meta {era/meta-subscription-id 7}}
-                                :failed (c/internal-error nil "Failed to deliver subscription notification")
+                                :failed (c/internal-error "Failed to deliver subscription notification")
                                 :cancelled nil)
                       :listeners []}
                      {:pending? pending?
@@ -204,7 +204,7 @@
         sent (atom [])
         done (listen ctx #(swap! sent conj %))
         session (:session (legacy-http/create-session @ctx))]
-    (server/notify-resources-list-changed session)
+    (server/notify-list-changed session :resources)
     (server/stop-subscriptions session)
     (is (= {:legacy-registry nil :modern-open? true :sent-count 1}
            {:legacy-registry (::mcp/subscriptions @session)
@@ -453,10 +453,10 @@
           (add-watch ctx ::observe-tools (fn [_ _ _ new]
                                            (reset! watched-tools (set (keys (get-in new [:handlers :tools]))))))
           (case trigger
-            :explicit (server/notify-tools-list-changed ctx)
+            :explicit (server/notify-list-changed ctx :tools)
             :watch (server/add-tool ctx (server/tool "new" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d")))
           (let [first-event (first (reset-vals! received []))]
-            (server/notify-tools-list-changed ctx)
+            (server/notify-list-changed ctx :tools)
             (is (= {:first-event [(if (= @failed-id 1) 2 1)]
                     :next-event [1 2]
                     :watched-tools (when (= trigger :watch) #{"t" "new"})}
@@ -481,9 +481,9 @@
     ;; auto-notify-list-changes? false suppresses local add-tool notifications
     (server/add-tool ctx (server/tool "t2" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d"))
     ;; Explicit bus ingress delivers list changes for all kinds
-    (server/notify-tools-list-changed ctx)
-    (server/notify-prompts-list-changed ctx)
-    (server/notify-resources-list-changed ctx)
+    (server/notify-list-changed ctx :tools)
+    (server/notify-list-changed ctx :prompts)
+    (server/notify-list-changed ctx :resources)
     ;; Surgical URI revocation removes file:///a for alice only without closing her stream
     (server/unsubscribe-resource ctx #(= :alice (:user (c/transport-meta (:request %)))) "file:///a")
     (server/notify-resource-changed ctx "file:///a")
@@ -507,6 +507,32 @@
               :alice-methods (mapv :method (decode-methods ctx @alice-sent))
               :bob-methods (mapv :method (decode-methods ctx @bob-sent))})))))
 
+(deftest notify-list-changed-legacy-and-validation-test
+  (let [sent (atom [])
+        ctx (context {:prompts [(server/prompt "p" (fn [_ _] "ok"))]
+                      :resources [(server/resource-spec "file:///r" "r" (constantly "x"))]})
+        session (:session (legacy-http/create-session @ctx))]
+    (swap! session assoc ::mcp/send-to-client #(swap! sent conj %) ::mcp/initialized? false)
+    ;; Uninitialized legacy session drops list-changed notifications
+    (server/notify-list-changed session :tools)
+    (server/notify-list-changed session :prompts)
+    (server/notify-list-changed session :resources)
+    (is (= [] @sent))
+    ;; Initialized legacy session receives all three kinds uniformly
+    (swap! session assoc ::mcp/initialized? true)
+    (server/notify-list-changed session :tools)
+    (server/notify-list-changed session :prompts)
+    (server/notify-list-changed session :resources)
+    (is (= ["notifications/tools/list_changed"
+            "notifications/prompts/list_changed"
+            "notifications/resources/list_changed"]
+           (mapv :method (decode-methods ctx @sent))))
+    ;; Unknown kind throws ex-info
+    (are [bad-kind] (thrown? clojure.lang.ExceptionInfo (server/notify-list-changed ctx bad-kind))
+      :unknown
+      "tools"
+      nil)))
+
 (deftest fanout-executor-test
   (let [fanout-exec (Executors/newSingleThreadExecutor)]
     (try
@@ -519,7 +545,7 @@
             done (listen ctx (fn [msg]
                                (when (re-find #"list_changed" msg)
                                  (deliver delivery-thread (Thread/currentThread)))))]
-        (server/notify-tools-list-changed ctx {:fanout-executor fanout-exec})
+        (server/notify-list-changed ctx :tools {:fanout-executor fanout-exec})
         (is (= {:off-caller-fanout? true :off-caller-delivery? true}
                {:off-caller-fanout? (not (identical? caller-thread (deref fanout-thread 2000 nil)))
                 :off-caller-delivery? (not (identical? caller-thread (deref delivery-thread 2000 nil)))}))
@@ -678,9 +704,9 @@
                                                 ::mcp/outbound-mailbox healthy-mb
                                                 ::mcp/outbound-batch? true}
                                            {:notifications {:toolsListChanged true}})]
-    (server/notify-tools-list-changed ctx)
+    (server/notify-list-changed ctx :tools)
     (server/add-tool ctx (server/tool "t2" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d"))
-    (is (= {:broken-done (c/internal-error nil "Failed to deliver subscription notification")
+    (is (= {:broken-done (c/internal-error "Failed to deliver subscription notification")
             :healthy-open? true
             :active-listeners 1
             :healthy-methods ["notifications/subscriptions/acknowledged"
@@ -793,9 +819,9 @@
     (server/notify-resource-changed ctx "file:///secret")
     (server/notify-resource-changed ctx "file:///public")
     (server/unsubscribe-resource ctx (constantly true) "file:///secret")
-    (server/notify-tools-list-changed ctx)
+    (server/notify-list-changed ctx :tools)
     (server/configure! ctx {:can-receive-event? (constantly :unsubscribe)})
-    (server/notify-tools-list-changed ctx)
+    (server/notify-list-changed ctx :tools)
     (let [accepted (mapv :accepted (server/subscription-listeners ctx))]
       (drain-all!)
       (server/stop-subscriptions ctx)

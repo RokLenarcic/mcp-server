@@ -159,7 +159,7 @@
 
    Returns a CompletableFuture containing the sampling result."
   [rpc-session sampling-request progress-callback]
-  (log/trace "Requesting sampling from client - max-tokens:" (:max-tokens sampling-request))
+  (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
   (send-request rpc-session "sampling/createMessage"
                 (content/sampling-params sampling-request) progress-callback))
 

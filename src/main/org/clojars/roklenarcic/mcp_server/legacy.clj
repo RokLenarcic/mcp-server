@@ -19,7 +19,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
-            [org.clojars.roklenarcic.mcp-server.util :refer [map-of]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc stringify-meta-keys]])
   (:import (java.util.concurrent CompletableFuture)))
 
 (def ^:private sep-2577
@@ -121,7 +121,7 @@
   [rpc-session req-meta params]
   (let [cancelled (some-> (rpc/cancelled-future req-meta) .copy)
         transport-meta (rpc/sanitize-transport-meta req-meta)
-        _meta (:_meta params)]
+        _meta (stringify-meta-keys (:_meta params))]
     (reify
       c/Request
       (server [_] rpc-session)
@@ -143,7 +143,7 @@
       (log-msg [_ level logger msg data]
         (l.logging/do-log rpc-session level logger msg data))
       (report-progress [_ msg]
-        (l.client/notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))
+        (l.client/notify-progress rpc-session (era/meta-get (:_meta params) "progressToken") msg))
       (cancelled-future [_]
         cancelled)
 
@@ -224,25 +224,31 @@
 ;; --- Sampling & deprecated SEP-2577 MRTR input constructors --------------
 
 (defn model-preferences
-  "Create model preferences for a sampling request.
+  "Create a wire-shaped ModelPreferences map for a sampling request.
 
    Parameters:
    - hints: vector of model hints (e.g., [{:name \"claude-3-sonnet\"}])
    - intelligence-priority: priority for intelligence vs speed (double)
    - speed-priority: priority for speed vs intelligence (double)"
   [hints intelligence-priority speed-priority]
-  (map-of hints intelligence-priority speed-priority))
+  (?assoc {}
+          :hints hints
+          :intelligencePriority intelligence-priority
+          :speedPriority speed-priority))
 
 (defn sampling-request
-  "Create a sampling request for LLM completion.
+  "Create a wire-shaped `sampling/createMessage` params map.
 
    Parameters:
    - messages: one or more message maps, content block maps, or strings
-   - model-preferences: map created by model-preferences function
+   - model-preferences: wire ModelPreferences map (e.g., from `model-preferences`)
    - system-prompt: string containing the system prompt
    - max-tokens: maximum number of tokens to generate"
   [messages model-preferences system-prompt max-tokens]
-  (map-of messages model-preferences system-prompt max-tokens))
+  (?assoc {:messages (if (sequential? messages) (vec messages) [messages])}
+          :modelPreferences (not-empty model-preferences)
+          :systemPrompt system-prompt
+          :maxTokens max-tokens))
 
 (defn sampling-input
   "DEPRECATED: Sampling is deprecated in MCP 2026-07-28 (SEP-2577). Integrate

@@ -61,8 +61,8 @@
       (c/unsupported-protocol-version (era/enabled-versions template-map) version)
 
       (and (not modern?) (not= "initialize" method) (not (era/legacy-enabled? template-map)))
-      (c/invalid-request {:supported (era/enabled-versions template-map)}
-                         "Legacy protocol versions are disabled"))))
+      (c/invalid-request "Legacy protocol versions are disabled"
+                         {:supported (era/enabled-versions template-map)}))))
 
 (defn- notification-req-meta
   [{:keys [transport-meta send-text! tracker]} method modern?]

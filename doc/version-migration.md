@@ -47,10 +47,24 @@ Changes from the previous release:
 - `server/cold-handler`, `server/warm-handler`, and global `server/warm-up!`
   are replaced by per-server `(server/lazy-handler target & [{:keys [warm?]}])`
   (default `:warm? true`).
+- `core/invalid-request`, `core/invalid-params`, and `core/internal-error`
+  now take `([message] [message data])` (matching `core/header-mismatch`,
+  `core/->JSONRPCError`, and `ex-info`) instead of `([data] [data message])`.
+- `legacy/sampling-request` and `legacy/model-preferences` emit wire camelCase
+  keys (`:modelPreferences`, `:intelligencePriority`, `:speedPriority`,
+  `:systemPrompt`, `:maxTokens`), and raw wire sampling maps work unchanged.
+- `core/request-meta` normalizes top-level keys of inbound `params._meta` to
+  strings (leaving nested values untouched), and `core/meta-get` provides a
+  public accessor for string/keyword lookup on metadata and wire maps.
+- `server/notify-tools-list-changed`, `server/notify-prompts-list-changed`,
+  and `server/notify-resources-list-changed` are consolidated into
+  `(server/notify-list-changed server kind & [opts])` (`kind` in
+  `#{:tools :prompts :resources}`), supporting both protocol eras uniformly.
 - `server/add-async-to-dispatch` requires an explicit `Executor` (1-arity removed).
-- All transport and server limit/buffer/interval options follow one rule:
-  omitted = library default, `nil` = disabled/unlimited, positive int = active
-  bound (`0` throws; use `:subscriptions? false` to disable modern subscriptions).
+- All transport, server, and `request-state/memory-store` limit/buffer/interval
+  options follow one rule: omitted = library default, `nil` =
+  disabled/unlimited, positive int = active bound (`0` throws; use
+  `:subscriptions? false` to disable modern subscriptions).
 - `http/ring-handler` is `([server] [server opts])` with `:legacy-sessions`
   inside `opts` (defaulting to an in-memory store when legacy versions are
   enabled, or `nil` when modern-only).
@@ -124,8 +138,9 @@ default if omitted), and remains uncompleted otherwise.
 - Built-in JSON adapters now only keywordize simple ASCII identifier keys
   (`[A-Za-z_][A-Za-z0-9_-]*`) when decoding. Reverse-DNS `_meta` / extension
   keys (e.g. `"io.modelcontextprotocol/..."`, `"com.example/trace-id"`) and
-  other non-identifier keys remain strings—read them with `get` (or
-  `era/meta-get` for reserved MCP metadata keys).
+  other non-identifier keys remain strings—read them with `get` or
+  `core/meta-get` (and `core/request-meta` normalizes all top-level inbound
+  `_meta` keys to strings).
 
 ## Namespaces
 

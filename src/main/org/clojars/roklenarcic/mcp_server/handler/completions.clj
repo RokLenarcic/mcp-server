@@ -21,7 +21,7 @@
   [resp]
   (cond
     (instance? JSONRPCError resp) resp
-    (c/input-required? resp) (c/internal-error nil "completion/complete does not support input-required")
+    (c/input-required? resp) (c/internal-error "completion/complete does not support input-required")
     (and (map? resp) (contains? resp :completion)) resp
     (and (map? resp) (contains? resp :values)) {:completion resp}
     (sequential? resp) (c/completion-result resp)

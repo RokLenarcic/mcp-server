@@ -21,7 +21,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc stringify-meta-keys]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- request ----------------------------------------------------------------
@@ -41,13 +41,14 @@
                (when sender
                  (sender (ser/serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
-        transport-meta (rpc/sanitize-transport-meta req-meta)]
+        transport-meta (rpc/sanitize-transport-meta req-meta)
+        req-meta-map (stringify-meta-keys _meta)]
     (reify c/Request
       (server [_] rpc-session)
       (state [_] (:state @rpc-session))
       (transport-meta [_] transport-meta)
       (notification-sender [_] (when sender send))
-      (request-meta [_] _meta)
+      (request-meta [_] req-meta-map)
       (client-spec [_]
         {:clientInfo (era/meta-get _meta era/meta-client-info)
          :capabilities (era/meta-get _meta era/meta-client-capabilities)
@@ -111,19 +112,20 @@
          caps (era/meta-get _meta era/meta-client-capabilities)]
      (cond
        (nil? version)
-       (c/invalid-params {:missing [era/meta-protocol-version]}
-                         (str "Missing required _meta field " era/meta-protocol-version))
+       (c/invalid-params (str "Missing required _meta field " era/meta-protocol-version)
+                         {:missing [era/meta-protocol-version]})
 
        (not (and (era/modern-versions version) (era/version-enabled? context version)))
        (c/unsupported-protocol-version (era/enabled-versions context) version)
 
        (not (map? caps))
-       (c/invalid-params {:missing [era/meta-client-capabilities]}
-                         (str "Missing required _meta field " era/meta-client-capabilities))
+       (c/invalid-params (str "Missing required _meta field " era/meta-client-capabilities)
+                         {:missing [era/meta-client-capabilities]})
 
        (and (some? (era/meta-get _meta era/meta-log-level))
             (nil? (h.logging/parse-level (era/meta-get _meta era/meta-log-level))))
-       (c/invalid-params {:invalid [era/meta-log-level]} (str "Invalid " era/meta-log-level " value"))))))
+       (c/invalid-params (str "Invalid " era/meta-log-level " value")
+                         {:invalid [era/meta-log-level]})))))
 
 (defn wrap-modern-request
   "Middleware for modern request handlers: validates _meta, installs the

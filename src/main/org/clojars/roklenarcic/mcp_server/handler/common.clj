@@ -36,7 +36,7 @@
 
 (defn- reject-input-required [result]
   (if (c/input-required? result)
-    (c/internal-error nil "input-required is only supported under MCP 2026-07-28")
+    (c/internal-error "input-required is only supported under MCP 2026-07-28")
     result))
 
 (defn invoke

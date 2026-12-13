@@ -102,8 +102,8 @@
              (tools/tools-call ctx {} {:name "calculator" :arguments {:operation "add" :a 5 :b 3}})))
       (is (= {:content [{:text "Division by zero" :type "text"}] :isError true}
              (tools/tools-call ctx {} {:name "calculator" :arguments {:operation "divide" :a 10 :b 0}})))
-      (is (match? {:code -32602 :message "Invalid Params" :data "Tool non-existent not found"}
-                  (tools/tools-call ctx {} {:name "non-existent" :arguments {}})))
+      (is (= (c/invalid-params "Tool non-existent not found")
+             (tools/tools-call ctx {} {:name "non-existent" :arguments {}})))
       (server/add-tool ctx (server/tool "complex-tool"
                                         (server/obj-schema "No params" {} [])
                                         (fn [_ _]
@@ -225,9 +225,8 @@
       (server/add-tool ctx (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
                                         (fn [_ _] (reset! called? true) "ok") :description "desc"))
       (server/configure! ctx {:params-validator validator})
-      (is (match? {:code -32602
-                   :data "Schema validation failed: x must be a number; x is required"}
-                  (tools/tools-call ctx {} {:name "t" :arguments {}})))
+      (is (= (c/invalid-params "Schema validation failed: x must be a number; x is required")
+             (tools/tools-call ctx {} {:name "t" :arguments {}})))
       (is (false? @called?))))
 
   (testing "Tool with no :inputSchema is not validated even when validator is set"

@@ -23,17 +23,17 @@
         enabled-legacy (filterv allowed-protocol-versions enabled)]
     (cond
       (empty? enabled-legacy)
-      (c/invalid-request (cond-> {:supported enabled}
-                           (some? protocolVersion) (assoc :requested protocolVersion))
-                         "Legacy protocol versions are disabled")
+      (c/invalid-request "Legacy protocol versions are disabled"
+                         (cond-> {:supported enabled}
+                           (some? protocolVersion) (assoc :requested protocolVersion)))
 
       (not (and (string? protocolVersion) (seq protocolVersion)))
       (c/invalid-params "Param 'protocolVersion' must be a non-empty string")
 
       (and (era/modern-versions protocolVersion) (era/version-enabled? sess protocolVersion))
-      (c/invalid-request {:supported enabled :requested protocolVersion}
-                         (format "Protocol version %s does not use the initialize handshake; send requests with per-request _meta instead. Supported versions: %s"
-                                 protocolVersion enabled))
+      (c/invalid-request (format "Protocol version %s does not use the initialize handshake; send requests with per-request _meta instead. Supported versions: %s"
+                                 protocolVersion enabled)
+                         {:supported enabled :requested protocolVersion})
 
       (not (map? capabilities))
       (c/invalid-params "Param 'capabilities' must be an object")

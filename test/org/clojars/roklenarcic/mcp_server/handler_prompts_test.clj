@@ -80,8 +80,8 @@
 
   (testing "Get non-existent prompt"
     (let [ctx (atom {:handlers {:prompts {}} ::mcp/initialized? true})]
-      (is (match? {:code -32602 :message "Invalid Params" :data "Prompt non-existent not found"}
-                  (prompts/prompts-get ctx {} {:name "non-existent" :arguments {}}))))))
+      (is (= (c/invalid-params "Prompt non-existent not found")
+             (prompts/prompts-get ctx {} {:name "non-existent" :arguments {}}))))))
 
 (deftest prompt-validation-and-arg-builder-test
   (testing "prompt-arg builds wire-shaped PromptArgument maps"
@@ -150,8 +150,8 @@
 (deftest prompt-error-handling-test
   (testing "Missing name parameter"
     (let [ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt sample-prompt))]
-      (is (match? {:code -32602 :message "Invalid Params"}
-                  (prompts/prompts-get ctx {} {:arguments {}})))))
+      (is (= (c/invalid-params "Prompt null not found")
+             (prompts/prompts-get ctx {} {:arguments {}})))))
 
   (testing "Prompt function returning a plain string produces a text message"
     (let [ctx (doto (atom {::mcp/initialized? true})
@@ -207,7 +207,7 @@
 (deftest prompts-get-validation-test
   (let [ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt sample-prompt))]
     (testing "a missing required argument is an invalid params error"
-      (is (= (c/invalid-params {:missing ["location"]} "Missing required prompt arguments")
+      (is (= (c/invalid-params "Missing required prompt arguments" {:missing ["location"]})
              (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments {:units "celsius"}}))))
 
     (testing "required arguments are found under string keys"
@@ -220,7 +220,7 @@
 
 (deftest prompt-result-element-validation-test
   (testing "elements must be messages, content or resource contents"
-    (are [result] (= (c/internal-error nil "Prompt handler returned an invalid result")
+    (are [result] (= (c/internal-error "Prompt handler returned an invalid result")
                      (prompts/get-prompt-result result))
       [1]
       [nil]
@@ -244,7 +244,7 @@
 
 (deftest prompts-get-invalid-result-test
   (testing "a handler result that is not a message sequence is an internal error"
-    (are [ret] (= (c/internal-error nil "Prompt handler returned an invalid result")
+    (are [ret] (= (c/internal-error "Prompt handler returned an invalid result")
                   (let [ctx (doto (atom {::mcp/initialized? true})
                               (server/add-prompt (server/prompt "bad" (fn [_ _] ret) :description "Bad")))]
                     (prompts/prompts-get ctx {} {:name "bad" :arguments {}})))

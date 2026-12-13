@@ -98,7 +98,7 @@
   (if-let [[handler kind] (get dispatch-table method)]
     (cond
       (or (nil? kind) (= kind item-type)) handler
-      (= :request item-type) (c/invalid-request nil (format "Method '%s' is a notification and must not have an id." method))
+      (= :request item-type) (c/invalid-request (format "Method '%s' is a notification and must not have an id." method))
       :else nil)
     (when (= :request item-type)
       (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil))))
@@ -161,8 +161,8 @@
   (mcp/expose-error-messages? (if (instance? IDeref context) @context context)))
 
 (defn- exception-error [cause expose-message?]
-  (c/internal-error nil (or (when (true? expose-message?) (not-empty (ex-message cause)))
-                            internal-error-message)))
+  (c/internal-error (or (when (true? expose-message?) (not-empty (ex-message cause)))
+                        internal-error-message)))
 
 (defn wrap-error
   "Catches handler exceptions, logs their causes at `logging-level`, and returns

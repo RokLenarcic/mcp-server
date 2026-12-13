@@ -13,7 +13,7 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as rpc]
-            [org.clojars.roklenarcic.mcp-server.util :refer [defalias]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias]])
   (:import (java.util.concurrent CompletableFuture)))
 
 (defonce ^:private warned (atom #{}))
@@ -72,8 +72,9 @@
      while that stream is open. On stdio/WebSocket (and legacy HTTP) it writes
      to the active transport stream.")
   (request-meta [this]
-    "Returns the inbound params._meta map verbatim (keys are not transformed),
-     or nil if the client did not include one.")
+    "Returns the inbound params._meta map with top-level keys normalized to
+     strings (nested values are preserved untouched), or nil if the client did
+     not include one.")
   (client-spec [this]
     "Returns data about client capabilities and information as a wire-keyed map:
      {:clientInfo ... :capabilities ... :protocolVersion ...}.")
@@ -119,6 +120,13 @@
   "Returns the protocol version in use for the request."
   [request]
   (:protocolVersion (client-spec request)))
+
+(defn meta-get
+  "Reads key `k` (string or keyword) from metadata or wire map `m`, trying the
+   exact key first and then its string/keyword equivalent (retaining any
+   namespace). Returns `nil` when `m` is not a map or `k` is absent."
+  [m k]
+  (util/get-key m k))
 
 ;; --- Multi Round-Trip Requests (MRTR) ------------------------------------
 
@@ -180,33 +188,33 @@
 (defrecord JSONRPCError [code message data])
 
 (defn invalid-request
-  "Create an invalid request error response.
-   
+  "Create an invalid request error response (code -32600).
+
    Parameters:
-   - data: optional error data
-   - message: optional custom error message (defaults to 'Invalid Request')"
-  ([data] (invalid-request data "Invalid Request"))
-  ([data message]
+   - message: error message string
+   - data: optional additional error data"
+  ([message] (invalid-request message nil))
+  ([message data]
    (->JSONRPCError rpc/INVALID_REQUEST message data)))
 
 (defn invalid-params
-  "Create an invalid params error response.
-   
+  "Create an invalid params error response (code -32602).
+
    Parameters:
-   - data: optional error data
-   - message: optional custom error message (defaults to 'Invalid Params')"
-  ([data] (invalid-params data "Invalid Params"))
-  ([data message]
+   - message: error message string
+   - data: optional additional error data"
+  ([message] (invalid-params message nil))
+  ([message data]
    (->JSONRPCError rpc/INVALID_PARAMS message data)))
 
 (defn internal-error
-  "Create an internal error response.
-   
+  "Create an internal error response (code -32603).
+
    Parameters:
-   - data: optional error data
-   - message: optional custom error message (defaults to 'Internal Error')"
-  ([data] (internal-error data "Internal Error"))
-  ([data message]
+   - message: error message string
+   - data: optional additional error data"
+  ([message] (internal-error message nil))
+  ([message data]
    (->JSONRPCError rpc/INTERNAL_ERROR message data)))
 
 (defn resource-not-found

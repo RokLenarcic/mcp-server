@@ -650,38 +650,24 @@
   ([server uri] (notify/resource-updated server uri))
   ([server uri opts] (notify/resource-updated server uri opts)))
 
-(defn notify-tools-list-changed
-  "Notifies modern subscriptions/listen clients that the list of tools has
-   changed (for events originating outside local `add-tool`/`remove-tool`, such
-   as an external event bus in a multi-server deployment).
+(defn notify-list-changed
+  "Notifies clients that the list of `kind` (`:tools`, `:prompts`, or
+   `:resources`) has changed (for events originating outside local `add-*` /
+   `remove-*`, such as a dynamic resource provider or an external event bus in
+   a multi-server deployment).
 
-   Parameters:
-   - server: the server context atom
-   - opts (optional): delivery options map (`:meta`, `:fanout-executor`)"
-  ([server] (notify/list-changed server :tools))
-  ([server opts] (notify/list-changed server :tools opts)))
-
-(defn notify-prompts-list-changed
-  "Notifies modern subscriptions/listen clients that the list of prompts has
-   changed (for events originating outside local `add-prompt`/`remove-prompt`,
-   such as an external event bus in a multi-server deployment).
-
-   Parameters:
-   - server: the server context atom
-   - opts (optional): delivery options map (`:meta`, `:fanout-executor`)"
-  ([server] (notify/list-changed server :prompts))
-  ([server opts] (notify/list-changed server :prompts opts)))
-
-(defn notify-resources-list-changed
-  "Notifies clients that the list of resources has changed (for built-in static
-   resources or custom providers that support list changed notifications).
+   Supports both protocol eras uniformly: notifies modern `subscriptions/listen`
+   clients opted into that list change and initialized legacy sessions (for
+   `:resources`, when built-in static resources or the configured provider
+   supports list-changed notifications).
 
    Parameters:
    - server: the server context atom (or a live legacy session atom)
+   - kind: `:tools`, `:prompts`, or `:resources`
    - opts (optional): delivery options map (`:meta`, `:fanout-executor`) for
      modern subscriptions"
-  ([server] (notify/resources-list-changed server))
-  ([server opts] (notify/resources-list-changed server opts)))
+  ([server kind] (notify/list-changed server kind))
+  ([server kind opts] (notify/list-changed server kind opts)))
 
 (defn subscription-listeners
   "Returns a snapshot vector of active modern `subscriptions/listen` listener

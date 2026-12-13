@@ -170,19 +170,47 @@
 (deftest error-functions-test
   (are [actual expected] (= expected (into {} actual))
     (c/invalid-request "Missing field")
-    {:code -32600 :message "Invalid Request" :data "Missing field"}
+    {:code -32600 :message "Missing field" :data nil}
 
-    (c/invalid-request "Custom data" "Custom message")
+    (c/invalid-request "Custom message" "Custom data")
     {:code -32600 :message "Custom message" :data "Custom data"}
 
     (c/invalid-params "Wrong type")
-    {:code -32602 :message "Invalid Params" :data "Wrong type"}
+    {:code -32602 :message "Wrong type" :data nil}
 
-    (c/internal-error "Database error" "Connection failed")
+    (c/invalid-params "Wrong type" {:field "x"})
+    {:code -32602 :message "Wrong type" :data {:field "x"}}
+
+    (c/internal-error "Connection failed")
+    {:code -32603 :message "Connection failed" :data nil}
+
+    (c/internal-error "Connection failed" "Database error")
     {:code -32603 :message "Connection failed" :data "Database error"}
+
+    (c/header-mismatch "Header mismatch")
+    {:code -32020 :message "Header mismatch" :data nil}
+
+    (c/header-mismatch "Header mismatch" {:header "Mcp-Method"})
+    {:code -32020 :message "Header mismatch" :data {:header "Mcp-Method"}}
 
     (c/resource-not-found "file:///missing.txt")
     {:code -32002 :message "Resource Not Found" :data {:uri "file:///missing.txt"}}))
+
+(deftest meta-get-test
+  (let [m {"com.example/trace" "abc"
+           :progressToken "p1"
+           :ns.example/flag false
+           "explicit-nil" nil}]
+    (are [k expected] (= expected (c/meta-get m k))
+      "com.example/trace" "abc"
+      :com.example/trace "abc"
+      "progressToken" "p1"
+      :progressToken "p1"
+      "ns.example/flag" false
+      :ns.example/flag false
+      "explicit-nil" nil
+      "missing" nil)
+    (is (nil? (c/meta-get nil "progressToken")))))
 
 (deftest tool-result-and-error-test
   (let [c1 (c/text-content "Step 1")
@@ -222,12 +250,16 @@
 (deftest model-preferences-and-sampling-request-test
   (let [content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})
         prefs (legacy/model-preferences [{:name "gpt-4"}] 0.8 0.2)]
-    (is (= {:hints [{:name "gpt-4"}] :intelligence-priority 0.8 :speed-priority 0.2}
-           prefs))
-    (is (= {:messages [content] :model-preferences prefs :system-prompt "System prompt" :max-tokens 1000}
-           (legacy/sampling-request [content] prefs "System prompt" 1000)))
-    (is (= {:messages [] :model-preferences nil :system-prompt nil :max-tokens nil}
-           (legacy/sampling-request [] nil nil nil)))))
+    (is (= {:prefs {:hints [{:name "gpt-4"}] :intelligencePriority 0.8 :speedPriority 0.2}
+            :empty-prefs {}
+            :full {:messages [content] :modelPreferences prefs :systemPrompt "System prompt" :maxTokens 1000}
+            :single-msg {:messages ["Hi"]}
+            :minimal {:messages []}}
+           {:prefs prefs
+            :empty-prefs (legacy/model-preferences nil nil nil)
+            :full (legacy/sampling-request [content] prefs "System prompt" 1000)
+            :single-msg (legacy/sampling-request "Hi" {} nil nil)
+            :minimal (legacy/sampling-request [] nil nil nil)}))))
 
 (deftest request-exchange-test
   (testing "Progress reporting functionality"

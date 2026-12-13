@@ -675,7 +675,7 @@ request supplied to you.
 Background jobs and watchers do not need a request object to report resource
 changes. Pass the shared server context atom (or live legacy session atom) to
 `server/notify-resource-changed` for a content update or to
-`server/notify-resources-list-changed` for a list change.
+`(server/notify-list-changed server :resources)` (or `:tools` / `:prompts`) for a list change.
 
 ### Supporting Both Eras
 
@@ -744,14 +744,14 @@ concurrency, error handling, and composing with adapters like `mrtr/handler`.
 Your handlers can return RPC error objects that will be sent to clients. Use the functions in the `core` namespace:
 
 ```clojure
-;; For invalid input parameters
+;; For invalid input parameters (optional second argument is error :data)
 (core/invalid-params "Size should be one of S, M, L, XL")
 
 ;; For server-side problems
-(core/internal-error nil "Service temporarily unavailable")
+(core/internal-error "Service temporarily unavailable")
 
 ;; For missing resources
-(core/resource-not-found "Cannot find URL")
+(core/resource-not-found "file:///missing.txt")
 
 ;; For malformed requests (rarely used)
 (core/invalid-request "Request format not understood")
@@ -1353,9 +1353,10 @@ identifiers, snake_case keys, or any other custom-formatted keys into
          :keep-as-is "verbatim"}}
 ```
 
-The same rule applies on the way in: `core/request-meta` (see
-[Request Metadata](#request-metadata)) returns the inbound `:_meta` map
-verbatim.
+On the way in, `core/request-meta` (see
+[Request Metadata](#request-metadata)) normalizes top-level keys of the inbound
+`:_meta` map to strings (preserving nested values untouched), and `core/meta-get`
+reads a string or keyword key from any metadata/wire map.
 
 ## Client Communication
 
@@ -1718,11 +1719,13 @@ Handlers can read it with `core/request-meta`:
     ...))
 ```
 
-The map is exposed without renaming keys: with the built-in JSON adapters,
-reverse-DNS and other non-identifier keys remain strings (so read them with
-`get`, as above), while simple identifier keys like `:progressToken` become
-keywords. Use it to read correlation IDs, feature flags, or any other
-request-scoped metadata the client decides to attach.
+Top-level keys of the returned map are consistently normalized to strings
+(preserving nested values untouched), so `(get meta "progressToken")` and
+`(get meta "com.example/trace-id")` work uniformly regardless of JSON adapter.
+Use `core/meta-get` to look up keys (string or keyword) in any metadata or wire
+map that may contain reverse-DNS keys. Use `core/request-meta` to read
+correlation IDs, feature flags, or any other request-scoped metadata the client
+decides to attach.
 
 `core/request-meta` returns `nil` when the client did not include `:_meta`.
 
@@ -1805,7 +1808,7 @@ authentication middleware to the Ring request map:
   (fn check-credentials [rpc-session req-meta params]
     (if (:user-id req-meta)
       (handler rpc-session req-meta params)
-      (core/invalid-params nil "Wrong access."))))
+      (core/invalid-params "Wrong access."))))
 ```
 
 Middleware can be supplied to the dispatch table creation function:

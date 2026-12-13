@@ -425,7 +425,7 @@
                 :nil (c/resource-not-found "file:///missing")
                 :err custom-err
                 :mrtr-modern input-req
-                :mrtr-legacy (c/internal-error nil "input-required is only supported under MCP 2026-07-28")}
+                :mrtr-legacy (c/internal-error "input-required is only supported under MCP 2026-07-28")}
                {:async (.get ^CompletableFuture r-async 1 TimeUnit/SECONDS)
                 :nil (.get ^CompletableFuture r-nil 1 TimeUnit/SECONDS)
                 :err (.get ^CompletableFuture r-err 1 TimeUnit/SECONDS)

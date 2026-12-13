@@ -469,9 +469,10 @@
       #(rs/kv-provider nil {:ttl-ms -1})
       #(rs/kv-provider (rs/memory-store) {:serialized? "yes"})
       #(rs/memory-store {:max-entries 0})
-      #(rs/memory-store {:max-entries nil})
+      #(rs/memory-store {:max-entries -1})
+      #(rs/memory-store {:max-entries "10"})
+      #(rs/memory-store {:cleanup-interval-ms 0})
       #(rs/memory-store {:cleanup-interval-ms -1})
-      #(rs/memory-store {:cleanup-interval-ms nil})
       #(rs/memory-store {:cleanup-interval-ms 1.5})
       #(rs/memory-store {:cleanup-interval-ms "100"}))))
 
@@ -624,17 +625,24 @@
             (rs/store! store "live" {:v 2} 5000)
             (is (= {:exp nil :live {:v 2}}
                    {:exp (rs/lookup store "exp") :live (rs/lookup store "live")}))))))
-    (testing ":cleanup-interval-ms 0 disables the interval throttle"
+    (testing ":cleanup-interval-ms nil disables the interval throttle and :max-entries nil disables the cap"
       (let [mono (atom 0)
             now (atom 1000)]
         (with-redefs [rs/mono-ns #(deref mono)
                       rs/now #(deref now)]
-          (let [store (rs/memory-store {:max-entries 1 :cleanup-interval-ms 0})]
+          (let [store (rs/memory-store {:max-entries 1 :cleanup-interval-ms nil})
+                unbounded (rs/memory-store {:max-entries nil})]
             (rs/store! store "a" {:v 1} 999)
             (rs/store! store "b" {:v 2} 999)
             (rs/store! store "c" {:v 3} 5000)
-            (is (= {:a nil :b nil :c {:v 3}}
-                   {:a (rs/lookup store "a") :b (rs/lookup store "b") :c (rs/lookup store "c")}))))))
+            (rs/store! unbounded "u1" {:v 1} 5000)
+            (rs/store! unbounded "u2" {:v 2} 5000)
+            (is (= {:a nil :b nil :c {:v 3} :u1 {:v 1} :u2 {:v 2}}
+                   {:a (rs/lookup store "a")
+                    :b (rs/lookup store "b")
+                    :c (rs/lookup store "c")
+                    :u1 (rs/lookup unbounded "u1")
+                    :u2 (rs/lookup unbounded "u2")}))))))
     (testing "concurrent writers await an in-flight automatic cleanup without starting a second scan"
       (let [mono (atom 0)
             now (atom 2000)

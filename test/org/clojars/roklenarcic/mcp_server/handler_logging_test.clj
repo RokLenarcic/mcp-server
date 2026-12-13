@@ -108,10 +108,8 @@
   (testing "invalid level returns an error"
     (let [session (atom {})
           result  (l.logging/logging-set-level session nil {:level "LOUD"})]
-      (is (match? {:code    -32602
-                   :message "Invalid Params"
-                   :data    string?}
-                  result)))))
+      (is (= (c/invalid-params "Unsupported logging level LOUD")
+             result)))))
 
 (deftest message-params-test
   (is (= {:level "info" :data {:message "m" :details nil}}
@@ -152,8 +150,8 @@
 
 (deftest modern-log-level-error-shape-test
   (testing "an invalid _meta log level is reported with the same data shape as other _meta errors"
-    (is (= (c/invalid-params {:invalid ["io.modelcontextprotocol/logLevel"]}
-                             "Invalid io.modelcontextprotocol/logLevel value")
+    (is (= (c/invalid-params "Invalid io.modelcontextprotocol/logLevel value"
+                             {:invalid ["io.modelcontextprotocol/logLevel"]})
            (modern-handler/validate-meta {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
                                           "io.modelcontextprotocol/clientCapabilities" {}
                                           "io.modelcontextprotocol/logLevel" "LOUD"}

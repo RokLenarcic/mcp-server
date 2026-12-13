@@ -2,7 +2,13 @@
   "List-change and resource-update notifications for both protocol eras."
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]))
+
+(def ^:private list-changed-methods
+  {:tools "notifications/tools/list_changed"
+   :prompts "notifications/prompts/list_changed"
+   :resources "notifications/resources/list_changed"})
 
 (defn- modern-opts [session-map opts]
   (let [can-receive? (mcp/can-receive-event? session-map)]
@@ -19,17 +25,15 @@
      (l.resources/notify-changed session uri))))
 
 (defn list-changed
-  "Notifies modern listeners that the list of `kind` (:tools, :prompts, or
-   :resources) has changed. For :resources, also notifies a legacy session."
+  "Notifies clients of both protocol eras that the list of `kind` (:tools,
+   :prompts, or :resources) has changed."
   ([session kind] (list-changed session kind nil))
   ([session kind opts]
-   (let [s @session]
+   (let [method (or (get list-changed-methods kind)
+                    (throw (ex-info "kind must be :tools, :prompts, or :resources" {:kind kind})))
+         s @session]
      (subscriptions/notify-list-changed (::mcp/subscriptions s) kind (modern-opts s opts))
-     (when (= :resources kind)
-       (l.resources/notify-changed-list session)))))
-
-(defn resources-list-changed
-  "Notifies modern listeners and the legacy session's client that the list of
-   resources has changed."
-  ([session] (resources-list-changed session nil))
-  ([session opts] (list-changed session :resources opts)))
+     (case kind
+       :resources (l.resources/notify-changed-list session)
+       (when (::mcp/initialized? s)
+         (rpc/send-notification session method nil))))))
