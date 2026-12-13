@@ -18,7 +18,7 @@
   (let [attempted (atom [])
         observed (atom nil)
         session (atom {::mcp/initialized? true
-                       ::mcp/serde serde
+                       :serde serde
                        ::mcp/send-to-client (fn [message]
                                               (let [method (:method (rpc/json-deserialize serde message))]
                                                 (swap! attempted conj method)
@@ -26,13 +26,13 @@
                                                   (throw (IOException. "Broken pipe")))))})
         handlers {:tools {"tool" {}} :prompts {"prompt" {}} :resource-templates {"template" {}}}]
     (add-watch session ::list-changes client/change-watcher)
-    (add-watch session ::observe (fn [_ _ _ new] (reset! observed (::mcp/handlers new))))
-    (let [updated (swap! session assoc ::mcp/handlers handlers)]
+    (add-watch session ::observe (fn [_ _ _ new] (reset! observed (:handlers new))))
+    (let [updated (swap! session assoc :handlers handlers)]
       (is (= {:updated handlers :observed handlers
               :attempted ["notifications/tools/list_changed"
                           "notifications/prompts/list_changed"
                           "notifications/resources/list_changed"]}
-             {:updated (::mcp/handlers updated) :observed @observed :attempted @attempted})))))
+             {:updated (:handlers updated) :observed @observed :attempted @attempted})))))
 
 (deftest change-watcher-respects-resources-supports-list-changed-test
   (are [supports? expected]
@@ -45,12 +45,12 @@
                      (list-resources [_ _ _] {:resources []})
                      (supports-list-changed? [_] supports?)))
              session (atom {::mcp/initialized? true
-                            ::mcp/serde serde
-                            ::mcp/handlers (cond-> {} res (assoc :resources-provider res))
+                            :serde serde
+                            :handlers (cond-> {} res (assoc :resources-provider res))
                             ::mcp/send-to-client (fn [msg]
                                                    (swap! sent conj (:method (rpc/json-deserialize serde msg))))})]
          (add-watch session ::list-changes client/change-watcher)
-         (swap! session assoc-in [::mcp/handlers :resource-templates] {"t" {:name "t" :uriTemplate "file:///{x}"}})
+         (swap! session assoc-in [:handlers :resource-templates] {"t" {:name "t" :uriTemplate "file:///{x}"}})
          (= expected @sent))
     false []
     true ["notifications/resources/list_changed"]
@@ -73,16 +73,16 @@
   (let [seen (atom nil)
         session (atom {::mcp/initialized? true
                        ::mcp/roots (delay [])
-                       ::mcp/handlers {:roots-changed-callback
-                                       (fn [exchange]
-                                         (reset! seen (contains? @(c/context exchange) ::mcp/roots)))}})]
+                       :handlers {:roots-changed-callback
+                                  (fn [exchange]
+                                    (reset! seen (contains? @(c/server exchange) ::mcp/roots)))}})]
     (legacy/handle-changed-root session nil nil)
     (is (false? @seen))))
 
 (deftest legacy-request-protocol-test
   (testing "legacy exchange implements unified core/Request protocol"
     (let [sent (atom [])
-          session (atom {::mcp/serde serde
+          session (atom {:serde serde
                          ::mcp/client-info {:name "old-client" :version "1.0"}
                          ::mcp/client-capabilities {:roots {}}
                          ::mcp/protocol-version "2025-11-25"
@@ -100,7 +100,7 @@
           custom-sent? (sender "notifications/custom" {:x 1})]
       (is (= {:request? true
               :legacy? true
-              :same-context? true
+              :same-server? true
               :transport-meta {:ring :req ::mcp/request-id 7}
               :request-meta {"com.example/trace" "abc" :progressToken "p1"}
               :client-spec {:clientInfo {:name "old-client" :version "1.0"}
@@ -116,7 +116,7 @@
                      {:jsonrpc "2.0" :method "notifications/custom" :params {:x 1}}]}
              {:request? (satisfies? c/Request exchange)
               :legacy? (legacy/legacy-exchange? exchange)
-              :same-context? (identical? session (c/context exchange))
+              :same-server? (identical? session (c/server exchange))
               :transport-meta (c/transport-meta exchange)
               :request-meta (c/request-meta exchange)
               :client-spec (c/client-spec exchange)
@@ -157,7 +157,7 @@
   (testing "cancelling send-request with a progress callback sends notifications/cancelled once and cleans up progress"
     (let [sent (atom [])
           session (atom {::mcp/initialized? true
-                         ::mcp/serde serde
+                         :serde serde
                          ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
           progress-events (atom [])
           fut (client/send-request session "sampling/createMessage" {} #(swap! progress-events conj %))
@@ -175,7 +175,7 @@
                 :cancel-notifs (vec (rest @sent))})))))
 
   (testing "send failure cleans up progress token"
-    (let [session (atom {::mcp/serde serde
+    (let [session (atom {:serde serde
                          ::mcp/send-to-client (fn [_] (throw (ex-info "transport down" {})))})]
       (is (thrown? clojure.lang.ExceptionInfo
                    (client/send-request session "sampling/createMessage" {} identity)))
@@ -183,8 +183,8 @@
 
   (testing "progress callbacks are isolated per session"
     (let [seen (atom [])
-          session-a (atom {::mcp/initialized? true ::mcp/serde serde ::mcp/send-to-client (fn [_])})
-          session-b (atom {::mcp/initialized? true ::mcp/serde serde ::mcp/send-to-client (fn [_])})
+          session-a (atom {::mcp/initialized? true :serde serde ::mcp/send-to-client (fn [_])})
+          session-b (atom {::mcp/initialized? true :serde serde ::mcp/send-to-client (fn [_])})
           fut (client/send-request session-a "sampling/createMessage" {} #(swap! seen conj %))
           token (first (keys (::mcp/client-progress @session-a)))]
       (try
@@ -197,7 +197,7 @@
     (doseq [mode [:error :disconnect :throw]]
       (let [attempt (atom 0)
             session (atom {::mcp/initialized? true
-                           ::mcp/serde serde
+                           :serde serde
                            ::mcp/client-capabilities {:roots {:listChanged true}}})]
         (swap! session assoc ::mcp/send-to-client
                (fn [msg]
@@ -230,7 +230,7 @@
 
 (deftest cached-list-roots-caller-cancellation-test
   (let [sent (atom [])
-        session (atom {::mcp/serde serde
+        session (atom {:serde serde
                        ::mcp/client-capabilities {:roots {:listChanged true}}
                        ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
         roots [{:uri "file:///ok" :name "ok"}]
@@ -248,7 +248,7 @@
 
 (deftest list-roots-invalid-capabilities-test
   (are [caps] (let [sent (atom [])
-                    session (atom {::mcp/serde serde
+                    session (atom {:serde serde
                                    ::mcp/client-capabilities caps
                                    ::mcp/send-to-client #(swap! sent conj %)})]
                 (= [[] []] [(.get ^CompletableFuture (client/list-roots session nil) 1 TimeUnit/SECONDS) @sent]))

@@ -39,12 +39,22 @@
 
    For legacy server-to-client RPC (`sampling`, `elicitation`, `list-roots`),
    check `legacy/legacy-exchange?` and use `org.clojars.roklenarcic.mcp-server.legacy`."
-  (context [this]
-    "Returns the mutable context atom. Under MCP 2026-07-28 this is the shared
-     server context atom supplied to the transport; all requests served by that
-     instance share this atom, including requests from different HTTP clients.
-     Under legacy protocol versions (2025-11-25 and earlier) this is the
-     per-client session atom.")
+  (server [this]
+    "Returns the server atom for MCP operations such as `server/add-tool`,
+     `server/notify-resource-changed`, and `server/configure!`. On legacy HTTP
+     and WebSocket requests, this is the live per-client session atom. On stdio,
+     it is the atom supplied to the transport in either era.
+
+     For application data, use `state`.")
+  (state [this]
+    "Returns the application state atom configured via `:state` in
+     `server/create-server`. Contains only user data (no internal library keys),
+     so `swap!`, `reset!`, and REPL inspection are completely isolated from MCP
+     internals.
+
+     Under MCP 2026-07-28 all requests share this atom. Under legacy HTTP and
+     WebSocket, maps passed to `:state` are cloned into a fresh atom per client
+     session, while an atom passed to `:state` is shared as-is.")
   (transport-meta [this]
     "Returns request-specific transport metadata. For HTTP this is the Ring
      request map, including middleware additions, plus `mcp/request-id`. On
@@ -99,10 +109,11 @@
   (^CompletableFuture cancelled-future [this]
     "Returns a CompletableFuture that completes with a cancellation reason if
      the request is cancelled, or nil when cancellation tracking is unavailable
-     (e.g. modern HTTP JSON responses without `mcp/register-cancel`,
-     notifications, or untracked exchanges). Changing this future does not
-     affect the request. Non-async callbacks attached to this future may run on
-     a transport thread; use `.thenAcceptAsync` for blocking or heavy cleanup."))
+     (e.g. modern HTTP JSON responses without `:register-cancel` on
+     `server.http/ring-handler`, notifications, or untracked exchanges).
+     Changing this future does not affect the request. Non-async callbacks
+     attached to this future may run on a transport thread; use
+     `.thenAcceptAsync` for blocking or heavy cleanup."))
 
 (defn protocol-version
   "Returns the protocol version in use for the request."

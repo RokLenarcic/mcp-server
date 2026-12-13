@@ -25,7 +25,7 @@ protocol's own field names, unconverted, in both directions.**
 
 Constructors (`server/tool`, `server/prompt`, `server/prompt-arg`,
 `server/resource-spec`, `server/resource-template`, `server/completion`,
-`server/icon`, `server/server-info-ext`, `core/resource-desc`,
+`server/icon`, `server/server-info`, `core/resource-desc`,
 `core/text-content`, `core/tool-result`, `core/prompt-result`,
 `core/resource-result`, `core/completion-result`, ...) return plain wire-shaped
 maps. Data received from
@@ -37,8 +37,21 @@ rewritten.
 
 Changes from the previous release:
 
-- `server/make-session` is renamed to `server/create-server`, and
-  `http/ring-handler` is now `([server] [server opts])` with `:legacy-sessions`
+- `server/make-session` is replaced by `(server/create-server opts)` taking a
+  single options map with plain `:kebab-case` keys (also exported as documented
+  Vars in `org.clojars.roklenarcic.mcp-server`), separating `:state` into its
+  own atom exposed via `core/state` / `server/state`. Use `server/configure!`
+  for runtime option updates (`server/set-page-size` and
+  `server/set-params-validator` are removed). `server/server-info-ext` is
+  merged into `server/server-info`.
+- `server/cold-handler`, `server/warm-handler`, and global `server/warm-up!`
+  are replaced by per-server `(server/lazy-handler target & [{:keys [warm?]}])`
+  (default `:warm? true`).
+- `server/add-async-to-dispatch` requires an explicit `Executor` (1-arity removed).
+- All transport and server limit/buffer/interval options follow one rule:
+  omitted = library default, `nil` = disabled/unlimited, positive int = active
+  bound (`0` throws; use `:subscriptions? false` to disable modern subscriptions).
+- `http/ring-handler` is `([server] [server opts])` with `:legacy-sessions`
   inside `opts` (defaulting to an in-memory store when legacy versions are
   enabled, or `nil` when modern-only).
 - Static resources are built into `server` (`server/resource-spec`,
@@ -67,8 +80,9 @@ Changes from the previous release:
   Handlers in both eras receive a unified `core/Request`. Legacy exchanges
   additionally implement `legacy/LegacyExchange` (`org.clojars.roklenarcic.mcp-server.legacy`);
   use `legacy/legacy-exchange?` when branching for legacy server-to-client RPC.
-- `core/context` returns the context atom (the shared server context atom under
-  2026-07-28, or the per-client session atom under legacy). Request-local data
+- `core/context` is renamed to `core/server`. It returns the server atom for MCP
+  operations (the live per-client session atom on legacy HTTP and WebSocket).
+  Use `core/state` for the separate application state atom. Request-local data
   is read via `core/request-meta`, `core/transport-meta`, and `core/client-spec`
   (`{:clientInfo ... :capabilities ... :protocolVersion ...}`).
 - Under MCP 2026-07-28 handlers get client input by returning
@@ -77,9 +91,10 @@ Changes from the previous release:
 
 ## Dispatch and middleware
 
-- `mcp/dispatch-table` holds a `json-rpc/Dispatch` record with separate
-  `:legacy` and `:modern` tables instead of a plain map. Build it with
-  `server/make-dispatch`, change it with `server/assoc-method`.
+- `:dispatch` (`mcp/dispatch`) holds a `json-rpc/Dispatch` record with separate
+  `:legacy` and `:modern` tables instead of a plain map, and retains per-era
+  middleware stacks so `server/assoc-method` applies them automatically. Build
+  it with `server/make-dispatch`, change it with `server/assoc-method`.
 - `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
   `:modern`) to wrap only one table.
 - Dispatch handlers receive `(context req-meta params)`; `params`, results and

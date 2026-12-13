@@ -24,9 +24,10 @@
 
 (defn create-test-session []
   (server/create-server
-   (server/server-info "Test HTTP MCP Server" "1.0.0" "Test server for HTTP integration" :debug)
-   (charred/serde {})
-   {}))
+   {:server-info (server/server-info "Test HTTP MCP Server" "1.0.0"
+                                     :instructions "Test server for HTTP integration"
+                                     :logging :debug)
+    :serde (charred/serde {})}))
 
 (defn start-test-server
   ([session-template] (start-test-server session-template {}))
@@ -248,7 +249,7 @@
                                    (server/obj-schema "params" {} [])
                                    (fn [exchange _]
                                      (rpc/send-notification
-                                      (c/context exchange)
+                                      (c/server exchange)
                                       "notifications/message"
                                       {:level "info" :data "piggyback"})
                                      "ok")
@@ -301,7 +302,7 @@ notification is sent."
                                 (fn [exchange params]
                                   (let [tag (:tag params)]
                                     (rpc/send-notification
-                                     (c/context exchange)
+                                     (c/server exchange)
                                      "notifications/message"
                                      {:level "info" :data tag})
                                     (.countDown latch)
@@ -465,7 +466,7 @@ before dispatch() is invoked."
         tool (server/tool "async-notify-then-reply"
                           (server/obj-schema nil {} [])
                           (fn [exchange _]
-                            (rpc/send-notification (c/context exchange)
+                            (rpc/send-notification (c/server exchange)
                                                    "notifications/message"
                                                    {:level "info" :data "starting"})
                             result)

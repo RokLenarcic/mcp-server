@@ -8,9 +8,9 @@
 
 (defn subscriptions-enabled?
   "True unless modern subscriptions/listen has been disabled via
-   `mcp/max-subscription-listeners 0`."
+   `:subscriptions? false`."
   [context]
-  (not= 0 (::mcp/max-subscription-listeners context)))
+  (not= false (:subscriptions? context)))
 
 (defn- resources-capabilities [handlers modern? sub?]
   (let [provider (:resources-provider handlers)
@@ -37,7 +37,7 @@
    _meta logLevel.
 
    subscriptions-enabled? controls whether modern subscriptions/listen is
-   available (true unless mcp/max-subscription-listeners is 0). When modern?
+   available (true unless `:subscriptions? false`). When modern?
    is true and subscriptions-enabled? is false, listChanged and subscribe are
    omitted."
   ([server-info handlers] (->capabilities server-info handlers false true))
@@ -66,7 +66,7 @@
 (defn discover
   "Handles server/discover requests (MCP 2026-07-28)."
   [server-context _req-meta _params]
-  (let [{::mcp/keys [server-info handlers] :as context} @server-context]
+  (let [{:keys [server-info handlers] :as context} @server-context]
     (?assoc {:supportedVersions (era/enabled-versions context)
              :capabilities (->capabilities server-info handlers true (subscriptions-enabled? context))}
             :instructions (:instructions server-info))))

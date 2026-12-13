@@ -495,7 +495,7 @@
             session
             (Object.)
             (AtomicLong. 0)
-            (LinkedBlockingDeque. (int replay-cap))
+            (if replay-cap (LinkedBlockingDeque. (int replay-cap)) (LinkedBlockingDeque.))
             (atom nil)
             (atom {})
             (atom false)

@@ -225,7 +225,7 @@
    Returns a CompletableFuture for the client's response. A configured
    `::mcp/timeout-ms` applies even if no more messages arrive."
   [rpc-session method params cancel-handler]
-  (let [{::mcp/keys [send-to-client serde timeout-ms]} @rpc-session
+  (let [{:keys [serde] ::mcp/keys [send-to-client timeout-ms]} @rpc-session
         id (swap! client-req-cnt inc)
         pending-key (client-req-key rpc-session id)
         encoded (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :id id :method method} :params params))

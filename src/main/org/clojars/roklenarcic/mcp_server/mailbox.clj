@@ -78,7 +78,7 @@
                   write-async-fn
                   on-overflow
                   ^Executor executor
-                  ^long buffer-size
+                  buffer-size
                   ^long max-batch
                   rethrow-sync-errors?
                   ^Volatile state
@@ -98,14 +98,15 @@
   [^Mailbox mb item]
   (let [^ArrayDeque queue (.-queue mb)
         ^Volatile state (.-state mb)
-        ^Volatile draining (.-draining mb)]
+        ^Volatile draining (.-draining mb)
+        cap (.-buffer-size mb)]
     (with-lock (.-lock mb)
       (cond
         (not= :open (.deref state))
         :closed
 
         (do (evict-idle! queue)
-            (>= (.size queue) (.-buffer-size mb)))
+            (and cap (>= (.size queue) (long cap))))
         (do (.reset state :closed)
             (.clear queue)
             (.reset ^Volatile (.-failure mb) {:cause :overflow :error nil :item nil})
@@ -313,6 +314,10 @@
     (throw (ex-info (str k " must be a positive integer") {k v})))
   (long v))
 
+(defn- validate-buffer-size! [v]
+  (when (some? v)
+    (validate-positive-int! :buffer-size v)))
+
 (defn- validate-writers! [write-fn write-async-fn]
   (cond
     (and write-fn write-async-fn)
@@ -322,7 +327,8 @@
     (throw (ex-info "Mailbox requires :write-fn or :write-async-fn" {}))))
 
 (defn create
-  "Creates a bounded single-flight FIFO mailbox starting in :open state.
+  "Creates a bounded (or unbounded when `:buffer-size nil`) single-flight FIFO
+   mailbox starting in :open state.
 
    Attach close and failure cleanup to `(:closed-fut mb)` — a `CompletableFuture`
    completed once all active writes have finished, with `nil` on clean close or
@@ -346,19 +352,19 @@
                            the mailbox overflows (even while an active write is
                            still in flight and :closed-fut is deferred).
    - :executor             (optional) Executor for async draining; nil drains synchronously
-   - :buffer-size          positive integer max queued items (default 256)
+   - :buffer-size          positive integer max queued items (default 256), or nil for unlimited
    - :max-batch            positive integer items drained per async turn before yielding (default 16)
    - :rethrow-sync-errors? boolean (default false); rethrow write errors to sync callers"
   [{:keys [write-fn write-async-fn on-overflow executor
-           buffer-size max-batch rethrow-sync-errors?]
-    :or {buffer-size default-buffer-size
-         max-batch default-max-batch
-         rethrow-sync-errors? false}}]
+           max-batch rethrow-sync-errors?]
+    :or {max-batch default-max-batch
+         rethrow-sync-errors? false}
+    :as opts}]
   (validate-writers! write-fn write-async-fn)
-  (let [cap (validate-positive-int! :buffer-size buffer-size)
+  (let [cap (validate-buffer-size! (get opts :buffer-size default-buffer-size))
         batch (validate-positive-int! :max-batch max-batch)]
     (->Mailbox (ReentrantLock.)
-               (ArrayDeque. (int (min 16 cap)))
+               (ArrayDeque. (int (if cap (min 16 cap) 16)))
                (CompletableFuture.)
                write-fn
                write-async-fn

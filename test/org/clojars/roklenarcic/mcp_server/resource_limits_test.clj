@@ -20,7 +20,10 @@
 
 (defn- context
   ([opts] (context opts serde))
-  ([opts serializer] (server/create-server (server/server-info "S" "1" nil) serializer opts)))
+  ([opts serializer]
+   (server/create-server (merge {:server-info (server/server-info "S" "1")
+                                 :serde serializer}
+                                opts))))
 
 (defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
 
@@ -121,7 +124,7 @@
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array size)]
                  (close [] (reset! closed? true)))
-            ctx (context {::mcp/max-content-stream-bytes 3})
+            ctx (context {:max-content-stream-bytes 3})
             uri "file:///sample"
             result (case method
                      "tools/call" (c/image-content in "image/png")
@@ -150,7 +153,7 @@
                         (close [] (swap! closed conj tag))))
             in1 (make-in :first 4)
             in2 (make-in :second 2)
-            ctx (context {::mcp/max-content-stream-bytes 3})
+            ctx (context {:max-content-stream-bytes 3})
             uri "file:///multi"
             result (case method
                      "tools/call" [(c/image-content in1 "image/png") (c/audio-content in2 "audio/mpeg")]
@@ -168,10 +171,10 @@
                  {:error (get-in response [:error :code])
                   :closed (set @closed)})))))))
 
-(deftest subscriptions-disabled-with-zero-limit-test
+(deftest subscriptions-disabled-with-boolean-flag-test
   (let [on-sub-calls (atom 0)
-        ctx (context {::mcp/max-subscription-listeners 0
-                      ::mcp/on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
+        ctx (context {:subscriptions? false
+                      :on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
         _ (server/add-tool ctx (server/tool "ping" (server/obj-schema nil {} []) (fn [_ _] "pong") :description "Ping"))
         handler (http/ring-handler ctx)
         body (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
@@ -198,7 +201,7 @@
       (is (= {:status 200
               :on-sub-calls 0
               :payload {:jsonrpc "2.0" :id 1
-                        :error {:code -32000 :message "Subscription listener capacity reached" :data {:limit 0}}}
+                        :error {:code -32000 :message "Subscriptions are disabled"}}
               :discover-status 200
               :discover-caps {:tools {}}}
              {:status (:status resp)
@@ -208,15 +211,24 @@
               :discover-caps (get-in discover-payload [:result :capabilities])})))))
 
 (deftest limit-configuration-test
-  (is (= {::mcp/max-subscription-listeners 1024 ::mcp/max-subscription-uris 1024 ::mcp/max-content-stream-bytes nil}
-         (select-keys @(context {}) [::mcp/max-subscription-listeners ::mcp/max-subscription-uris
-                                     ::mcp/max-content-stream-bytes])))
-  (is (= 0 (::mcp/max-subscription-listeners @(context {::mcp/max-subscription-listeners 0}))))
+  (is (= {:subscriptions? true :max-subscription-listeners 1024 :max-subscription-uris 1024 :max-content-stream-bytes nil}
+         (select-keys @(context {}) [:subscriptions? :max-subscription-listeners :max-subscription-uris
+                                     :max-content-stream-bytes])))
+  (is (= {:subscriptions? false :max-subscription-listeners nil :max-subscription-uris nil}
+         (select-keys @(context {:subscriptions? false :max-subscription-listeners nil :max-subscription-uris nil})
+                      [:subscriptions? :max-subscription-listeners :max-subscription-uris])))
   (are [opts] (thrown? clojure.lang.ExceptionInfo (context opts))
-    {::mcp/max-subscription-listeners -1}
-    {::mcp/max-subscription-uris -2}
-    {::mcp/max-content-stream-bytes 2.5})
+    {:max-subscription-listeners 0}
+    {:max-subscription-listeners -1}
+    {:max-subscription-uris 0}
+    {:max-subscription-uris -2}
+    {:max-content-stream-bytes 0}
+    {:max-content-stream-bytes 2.5}
+    {:subscriptions? nil}
+    {:subscriptions? "no"})
   (is (thrown? clojure.lang.ExceptionInfo
                (http/ring-handler (context {}) {:max-request-body-bytes false})))
   (is (thrown? clojure.lang.ExceptionInfo
-               (server/start-server-on-streams (context {}) nil nil {:max-line-bytes 0}))))
+               (server/start-server-on-streams (context {}) nil nil {:max-line-bytes 0})))
+  (is (thrown? clojure.lang.ExceptionInfo
+               (server/start-server-on-streams (context {}) nil nil {:client-req-timeout-ms 0}))))

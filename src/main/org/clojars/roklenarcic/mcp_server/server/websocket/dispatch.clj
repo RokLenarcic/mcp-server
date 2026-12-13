@@ -122,12 +122,24 @@
         (release-once!)))))
 
 (defn- acquire-request-permit!
-  "Admits a request or sends a subscription capacity error. Returns a
+  "Admits a request or sends a subscription disabled/capacity error. Returns a
    zero-arg `release-once!` fn when admitted, or nil when rejected."
-  [{:keys [gate sub-counter max-subscriptions] :as ctx} serde id sub?]
+  [{:keys [gate sub-counter subscriptions? max-subscriptions] :as ctx} serde id sub?]
   (if sub?
-    (if (try-acquire-permit! sub-counter max-subscriptions)
+    (cond
+      (false? subscriptions?)
+      (do (send-response! ctx serde id
+                          (rpc/make-response
+                           (c/->JSONRPCError -32000
+                                             "Subscriptions are disabled"
+                                             nil)
+                           id))
+          nil)
+
+      (try-acquire-permit! sub-counter max-subscriptions)
       (fn-once [] (release-permit! sub-counter))
+
+      :else
       (do (send-response! ctx serde id
                           (rpc/make-response
                            (c/->JSONRPCError -32000
@@ -181,19 +193,19 @@
 
 (defn- route-valid-message!
   [{:keys [active-legacy-session] :as ctx} template-map parsed notification-gate]
-  (let [{::mcp/keys [dispatch-table serde]} template-map
+  (let [{:keys [dispatch serde]} template-map
         {:keys [item-type method id]} parsed
         legacy-started? (some? (some-> (active-legacy-session) deref ::mcp/initialized?))
         modern? (era/modern-connection-message? legacy-started? parsed)
         error (protocol-version-error template-map modern? parsed)
-        table (rpc/dispatch-for dispatch-table modern?)]
+        table (rpc/dispatch-for dispatch modern?)]
     (cond
       error
       (when (= :request item-type)
         (send-response! ctx serde id (rpc/make-response error id)))
 
       (= :client-resp method)
-      (dispatch-client-resp! ctx parsed dispatch-table)
+      (dispatch-client-resp! ctx parsed dispatch)
 
       (= :notification item-type)
       (dispatch-notification! ctx parsed {:table table :modern? modern? :gate notification-gate})
@@ -204,7 +216,7 @@
 (defn dispatch-parsed!
   [{:keys [session-template ^AtomicBoolean closed?] :as ctx} parsed notification-gate]
   (when-not (.get closed?)
-    (let [{::mcp/keys [serde] :as template-map} @session-template]
+    (let [{:keys [serde] :as template-map} @session-template]
       (try
         (if (= :error (:item-type parsed))
           (send-response! ctx serde (:id parsed)

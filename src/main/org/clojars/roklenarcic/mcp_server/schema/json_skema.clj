@@ -6,7 +6,7 @@
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])
-    (server/set-params-validator session (skema/validator))"
+    (server/create-server {:server-info info :serde serde :params-validator (skema/validator)})"
   (:require [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.schema.common :as common])
   (:import (com.github.erosb.jsonsKema IJsonValue JsonParser PrepopulatedSchemaClient SchemaClient

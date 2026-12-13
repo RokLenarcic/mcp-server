@@ -52,10 +52,13 @@
   ([] (make-session {}))
   ([ctx]
    (let [sent (atom [])
-         session (server/create-server (-> (server/server-info "Modern" "1.0" "Use it well" :debug)
-                                           (server/server-info-ext :cache {:ttl-ms 60000 :scope "public"}))
-                                       (charred/serde {})
-                                       ctx)]
+         session (server/create-server
+                  (merge {:server-info (server/server-info "Modern" "1.0"
+                                                           :instructions "Use it well"
+                                                           :logging :debug
+                                                           :cache {:ttl-ms 60000 :scope "public"})
+                          :serde (charred/serde {})}
+                         ctx))]
      (swap! session assoc ::mcp/send-to-client #(swap! sent conj (json/read-json % :key-fn keyword)))
      (server/add-tool session (ask-tool))
      (server/add-tool session (server/tool "echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
@@ -115,9 +118,9 @@
   (let [older "2025-06-18"
         newer "2025-11-25"
         context #(hash-map :session (server/create-server
-                                     (server/server-info "Versions" "1" nil)
-                                     (charred/serde {})
-                                     {::mcp/supported-versions %}))
+                                     {:server-info (server/server-info "Versions" "1")
+                                      :serde (charred/serde {})
+                                      :supported-versions %}))
         initialize #(call %1 {:id 1 :method "initialize"
                               :params {:protocolVersion %2
                                        :capabilities {}
@@ -296,7 +299,7 @@
   (testing "client log level cannot override the server's minimum or enable logging"
     (are [server-level forwarded-levels] (= forwarded-levels
                                             (let [{:keys [session sent] :as s} (make-session)]
-                                              (swap! session assoc-in [::mcp/server-info :logging] server-level)
+                                              (swap! session assoc-in [:server-info :logging] server-level)
                                               (call s {:id 1 :method "tools/call"
                                                        :params {:_meta (meta* {} {"io.modelcontextprotocol/logLevel" "debug"})
                                                                 :name "echo" :arguments {:text "x"}}})
@@ -312,7 +315,7 @@
                                   (fn [ex _]
                                     (deliver captured
                                              {:legacy? (legacy/legacy-exchange? ex)
-                                              :server (some? (::mcp/handlers @(c/context ex)))
+                                              :server (some? (:handlers @(c/server ex)))
                                               :client (c/client-spec ex)})
                                     "ok")
                                   :description "d"))
@@ -426,8 +429,8 @@
              {:legacy (discover/->capabilities {} handlers false true)
               :modern (discover/->capabilities {} handlers true true)
               :modern-no-subs (discover/->capabilities {} handlers true false)}))))
-  (testing "max-subscription-listeners 0 omits listChanged and subscribe on modern discover, not legacy initialize"
-    (let [s (make-session {::mcp/max-subscription-listeners 0})
+  (testing ":subscriptions? false omits listChanged and subscribe on modern discover, not legacy initialize"
+    (let [s (make-session {:subscriptions? false})
           session (:session s)]
       (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
       (server/add-resource session (server/resource-spec "file:///r" "r" (constantly "x")))
@@ -465,15 +468,18 @@
 (deftest custom-methods-test
   (testing "assoc-method adds to both tables with era middleware"
     (let [dispatch (server/assoc-method (server/make-dispatch) "x/hello" (fn [_ _ params] {:hi (:who params)}))
-          session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {} dispatch)]
+          session (server/create-server {:server-info (server/server-info "S" "1")
+                                         :serde (charred/serde {})
+                                         :dispatch dispatch})]
       (is (match? {:result {:hi "me" :resultType "complete"}}
                   (call {:session session} {:id 1 :method "x/hello" :params {:_meta (meta*) :who "me"}})))
       (testing "legacy table requires initialization"
         (is (match? {:error {:code -32602 :data "Session not initialized."}}
                     (call {:session session} {:id 2 :method "x/hello" :params {:who "me"}}))))))
   (testing "plain map dispatch is the legacy table, modern gets the default table"
-    (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {}
-                                        {"custom" (fn [_ _ _] {:custom true})})]
+    (let [session (server/create-server {:server-info (server/server-info "S" "1")
+                                         :serde (charred/serde {})
+                                         :dispatch {"custom" (fn [_ _ _] {:custom true})}})]
       (testing "legacy entries require initialization"
         (is (match? {:error {:code -32602 :data "Session not initialized."}}
                     (call {:session session} {:id 1 :method "custom"}))))
@@ -545,8 +551,8 @@
     (doseq [async? [false true]]
       (let [result (common/invoke context req-meta params
                                   (fn [request]
-                                    (is (= {:context? true :permissions #{:write} :meta {"permission" "write"}}
-                                           {:context? (identical? context (c/context request))
+                                    (is (= {:server? true :permissions #{:write} :meta {"permission" "write"}}
+                                           {:server? (identical? context (c/server request))
                                             :permissions (:permissions (c/transport-meta request))
                                             :meta (c/request-meta request)}))
                                     (if async? (CompletableFuture/completedFuture input) input)))]
@@ -561,7 +567,8 @@
     (is (= [[:warn "feature is deprecated"]] @logged))))
 
 (deftest request-params-accessors-test
-  (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})
+  (let [session (server/create-server {:server-info (server/server-info "S" "1")
+                                       :serde (charred/serde {})})
         params {:name "t" :arguments {:a 1} :_meta {"x/y" 1}
                 :inputResponses {:k {:action "accept"}} :requestState "st"}]
     (testing "untracked request returns nil for cancelled-future"
@@ -607,7 +614,7 @@
                 :observed-value (deref seen 1000 ::pending)}))))))
 
 (deftest notification-sender-test
-  (let [context (atom {::mcp/serde (charred/serde {})
+  (let [context (atom {:serde (charred/serde {})
                        ::mcp/send-to-client (fn [_] (throw (ex-info "Wrong sender" {})))})
         sent (atom [])
         sender #(swap! sent conj %)
@@ -632,7 +639,8 @@
          (c/map->JSONRPCError {:code -32099 :message "custom" :data {:a 1}}))))
 
 (deftest legacy-exchange?-test
-  (let [session (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})]
+  (let [session (server/create-server {:server-info (server/server-info "S" "1")
+                                       :serde (charred/serde {})})]
     (are [x expected] (= expected (legacy/legacy-exchange? x))
       (legacy/exchange session) true
       (h.modern/create-exchange session {} {}) false
@@ -651,23 +659,26 @@
       (is (match? {"id" 3 "result" {"tools" [] "resultType" m/absent}} (json/read-json (.readLine stdout))))
       (.close stdin))))
 
-(deftest modern-shared-context-test
-  (let [{:keys [session] :as s} (make-session)
-        contexts (atom [])]
+(deftest modern-shared-server-and-state-test
+  (let [{:keys [session] :as s} (make-session {:state {:counter 0}})
+        servers (atom [])
+        states (atom [])]
     (server/add-tool session
                      (server/tool "increment" (server/obj-schema nil {} [])
                                   (fn [request _]
-                                    (swap! contexts conj (c/context request))
-                                    (str (:counter (swap! (c/context request) update :counter (fnil inc 0)))))
+                                    (swap! servers conj (c/server request))
+                                    (swap! states conj (c/state request))
+                                    (str (:counter (swap! (c/state request) update :counter inc))))
                                   :description "Increment shared state"))
     (let [results (mapv (fn [id]
                           (get-in (call s {:id id :method "tools/call"
                                            :params {:_meta (meta*) :name "increment" :arguments {}}})
                                   [:result :content 0 :text]))
                         [1 2])]
-      (is (= {:results ["1" "2"] :counter 2 :same-context? true :request-data {}}
+      (is (= {:results ["1" "2"] :state {:counter 2} :same-server? true :same-state? true :request-data {}}
              {:results results
-              :counter (:counter @session)
-              :same-context? (every? #(identical? session %) @contexts)
+              :state @(server/state session)
+              :same-server? (every? #(identical? session %) @servers)
+              :same-state? (every? #(identical? (server/state session) %) @states)
               :request-data (select-keys @session [::mcp/client-info ::mcp/client-capabilities
                                                    ::mcp/protocol-version ::mcp/log-level ::mcp/transport])})))))

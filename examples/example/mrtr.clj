@@ -47,17 +47,18 @@
       "No outing planned.")))
 
 (defn start []
-  (let [context (-> (server/create-server
-                     (server/server-info "MRTR Demo" "1.0.0" "Demonstrates form elicitation")
-                     (json/serde {})
-                     {mcp/supported-versions #{"2026-07-28"}})
-                    (server/add-tool (server/tool "confirm_forecast"
-                                                  city-schema confirm-forecast
-                                                  :description "Ask before showing the forecast"))
-                    ;; Adapt once at registration; the in-memory store survives across retries.
-                    (server/add-tool (server/tool "plan_outing"
-                                                  city-schema (mrtr/handler plan-outing)
-                                                  :description "Choose and confirm an activity")))]
+  (let [context (server/create-server
+                 {mcp/server-info (server/server-info "MRTR Demo" "1.0.0"
+                                                      :instructions "Demonstrates form elicitation")
+                  mcp/serde (json/serde {})
+                  mcp/supported-versions #{"2026-07-28"}
+                  mcp/tools [(server/tool "confirm_forecast"
+                                          city-schema confirm-forecast
+                                          :description "Ask before showing the forecast")
+                             ;; Adapt once at registration; the in-memory store survives across retries.
+                             (server/tool "plan_outing"
+                                          city-schema (mrtr/handler plan-outing)
+                                          :description "Choose and confirm an activity")]})]
     (run-jetty (http/ring-handler context
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})

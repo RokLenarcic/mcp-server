@@ -5,7 +5,7 @@
 (def server-info
   (server/server-info "Weather Service"
                       "1.0.0"
-                      "This service provides various weather data"))
+                      :instructions "This service provides various weather data"))
 
 (defn get-weather [_request {:keys [location]}]
   (format "Weather at location %s is %s, temperature is %s degrees"
@@ -22,15 +22,9 @@
            :description "Reports current weather based on the location"))
 
 (defn start []
-  ;; create server context
-  (let [server (-> (server/create-server
-                     ;; plug in some general server config
-                    server-info
-                     ;; pick a JSON serialization implementation
-                    (json/serde {})
-                     ;; additional server context
-                    {})
-                   ;; add a tool to it
-                   (server/add-tool tool))]
+  (let [server (server/create-server
+                {:server-info server-info
+                 :serde (json/serde {})
+                 :tools [tool]})]
     ;; start a STDIO server
-    (server/start-server-on-streams server System/in System/out {})))
+    (server/start-server-on-streams server System/in System/out)))

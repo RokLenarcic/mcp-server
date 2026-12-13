@@ -148,8 +148,8 @@
 (deftest modern-dispatcher-early-cancel-before-dispatch-test
   (let [called (atom false)
         server-context (atom {})
-        session-map {::mcp/dispatch-table (rpc/->Dispatch {} {"ping" [(fn [& _] (reset! called true) {}) :request]})
-                     ::mcp/serde (json/serde {})}
+        session-map {:dispatch (rpc/dispatch {} {"ping" [(fn [& _] (reset! called true) {}) :request]})
+                     :serde (json/serde {})}
         parsed {:id 5 :method "ping" :item-type :request :params {}}
         {:keys [dispatch cancel cancelled]} (#'http/modern-dispatcher {} parsed session-map server-context)]
     (cancel "Early disconnect")
@@ -160,11 +160,12 @@
 (deftest async-sse-stalled-subscriber-does-not-block-add-tool-or-healthy-subscriber-test
   (let [executor (Executors/newFixedThreadPool 2)]
     (try
-      (let [template (doto (server/create-server (server/server-info "Fanout" "1" nil) (json/serde {}) {})
+      (let [template (doto (server/create-server {:server-info (server/server-info "Fanout" "1")
+                                                  :serde (json/serde {})})
                        (server/add-resource (server/resource-spec "file:///a" "a" (constantly "x")))
                        (server/add-tool (server/tool "t0" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d")))
             handler (http/ring-handler template
-                                       {:sse-executor executor :sse-buffer-size 2 :sse-keep-alive-ms 0})
+                                       {:sse-executor executor :sse-buffer-size 2 :sse-keep-alive-ms nil})
             listen-req (fn [id]
                          {:request-method :post
                           :headers {"content-type" "application/json"
@@ -246,12 +247,13 @@
 (deftest sse-subscription-batches-pending-events-into-single-flush-test
   (let [executor (Executors/newSingleThreadExecutor)
         serde (json/serde {})
-        template (server/create-server (server/server-info "S" "1" nil) serde {})]
+        template (server/create-server {:server-info (server/server-info "S" "1")
+                                        :serde serde})]
     (try
       (server/add-resource template (server/resource-spec "file:///a" "a" (constantly "x")))
       (server/add-tool template (server/tool "t0" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d"))
       (let [handler (http/ring-handler template
-                                       {:sse-keep-alive-ms 0
+                                       {:sse-keep-alive-ms nil
                                         :sse-executor executor
                                         :sse-buffer-size 8})
             ack-entered (CountDownLatch. 1)
@@ -508,7 +510,7 @@
         handler (fn [_ req-meta _]
                   (deliver sender (::mcp/send-to-client req-meta))
                   pending)
-        session-map {::mcp/dispatch-table (rpc/->Dispatch {} {"test" [handler :request]})
+        session-map {:dispatch (rpc/dispatch {} {"test" [handler :request]})
                      ::mcp/register-cancel (fn [_ cancel] (deliver registered cancel))}
         parsed {:id 7 :method "test" :item-type :request :params {}}
         {:keys [dispatch cancel ^CompletableFuture cancelled]} (#'http/modern-dispatcher {} parsed session-map (atom {}))
@@ -551,7 +553,7 @@
                     (.thenAccept fut (fn [reason]
                                        (swap! events conj [:handler-callback reason (mailbox/open? mb)]))))
                   pending)
-        session-map {::mcp/dispatch-table (rpc/->Dispatch {} {"test" [handler :request]})
+        session-map {:dispatch (rpc/dispatch {} {"test" [handler :request]})
                      ::mcp/register-cancel (fn [_ cancel] (deliver registered cancel))}
         parsed {:id 7 :method "test" :item-type :request :params {}}
         {:keys [dispatch cancel cancelled]} (#'http/modern-dispatcher {} parsed session-map (atom {}))

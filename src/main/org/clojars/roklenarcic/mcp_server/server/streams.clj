@@ -83,7 +83,7 @@
         error (protocol-error session-map modern method params)]
     (if (and error (not= :error item-type))
       (when (= :request item-type) (rpc/make-response error id))
-      (dispatch-parsed session parsed (rpc/dispatch-for (::mcp/dispatch-table session-map) modern) tracker))))
+      (dispatch-parsed session parsed (rpc/dispatch-for (:dispatch session-map) modern) tracker))))
 
 (defn process
   "Processes a single JSON-RPC message string.
@@ -97,7 +97,7 @@
   ([session str-msg] (process session str-msg nil))
   ([session str-msg tracker]
    (try
-     (let [{::mcp/keys [serde] :as session-map} @session
+     (let [{:keys [serde] :as session-map} @session
            parsed (rpc/parse-string str-msg serde)
            {:keys [item-type id]} parsed]
        (log/trace "Processing message of length:" (count str-msg))
@@ -190,9 +190,10 @@
                         #(dissoc % ::mcp/timeout-ms)))
   (await-drain! phaser tracker))
 
-(defn- make-run-context [session-atom ^InputStream is ^OutputStream os {:keys [client-req-timeout-ms max-line-bytes]}]
-  (let [line-limit (bounded/validate-limit :max-line-bytes max-line-bytes)
-        timeout-ms (or client-req-timeout-ms 120000)
+(defn- make-run-context [session-atom ^InputStream is ^OutputStream os opts]
+  (let [opts (or opts {})
+        line-limit (bounded/validate-limit :max-line-bytes (:max-line-bytes opts))
+        timeout-ms (http-util/validate-ms :client-req-timeout-ms (get opts :client-req-timeout-ms 120000) 1)
         session-map @session-atom]
     ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
     ;; loop itself. Each async write future adds a party via .register before
@@ -227,8 +228,8 @@
    - server-context: atom containing the server context (from `server/create-server`)
    - is: InputStream to read JSON-RPC messages from
    - os: OutputStream to write JSON-RPC responses to
-   - opts: options map containing:
-      - :client-req-timeout-ms: timeout in milliseconds for client requests (default: 120000)
+   - opts: (optional) options map containing:
+      - :client-req-timeout-ms: timeout in milliseconds for client requests (default 120000; nil disables)
       - :max-line-bytes: maximum UTF-8 bytes per input line, excluding its
         terminator (default nil, unlimited). A larger line stops the server.
 
@@ -242,21 +243,23 @@
    not closed; the caller owns their lifecycle.
 
    The function blocks until the server stops."
-  [session-atom ^InputStream is ^OutputStream os opts]
-  (let [{:keys [line-limit write-string-fn timeout-ms] :as ctx}
-        (make-run-context session-atom is os opts)]
-    (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
-    (add-watch session-atom ::watcher l.client/change-watcher)
-    (lazy/warm-up!)
-    (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
-    (try
-      (read-loop! ctx)
-      (catch clojure.lang.ExceptionInfo e
-        (handle-stream-loop-error! e line-limit))
-      (catch InterruptedException _
-        (log/info "Stream server interrupted, stopping..."))
-      (catch ClosedByInterruptException _
-        (Thread/interrupted)
-        (log/info "Stream server interrupted (channel closed), stopping..."))
-      (finally
-        (shutdown-stream-server! ctx)))))
+  ([session-atom ^InputStream is ^OutputStream os]
+   (run session-atom is os {}))
+  ([session-atom ^InputStream is ^OutputStream os opts]
+   (let [{:keys [line-limit write-string-fn timeout-ms] :as ctx}
+         (make-run-context session-atom is os opts)]
+     (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
+     (add-watch session-atom ::watcher l.client/change-watcher)
+     (lazy/start-warmup! session-atom)
+     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
+     (try
+       (read-loop! ctx)
+       (catch clojure.lang.ExceptionInfo e
+         (handle-stream-loop-error! e line-limit))
+       (catch InterruptedException _
+         (log/info "Stream server interrupted, stopping..."))
+       (catch ClosedByInterruptException _
+         (Thread/interrupted)
+         (log/info "Stream server interrupted (channel closed), stopping..."))
+       (finally
+         (shutdown-stream-server! ctx))))))

@@ -100,7 +100,7 @@
    (let [ws-opts (ws-conn/validate-opts opts)
          allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
          supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))]
-     (lazy/warm-up!)
+     (lazy/start-warmup! session-template)
      (fn
        ([req]
         (handle-upgrade req session-template allowed-request? supported require-subprotocol? ws-opts))

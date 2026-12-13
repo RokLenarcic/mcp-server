@@ -89,7 +89,7 @@
   (log/trace "Client requested prompt list")
   (let [res (common/paginated-list rpc-session cursor :prompts
                                    (map #(dissoc % :handler)
-                                        (-> @rpc-session mcp/handlers :prompts vals)))]
+                                        (-> @rpc-session :handlers :prompts vals)))]
     (log/debug "Returning" (count (:prompts res)) "prompts")
     res))
 
@@ -111,7 +111,7 @@
   (log/trace "Prompt arguments:" arguments)
 
   (let [session @rpc-session]
-    (if-let [{prompt-handler :handler :as prompt} (get-in session [mcp/handlers :prompts name])]
+    (if-let [{prompt-handler :handler :as prompt} (get-in session [:handlers :prompts name])]
       (let [arguments (if (nil? arguments) {} arguments)
             missing (when (map? arguments)
                       (seq (for [{arg-name :name required :required} (:arguments prompt)
@@ -130,7 +130,7 @@
             (-> (common/invoke rpc-session req-meta params #(prompt-handler % arguments))
                 (content/convert-result get-prompt-result (mcp/max-content-stream-bytes session))))))
       (do (log/info "Prompt not found:" name)
-          (log/trace "Available prompts:" (keys (get-in @rpc-session [mcp/handlers :prompts])))
+          (log/trace "Available prompts:" (keys (get-in @rpc-session [:handlers :prompts])))
           (c/invalid-params (format "Prompt %s not found" name))))))
 
 (defn add-prompt-handlers [m]

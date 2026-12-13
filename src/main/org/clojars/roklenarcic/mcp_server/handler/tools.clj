@@ -59,7 +59,7 @@
   (log/debug "Client requested tool list")
   (let [res (common/paginated-list rpc-session cursor :tools
                                    (map #(dissoc % :handler)
-                                        (-> @rpc-session mcp/handlers :tools vals)))]
+                                        (-> @rpc-session :handlers :tools vals)))]
     (log/trace "Returning" (count (:tools res)) "tools")
     res))
 
@@ -70,7 +70,7 @@
    - rpc-session: the session atom
    - params: request parameters containing :name (tool name) and :arguments (tool arguments)
    
-   If a SchemaValidator is configured on the session (via set-params-validator) and
+   If a SchemaValidator is configured on the server (via `:params-validator`) and
    the tool has an :inputSchema, arguments are validated before the handler is called.
    Invalid arguments produce an invalid-params error; the handler is never invoked.
    Validator exceptions are handled by the JSON-RPC dispatcher as internal errors.
@@ -82,7 +82,7 @@
   (log/trace "Tool arguments:" arguments)
 
   (let [session @rpc-session]
-    (if-let [tool (get-in session [mcp/handlers :tools name])]
+    (if-let [tool (get-in session [:handlers :tools name])]
       (let [arguments (if (nil? arguments) {} arguments)]
         (if-not (map? arguments)
           (c/invalid-params "Tool arguments must be an object")
@@ -98,7 +98,7 @@
                       (content/convert-result map->tool-message (mcp/max-content-stream-bytes session))))))))
       (do
         (log/warn "Tool not found:" name)
-        (log/trace "Available tools:" (keys (get-in session [mcp/handlers :tools])))
+        (log/trace "Available tools:" (keys (get-in session [:handlers :tools])))
         (c/invalid-params (format "Tool %s not found" name))))))
 
 (defn add-tool-handlers [m]

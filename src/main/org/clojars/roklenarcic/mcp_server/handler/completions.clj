@@ -50,7 +50,7 @@
 
    Returns a completion response or error."
   [server-context req-meta {:keys [ref argument context] :as params}]
-  (let [{:keys [completions def-completion]} (mcp/handlers @server-context)
+  (let [{:keys [completions def-completion]} (:handlers @server-context)
         supported? (or (some? def-completion) (boolean (seq completions)))]
     (cond
       (not supported?)

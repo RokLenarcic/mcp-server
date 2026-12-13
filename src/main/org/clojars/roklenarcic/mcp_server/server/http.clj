@@ -155,9 +155,9 @@
 
 (defn- make-sse-stream
   "SSE stream channel backed by `mailbox`. Supports both inline synchronous
-   writes (`sse-executor` nil) and bounded asynchronous draining with
-   batch fairness and coalesced keep-alives. `closed` settles after
-   the timer and output stream have been cleaned up."
+   writes (`sse-executor` nil) and bounded (or unbounded when `sse-buffer-size`
+   is nil) asynchronous draining with batch fairness and coalesced keep-alives.
+   `closed` settles after the timer and output stream have been cleaned up."
   [^OutputStream os on-fail sse-executor sse-buffer-size]
   (let [keep-alive (atom nil)
         notify-fail! (make-fail-notifier on-fail)
@@ -165,7 +165,7 @@
             {:write-fn #(write-sse-frame! os (if (fn? %) (%) %))
              :on-overflow #(notify-fail! (sse-fail-reason :overflow nil) nil)
              :executor sse-executor
-             :buffer-size (long (or sse-buffer-size mailbox/default-buffer-size))
+             :buffer-size sse-buffer-size
              :rethrow-sync-errors? (nil? sse-executor)})
         closed (attach-stream-cleanup! (:closed-fut mb) keep-alive os notify-fail!)]
     {:mailbox mb
@@ -278,12 +278,12 @@
 (defn- modern-dispatcher
   "Returns :dispatch and :cancel functions and the :cancelled future (or nil
    when cancellation is unavailable, such as notifications or JSON responses
-   without `mcp/register-cancel`) for a validated modern message."
+   without `:register-cancel`) for a validated modern message."
   ([req parsed session-map server-context]
    (modern-dispatcher req parsed session-map server-context true))
   ([req {:keys [id] :as parsed} session-map server-context sse?]
-   (let [dispatch-table (rpc/dispatch-for (mcp/dispatch-table session-map) true)
-         register (and id (mcp/register-cancel session-map))
+   (let [dispatch-table (rpc/dispatch-for (mcp/dispatch session-map) true)
+         register (and id (::mcp/register-cancel session-map))
          cancellation (make-cancellation id sse? register)
          cancelled (cancel/cancelled-future cancellation)
          cancel (fn cancel
@@ -310,7 +310,7 @@
   [parsed session-map]
   (when (= :request (:item-type parsed))
     (or (modern/validate-meta (get-in parsed [:params :_meta]) session-map)
-        (let [resolved (rpc/resolve-method (rpc/dispatch-for (mcp/dispatch-table session-map) true)
+        (let [resolved (rpc/resolve-method (rpc/dispatch-for (mcp/dispatch session-map) true)
                                            :request
                                            (:method parsed))]
           (when (instance? JSONRPCError resolved) resolved)))))
@@ -345,13 +345,19 @@
   [req parsed {:keys [session-map server-context sync?]} response-type]
   (let [serde (mcp/serde session-map)
         {:keys [dispatch cancel cancelled]}
-        (modern-dispatcher req parsed session-map server-context (= :sse response-type))]
+        (modern-dispatcher req parsed session-map server-context (= :sse response-type))
+        sse-keep-alive (if (contains? session-map ::mcp/sse-keep-alive-ms)
+                         (::mcp/sse-keep-alive-ms session-map)
+                         keep-alive-ms)
+        sse-buffer-size (if (contains? session-map ::mcp/sse-buffer-size)
+                          (::mcp/sse-buffer-size session-map)
+                          mailbox/default-buffer-size)]
     (case response-type
       :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
       :sse (streaming-response dispatch cancel cancelled (:id parsed) serde sync?
-                               (::mcp/sse-keep-alive-ms session-map keep-alive-ms)
+                               sse-keep-alive
                                (::mcp/sse-executor session-map)
-                               (::mcp/sse-buffer-size session-map))
+                               sse-buffer-size)
       :json (papply (dispatch nil) json-rpc-resp serde))))
 
 (defn- handle-modern-post
@@ -485,36 +491,37 @@
   (when-not (or (nil? prefer-sse?) (boolean? prefer-sse?))
     (throw (ex-info ":prefer-sse? must be a boolean or nil" {:prefer-sse? prefer-sse?}))))
 
-(defn- validate-register-cancel! [context-map register-cancel]
-  (let [delegate (if (nil? register-cancel) (mcp/register-cancel context-map) register-cancel)]
-    (when (and (some? delegate) (not (ifn? delegate)))
-      (throw (ex-info ":register-cancel must be callable or nil" {:register-cancel delegate})))))
+(defn- validate-register-cancel! [register-cancel]
+  (when (and (some? register-cancel) (not (ifn? register-cancel)))
+    (throw (ex-info ":register-cancel must be callable or nil" {:register-cancel register-cancel}))))
 
-(defn- validate-ring-types! [context-map {:keys [sse-executor prefer-sse? register-cancel]}]
+(defn- validate-ring-types! [{:keys [sse-executor prefer-sse? register-cancel]}]
   (validate-sse-executor! sse-executor)
   (validate-prefer-sse! prefer-sse?)
-  (validate-register-cancel! context-map register-cancel))
+  (validate-register-cancel! register-cancel))
 
 (defn- normalize-ring-opts
   [context-map
-   {:keys [allowed-hosts allowed-origins client-req-timeout-ms prefer-sse? max-request-body-bytes
-           sse-queue-capacity sse-replay-capacity sse-keep-alive-ms sse-executor sse-buffer-size
-           register-cancel]
-    :or {max-request-body-bytes (* 4 1024 1024)
-         sse-buffer-size mailbox/default-buffer-size}
-    :as opts}]
-  (let [sessions (resolve-legacy-sessions context-map opts)]
-    (validate-ring-types! context-map opts)
-    (let [capacity (or (bounded/validate-limit :sse-queue-capacity sse-queue-capacity) 1024)]
+   {:keys [allowed-hosts allowed-origins prefer-sse? sse-executor register-cancel] :as opts}]
+  (let [opts (or opts {})
+        sessions (resolve-legacy-sessions context-map opts)]
+    (validate-ring-types! opts)
+    (let [capacity (bounded/validate-limit :sse-queue-capacity (get opts :sse-queue-capacity 1024))
+          replay-cap (if (contains? opts :sse-replay-capacity)
+                       (bounded/validate-limit :sse-replay-capacity (:sse-replay-capacity opts))
+                       capacity)]
       {:legacy-sessions sessions
        :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
-       :body-limit (bounded/validate-limit :max-request-body-bytes max-request-body-bytes)
-       :buffer-size (or (bounded/validate-limit :sse-buffer-size sse-buffer-size)
-                        mailbox/default-buffer-size)
-       :timeout (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1) 120000)
+       :body-limit (bounded/validate-limit :max-request-body-bytes
+                                           (get opts :max-request-body-bytes (* 4 1024 1024)))
+       :buffer-size (bounded/validate-limit :sse-buffer-size
+                                            (get opts :sse-buffer-size mailbox/default-buffer-size))
+       :timeout (http-util/validate-ms :client-req-timeout-ms
+                                       (get opts :client-req-timeout-ms 120000) 1)
        :capacity capacity
-       :replay-cap (or (bounded/validate-limit :sse-replay-capacity sse-replay-capacity) capacity)
-       :keep-alive (http-util/validate-ms :sse-keep-alive-ms sse-keep-alive-ms Long/MIN_VALUE)
+       :replay-cap replay-cap
+       :keep-alive (http-util/validate-ms :sse-keep-alive-ms
+                                          (get opts :sse-keep-alive-ms keep-alive-ms) 1)
        :prefer-sse? (boolean prefer-sse?)
        :sse-executor sse-executor
        :register-cancel register-cancel})))
@@ -528,10 +535,10 @@
                   ::mcp/max-request-body-bytes body-limit
                   ::mcp/sse-queue-capacity capacity
                   ::mcp/sse-replay-capacity replay-cap
-                  ::mcp/sse-buffer-size buffer-size)
-     keep-alive (assoc ::mcp/sse-keep-alive-ms keep-alive)
+                  ::mcp/sse-buffer-size buffer-size
+                  ::mcp/sse-keep-alive-ms keep-alive)
      sse-executor (assoc ::mcp/sse-executor sse-executor)
-     register-cancel (assoc mcp/register-cancel register-cancel)))
+     register-cancel (assoc ::mcp/register-cancel register-cancel)))
 
 (defn ring-handler
   "Creates a Ring handler implementing the MCP Streamable HTTP transport for
@@ -540,7 +547,8 @@
    Parameters:
    - server: mutable server context atom from `server/create-server`, shared by
      modern requests and copied into per-client sessions for legacy clients
-   - opts (optional): map with optional keys:
+   - opts (optional): map with optional keys (omitted = library default,
+     nil = disabled/unlimited, positive integer = active bound/interval):
      - :legacy-sessions: `legacy.server.http/Sessions` store for legacy HTTP
        sessions. When omitted, defaults to `(legacy.server.http/memory-sessions-store)`
        if legacy protocol versions are enabled, or `nil` when modern-only.
@@ -556,7 +564,7 @@
    (log/debug "Creating Ring handler for MCP Streamable HTTP")
    (let [{:keys [legacy-sessions allowed-request? timeout] :as norm} (normalize-ring-opts @server opts)
          context-map-of (make-context-map-fn server norm)]
-     (lazy/warm-up!)
+     (lazy/start-warmup! server)
      (fn
        ([req]
         (when legacy-sessions (l.rpc/cleanup-requests timeout))

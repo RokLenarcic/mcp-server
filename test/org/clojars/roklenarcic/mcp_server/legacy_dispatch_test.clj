@@ -33,18 +33,18 @@
     (testing "logging/setLevel is method not found when the server does not declare logging"
       (is (= (c/->JSONRPCError -32601 "Method 'logging/setLevel' not found." nil)
              (set-level
-              (atom {::mcp/initialized? true ::mcp/server-info {:logging nil}})
+              (atom {::mcp/initialized? true :server-info {:logging nil}})
               nil
               {:level "debug"}))))
 
     (testing "logging/setLevel requires an initialized session"
       (is (= (c/invalid-params "Session not initialized.")
              (set-level
-              (atom {::mcp/server-info {:logging :info}})
+              (atom {:server-info {:logging :info}})
               nil
               {:level "debug"}))))
 
     (testing "logging/setLevel stores the level when logging is declared"
-      (let [session (atom {::mcp/initialized? true ::mcp/server-info {:logging :info}})]
+      (let [session (atom {::mcp/initialized? true :server-info {:logging :info}})]
         (is (= {} (set-level session nil {:level "debug"})))
         (is (= :debug (::mcp/logging-level @session)))))))

@@ -6,10 +6,10 @@
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
-    (server/set-params-validator session (nnt/validator))
+    (server/create-server {:server-info info :serde serde :params-validator (nnt/validator)})
 
   With a non-default schema draft:
-    (server/set-params-validator session (nnt/validator {:draft :draft-07}))"
+    (server/configure! server {:params-validator (nnt/validator {:draft :draft-07})})"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common])
   (:import (com.networknt.schema Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
                                  SchemaRegistryConfig Specification SpecificationVersion)

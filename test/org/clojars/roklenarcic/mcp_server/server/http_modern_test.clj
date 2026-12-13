@@ -30,7 +30,10 @@
            "io.modelcontextprotocol/clientCapabilities" caps}))
 
 (defn create-template []
-  (doto (server/create-server (server/server-info "HTTP Modern" "1.0" "instr" :debug) (charred/serde {}) {})
+  (doto (server/create-server {:server-info (server/server-info "HTTP Modern" "1.0"
+                                                                :instructions "instr"
+                                                                :logging :debug)
+                               :serde (charred/serde {})})
     (server/add-tool (server/tool "weather"
                                   (server/obj-schema nil {:city (server/mcp-header (server/str-schema "City" nil) "City")
                                                           :days (server/mcp-header (server/int-schema "Days") "Days")}
@@ -80,7 +83,10 @@
                                       (fn [& _] (throw (ex-info "Diagnostic detail" {:private true})))
                                       :modern)
         call (fn [context]
-               (let [session (server/create-server (server/server-info "Test" "1" nil) (charred/serde {}) context dispatch)
+               (let [session (server/create-server (merge {:server-info (server/server-info "Test" "1")
+                                                           :serde (charred/serde {})
+                                                           :dispatch dispatch}
+                                                          context))
                      handler (http/ring-handler session)
                      response (handler {:request-method :post
                                         :headers {"content-type" "application/json"
@@ -94,15 +100,16 @@
     (are [context message] (= [200 {:jsonrpc "2.0" :id 1 :error {:code -32603 :message message}}]
                               (call context))
       {} "Internal server error"
-      {::mcp/expose-error-messages? true} "Diagnostic detail")))
+      {:expose-error-messages? true} "Diagnostic detail")))
 
 (deftest configured-versions-on-http-test
   (let [older "2025-06-18"
         newer "2025-11-25"
         setup (fn [versions sessions]
                 (http/ring-handler
-                 (server/create-server (server/server-info "Versions" "1" nil)
-                                       (charred/serde {}) {::mcp/supported-versions versions})
+                 (server/create-server {:server-info (server/server-info "Versions" "1")
+                                        :serde (charred/serde {})
+                                        :supported-versions versions})
                  {:legacy-sessions sessions}))
         call (fn [handler method headers params]
                (handler {:request-method :post
@@ -176,7 +183,7 @@
             {"Host" "other.example" "Origin" "https://app.example"} 403))))))
 
 (deftest ring-handler-allowlist-edge-cases-test
-  (let [template (atom {::mcp/supported-versions #{version}})
+  (let [template (atom {:supported-versions #{version}})
         request {:request-method :get
                  :protocol "HTTP/2"
                  :headers {"mcp-protocol-version" version}}
@@ -200,16 +207,19 @@
       {:allowed-origins [false]}
       {:client-req-timeout-ms 0}
       {:client-req-timeout-ms (inc (bigint Long/MAX_VALUE))}
+      {:sse-queue-capacity 0}
       {:sse-queue-capacity (inc (long Integer/MAX_VALUE))}
+      {:sse-replay-capacity 0}
       {:sse-replay-capacity -1}
+      {:sse-keep-alive-ms 0}
+      {:sse-keep-alive-ms -1}
       {:sse-keep-alive-ms 1.5}
       {:prefer-sse? "true"}
       {:register-cancel true})
     (are [opts] (fn? (http/ring-handler template opts))
       {:client-req-timeout-ms nil :sse-queue-capacity nil :sse-replay-capacity nil}
       {:sse-keep-alive-ms nil}
-      {:sse-keep-alive-ms 0}
-      {:sse-keep-alive-ms -1})))
+      {:sse-buffer-size nil})))
 
 (deftest modern-prefer-sse-test
   (doseq [async? [false true]]
@@ -227,7 +237,7 @@
         ordinary (make-handler {})
         prefer-sse (make-handler {:prefer-sse? true})
         string-token-serde (charred/serde {:key-fn (fn [key] (if (= "progressToken" key) key (keyword key)))})
-        string-token (http/ring-handler (doto (create-template) (swap! assoc ::mcp/serde string-token-serde)))
+        string-token (http/ring-handler (doto (create-template) (server/configure! {:serde string-token-serde})))
         call (fn [handler accept method metadata]
                (handler {:request-method :post
                          :headers {"content-type" "Application/JSON; charset=utf-8"
@@ -273,9 +283,9 @@
                                           (deliver (get arrived client-name) true)
                                           (.thenApply release
                                                       (fn [_]
-                                                        (str (:counter (swap! (c/context request) update :counter inc)))))))
+                                                        (str (:counter (swap! (c/state request) update :counter inc)))))))
                                       :description "Inspect shared context"))
-        (swap! template assoc :counter 0)
+        (swap! (server/state template) assoc :counter 0)
         (let [calls (mapv (fn [client-name]
                             (future
                               (post {:jsonrpc "2.0" :id 1 :method "tools/call"
@@ -286,24 +296,26 @@
                           ["a" "b"])]
           (try
             (is (= [true true] (mapv #(deref % 5000 ::timeout) (map arrived ["a" "b"]))))
-            (is (= {:same-context? true
+            (is (= {:same-server? true
+                    :same-state? true
                     :clients [{:clientInfo {:name "a"} :capabilities {:a {}} :protocolVersion version}
                               {:clientInfo {:name "b"} :capabilities {:b {}} :protocolVersion version}]
                     :methods [:post :post]
                     :request-data {}}
-                   {:same-context? (every? #(identical? template (c/context %)) (vals @requests))
+                   {:same-server? (every? #(identical? template (c/server %)) (vals @requests))
+                    :same-state? (every? #(identical? (server/state template) (c/state %)) (vals @requests))
                     :clients (mapv #(c/client-spec (get @requests %)) ["a" "b"])
                     :methods (mapv #(:request-method (c/transport-meta (get @requests %))) ["a" "b"])
                     :request-data (select-keys @template [::mcp/client-info ::mcp/client-capabilities
                                                           ::mcp/protocol-version ::mcp/log-level
                                                           ::mcp/send-to-client ::mcp/transport])}))
-            ;; Existing request objects expose live context, while their client
+            ;; Existing request objects expose live state, while their client
             ;; information and transport metadata remain request-local.
-            (swap! (c/context (get @requests "a")) assoc :counter 40)
+            (swap! (c/state (get @requests "a")) assoc :counter 40)
             (finally (.complete release nil)))
           (is (= {:results ["41" "42"] :counter 42}
                  {:results (sort (map #(get-in (body (deref % 5000 nil)) [:result :content 0 :text]) calls))
-                  :counter (:counter @template)})))))))
+                  :counter (:counter @(server/state template))})))))))
 
 (deftest modern-header-validation-test
   (with-server [_ false]
@@ -607,8 +619,8 @@
     (is (thrown? clojure.lang.ExceptionInfo (http/ring-handler (atom {}) {:legacy-sessions nil}))))
   (testing "omitting :legacy-sessions defaults to a memory store when legacy enabled, nil when modern-only"
     (is (fn? (http/ring-handler (atom {}))))
-    (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}))))
-    (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) {:legacy-sessions nil}))))
+    (is (fn? (http/ring-handler (atom {:supported-versions #{"2026-07-28"}}))))
+    (is (fn? (http/ring-handler (atom {:supported-versions #{"2026-07-28"}}) {:legacy-sessions nil}))))
   (testing "both Ring arities run legacy cleanup only when a legacy session store is active"
     (are [context opts expected-cleanups]
          (let [cleanups (atom [])
@@ -619,13 +631,13 @@
              (let [sync-status (:status (handler req))]
                (handler req #(deliver async-status (:status %)) #(deliver async-status %))
                (= [405 405 expected-cleanups] [sync-status (deref async-status 1000 nil) @cleanups]))))
-      {::mcp/supported-versions #{version}} {} []
-      {::mcp/supported-versions #{version}} {:legacy-sessions nil} []
+      {:supported-versions #{version}} {} []
+      {:supported-versions #{version}} {:legacy-sessions nil} []
       {} {} [1234 1234]
       {} {:legacy-sessions (legacy-http/memory-sessions-store)} [1234 1234]))
   (testing "validates :sse-executor and :sse-buffer-size"
     (are [opts] (thrown? clojure.lang.ExceptionInfo
-                         (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) opts))
+                         (http/ring-handler (atom {:supported-versions #{"2026-07-28"}}) opts))
       {:sse-executor :not-an-executor}
       {:sse-buffer-size 0}
       {:sse-buffer-size -5}

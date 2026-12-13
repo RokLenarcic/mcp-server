@@ -41,7 +41,7 @@
   "Minimal session atom for logging tests."
   [logging-level]
   (atom {::mcp/logging-level logging-level
-         ::mcp/serde          nil
+         :serde              nil
          ::mcp/send-to-client (fn [_])}))
 
 (deftest do-log-no-threshold-test
@@ -146,9 +146,9 @@
 
 (deftest server-info-logging-test
   (testing "server-info stores a valid logging level and rejects unknown ones"
-    (is (= {:name "n" :version "1" :logging :warning :instructions nil}
-           (server/server-info "n" "1" nil "warning")))
-    (is (thrown? clojure.lang.ExceptionInfo (server/server-info "n" "1" nil "LOUD")))))
+    (is (= {:name "n" :version "1" :logging :warning}
+           (server/server-info "n" "1" :logging "warning")))
+    (is (thrown? clojure.lang.ExceptionInfo (server/server-info "n" "1" :logging "LOUD")))))
 
 (deftest modern-log-level-error-shape-test
   (testing "an invalid _meta log level is reported with the same data shape as other _meta errors"
@@ -161,6 +161,6 @@
 
 (deftest wrap-logging-enabled-test
   (let [handler (l.logging/wrap-logging-enabled (fn [_ _ _] {}))]
-    (are [logging expected] (= expected (handler (atom {::mcp/server-info {:logging logging}}) nil {:level "debug"}))
+    (are [logging expected] (= expected (handler (atom {:server-info {:logging logging}}) nil {:level "debug"}))
       :info {}
       nil (c/->JSONRPCError -32601 "Method 'logging/setLevel' not found." nil))))

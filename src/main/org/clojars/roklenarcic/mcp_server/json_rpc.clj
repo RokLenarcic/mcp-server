@@ -14,22 +14,31 @@
   (json-deserialize [this s] "Deserializes JSON to Clojure data. Returns an Exception instance on parse error."))
 
 (defn base-session
-  "Creates a base session with core configuration.
-   
+  "Creates a base server context map with core configuration.
+
    Parameters:
-   - base-context: map of additional context data
    - server-info: server information map
    - serde: JSON serialization implementation
-   - dispatch-table: function dispatch table for handling requests
-   
-   Returns a session map with all core MCP configuration."
-  [base-context server-info serde dispatch-table]
-  (merge {mcp/server-info server-info
-          mcp/serde serde
-          mcp/dispatch-table dispatch-table
-          mcp/handlers {}
-          ::mcp/logging-level (:logging server-info)}
-         base-context))
+   - dispatch: Dispatch record for handling requests
+
+   Returns a server context map with all core MCP configuration."
+  ([server-info serde dispatch]
+   {:server-info server-info
+    :serde serde
+    :dispatch dispatch
+    :handlers {}
+    ::mcp/logging-level (:logging server-info)}))
+
+(defn clone-session-state
+  "Prepares `:state` for a cloned legacy client session. When the server was
+   created from a map/value (`::mcp/shared-state?` false), copies the current
+   state value into a fresh atom; when created from a user-supplied atom,
+   keeps the shared atom."
+  [session-map]
+  (let [st (:state session-map)]
+    (if (and st (not (::mcp/shared-state? session-map)))
+      (assoc session-map :state (atom @st))
+      session-map)))
 
 (defn cancelled-future
   "Returns the request's cancellation future from `req-meta`, or nil when
@@ -56,7 +65,16 @@
 
 ;; --- Dispatch ---------------------------------------------------------------
 
-(defrecord Dispatch [legacy modern])
+(defrecord Dispatch [legacy modern legacy-middleware modern-middleware warm-handlers])
+
+(defn dispatch
+  "Creates a Dispatch record with `:legacy` and `:modern` tables, retaining
+   per-era middleware stacks (so subsequent `server/assoc-method` calls apply
+   them automatically) and warm lazy-handler entries."
+  ([legacy modern]
+   (->Dispatch legacy modern [] [] []))
+  ([legacy modern legacy-middleware modern-middleware warm-handlers]
+   (->Dispatch legacy modern (vec legacy-middleware) (vec modern-middleware) (vec warm-handlers))))
 
 (defn dispatch?
   "True if x is a two-era Dispatch (as opposed to a plain dispatch table map)."
@@ -294,12 +312,16 @@
           handler
           (reverse middleware-stack)))
 
+(defn- prepend-middleware [existing middleware-stack]
+  (into (vec middleware-stack) existing))
+
 (defn with-middleware
   "Applies same middleware to all handlers in a dispatch table. Middleware is Reitit style vectors.
 
-  The two-argument form applies middleware to both tables of a Dispatch record.
-  Pass :legacy or :modern as the third argument to wrap only that era's table.
-  Plain maps are legacy-only: :legacy is accepted, :modern throws."
+  The two-argument form applies middleware to both tables of a Dispatch record
+  and retains the middleware so subsequent `server/assoc-method` calls receive
+  it automatically. Pass :legacy or :modern as the third argument to wrap only
+  that era's table. Plain maps are legacy-only: :legacy is accepted, :modern throws."
   ([dispatch-table middleware-stack]
    (if (dispatch? dispatch-table)
      (-> dispatch-table
@@ -310,7 +332,11 @@
    (when-not (#{:legacy :modern} era)
      (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))
    (cond
-     (dispatch? dispatch-table) (update dispatch-table era with-middleware middleware-stack)
+     (dispatch? dispatch-table)
+     (let [mw-key (if (= era :legacy) :legacy-middleware :modern-middleware)]
+       (-> dispatch-table
+           (update era with-middleware middleware-stack)
+           (update mw-key prepend-middleware middleware-stack)))
      (= era :legacy) (with-middleware dispatch-table middleware-stack)
      :else (throw (ex-info "Cannot apply modern middleware to a legacy-only plain dispatch map"
                            {:era era})))))
@@ -318,7 +344,7 @@
 (defn send-notification
   "Sends notification to the client. Dropped when the session has no client transport."
   [rpc-session method params]
-  (let [{::mcp/keys [send-to-client serde]} @rpc-session]
+  (let [{:keys [serde] ::mcp/keys [send-to-client]} @rpc-session]
     (if send-to-client
       (do (log/debug "Sending notification:" method "with params:" (some? params))
           (send-to-client (json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))

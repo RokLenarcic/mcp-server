@@ -271,7 +271,7 @@
          (= {:response {:jsonrpc "2.0" :id "req-1" :error {:code -32603 :message message}}
              :cancellation-outcome ::pending
              :logged [[:error failure]]}
-            (run (atom {::mcp/expose-error-messages? expose?}) handler))
+            (run (atom {:expose-error-messages? expose?}) handler))
       nil throwing "Internal server error"
       nil failed "Internal server error"
       true throwing "Private detail"
@@ -286,7 +286,7 @@
 
 (deftest failed-notification-and-cancelled-request-test
   (let [failure (ex-info "Handler failed" {})
-        context (atom {::mcp/expose-error-messages? true})]
+        context (atom {:expose-error-messages? true})]
     (testing "notification exceptions are logged without responding"
       (log-test/with-log
         (let [response (rpc/handle-parsed (parse/->notification "test" {})
@@ -385,7 +385,7 @@
                {:sync sync-resp :async @async-resp}))))))
 
 (deftest legacy-immediate-response-test
-  (let [session (atom {::mcp/serde test-serde})
+  (let [session (atom {:serde test-serde})
         sent-id (atom nil)]
     (swap! session assoc ::mcp/send-to-client
            (fn [text]
@@ -403,7 +403,7 @@
           serde (reify rpc/JSONSerialization
                   (json-serialize [_ value]
                     (if (= :serialize failure-point) (throw error) (rpc/json-serialize test-serde value))))
-          session (atom {::mcp/serde serde ::mcp/send-to-client (fn [_] (throw error))})
+          session (atom {:serde serde ::mcp/send-to-client (fn [_] (throw error))})
           pending-before (set (.keySet l.rpc/client-req-pending))]
       (is (= {:error error :pending pending-before}
              {:error (try (l.rpc/send-request session "test" {} identity)
@@ -427,7 +427,7 @@
 (deftest malformed-legacy-error-completes-the-pending-request-test
   (doseq [payload [nil false "oops" 42 [] {:code -1 :message 42} {:code -1}]]
     (let [sent (atom nil)
-          session (atom {::mcp/serde test-serde
+          session (atom {:serde test-serde
                          ::mcp/send-to-client #(reset! sent (rpc/json-deserialize test-serde %))})
           result (l.rpc/send-request session "roots/list" nil nil)
           id (:id @sent)
@@ -467,9 +467,9 @@
   (testing "Per-request deadlines prevent servers with different timeouts from cross-timing out"
     (.clear @#'l.rpc/client-req-pending)
     (let [short-session (atom {::mcp/id "short" ::mcp/timeout-ms 50
-                               ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+                               :serde test-serde ::mcp/send-to-client (fn [_])})
           long-session (atom {::mcp/id "long" ::mcp/timeout-ms 60000
-                              ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+                              :serde test-serde ::mcp/send-to-client (fn [_])})
           now (System/currentTimeMillis)
           short-fut (CompletableFuture.)
           long-fut (CompletableFuture.)
@@ -529,7 +529,7 @@
                      (fn [& args] (str "wrapped-" (apply handler args))))
         legacy {"test" [handler :request]}
         modern {"test" [handler :request]}
-        dispatch (rpc/->Dispatch legacy modern)
+        dispatch (rpc/dispatch legacy modern)
         results (fn [dispatch]
                   (mapv #((first (get (rpc/dispatch-for dispatch %) "test")) nil nil nil) [false true]))]
     (are [actual expected] (= expected (results actual))
@@ -555,7 +555,7 @@
                   {:response (if async? @response response) :async? async? :logged (logged-exceptions)})))
         throwing (fn [& _] (throw failure))
         failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. failure)))
-        dev {::mcp/expose-error-messages? true}
+        dev {:expose-error-messages? true}
         generic "Internal server error"]
     (are [handler context options async? message]
          (= {:response (c/internal-error nil message) :async? async? :logged [[:error failure]]}
@@ -629,23 +629,23 @@
 
 (deftest base-session-test
   (testing "Create base session"
-    (let [context {:custom "data"}
-          server-info {:name "test" :version "1.0"}
+    (let [server-info {:name "test" :version "1.0"}
           serde test-serde
           dispatch {"ping" (fn [ctx params] "pong")}
-          session (rpc/base-session context server-info serde dispatch)]
-      (is (= server-info (::mcp/server-info session)))
-      (is (= serde (::mcp/serde session)))
-      (is (= dispatch (::mcp/dispatch-table session)))
-      (is (= "data" (:custom session)))
-      (is (map? (::mcp/handlers session))))))
+          session (rpc/base-session server-info serde dispatch)]
+      (is (= {:server-info server-info
+              :serde serde
+              :dispatch dispatch
+              :handlers {}
+              ::mcp/logging-level nil}
+             session)))))
 
 (deftest notification-and-request-test
   (testing "Send notification"
     (let [notifications (atom [])
           send-fn (fn [json-str] (swap! notifications conj json-str))
           session (atom {::mcp/send-to-client send-fn
-                         ::mcp/serde test-serde})]
+                         :serde test-serde})]
       (rpc/send-notification session "test/notification" {:data "test"})
       (is (= 1 (count @notifications)))
       (let [sent-json (first @notifications)
@@ -659,7 +659,7 @@
     (let [requests (atom [])
           send-fn (fn [json-str] (swap! requests conj json-str))
           session (atom {::mcp/send-to-client send-fn
-                         ::mcp/serde test-serde})
+                         :serde test-serde})
           future-result (l.rpc/send-request session "test/request" {:param "value"} identity)]
       (is (instance? CompletableFuture future-result))
       (is (= 1 (count @requests)))
@@ -822,7 +822,7 @@
                                             {} ctx {::mcp/cancelled-future done-fut})})))))
 
 (deftest legacy-send-request-cancel-semantics-test
-  (let [make-session #(atom {::mcp/serde test-serde ::mcp/send-to-client (fn [_])})]
+  (let [make-session #(atom {:serde test-serde ::mcp/send-to-client (fn [_])})]
     (testing "cancel transitions once, removes pending entry, and invokes cancel-handler at most once"
       (let [session (make-session)
             cancelled-ids (atom [])
@@ -838,7 +838,7 @@
 
     (testing "cancel(false) removes pending entry without calling cancel-handler"
       (let [sent-id (atom nil)
-            session (atom {::mcp/serde test-serde
+            session (atom {:serde test-serde
                            ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
             cancelled-ids (atom [])
             fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
@@ -850,7 +850,7 @@
 
     (testing "cancelling an already-completed future is a no-op"
       (let [sent-id (atom nil)
-            session (atom {::mcp/serde test-serde
+            session (atom {:serde test-serde
                            ::mcp/send-to-client (fn [s] (reset! sent-id (:id (rpc/json-deserialize test-serde s))))})
             cancelled-ids (atom [])
             fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %))]
@@ -862,8 +862,8 @@
                 :value (.getNow fut ::missing)}))))))
 
 (deftest fail-session-requests-isolation-test
-  (let [session-a (atom {::mcp/id "sess-fail-a" ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
-        session-b (atom {::mcp/id "sess-fail-b" ::mcp/serde test-serde ::mcp/send-to-client (fn [_])})
+  (let [session-a (atom {::mcp/id "sess-fail-a" :serde test-serde ::mcp/send-to-client (fn [_])})
+        session-b (atom {::mcp/id "sess-fail-b" :serde test-serde ::mcp/send-to-client (fn [_])})
         fut-a (l.rpc/send-request session-a "roots/list" nil nil)
         fut-b (l.rpc/send-request session-b "roots/list" nil nil)]
     (try

@@ -37,7 +37,7 @@
   [server-context req-meta {:keys [cursor] :as params}]
   (log/debug "Client requested resource list" (when cursor (str " with cursor: " cursor)))
   (let [ctx @server-context
-        {:keys [resources-provider resources resource-templates]} (mcp/handlers ctx)]
+        {:keys [resources-provider resources resource-templates]} (:handlers ctx)]
     (cond
       resources-provider
       (if (res/listable? resources-provider)
@@ -120,7 +120,7 @@
   [server-context req-meta {:keys [uri] :as params}]
   (log/trace "Processing resource read for URI:" uri)
   (let [ctx @server-context
-        {:keys [resources-provider resources resource-templates]} (mcp/handlers ctx)
+        {:keys [resources-provider resources resource-templates]} (:handlers ctx)
         limit (mcp/max-content-stream-bytes ctx)]
     (cond
       (and (nil? resources-provider) (empty? resources) (empty? resource-templates))
@@ -152,7 +152,7 @@
 (defn templates-list [server-context _req-meta {:keys [cursor]}]
   (log/trace "Templates list called")
   (common/paginated-list server-context cursor :resourceTemplates
-                         (vals (get-in @server-context [mcp/handlers :resource-templates]))))
+                         (vals (get-in @server-context [:handlers :resource-templates]))))
 
 (defn ->resource-template
   "Validates and normalizes a resource template spec to wire format. :annotations,

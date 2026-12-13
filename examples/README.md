@@ -92,8 +92,8 @@ curl -fsS -X DELETE "$LEGACY_URL" -H "Mcp-Session-Id: $session_id" \
 ```
 
 The two responses show `session report #1` and `session report #2`. A new
-handshake starts the counter over because `core/context` returns that
-client's session atom, not the server template.
+handshake starts the counter over because each client session gets its own
+application state atom, accessed through `core/state`.
 
 ## Modern: discover and call without a session
 
@@ -133,7 +133,7 @@ modern_post 3 tools/call '{"name":"get_forecast","arguments":{"city":"Oslo"}}' \
 `Mcp-Name` matches the tool name. The `city` property's `x-mcp-header`
 annotation also requires the argument to be mirrored in `Mcp-Param-City`.
 The result text uses the name from `core/client-spec` for this request and
-a counter from `core/context` shared across clients.
+a counter from `core/state` shared across clients.
 
 To opt into progress, add a `progressToken` to `_meta`. This call returns
 an SSE stream with a `notifications/progress` event followed by the final

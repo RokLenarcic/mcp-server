@@ -5,9 +5,8 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]))
 
 (defn- modern-opts [session-map opts]
-  (let [can-receive? (or (:can-receive-event? opts)
-                         (mcp/can-receive-event? session-map))]
-    (cond-> (or opts {})
+  (let [can-receive? (mcp/can-receive-event? session-map)]
+    (cond-> (dissoc (or opts {}) :can-receive-event?)
       can-receive? (assoc :can-receive-event? can-receive?))))
 
 (defn resource-updated

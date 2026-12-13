@@ -18,12 +18,12 @@
 
 (deftest static-resources-registration-and-list-test
   (testing "List resources when none exist returns method-not-found"
-    (let [ctx (atom {::mcp/handlers {}})]
+    (let [ctx (atom {:handlers {}})]
       (is (= {:code -32601 :message "Method 'resources/list' not found." :data nil}
              (into {} (resources/resources-list ctx {} {}))))))
 
   (testing "List resources with templates only returns empty resources list"
-    (let [ctx (atom {::mcp/handlers {}})]
+    (let [ctx (atom {:handlers {}})]
       (server/add-resource-template ctx (server/resource-template "file:///{name}" "files"))
       (is (= {:resources []} (resources/resources-list ctx {} {})))))
 
@@ -54,11 +54,11 @@
         {:name "No URI" :handler (constantly "x")} #"non-empty string :uri"
         {:uri "" :name "Empty URI" :handler (constantly "x")} #"non-empty string :uri"
         {:uri "file:///a" :name "No handler"} #"callable :handler")
-      (is (empty? (get-in @ctx [::mcp/handlers :resources]))))))
+      (is (empty? (get-in @ctx [:handlers :resources]))))))
 
 (deftest static-resources-pagination-test
-  (testing "Static resources sorted by URI and paginated when ::mcp/page-size is set"
-    (let [ctx (atom {::mcp/page-size 1})]
+  (testing "Static resources sorted by URI and paginated when :page-size is set"
+    (let [ctx (atom {:page-size 1})]
       (doseq [[uri n] [["file:///c.txt" "C"] ["file:///a.txt" "A"] ["file:///b.txt" "B"]]]
         (server/add-resource ctx (server/resource-spec uri n (constantly "x") :description n :mime-type "text/plain")))
       (let [p1 (resources/resources-list ctx {} {})
@@ -100,29 +100,32 @@
       (is (thrown? ExceptionInfo (resources/resources-read res-ctx {} {:uri "file:///err.txt"}))))))
 
 (deftest static-resources-concurrency-and-auto-notifications-test
-  (testing "Automatic list-changed notifications respect ::mcp/auto-notify-list-changes?"
+  (testing "Automatic list-changed notifications respect :auto-notify-list-changes?"
     (let [uri "file:///test.txt"]
       (are [config expected]
            (= expected
               (let [sent (atom [])
-                    srv (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) config)]
+                    srv (server/create-server (merge {:server-info (server/server-info "S" "1")
+                                                      :serde (charred/serde {})}
+                                                     config))]
                 (with-redefs [subscriptions/notify-list-changed
-                              (fn [_ kind _] (swap! sent conj [kind (set (keys (get-in @srv [::mcp/handlers :resources])))]))]
+                              (fn [_ kind _] (swap! sent conj [kind (set (keys (get-in @srv [:handlers :resources])))]))]
                   (server/add-resource srv (server/resource-spec uri "t" (constantly "x")))
                   (server/remove-resource srv uri)
                   (server/remove-resource srv uri)
                   @sent)))
         {} [[:resources #{uri}] [:resources #{}]]
-        {::mcp/auto-notify-list-changes? false} [])))
+        {:auto-notify-list-changes? false} [])))
 
   (testing "Concurrent removals notify at most once"
     (let [uri "file:///test.txt"
           removing (CountDownLatch. 2)
-          srv (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})
+          srv (server/create-server {:server-info (server/server-info "S" "1")
+                                     :serde (charred/serde {})})
           sent (atom 0)]
       (server/add-resource srv (server/resource-spec uri "t" (constantly "x")))
       (set-validator! srv (fn [state]
-                            (or (contains? (get-in state [::mcp/handlers :resources]) uri)
+                            (or (contains? (get-in state [:handlers :resources]) uri)
                                 (do (.countDown removing)
                                     (.await removing 5 TimeUnit/SECONDS)))))
       (with-redefs [subscriptions/notify-list-changed (fn [_ _ _] (swap! sent inc))]
@@ -130,7 +133,7 @@
               r2 (future (server/remove-resource srv uri))]
           (is (= {:returns [srv srv] :resources {} :notifications 1}
                  {:returns (mapv #(deref % 6000 ::timeout) [r1 r2])
-                  :resources (get-in @srv [::mcp/handlers :resources])
+                  :resources (get-in @srv [:handlers :resources])
                   :notifications @sent}))))))
 
   (testing "Concurrent add/remove operations leave expected static resources"
@@ -142,7 +145,7 @@
                             (when (even? i)
                               (server/remove-resource ctx uri))))))]
       (run! deref futs)
-      (is (= 5 (count (get-in @ctx [::mcp/handlers :resources])))))))
+      (is (= 5 (count (get-in @ctx [:handlers :resources])))))))
 
 (deftest mutual-exclusion-static-and-provider-test
   (let [provider (reify res/Resources
@@ -154,7 +157,7 @@
                               (server/set-resources-provider ctx provider)))
         (server/remove-resource ctx "file:///a")
         (server/set-resources-provider ctx provider)
-        (is (identical? provider (get-in @ctx [::mcp/handlers :resources-provider])))))
+        (is (identical? provider (get-in @ctx [:handlers :resources-provider])))))
 
     (testing "Cannot add static resources while custom provider is set"
       (let [ctx (doto (atom {})
@@ -163,7 +166,7 @@
                               (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))))
         (server/set-resources-provider ctx nil)
         (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))
-        (is (contains? (get-in @ctx [::mcp/handlers :resources]) "file:///a"))))
+        (is (contains? (get-in @ctx [:handlers :resources]) "file:///a"))))
 
     (testing "Provider must satisfy resources/Resources"
       (is (thrown-with-msg? ExceptionInfo #"satisfy resources/Resources"
@@ -180,8 +183,8 @@
               :list {:resources []}
               :read-hit {:contents [{:uri "db://item/1" :text "row:db://item/1" :mimeType "text/plain"}]}
               :read-miss (c/resource-not-found "db://item/2")}
-             {:modern-caps (discover/->capabilities {} (::mcp/handlers @ctx) true true)
-              :legacy-caps (discover/->capabilities {} (::mcp/handlers @ctx) false true)
+             {:modern-caps (discover/->capabilities {} (:handlers @ctx) true true)
+              :legacy-caps (discover/->capabilities {} (:handlers @ctx) false true)
               :list (resources/resources-list ctx {} {})
               :read-hit (resources/resources-read ctx {} {:uri "db://item/1"})
               :read-miss (resources/resources-read ctx {} {:uri "db://item/2"})}))))
@@ -202,7 +205,7 @@
         (is (= {:caps {:resources {:subscribe false :listChanged lc?}}
                 :list {:resources [{:uri "file:///x" :name "x"}]}
                 :notified (if lc? [{:method "notifications/resources/list_changed" :params nil}] [])}
-               {:caps (discover/->capabilities {} (::mcp/handlers @ctx) true true)
+               {:caps (discover/->capabilities {} (:handlers @ctx) true true)
                 :list (resources/resources-list ctx {} {})
                 :notified @notifications})))))
 
@@ -216,8 +219,9 @@
                        (if (= :banned (:user (c/transport-meta req)))
                          (c/->JSONRPCError -32001 "Denied" nil)
                          (filterv #(= "file:///public" %) uris))))
-          srv (doto (server/create-server (server/server-info "S" "1" nil) (charred/serde {}) {})
-                (server/set-resources-provider provider))
+          srv (server/create-server {:server-info (server/server-info "S" "1")
+                                     :serde (charred/serde {})
+                                     :resources-provider provider})
           sent (atom [])
           listen (fn [user uris]
                    (subscriptions/listen srv
@@ -234,12 +238,12 @@
               :banned (c/->JSONRPCError -32001 "Denied" nil)
               :ok-async? true
               :acked-uris ["file:///public"]}
-             {:modern-caps (discover/->capabilities {} (::mcp/handlers @srv) true true)
-              :legacy-caps (discover/->capabilities {} (::mcp/handlers @srv) false true)
+             {:modern-caps (discover/->capabilities {} (:handlers @srv) true true)
+              :legacy-caps (discover/->capabilities {} (:handlers @srv) false true)
               :banned banned-res
               :ok-async? (instance? CompletableFuture ok-fut)
               :acked-uris (get-in (org.clojars.roklenarcic.mcp-server.json-rpc/json-deserialize
-                                   (::mcp/serde @srv) (first @sent))
+                                   (:serde @srv) (first @sent))
                                   [:params :notifications :resourceSubscriptions])})))))
 
 (deftest static-legacy-subscriptions-test
@@ -262,7 +266,7 @@
   (testing "Static resource legacy notify-changed delivers only when subscribed"
     (let [sent (atom [])
           session (atom {::mcp/initialized? true
-                         ::mcp/serde (charred/serde {})
+                         :serde (charred/serde {})
                          ::mcp/send-to-client #(swap! sent conj %)})]
       (server/add-resource session (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
       (l.resources/notify-changed session "file:///test.txt")
@@ -292,10 +296,10 @@
       (server/add-resource-template ctx (server/resource-template "file:///{a}" "same" :description "first" :mime-type "text/plain"))
       (server/add-resource-template ctx (server/resource-template "file:///{b}" "same" :description "second" :mime-type "text/plain"))
       (is (= {"same" {:uriTemplate "file:///{b}" :name "same" :description "second" :mimeType "text/plain"}}
-             (get-in @ctx [::mcp/handlers :resource-templates])))))
+             (get-in @ctx [:handlers :resource-templates])))))
 
-  (testing "Templates sorted by name and paginated when ::mcp/page-size is set"
-    (let [ctx (atom {::mcp/page-size 1})]
+  (testing "Templates sorted by name and paginated when :page-size is set"
+    (let [ctx (atom {:page-size 1})]
       (doseq [n ["Gamma" "Alpha" "Beta"]]
         (server/add-resource-template ctx (server/resource-template "file:///{name}.txt" n :description n)))
       (let [p1 (resources/templates-list ctx {} {})
@@ -454,8 +458,8 @@
         (is (= {:modern-sub false
                 :legacy-sub false
                 :sub-err (c/->JSONRPCError -32601 "Method 'resources/subscribe' not found." nil)}
-               {:modern-sub (get-in (discover/->capabilities {} (::mcp/handlers @ctx) true true) [:resources :subscribe])
-                :legacy-sub (get-in (discover/->capabilities {} (::mcp/handlers @ctx) false true) [:resources :subscribe])
+               {:modern-sub (get-in (discover/->capabilities {} (:handlers @ctx) true true) [:resources :subscribe])
+                :legacy-sub (get-in (discover/->capabilities {} (:handlers @ctx) false true) [:resources :subscribe])
                 :sub-err (l.resources/subscribe-request ctx {} {:uri uri})}))))
 
     (doseq [subscribe? [true false]]

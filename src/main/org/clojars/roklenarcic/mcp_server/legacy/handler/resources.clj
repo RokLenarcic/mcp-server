@@ -19,7 +19,7 @@
   "Returns :provider (with the provider), :static (with static resources map),
    or nil when legacy subscriptions are not supported."
   [session-val allow-empty-static?]
-  (let [{:keys [resources-provider resources]} (mcp/handlers session-val)]
+  (let [{:keys [resources-provider resources]} (:handlers session-val)]
     (cond
       resources-provider
       (when (legacy/legacy-subscriptions-supported? resources-provider)
@@ -27,7 +27,7 @@
 
       (or (seq resources)
           (and allow-empty-static?
-               (or (contains? (mcp/handlers session-val) :resources)
+               (or (contains? (:handlers session-val) :resources)
                    (seq (::mcp/resource-subscriptions session-val)))))
       [:static resources]
 
@@ -97,7 +97,7 @@
   [rpc-session uri]
   (let [s @rpc-session]
     (when (::mcp/initialized? s)
-      (let [provider (get-in s [mcp/handlers :resources-provider])
+      (let [provider (get-in s [:handlers :resources-provider])
             subscribed? (if provider
                           (and (legacy/legacy-subscriptions-supported? provider)
                                (legacy/subscribed? provider (legacy/create-req-session rpc-session nil nil) uri))
@@ -112,11 +112,11 @@
    list change notifications."
   [rpc-session]
   (let [s @rpc-session
-        {:keys [resources-provider resources resource-templates]} (mcp/handlers s)]
+        {:keys [resources-provider resources resource-templates]} (:handlers s)]
     (when (and (::mcp/initialized? s)
                (if resources-provider
                  (res/list-changed-supported? resources-provider)
-                 (boolean (or (seq resources) (seq resource-templates) (contains? (mcp/handlers s) :resources)))))
+                 (boolean (or (seq resources) (seq resource-templates) (contains? (:handlers s) :resources)))))
       (rpc/send-notification rpc-session "notifications/resources/list_changed" nil))))
 
 (defn add-subscription-handlers [m]

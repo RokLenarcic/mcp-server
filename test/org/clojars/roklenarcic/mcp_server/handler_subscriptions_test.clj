@@ -17,8 +17,11 @@
 (defn- context
   ([] (context {}))
   ([opts]
-   (server/create-server (server/server-info "S" "1" nil) (json/serde {})
-                         (update opts ::mcp/handlers #(merge {:tools {"t" {}}} %)))))
+   (server/create-server
+    (merge {:server-info (server/server-info "S" "1")
+            :serde (json/serde {})
+            :tools [(server/tool "t" (server/obj-schema nil {} []) (fn [_ _] "ok"))]}
+           opts))))
 
 (defn- listen
   ([context sender] (listen context sender nil))
@@ -50,7 +53,7 @@
                {:result (deref done 1000 ::timeout) :listeners (subscriptions/listeners reg)}))))))
 
 (deftest listener-admission-test
-  (let [ctx (context {::mcp/max-subscription-listeners 1})
+  (let [ctx (context {:max-subscription-listeners 1})
         reg (::mcp/subscriptions @ctx)
         entered (promise)
         release (CountDownLatch. 1)
@@ -77,7 +80,7 @@
 
 (deftest listener-slot-reuse-test
   (doseq [end [:cancel :failed-ack]]
-    (let [ctx (context {::mcp/max-subscription-listeners 1})
+    (let [ctx (context {:max-subscription-listeners 1})
           reg (::mcp/subscriptions @ctx)
           cancelled (CompletableFuture.)
           done (listen ctx (if (= end :failed-ack) #(throw (ex-info "Disconnected" {})) identity) cancelled)]
@@ -90,7 +93,7 @@
       (server/stop-subscriptions ctx))))
 
 (deftest listener-uri-limit-test
-  (let [ctx (context {::mcp/max-subscription-uris 2})
+  (let [ctx (context {:max-subscription-uris 2})
         sent (atom [])
         uri "file:///a"
         invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/send-to-client (fn [event] (swap! sent conj event))}
@@ -102,7 +105,7 @@
                         :other/resourceSubscriptions ["file:///ignored" uri uri]})]
       (is (= {:admitted? true :uris [uri]}
              {:admitted? (instance? CompletableFuture done)
-              :uris (get-in (rpc/json-deserialize (::mcp/serde @ctx) (first @sent))
+              :uris (get-in (rpc/json-deserialize (:serde @ctx) (first @sent))
                             [:params :notifications :resourceSubscriptions])})))
     (testing "non-sequential or non-string resourceSubscriptions is rejected with -32602"
       (let [before (count @sent)]
@@ -230,9 +233,9 @@
     (let [cancelled (CompletableFuture.)
           puts (atom 0)
           orig-add @#'subscriptions/index-add-locked!
-          ctx (context {::mcp/on-subscribe (fn [_ accepted]
-                                             (.complete cancelled "Disconnected")
-                                             accepted)})
+          ctx (context {:on-subscribe (fn [_ accepted]
+                                        (.complete cancelled "Disconnected")
+                                        accepted)})
           reg (::mcp/subscriptions @ctx)
           sent (atom [])]
       (with-redefs-fn {#'subscriptions/index-add-locked!
@@ -263,8 +266,9 @@
 (deftest queued-stdio-listener-after-eof-test
   (let [queued (promise)
         executor (reify Executor (execute [_ task] (deliver queued task)))
-        ctx (server/create-server (server/server-info "S" "1" nil) (json/serde {}) {}
-                                  (server/add-async-to-dispatch (server/make-dispatch) executor))
+        ctx (server/create-server {:server-info (server/server-info "S" "1")
+                                   :serde (json/serde {})
+                                   :dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)})
         sender-removed (promise)
         output (ByteArrayOutputStream.)
         message (str "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\","
@@ -334,7 +338,7 @@
             :listeners (subscriptions/listeners reg)}))))
 
 (deftest registry-capacity-and-close-hook-test
-  (let [ctx (context {::mcp/max-subscription-listeners 1})
+  (let [ctx (context {:max-subscription-listeners 1})
         reg (::mcp/subscriptions @ctx)
         events (atom [])
         done (listen ctx identity)
@@ -446,7 +450,7 @@
                 [1 2])
           (reset! received []) ; Drop the acknowledgement frames.
           (add-watch ctx ::observe-tools (fn [_ _ _ new]
-                                           (reset! watched-tools (set (keys (get-in new [::mcp/handlers :tools]))))))
+                                           (reset! watched-tools (set (keys (get-in new [:handlers :tools]))))))
           (case trigger
             :explicit (server/notify-tools-list-changed ctx)
             :watch (server/add-tool ctx (server/tool "new" (server/obj-schema nil {} []) (fn [_ _] "ok") :description "d")))
@@ -464,7 +468,7 @@
 
 (deftest proactive-revocation-and-bus-ingress-test
   (let [ctx (context {mcp/auto-notify-list-changes? false
-                      ::mcp/handlers {:tools {"t" {}} :prompts {"p" {}}}})
+                      :prompts [(server/prompt "p" (fn [_ _] "ok"))]})
         _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
         alice-sent (atom [])
         bob-sent (atom [])
@@ -574,7 +578,7 @@
     (subscriptions/close-where reg #(= "sub-1" (:subscription-id %)) {:drop-pending? true})
     (.complete cancel-2 "client cancelled")
     (drain-all!)
-    (let [decoded (mapv #(rpc/json-deserialize (::mcp/serde @ctx) %) @written)
+    (let [decoded (mapv #(rpc/json-deserialize (:serde @ctx) %) @written)
           sub-events (mapv (fn [m] [(:method m) (era/meta-get (get-in m [:params :_meta]) era/meta-subscription-id)])
                            (filter :method decoded))
           rpc-frames (filterv :rpc decoded)]
@@ -641,7 +645,7 @@
         (subscriptions/notify-list-changed reg :tools)
         (drain-all!)
         (subscriptions/close-listener! reg (first (subscriptions/listeners reg)) {:drop-pending? false})
-        (let [decoded-batches (mapv (fn [b] (mapv #(:method (rpc/json-deserialize (::mcp/serde @ctx) %)) b))
+        (let [decoded-batches (mapv (fn [b] (mapv #(:method (rpc/json-deserialize (:serde @ctx) %)) b))
                                     @batches)]
           (is (= {:batches [["notifications/subscriptions/acknowledged"]
                             ["notifications/resources/updated"
@@ -736,7 +740,7 @@
                       (fn [request accepted]
                         (let [user (:user (c/transport-meta request))
                               active (count (filter #(= user (:user (c/transport-meta (:request %))))
-                                                    (server/subscription-listeners (c/context request))))]
+                                                    (server/subscription-listeners (c/server request))))]
                           (if (>= active 1)
                             (c/->JSONRPCError -32000 "Per-user subscription limit reached" {:limit 1})
                             accepted)))})
@@ -789,7 +793,8 @@
     (server/notify-resource-changed ctx "file:///public")
     (server/unsubscribe-resource ctx (constantly true) "file:///secret")
     (server/notify-tools-list-changed ctx)
-    (server/notify-tools-list-changed ctx {:can-receive-event? (constantly :unsubscribe)})
+    (server/configure! ctx {:can-receive-event? (constantly :unsubscribe)})
+    (server/notify-tools-list-changed ctx)
     (let [accepted (mapv :accepted (server/subscription-listeners ctx))]
       (drain-all!)
       (server/stop-subscriptions ctx)
@@ -813,8 +818,9 @@
                             (throw (ex-info "Serialization failed" {}))
                             (rpc/json-serialize base-serde v)))
                         (json-deserialize [_ s] (rpc/json-deserialize base-serde s)))
-        ctx (server/create-server (server/server-info "S" "1" nil) failing-serde
-                                  {::mcp/handlers {:tools {"t" {}}}})
+        ctx (server/create-server {:server-info (server/server-info "S" "1")
+                                   :serde failing-serde
+                                   :tools [(server/tool "t" (server/obj-schema nil {} []) (fn [_ _] "ok"))]})
         reg (::mcp/subscriptions @ctx)
         in-flight-cb (atom nil)
         mb (mailbox/create {:write-async-fn (fn [item succeed _]

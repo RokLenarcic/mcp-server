@@ -328,8 +328,8 @@
    notifications to modern listeners."
   [_ _ o n]
   (let [r (::mcp/subscriptions n)
-        oh (mcp/handlers o)
-        nh (mcp/handlers n)
+        oh (:handlers o)
+        nh (:handlers n)
         opts (when-let [pred (mcp/can-receive-event? n)]
                {:can-receive-event? pred})]
     (when (not= (:tools oh) (:tools nh)) (notify-list-changed r :tools opts))
@@ -497,13 +497,13 @@
     (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")))
 
 (defn- validate-listen-params
-  [{::mcp/keys [subscriptions max-subscription-listeners max-subscription-uris]} notifications]
+  [{:keys [subscriptions? max-subscription-uris] ::mcp/keys [subscriptions]} notifications]
   (cond
     (nil? subscriptions)
     (c/internal-error nil "Subscriptions are not available on this transport")
 
-    (and (some? max-subscription-listeners) (zero? max-subscription-listeners))
-    (c/->JSONRPCError -32000 "Subscription listener capacity reached" {:limit 0})
+    (false? subscriptions?)
+    (c/->JSONRPCError -32000 "Subscriptions are disabled" nil)
 
     (not (or (nil? notifications) (map? notifications)))
     (c/invalid-params nil "Subscription notifications must be an object")
@@ -513,7 +513,7 @@
                                 max-subscription-uris)))
 
 (defn- filter-provider-uris [session-map request base-accepted caps]
-  (let [provider (get-in session-map [mcp/handlers :resources-provider])]
+  (let [provider (get-in session-map [:handlers :resources-provider])]
     (if (and provider
              (resources/subscriptions-supported? provider)
              (contains? base-accepted "resourceSubscriptions"))
@@ -539,11 +539,12 @@
    the server ends the subscription with close-all / close-where.
 
    Only notification types advertised in the server capabilities (as returned
-   by server/discover) are acknowledged and delivered. When `mcp/on-subscribe`
-   is configured on the session, it filters or rejects the accepted notifications
+   by server/discover) are acknowledged and delivered. When `:on-subscribe`
+   is configured on the server, it filters or rejects the accepted notifications
    before acknowledgement."
   [rpc-session req-meta {:keys [notifications] :as params}]
-  (let [{::mcp/keys [subscriptions serde server-info handlers max-subscription-listeners]
+  (let [{:keys [serde server-info handlers max-subscription-listeners]
+         ::mcp/keys [subscriptions]
          :as session-map} @rpc-session]
     (or (validate-listen-params session-map notifications)
         (let [caps (discover/->capabilities server-info handlers true

@@ -65,10 +65,10 @@
         os2 (PipedOutputStream.)
         out (PipedInputStream. os2)
         session (server/create-server
-                 (server/server-info "Test MCP Server" "1.0.0" "Instructions on how to use this server" :debug)
-                  ;(charred/serde {})
-                 (cheshire/serde {})
-                 {})
+                 {:server-info (server/server-info "Test MCP Server" "1.0.0"
+                                                   :instructions "Instructions on how to use this server"
+                                                   :logging :debug)
+                  :serde (cheshire/serde {})})
         stdin (io/writer os)
         ^BufferedReader stdout (io/reader out)]
     (future (try (streams/run session is os2 {})

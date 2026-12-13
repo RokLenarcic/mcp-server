@@ -225,5 +225,5 @@
                                     (format "Header mismatch: Mcp-Name header value '%s' does not match body value '%s'"
                                             decoded body-name))
           (= "tools/call" method)
-          (when-let [tool (get-in session-map [mcp/handlers :tools body-name])]
+          (when-let [tool (get-in session-map [:handlers :tools body-name])]
             (param-errors req tool (get-key params :arguments))))))))

@@ -207,8 +207,8 @@
   "Watcher function that monitors session changes and sends notifications to client."
   [_ rpc-session o n]
   (when (::mcp/initialized? o)
-    (let [old-handlers (mcp/handlers o)
-          new-handlers (mcp/handlers n)]
+    (let [old-handlers (:handlers o)
+          new-handlers (:handlers n)]
       (when (not= (:tools old-handlers) (:tools new-handlers))
         (send-change-notification! rpc-session "notifications/tools/list_changed"))
       (when (not= (:prompts old-handlers) (:prompts new-handlers))

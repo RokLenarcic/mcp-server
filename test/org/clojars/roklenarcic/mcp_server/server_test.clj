@@ -5,7 +5,7 @@
             [clojure.tools.logging.test :as log-test]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
@@ -13,6 +13,8 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -1083,8 +1085,9 @@
                 (request-and-read "logging/setLevel" {:level 123} true))))) ; Should be string
 
 (deftest stream-processing-fallback-test
-  (let [session (server/create-server (server/server-info "Test" "1.0" nil) (cheshire/serde {})
-                                      {::mcp/expose-error-messages? true})
+  (let [session (server/create-server {:server-info (server/server-info "Test" "1.0")
+                                       :serde (cheshire/serde {})
+                                       :expose-error-messages? true})
         failure (ex-info "Transport failure detail" {:private true})
         req-msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
         notif-msg "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
@@ -1117,10 +1120,11 @@
             handler (fn [_ _ _]
                       (if async? (CompletableFuture/completedFuture {}) {}))
             dispatch (server/assoc-method (server/make-dispatch) "test/result" handler :legacy)
-            session (server/create-server (server/server-info "Serialize" "1" nil) serde
-                                          {::mcp/dispatch-table dispatch
-                                           ::mcp/initialized? true
-                                           ::mcp/expose-error-messages? true})
+            session (doto (server/create-server {:server-info (server/server-info "Serialize" "1")
+                                                 :serde serde
+                                                 :dispatch dispatch
+                                                 :expose-error-messages? true})
+                      (swap! assoc ::mcp/initialized? true))
             input (ByteArrayInputStream.
                    (.getBytes (str "{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"method\":\"test/result\"}\n"
                                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n") "UTF-8"))
@@ -1138,8 +1142,9 @@
   (let [failure (IOException. "Broken stdout")
         pending (CompletableFuture.)
         dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] pending) :legacy)
-        session (server/create-server (server/server-info "Log" "1" nil) (cheshire/serde {})
-                                      {::mcp/dispatch-table dispatch})
+        session (server/create-server {:server-info (server/server-info "Log" "1")
+                                       :serde (cheshire/serde {})
+                                       :dispatch dispatch})
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/pending\"}\n" "UTF-8"))
         failing-os (proxy [OutputStream] []
                      (write
@@ -1437,7 +1442,8 @@
 ;; Test request timeout behavior
 (deftest request-timeout-test
   (let [pending (ConcurrentHashMap.)
-        session (server/create-server (server/server-info "Timeout" "1" nil) (cheshire/serde {}) {})
+        session (server/create-server {:server-info (server/server-info "Timeout" "1")
+                                       :serde (cheshire/serde {})})
         key (l.rpc/client-req-key session 99)
         result (CompletableFuture.)
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))]
@@ -1459,7 +1465,7 @@
       (swap! server assoc ::mcp/roots (delay []))
       (legacy/set-roots-changed-callback
        server (fn [exchange]
-                (deliver seen [(c/context exchange) (contains? @server ::mcp/roots)])))
+                (deliver seen [(c/server exchange) (contains? @server ::mcp/roots)])))
       (test-in/print-notif stdin "notifications/roots/list_changed" {})
       (is (= [server false] (deref seen 5000 ::timeout))))))
 
@@ -1473,26 +1479,32 @@
                "params" {"elicitationId" "elicitation-123"}}]
              (vec (read-responses stdout)))))))
 
-(deftest default-async-dispatch-test
-  (let [executor (volatile! nil)
+(deftest add-async-to-dispatch-validation-test
+  (let [executor (Executors/newSingleThreadExecutor)
         handled-on (promise)
-        wrap-executor rpc/wrap-executor
         caller (Thread/currentThread)
-        handler (fn [_ _ _] (deliver handled-on (Thread/currentThread)) {})
-        dispatch (server/assoc-method (server/make-dispatch) "test/async" handler :legacy)]
+        handler (fn [_ _ _] (deliver handled-on (Thread/currentThread)) {})]
     (try
-      (with-redefs [rpc/wrap-executor (fn [handler service]
-                                        (vreset! executor service)
-                                        (wrap-executor handler service))]
-        (let [session (server/create-server (server/server-info "Async" "1" nil)
-                                            (cheshire/serde {})
-                                            {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)})]
-          (swap! session assoc ::mcp/initialized? true)
-          (let [reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")]
-            (is (instance? CompletableFuture reply))
-            (is (= {:id 1 :result {}} (select-keys (.get ^CompletableFuture reply 5 TimeUnit/SECONDS) [:id :result])))
-            (is (not= caller @handled-on)))))
-      (finally (when-let [^ExecutorService service @executor] (.shutdownNow service))))))
+      (testing "requires an explicit Executor (no 1-arity, rejects nil and non-executors)"
+        (is (thrown? clojure.lang.ArityException (server/add-async-to-dispatch (server/make-dispatch))))
+        (are [bad] (thrown? clojure.lang.ExceptionInfo
+                            (server/add-async-to-dispatch (server/make-dispatch) bad))
+          nil
+          :not-an-executor
+          (fn [r] (.run ^Runnable r))))
+      (testing "custom methods added after add-async-to-dispatch also run on the executor"
+        (let [dispatch (-> (server/make-dispatch)
+                           (server/add-async-to-dispatch executor)
+                           (server/assoc-method "test/async" handler :legacy))
+              session (doto (server/create-server {:server-info (server/server-info "Async" "1")
+                                                   :serde (cheshire/serde {})
+                                                   :dispatch dispatch})
+                        (swap! assoc ::mcp/initialized? true))
+              reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")]
+          (is (instance? CompletableFuture reply))
+          (is (= {:id 1 :result {}} (select-keys (.get ^CompletableFuture reply 5 TimeUnit/SECONDS) [:id :result])))
+          (is (not= caller @handled-on))))
+      (finally (.shutdownNow executor)))))
 
 (deftest bounded-async-dispatch-control-plane-test
   (testing "1-thread bounded executor does not deadlock on :client-resp or notifications/cancelled"
@@ -1504,13 +1516,14 @@
           progress-thread (promise)
           caller (Thread/currentThread)
           tracker (cancel/make-tracker)
-          session (server/create-server
-                   (server/server-info "Bounded" "1" nil)
-                   (cheshire/serde {})
-                   {::mcp/dispatch-table dispatch
-                    ::mcp/initialized? true
-                    ::mcp/client-capabilities {:roots {}}
-                    ::mcp/send-to-client #(deliver sent (json/read-json % :key-fn keyword))})]
+          session (doto (server/create-server
+                         {:server-info (server/server-info "Bounded" "1")
+                          :serde (cheshire/serde {})
+                          :dispatch dispatch})
+                    (swap! assoc
+                           ::mcp/initialized? true
+                           ::mcp/client-capabilities {:roots {}}
+                           ::mcp/send-to-client #(deliver sent (json/read-json % :key-fn keyword))))]
       (server/add-tool session
                        (server/tool "needs-roots"
                                     (server/obj-schema nil {} [])
@@ -1574,28 +1587,7 @@
                   :cancel-suppressed? (nil? cancel-result)
                   :progress-async? (instance? CompletableFuture progress-return)
                   :progress-off-caller? (not= caller (deref progress-thread 5000 caller))})))
-        (finally (.shutdownNow executor)))))
-
-  (testing "JDK < 21 fallback pool uses daemon threads"
-    (let [executor (volatile! nil)
-          worker-thread (promise)
-          wrap-executor rpc/wrap-executor
-          dispatch (server/assoc-method (server/make-dispatch) "test/daemon"
-                                        (fn [_ _ _] (deliver worker-thread (Thread/currentThread)) {})
-                                        :legacy)]
-      (try
-        (with-redefs [util/runtime-vthreads? (constantly false)
-                      rpc/wrap-executor (fn [handler service]
-                                          (vreset! executor service)
-                                          (wrap-executor handler service))]
-          (let [session (server/create-server (server/server-info "Daemon" "1" nil)
-                                              (cheshire/serde {})
-                                              {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)
-                                               ::mcp/initialized? true})
-                reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/daemon\"}")]
-            (.get ^CompletableFuture reply 5 TimeUnit/SECONDS)
-            (is (true? (.isDaemon ^Thread (deref worker-thread 5000 nil))))))
-        (finally (when-let [^ExecutorService service @executor] (.shutdownNow service)))))))
+        (finally (.shutdownNow executor))))))
 
 (deftest stream-shutdown-drains-in-flight-response-test
   (doseq [interrupt? [false true]]
@@ -1615,8 +1607,9 @@
                            n)))))
             output (ByteArrayOutputStream.)
             dispatch (server/assoc-method (server/make-dispatch) "test/pending" (fn [_ _ _] result) :legacy)
-            session (server/create-server (server/server-info "Drain" "1" nil) (cheshire/serde {})
-                                          {::mcp/dispatch-table dispatch})
+            session (server/create-server {:server-info (server/server-info "Drain" "1")
+                                           :serde (cheshire/serde {})
+                                           :dispatch dispatch})
             thread (Thread. (fn []
                               (try (streams/run session input output {})
                                    (deliver stopped (.toString output "UTF-8"))
@@ -1667,8 +1660,9 @@
                                               (.thenAccept cf #(deliver cancel-reason %)))
                                             result)
                                           :legacy)
-            session (server/create-server (server/server-info "DrainAbort" "1" nil) (cheshire/serde {})
-                                          {::mcp/dispatch-table dispatch})
+            session (server/create-server {:server-info (server/server-info "DrainAbort" "1")
+                                           :serde (cheshire/serde {})
+                                           :dispatch dispatch})
             thread (Thread. (fn []
                               (try (streams/run session input output {})
                                    (deliver stopped {:interrupted? (.isInterrupted (Thread/currentThread))
@@ -1749,16 +1743,16 @@
           os2 (PipedOutputStream.)
           out (PipedInputStream. os2)
           session (server/create-server
-                   (server/server-info-ext
-                    (server/server-info "MyServer" "2.0.0" "Help text" :debug)
-                    :title "My Cool Server"
-                    :description "A server for testing"
-                    :icons [(server/icon "https://example.com/icon.png"
-                                         :mime-type "image/png"
-                                         :sizes ["48x48"])]
-                    :website-url "https://example.com")
-                   (cheshire/serde {})
-                   {})
+                   {:server-info (server/server-info "MyServer" "2.0.0"
+                                                     :instructions "Help text"
+                                                     :logging :debug
+                                                     :title "My Cool Server"
+                                                     :description "A server for testing"
+                                                     :icons [(server/icon "https://example.com/icon.png"
+                                                                          :mime-type "image/png"
+                                                                          :sizes ["48x48"])]
+                                                     :website-url "https://example.com")
+                    :serde (cheshire/serde {})})
           stdin (clojure.java.io/writer os)
           ^java.io.BufferedReader stdout (clojure.java.io/reader out)]
       (future (try (streams/run session pipe-in os2 {})
@@ -1914,3 +1908,185 @@
                    "id" int?}
                   (json/read-json (first (line-seq stdout)))))
       (is (nil? @tool-result)))))
+
+(deftest create-server-options-and-validation-test
+  (let [info (server/server-info "Opts" "1.0" :instructions "hi")
+        serde (cheshire/serde {})
+        base {:server-info info :serde serde}]
+    (testing "missing required options and unknown option keys fail fast"
+      (are [opts] (thrown? clojure.lang.ExceptionInfo (server/create-server opts))
+        nil
+        {}
+        {:server-info info}
+        {:serde serde}
+        (assoc base :server-info "not-a-map")
+        (assoc base :serde :not-a-serde)
+        (assoc base :unknown-opt 123)
+        (assoc base :page-size 0)
+        (assoc base :page-size -1)
+        (assoc base :params-validator :not-a-validator)
+        (assoc base :expose-error-messages? "true")
+        (assoc base :auto-notify-list-changes? nil)
+        (assoc base :subscriptions? nil)
+        (assoc base :state "not-map-or-atom")))
+
+    (testing "declarative registrations populate all handler categories and mcp/* vars match plain keywords"
+      (let [t (server/tool "t1" (server/obj-schema nil {} []) (fn [_ _] "ok"))
+            p (server/prompt "p1" (fn [_ _] "ok"))
+            r (server/resource-spec "file:///a" "a" (fn [_ _] "ok"))
+            rt (server/resource-template "file:///{x}" "tpl")
+            comp-spec (server/completion :prompt "p1" (fn [_ _] ["x"]))
+            def-comp (fn [_ _] ["default"])
+            srv (server/create-server
+                 {mcp/server-info info
+                  mcp/serde serde
+                  mcp/page-size 25
+                  mcp/tools [t]
+                  mcp/prompts [p]
+                  mcp/resources [r]
+                  mcp/resource-templates [rt]
+                  mcp/completions [comp-spec]
+                  mcp/default-completion-handler def-comp
+                  mcp/state {:db :conn}})]
+        (is (= {:page-size 25
+                :state {:db :conn}
+                :tools #{"t1"}
+                :prompts #{"p1"}
+                :resources #{"file:///a"}
+                :templates #{"tpl"}
+                :completions #{["ref/prompt" "p1"]}
+                :has-def-comp? true}
+               {:page-size (:page-size @srv)
+                :state @(server/state srv)
+                :tools (set (keys (get-in @srv [:handlers :tools])))
+                :prompts (set (keys (get-in @srv [:handlers :prompts])))
+                :resources (set (keys (get-in @srv [:handlers :resources])))
+                :templates (set (keys (get-in @srv [:handlers :resource-templates])))
+                :completions (set (keys (get-in @srv [:handlers :completions])))
+                :has-def-comp? (identical? def-comp (get-in @srv [:handlers :def-completion]))}))))
+
+    (testing ":resources and :resources-provider remain mutually exclusive"
+      (let [provider (reify resources/Resources (read-resource [_ _ _] nil))]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (server/create-server
+                      (assoc base
+                             :resources-provider provider
+                             :resources [(server/resource-spec "file:///a" "a" (fn [_ _] "ok"))]))))))))
+
+(deftest state-separation-and-legacy-cloning-test
+  (let [info (server/server-info "State" "1.0")
+        serde (cheshire/serde {})]
+    (testing "map :state is pure user data, safe to reset!, and cloned per legacy HTTP session"
+      (let [srv (server/create-server {:server-info info :serde serde :state {:count 0}})
+            ss1 (l.http/create-session @srv)
+            ss2 (l.http/create-session @srv)
+            st1 (c/state (legacy/exchange (:session ss1)))
+            st2 (c/state (legacy/exchange (:session ss2)))]
+        (swap! st1 update :count inc)
+        (reset! st2 {:replaced true})
+        (is (= {:template {:count 0}
+                :s1 {:count 1}
+                :s2 {:replaced true}
+                :distinct? true
+                :internals-intact? true}
+               {:template @(server/state srv)
+                :s1 @st1
+                :s2 @st2
+                :distinct? (and (not (identical? (server/state srv) st1))
+                                (not (identical? st1 st2)))
+                :internals-intact? (= info (:server-info @(:session ss2)))}))))
+
+    (testing "user-supplied atom :state is shared across legacy HTTP sessions"
+      (let [shared (atom {:count 10})
+            srv (server/create-server {:server-info info :serde serde :state shared})
+            ss1 (l.http/create-session @srv)
+            ss2 (l.http/create-session @srv)
+            st1 (c/state (legacy/exchange (:session ss1)))
+            st2 (c/state (legacy/exchange (:session ss2)))]
+        (swap! st1 update :count inc)
+        (is (= {:same? true :value {:count 11}}
+               {:same? (and (identical? shared st1) (identical? shared st2))
+                :value @shared}))))))
+
+(deftest configure-live-server-test
+  (let [srv (server/create-server {:server-info (server/server-info "Cfg" "1.0")
+                                   :serde (cheshire/serde {})})]
+    (server/configure! srv {:page-size 10
+                            :expose-error-messages? true
+                            :subscriptions? false
+                            :auto-notify-list-changes? false
+                            :server-info (server/server-info "Cfg" "2.0" :logging :warning)})
+    (is (= {:page-size 10
+            :expose-error-messages? true
+            :subscriptions? false
+            :auto-notify-list-changes? false
+            :version "2.0"
+            :logging-level :warning
+            :watch-present? false}
+           {:page-size (:page-size @srv)
+            :expose-error-messages? (:expose-error-messages? @srv)
+            :subscriptions? (:subscriptions? @srv)
+            :auto-notify-list-changes? (:auto-notify-list-changes? @srv)
+            :version (get-in @srv [:server-info :version])
+            :logging-level (::mcp/logging-level @srv)
+            :watch-present? (contains? (.getWatches srv) ::server/subscriptions)}))
+    (server/configure! srv {:auto-notify-list-changes? true :page-size nil})
+    (is (= {:page-size nil :watch-present? true}
+           {:page-size (:page-size @srv)
+            :watch-present? (contains? (.getWatches srv) ::server/subscriptions)}))
+    (are [bad-opts] (thrown? clojure.lang.ExceptionInfo (server/configure! srv bad-opts))
+      {:state {}}
+      {:tools []}
+      {:unknown true}
+      {:page-size 0}
+      {:subscriptions? "no"})))
+
+(deftest dispatch-middleware-retention-test
+  (let [tag (fn [label]
+              (fn [handler]
+                (fn [ctx req-meta params]
+                  (update (handler ctx req-meta params) :trace (fnil conj []) label))))
+        base-handler (fn [_ _ _] {:trace [:handler]})
+        meta* {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
+               "io.modelcontextprotocol/clientCapabilities" {}}
+        call-era (fn [dispatch era]
+                   (let [srv (doto (server/create-server {:server-info (server/server-info "MW" "1.0")
+                                                          :serde (cheshire/serde {})
+                                                          :dispatch dispatch})
+                               (swap! assoc ::mcp/initialized? true))
+                         table (rpc/dispatch-for (:dispatch @srv) (= era :modern))
+                         params (if (= era :modern) {:_meta meta*} {})]
+                     (:trace (get-in (rpc/handle-parsed {:item-type :request :id 1 :method "x/op" :params params}
+                                                        table srv {})
+                                     [:result]))))]
+    (testing "assoc-method automatically receives middleware passed to make-dispatch and with-middleware in identical order"
+      (let [before (-> (server/make-dispatch [(tag :m1) (tag :m2)])
+                       (rpc/with-middleware [(tag :m0)])
+                       (server/assoc-method "x/op" base-handler))
+            after (-> (server/make-dispatch)
+                      (server/assoc-method "x/op" base-handler)
+                      (rpc/with-middleware [(tag :m1) (tag :m2)])
+                      (rpc/with-middleware [(tag :m0)]))
+            mixed (-> (server/make-dispatch [(tag :m2)])
+                      (server/assoc-method "x/op" base-handler)
+                      (rpc/with-middleware [(tag :m0) (tag :m1)]))
+            era-specific (-> (server/make-dispatch [(tag :both)])
+                             (rpc/with-middleware [(tag :leg)] :legacy)
+                             (rpc/with-middleware [(tag :mod)] :modern)
+                             (server/assoc-method "x/op" base-handler))]
+        (is (= {:before-legacy [:handler :m2 :m1 :m0]
+                :before-modern [:handler :m2 :m1 :m0]
+                :after-legacy [:handler :m2 :m1 :m0]
+                :after-modern [:handler :m2 :m1 :m0]
+                :mixed-legacy [:handler :m2 :m1 :m0]
+                :mixed-modern [:handler :m2 :m1 :m0]
+                :era-legacy [:handler :both :leg]
+                :era-modern [:handler :both :mod]}
+               {:before-legacy (call-era before :legacy)
+                :before-modern (call-era before :modern)
+                :after-legacy (call-era after :legacy)
+                :after-modern (call-era after :modern)
+                :mixed-legacy (call-era mixed :legacy)
+                :mixed-modern (call-era mixed :modern)
+                :era-legacy (call-era era-specific :legacy)
+                :era-modern (call-era era-specific :modern)}))))))

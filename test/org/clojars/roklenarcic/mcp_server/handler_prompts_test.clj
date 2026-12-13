@@ -27,7 +27,7 @@
 
 (deftest prompts-list-test
   (testing "List prompts when none exist"
-    (let [ctx (atom {::mcp/handlers {:prompts {}}})]
+    (let [ctx (atom {:handlers {:prompts {}}})]
       (is (= {:prompts []} (prompts/prompts-list ctx {} {})))))
 
   (testing "List prompts with one prompt (wire-shaped directly from server/prompt)"
@@ -44,15 +44,15 @@
              (prompts/prompts-list ctx {} {})))))
 
   (testing "List prompts with cursor when pagination is disabled returns invalid cursor"
-    (let [ctx (atom {::mcp/handlers {:prompts {"prompt1" sample-prompt
-                                               "prompt2" sample-prompt}}})]
+    (let [ctx (atom {:handlers {:prompts {"prompt1" sample-prompt
+                                          "prompt2" sample-prompt}}})]
       (is (= (c/invalid-params "Invalid cursor")
              (prompts/prompts-list ctx {} {:cursor "page-2"}))))))
 
 (deftest prompts-list-pagination-test
-  (testing "prompts sorted and paginated when ::mcp/page-size is set"
+  (testing "prompts sorted and paginated when :page-size is set"
     (let [make-prompt (fn [n] (server/prompt n (fn [_ _] (c/prompt-result n :description n)) :description n))
-          ctx (atom {::mcp/page-size 1})]
+          ctx (atom {:page-size 1})]
       (doseq [n ["zebra" "ant" "monkey"]]
         (server/add-prompt ctx (make-prompt n)))
       (let [p1 (prompts/prompts-list ctx {} {})
@@ -79,7 +79,7 @@
                                                :arguments {:location "London"}})))))
 
   (testing "Get non-existent prompt"
-    (let [ctx (atom {::mcp/handlers {:prompts {}} ::mcp/initialized? true})]
+    (let [ctx (atom {:handlers {:prompts {}} ::mcp/initialized? true})]
       (is (match? {:code -32602 :message "Invalid Params" :data "Prompt non-existent not found"}
                   (prompts/prompts-get ctx {} {:name "non-existent" :arguments {}}))))))
 

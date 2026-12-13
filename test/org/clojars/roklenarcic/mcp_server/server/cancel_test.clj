@@ -251,7 +251,8 @@
 
 (deftest legacy-http-cancellation-and-delete-test
   (let [serde (charred/serde {})
-        template (server/create-server (server/server-info "Legacy" "1.0" nil) serde {})
+        template (server/create-server {:server-info (server/server-info "Legacy" "1.0")
+                                        :serde serde})
         sessions (legacy-http/memory-sessions-store)
         handler (http/ring-handler template {:legacy-sessions sessions})
         pending (atom {})

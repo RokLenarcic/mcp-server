@@ -46,25 +46,23 @@
       (throw (ex-info "Build the melody UI first with npm --prefix examples/apps/melody run build"
                       {:file (str file)})))
     (let [html (slurp file :encoding "UTF-8")
-          server (-> (server/create-server (server/server-info "Melody Practice" "1.0.0" nil)
-                                           (json/serde {}) {})
-                     (server/add-resource
-                      (server/resource-spec ui-uri "melody"
-                                            (fn [_ _] (apps/html-resource ui-uri html))
-                                            :description "Melody practice UI"
-                                            :mime-type apps/html-mime-type))
-                     (server/add-tool
-                      (server/tool "show_melody"
-                                   (server/obj-schema nil {} [])
-                                   (fn [_ _] (melody-result (first melodies)))
-                                   :description "Open the melody practice app"
-                                   :output-schema melody-schema
-                                   :_meta (apps/meta ui-uri)))
-                     (server/add-tool
-                      (server/tool "next_melody"
-                                   (server/obj-schema nil {:id id-schema} ["id"])
-                                   next-melody
-                                   :description "Get the next practice phrase"
-                                   :output-schema melody-schema
-                                   :_meta apps/app-only-meta)))]
-      (server/start-server-on-streams server System/in System/out {}))))
+          server (server/create-server
+                  {:server-info (server/server-info "Melody Practice" "1.0.0")
+                   :serde (json/serde {})
+                   :resources [(server/resource-spec ui-uri "melody"
+                                                     (fn [_ _] (apps/html-resource ui-uri html))
+                                                     :description "Melody practice UI"
+                                                     :mime-type apps/html-mime-type)]
+                   :tools [(server/tool "show_melody"
+                                        (server/obj-schema nil {} [])
+                                        (fn [_ _] (melody-result (first melodies)))
+                                        :description "Open the melody practice app"
+                                        :output-schema melody-schema
+                                        :_meta (apps/meta ui-uri))
+                           (server/tool "next_melody"
+                                        (server/obj-schema nil {:id id-schema} ["id"])
+                                        next-melody
+                                        :description "Get the next practice phrase"
+                                        :output-schema melody-schema
+                                        :_meta apps/app-only-meta)]})]
+      (server/start-server-on-streams server System/in System/out))))

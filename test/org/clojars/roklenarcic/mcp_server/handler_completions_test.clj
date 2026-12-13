@@ -52,9 +52,9 @@
     (is (thrown? ExceptionInfo (server/completion :other "x" h)))
     (let [ctx (doto (atom {})
                 (server/add-completion (server/completion :prompt "code" h)))]
-      (is (= {["ref/prompt" "code"] h} (get-in @ctx [::mcp/handlers :completions])))
+      (is (= {["ref/prompt" "code"] h} (get-in @ctx [:handlers :completions])))
       (server/remove-completion ctx :prompt "code")
-      (is (= {} (get-in @ctx [::mcp/handlers :completions]))))))
+      (is (= {} (get-in @ctx [:handlers :completions]))))))
 
 (deftest completion-shorthand-and-envelope-test
   (are [input expected] (= expected (completions/completion-result input))
@@ -92,7 +92,7 @@
 (deftest completion-errors-and-validation-test
   (testing "returns method not found (-32601) when no completion handlers are configured"
     (are [handlers] (= (c/->JSONRPCError parse/METHOD_NOT_FOUND "Method 'completion/complete' not found." nil)
-                       (completions/do-completion (atom {::mcp/handlers handlers}) nil
+                       (completions/do-completion (atom {:handlers handlers}) nil
                                                   {:ref {:type "ref/prompt" :name "p"}
                                                    :argument {:name "a" :value ""}}))
       {}

@@ -259,20 +259,19 @@
                             and falls back to `:idle-timeout-ms`)
    - :cleanup-interval-ms - minimum milliseconds between automatic expiry sweeps
                             on `add-session`, including at capacity (default
-                            1000; 0 disables throttle)."
+                            1000; nil disables throttle)."
   ([] (memory-sessions-store nil))
   ([opts]
    (let [max-sessions (bounded/validate-limit :max-sessions (get opts :max-sessions default-max-sessions))
          idle-timeout-ms (validate-ms! :idle-timeout-ms (get opts :idle-timeout-ms default-idle-timeout-ms) 1)
          init-timeout-ms (validate-ms! :init-timeout-ms (get opts :init-timeout-ms default-init-timeout-ms) 1)
-         cleanup-interval-ms (or (validate-ms! :cleanup-interval-ms (get opts :cleanup-interval-ms default-cleanup-interval-ms) 0)
-                                 default-cleanup-interval-ms)]
+         cleanup-interval-ms (validate-ms! :cleanup-interval-ms (get opts :cleanup-interval-ms default-cleanup-interval-ms) 1)]
      (->MemorySessionStore (ConcurrentHashMap.)
                            (ReentrantLock.)
                            max-sessions
                            (when idle-timeout-ms (ms->ns idle-timeout-ms))
                            (when init-timeout-ms (ms->ns init-timeout-ms))
-                           (ms->ns cleanup-interval-ms)
+                           (if cleanup-interval-ms (ms->ns cleanup-interval-ms) 0)
                            (AtomicLong. (mono-ns))))))
 
 (defn protocol-version-ok?
@@ -286,32 +285,40 @@
 
 (defn create-session
   "Builds a fresh StreamableSession from `session-map`, assigning a new
-  `::mcp/id`, wiring in the SSE send-to-client function, the bounded outbound
-  queue, and the change watcher. The session is NOT added to any store; the
-  caller decides when (and whether) to register it via `add-session`.
+  `::mcp/id`, wiring in the SSE send-to-client function, the outbound queue,
+  and the change watcher. The session is NOT added to any store; the caller
+  decides when (and whether) to register it via `add-session`.
 
-  The outbound queue is bounded by `::mcp/sse-queue-capacity` (default 1024)
-  so a slow or disconnected client cannot grow memory without bound; when
-  the queue is full the oldest queued message is dropped to make room.
+  The outbound queue is bounded by `::mcp/sse-queue-capacity` (default 1024,
+  or nil for unbounded) so a slow or disconnected client cannot grow memory
+  without bound; when bounded and full the oldest queued message is dropped to
+  make room.
 
   The replay buffer (held on the StreamableSession record, not in the atom)
   is bounded by `::mcp/sse-replay-capacity` (default matches
-  `::mcp/sse-queue-capacity`) and holds events that were written successfully
-  so they can be re-sent on a GET reconnect that supplies a `Last-Event-ID`
-  header. When full the oldest entry is dropped."
+  `::mcp/sse-queue-capacity`, or nil for unbounded) and holds events that were
+  written successfully so they can be re-sent on a GET reconnect that supplies
+  a `Last-Event-ID` header. When bounded and full the oldest entry is dropped."
   [session-map]
-  (let [capacity (or (::mcp/sse-queue-capacity session-map) 1024)
-        replay-cap (or (::mcp/sse-replay-capacity session-map) capacity)
+  (let [capacity (if (contains? session-map ::mcp/sse-queue-capacity)
+                   (::mcp/sse-queue-capacity session-map)
+                   1024)
+        replay-cap (if (contains? session-map ::mcp/sse-replay-capacity)
+                     (::mcp/sse-replay-capacity session-map)
+                     capacity)
+        q (if capacity (LinkedBlockingDeque. (int capacity)) (LinkedBlockingDeque.))
         session (atom (-> session-map
+                          rpc/clone-session-state
                           (assoc ::mcp/id (new-session-id)
                                  ::mcp/session-creation-time (System/currentTimeMillis)
-                                 ::mcp/q (LinkedBlockingDeque. (int capacity)))
+                                 ::mcp/q q)
                           (dissoc ::mcp/sse-queue-capacity ::mcp/sse-replay-capacity
                                   ::mcp/prefer-sse? ::mcp/max-request-body-bytes
                                   ::mcp/sse-keep-alive-ms ::mcp/sse-buffer-size ::mcp/sse-executor
-                                  ::mcp/on-subscribe ::mcp/can-receive-event?
-                                  ::mcp/auto-notify-list-changes?
-                                  ::mcp/subscriptions)))]
+                                  ::mcp/register-cancel
+                                  ::mcp/subscriptions ::mcp/warmup
+                                  :subscriptions? :max-subscription-listeners :max-subscription-uris
+                                  :on-subscribe :can-receive-event? :auto-notify-list-changes?)))]
     (add-watch session ::watcher l.client/change-watcher)
     (sse/make-streamable-session session replay-cap)))
 
@@ -488,7 +495,7 @@
            (= "initialize" (:method parsed)))
       (let [ss (create-session session-map)
             ctx {:sessions sessions :ss ss :id (:id parsed) :serde serde}]
-        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (mcp/dispatch-table session-map) false) (:session ss) req)
+        (papply (rpc/handle-parsed parsed (rpc/dispatch-for (mcp/dispatch session-map) false) (:session ss) req)
                 #(finalize-init-post ctx %)))
 
       :else
@@ -513,8 +520,8 @@
   [req parsed ^StreamableSession ss sync?]
   (let [session (:session ss)
         tracker (:cancel-tracker ss)
-        {::mcp/keys [dispatch-table serde]} @session
-        table (rpc/dispatch-for dispatch-table false)
+        {:keys [dispatch serde]} @session
+        table (rpc/dispatch-for dispatch false)
         item-type (:item-type parsed)]
     (if (= :request item-type)
       (let [dispatch (fn [cancelled]
@@ -576,13 +583,13 @@
 (defn route-post
   "Routes a legacy POST. `parsed` is the parsed body; header validation
   (Content-Type, Accept) has already been done."
-  [req parsed sessions {::mcp/keys [serde] :as session-map} sync?]
+  [req parsed sessions {:keys [serde] :as session-map} sync?]
   (if (header req "mcp-session-id")
     (with-valid-session req sessions serde #(handle-session-post req parsed % sync?))
     (handle-init-post req parsed sessions session-map)))
 
 (defn route-get
-  [req sessions {::mcp/keys [serde]} sync?]
+  [req sessions {:keys [serde]} sync?]
   (cond
     (not (accepts? (header req "accept") "text/event-stream"))
     (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
@@ -595,7 +602,7 @@
     (with-valid-session req sessions serde #(handle-get req % sync?))))
 
 (defn route-delete
-  [req sessions {::mcp/keys [serde]}]
+  [req sessions {:keys [serde]}]
   (if-let [session-id (header req "mcp-session-id")]
     (if-let [^StreamableSession ss (delete-session sessions session-id)]
       (do (teardown-session! ss "Session deleted")

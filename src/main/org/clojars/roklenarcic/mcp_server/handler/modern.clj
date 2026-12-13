@@ -42,7 +42,8 @@
                  true))
         transport-meta (rpc/sanitize-transport-meta req-meta)]
     (reify c/Request
-      (context [_] rpc-session)
+      (server [_] rpc-session)
+      (state [_] (:state @rpc-session))
       (transport-meta [_] transport-meta)
       (notification-sender [_] (when sender send))
       (request-meta [_] _meta)

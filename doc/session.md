@@ -1,70 +1,60 @@
-# Server Context & Legacy Sessions
+# Server Context, Application State & Legacy Sessions
 
-`server/create-server` creates a mutable server context atom containing configuration,
-handlers, and application data. Its scope depends on the protocol era and transport.
+`server/create-server` creates a mutable, library-owned server context atom from
+an options map. Application data lives cleanly separated in `:state` (its own
+atom), completely isolated from MCP configuration and internals.
 
-Require `org.clojars.roklenarcic.mcp-server` as `mcp` to use the documented
-public keys and look them up at the REPL (for example, `(doc mcp/supported-versions)`).
-The vars hold the existing keyword values: `mcp/supported-versions` is the same
-key as `::mcp/supported-versions`, so existing Clojure and EDN configuration still works.
+Require `org.clojars.roklenarcic.mcp-server` as `mcp` to use documented option
+vars with compile-time typo checking and REPL docstrings (for example,
+`(doc mcp/supported-versions)`). Each server-option var holds a plain
+`:kebab-case` keyword (`(= mcp/supported-versions :supported-versions)`), so
+plain keyword maps and EDN configuration work identically. Unknown option keys
+are rejected eagerly.
 
-## Modern Server Context
+## Modern Server Context & Application State
 
 Modern MCP (2026-07-28) has no protocol-level client sessions. All modern requests
-served by an instance share the atom supplied to its transport. Handlers access
-that exact atom with `core/context`, so mutations persist across calls:
+served by an instance share the server atom and its `:state` atom. Handlers read
+and mutate application data through `core/state` (and outside handlers via
+`server/state`), and access the server atom for MCP operations (`server/add-tool`,
+`server/subscription-listeners`, `server/configure!`) through `core/server`.
+For application data:
 
 ```clojure
 (defn my-tool-handler [request arguments]
-  (let [context (core/context request)
-        db-pool (:db-pool @context)]
-    (swap! context update :calls (fnil inc 0))
+  (let [state (core/state request)
+        db-pool (:db-pool @state)]
+    (swap! state update :calls (fnil inc 0))
     ...))
 ```
 
-On HTTP and WebSocket, this context is shared across clients. Applications
-manage per-user or per-workflow state, for example through a store in the
-context keyed by authenticated identity or an explicit application handle.
+Because `core/state` holds only your application data, `reset!` is safe and
+REPL inspection is clean with no internal library keys.
+
+On HTTP and WebSocket, this state atom is shared across clients. Applications
+manage per-user or per-workflow state, for example through a store in `:state`
+keyed by authenticated identity or an explicit application handle.
 Connection- and request-level transport limits live on the transport options
 rather than being copied into per-connection context atoms. On stdio the
-supplied atom belongs to the running server/stream and naturally persists
+supplied server atom belongs to the running stream and naturally persists
 across calls.
 
-Dispatch and handlers receive the live server context atom and can dereference it
-to read current configuration. Request-specific client info, capabilities,
-input responses, and state are exposed through `core/client-spec`,
-`core/request-meta`, `core/input-responses`, and `core/request-state`.
-HTTP and WebSocket handshake middleware data is available through
-`core/transport-meta`. These values are not written into the shared context.
+Request-specific client info, capabilities, input responses, and state are
+exposed through `core/client-spec`, `core/request-meta`, `core/input-responses`,
+and `core/request-state`. HTTP and WebSocket handshake middleware data is
+available through `core/transport-meta`. These values are not written into the
+shared server context or state.
 
-## Manual Configuration
+## Updating Server Configuration at Runtime
 
-Use `server/create-server` for most servers: it sets up the dispatch tables,
-request tracking, and subscription registry. For a minimal server that only
-serves tools, you can also supply a context atom directly:
+Use `server/configure!` to update server configuration options on a live server
+(or live legacy session) atom using the exact same option keys and validation
+as `server/create-server`:
 
 ```clojure
-(ns example.manual-weather
-  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
-            [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.server :as server]))
-
-(defn start []
-  (let [tool (server/tool "get_current_weather"
-                          (server/obj-schema nil {} [])
-                          (fn [_ _] "Sunny")
-                          :description "Report the current weather")
-        context (atom {mcp/server-info (server/server-info "Weather Service" "1.0.0" nil)
-                       mcp/serde (json/serde {})
-                       mcp/dispatch-table (server/make-dispatch)
-                       mcp/handlers {:tools {(:name tool) tool}}})]
-    (server/start-server-on-streams context System/in System/out {})))
+(server/configure! server {:page-size 50
+                           :params-validator (nnt/validator)})
 ```
-
-`server/make-dispatch` returns a `json-rpc/Dispatch` record with method tables
-for both eras. If you need subscriptions or want to customize the context without
-recreating the library's setup, pass your application data and optional dispatch
-table to `server/create-server` instead.
 
 ## Legacy Template vs Live Sessions
 
@@ -86,9 +76,14 @@ Live sessions are created when clients connect:
 
 ### Important Implications
 
-On legacy HTTP, modifying the template affects future sessions. Existing live
-sessions retain their own maps. Copies are shallow: embedded mutable objects such
-as atoms and database pools remain shared.
+On legacy HTTP and WebSocket, modifying the template affects future sessions.
+Existing live sessions retain their own maps. For `:state`:
+- If you pass a **map** (e.g. `:state {:report-count 0}`), each legacy client
+  session gets its own cloned `(atom ...)` copy—mutating `(core/state exchange)`
+  affects only that client. Shallow copies still share embedded objects like
+  database pools.
+- If you pass an **atom** (e.g. `:state (atom ...)`), that exact atom is shared
+  across all legacy sessions.
 
 When you modify a live session, the changes only affect that specific client connection.
 
@@ -100,24 +95,23 @@ This design allows you to provide different tools, prompts, and resources for di
 
 ## Adding Dependencies
 
-The best time to add your application dependencies is during server creation:
+The best time to add your application dependencies is during server creation via `:state`:
 
 ```clojure
-(server/create-server server-info
-                      (json/serde {})
-                      ;; Add your dependencies here
-                      {:db-pool db-pool
-                       :email-sender email-sender
-                       :duct-system system
-                       :config config})
+(server/create-server
+  {:server-info server-info
+   :serde (json/serde {})
+   :state {:db-pool db-pool
+           :email-sender email-sender
+           :duct-system system
+           :config config}})
 ```
 
-Your handlers can access these dependencies through the exchange object:
+Your handlers can access these dependencies through `core/state`:
 
 ```clojure
-(defn my-tool-handler [exchange arguments]
-  (let [session (core/context exchange)
-        db-pool (:db-pool @session)]
+(defn my-tool-handler [request arguments]
+  (let [db-pool (:db-pool @(core/state request))]
     ;; Use db-pool for database operations
     ...))
 ```

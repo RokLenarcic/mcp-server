@@ -36,8 +36,8 @@
 
 (deftest legacy-get-accepts-a-missing-body-test
   (let [sessions (legacy/memory-sessions-store)
-        context (atom {::mcp/serde serde
-                       ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+        context (atom {:serde serde
+                       :dispatch {"initialize" [(constantly {:ok true}) :request]}})
         handler (http/ring-handler context {:legacy-sessions sessions})
         session-id (get-in (handler (request "initialize")) [:headers "Mcp-Session-Id"])
         {:keys [status headers]} (handler {:request-method :get
@@ -51,8 +51,8 @@
 
 (deftest legacy-session-keeps-only-relevant-http-settings-test
   (let [sessions (legacy/memory-sessions-store)
-        context (atom {::mcp/serde serde
-                       ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+        context (atom {:serde serde
+                       :dispatch {"initialize" [(constantly {:ok true}) :request]}})
         handler (http/ring-handler context
                                    {:legacy-sessions sessions
                                     :client-req-timeout-ms 3000
@@ -86,8 +86,8 @@
                            (rpc/json-serialize delegate value))
                          (json-deserialize [_ text] (rpc/json-deserialize serde text)))
             result (CompletableFuture.)
-            context (atom {::mcp/serde serializer
-                           ::mcp/dispatch-table {"initialize" [(fn [& _] result) :request]}})
+            context (atom {:serde serializer
+                           :dispatch {"initialize" [(fn [& _] result) :request]}})
             handler (http/ring-handler context {:legacy-sessions sessions})
             response (promise)
             run (future
@@ -175,8 +175,8 @@
 
 (deftest route-delete-cleanup-test
   (let [sessions (legacy/memory-sessions-store)
-        ss1 (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
-        ss2 (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
+        ss1 (legacy/create-session {:serde serde ::mcp/initialized? true})
+        ss2 (legacy/create-session {:serde serde ::mcp/initialized? true})
         closed-os (atom false)
         get-os (proxy [ByteArrayOutputStream] []
                  (close [] (reset! closed-os true)))
@@ -187,7 +187,7 @@
         pending2 (l.rpc/send-request (:session ss2) "roots/list" nil nil)
         sid1 (::mcp/id @(:session ss1))]
     (try
-      (let [resp (legacy/route-delete {:headers {"mcp-session-id" sid1}} sessions {::mcp/serde serde})]
+      (let [resp (legacy/route-delete {:headers {"mcp-session-id" sid1}} sessions {:serde serde})]
          ;; Mutating tools on deleted session should no longer trigger the watcher
         (let [sender-cleared? (not (contains? @(:session ss1) ::mcp/send-to-client))
               sent-after (atom [])]
@@ -214,11 +214,11 @@
         (.cancel ^CompletableFuture pending2 false)))))
 
 (deftest session-delete-rejects-late-ring-bodies-test
-  (let [context {::mcp/serde serde}
+  (let [context {:serde serde}
         called? (atom false)
         sessions (legacy/memory-sessions-store)
         ss (legacy/create-session
-            (assoc context ::mcp/dispatch-table
+            (assoc context :dispatch
                    {"ping" [(fn [& _] (reset! called? true) {}) :request]}))
         session @(:session ss)
         sender (::mcp/send-to-client session)
@@ -250,7 +250,7 @@
 
 (deftest session-delete-does-not-wait-for-send-mutex-test
   (let [sessions (legacy/memory-sessions-store)
-        context {::mcp/serde serde}
+        context {:serde serde}
         ss (legacy/create-session context)
         session @(:session ss)
         release-write (promise)
@@ -278,12 +278,12 @@
 
 (deftest session-delete-releases-sync-ring-post-wait-test
   (let [sessions (legacy/memory-sessions-store)
-        context {::mcp/serde serde}
+        context {:serde serde}
         pending (CompletableFuture.)
         dispatched (promise)
         cancelled (promise)
         ss (legacy/create-session
-            (assoc context ::mcp/dispatch-table
+            (assoc context :dispatch
                    {"ping" [(fn [_ req-meta _]
                               (.thenAccept (rpc/cancelled-future req-meta) #(deliver cancelled %))
                               (deliver dispatched true)
@@ -309,14 +309,14 @@
 
 (deftest failed-post-stream-cancels-only-its-own-request-test
   (let [sessions (legacy/memory-sessions-store)
-        context {::mcp/serde serde}
+        context {:serde serde}
         pending (CompletableFuture.)
         sibling (CompletableFuture.)
         sibling-cancelled (promise)
         dispatched (promise)
         cancelled (promise)
         ss (legacy/create-session
-            (assoc context ::mcp/dispatch-table
+            (assoc context :dispatch
                    {"ping" [(fn [_ req-meta _]
                               (.thenAccept (rpc/cancelled-future req-meta) #(deliver cancelled %))
                               (deliver dispatched true)
@@ -356,8 +356,8 @@
 (deftest memory-sessions-store-capacity-and-expiry-test
   (testing "capacity limit returns HTTP 503 with -32000 on initialize and keeps store bounded"
     (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout-ms nil})
-          context (atom {::mcp/serde serde
-                         ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+          context (atom {:serde serde
+                         :dispatch {"initialize" [(constantly {:ok true}) :request]}})
           handler (http/ring-handler context {:legacy-sessions sessions})
           r1 (handler (request "initialize"))
           r2 (handler (request "initialize"))
@@ -382,8 +382,8 @@
     (let [now-ms (atom 0)]
       (with-redefs [legacy/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
         (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout-ms 25 :cleanup-interval-ms 1000})
-              context (atom {::mcp/serde serde
-                             ::mcp/dispatch-table {"initialize" [(constantly {:ok true}) :request]}})
+              context (atom {:serde serde
+                             :dispatch {"initialize" [(constantly {:ok true}) :request]}})
               handler (http/ring-handler context {:legacy-sessions sessions})
               r1 (handler (request "initialize"))
               sid1 (get-in r1 [:headers "Mcp-Session-Id"])
@@ -434,8 +434,8 @@
 
   (testing "half-initialized sessions expire after :init-timeout-ms while initialized sessions use :idle-timeout-ms"
     (let [sessions (legacy/memory-sessions-store {:idle-timeout-ms 60000 :init-timeout-ms 25})
-          ss-half (legacy/create-session {::mcp/serde serde ::mcp/initialized? false})
-          ss-ready (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
+          ss-half (legacy/create-session {:serde serde ::mcp/initialized? false})
+          ss-ready (legacy/create-session {:serde serde ::mcp/initialized? true})
           sid-half (::mcp/id @(:session ss-half))
           sid-ready (::mcp/id @(:session ss-ready))]
       (legacy/add-session sessions ss-half)
@@ -455,12 +455,14 @@
       {:idle-timeout-ms -5}
       {:init-timeout-ms 0}
       {:init-timeout-ms -5}
-      {:cleanup-interval-ms -1})))
+      {:cleanup-interval-ms 0}
+      {:cleanup-interval-ms -1})
+    (is (zero? (:cleanup-interval-ns (legacy/memory-sessions-store {:cleanup-interval-ms nil}))))))
 
 (deftest teardown-continues-when-get-stream-close-throws-illegal-state-test
   (let [sessions (legacy/memory-sessions-store {:idle-timeout-ms 25})
-        ss1 (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
-        ss2 (legacy/create-session {::mcp/serde serde ::mcp/initialized? true})
+        ss1 (legacy/create-session {:serde serde ::mcp/initialized? true})
+        ss2 (legacy/create-session {:serde serde ::mcp/initialized? true})
         timed-out-os (proxy [ByteArrayOutputStream] []
                        (close [] (throw (IllegalStateException. "AsyncContext already completed"))))
         os2-closed? (atom false)

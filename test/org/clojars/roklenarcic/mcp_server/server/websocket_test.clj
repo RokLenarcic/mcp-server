@@ -27,7 +27,11 @@
 (defn- make-template
   ([] (make-template {}))
   ([opts]
-   (let [ctx (server/create-server (server/server-info "WS Server" "1.0" "ws instr" :debug) serde opts)]
+   (let [ctx (server/create-server (merge {:server-info (server/server-info "WS Server" "1.0"
+                                                                            :instructions "ws instr"
+                                                                            :logging :debug)
+                                           :serde serde}
+                                          opts))]
      (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
      (server/add-tool ctx (server/tool "echo"
                                        (server/obj-schema nil {:text (server/str-schema "Text" nil)} ["text"])
@@ -204,7 +208,7 @@
   (let [ctx (make-template)
         roots-fut-ref (atom nil)
         {:keys [conn decoded send!]} (harness ctx)]
-    (swap! ctx assoc ::mcp/serde
+    (swap! ctx assoc :serde
            (reify rpc/JSONSerialization
              (json-serialize [_ value]
                (when (= "roots/list" (:method value))
@@ -241,7 +245,9 @@
                             (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
                               (deliver middleware-thread (Thread/currentThread)))
                             (handler ctx req-meta params)))]))
-        ctx (server/create-server (server/server-info "WS" "1" nil) serde {} dispatch)]
+        ctx (server/create-server {:server-info (server/server-info "WS" "1")
+                                   :serde serde
+                                   :dispatch dispatch})]
     (try
       (server/add-tool ctx (server/tool "slow"
                                         (server/obj-schema nil {} [])
@@ -386,7 +392,8 @@
     (let [in-exec (Executors/newSingleThreadExecutor)
           entered (CountDownLatch. 1)
           release (CountDownLatch. 1)
-          ctx (server/create-server (server/server-info "WS" "1" nil) serde {})]
+          ctx (server/create-server {:server-info (server/server-info "WS" "1")
+                                     :serde serde})]
       (try
         (server/add-tool ctx (server/tool "block" (server/obj-schema nil {} [])
                                           (fn [_ _]
@@ -454,7 +461,7 @@
   (testing "async notifications count against max-in-flight and release on success or failure"
     (let [pending (atom [])
           ctx (make-template)]
-      (swap! ctx update-in [::mcp/dispatch-table :modern]
+      (swap! ctx update-in [:dispatch :modern]
              assoc "notifications/custom"
              [(fn [_ _ _]
                 (let [f (CompletableFuture.)]
@@ -582,41 +589,66 @@
   (testing "invalid options fail fast"
     (are [opts] (thrown? clojure.lang.ExceptionInfo (ws/validate-opts opts))
       {:max-message-bytes 0}
+      {:outbound-buffer-size 0}
       {:outbound-buffer-size -1}
       {:inbound-buffer-size 0}
       {:max-in-flight 0}
+      {:subscriptions? nil}
+      {:subscriptions? "no"}
+      {:max-subscriptions 0}
       {:max-subscriptions -1}
       {:inbound-executor "not-an-executor"}
       {:outbound-executor 123}
+      {:ping-interval-ms 0}
+      {:ping-interval-ms -1}
       {:ping-interval-ms "15"}
       {:ping-interval-ms 1.5}
       {:ping-timeout-ms 0}
+      {:client-req-timeout-ms 0}
       {:client-req-timeout-ms (inc (bigint Long/MAX_VALUE))}
       {:connections []}
       {:connections #{}}))
 
-  (testing "max-subscriptions 0 disables subscriptions while allowing normal requests"
-    (let [{:keys [conn decoded send!]} (harness (make-template) {} {:max-subscriptions 0})]
+  (testing ":subscriptions? false disables subscriptions while allowing normal requests"
+    (let [{:keys [conn decoded send!]} (harness (make-template) {} {:subscriptions? false})]
       (send! {:jsonrpc "2.0" :id "s1" :method "subscriptions/listen"
               :params {:_meta (modern-meta) :notifications {:toolsListChanged true}}})
       (send! {:jsonrpc "2.0" :id "r1" :method "tools/call"
               :params {:name "echo" :arguments {:text "ok"} :_meta (modern-meta)}})
       @((:close! conn))
       (let [[sub-resp tool-resp] (decoded)]
-        (is (= {:sub-error {:code -32000 :message "Subscription listener capacity reached" :data {:limit 0}}
+        (is (= {:sub-error {:code -32000 :message "Subscriptions are disabled"}
                 :tool-text "modern:alice:ok"}
                {:sub-error (:error sub-resp)
                 :tool-text (get-in tool-resp [:result :content 0 :text])})))))
 
-  (testing "nonpositive and nil ping intervals disable keep-alive and ping-timeout defaults to 45s"
-    (is (= {:default-timeout ws/default-ping-timeout-ms
-            :disabled-timeout nil}
-           {:default-timeout (:ping-timeout-ms (ws/validate-opts {}))
-            :disabled-timeout (:ping-timeout-ms (ws/validate-opts {:ping-timeout-ms nil}))}))
-    (are [interval] (nil? (:ping-interval-ms (ws/validate-opts {:ping-interval-ms interval})))
-      -1
-      0
-      nil)))
+  (testing "nil disables/unbounds options uniformly while omitted uses defaults"
+    (is (= {:defaults {:outbound-buffer-size 256
+                       :inbound-buffer-size 256
+                       :ping-interval-ms ws/default-ping-interval-ms
+                       :ping-timeout-ms ws/default-ping-timeout-ms
+                       :client-req-timeout-ms ws/default-client-req-timeout-ms
+                       :subscriptions? true
+                       :max-subscriptions ws/default-max-subscriptions}
+            :disabled {:outbound-buffer-size nil
+                       :inbound-buffer-size nil
+                       :ping-interval-ms nil
+                       :ping-timeout-ms nil
+                       :client-req-timeout-ms nil
+                       :max-subscriptions nil}}
+           {:defaults (select-keys (ws/validate-opts {})
+                                   [:outbound-buffer-size :inbound-buffer-size
+                                    :ping-interval-ms :ping-timeout-ms :client-req-timeout-ms
+                                    :subscriptions? :max-subscriptions])
+            :disabled (select-keys (ws/validate-opts {:outbound-buffer-size nil
+                                                      :inbound-buffer-size nil
+                                                      :ping-interval-ms nil
+                                                      :ping-timeout-ms nil
+                                                      :client-req-timeout-ms nil
+                                                      :max-subscriptions nil})
+                                   [:outbound-buffer-size :inbound-buffer-size
+                                    :ping-interval-ms :ping-timeout-ms :client-req-timeout-ms
+                                    :max-subscriptions])}))))
 
 (deftest fast-path-io-thread-isolation-test
   (let [in-exec (Executors/newSingleThreadExecutor)
@@ -633,7 +665,9 @@
                        (when (= :client-resp (get-in req-meta [mcp/operation :method]))
                          (deliver reply-dispatch-thread (Thread/currentThread)))
                        (handler ctx req-meta params)))])
-        ctx (server/create-server (server/server-info "WS" "1" nil) tracking-serde {} dispatch)
+        ctx (server/create-server {:server-info (server/server-info "WS" "1")
+                                   :serde tracking-serde
+                                   :dispatch dispatch})
         caller-thread (Thread/currentThread)]
     (try
       (let [stuck-entered (CountDownLatch. 1)
@@ -730,7 +764,8 @@
                                  (when (contains? (:result message) :roots)
                                    (deliver parse-thread (Thread/currentThread)))
                                  message)))
-            ctx (server/create-server (server/server-info "WS" "1" nil) tracking-serde {})
+            ctx (server/create-server {:server-info (server/server-info "WS" "1")
+                                       :serde tracking-serde})
             {:keys [conn send!]} (harness ctx {:send-fn (fn [s]
                                                           (let [message (decode s)]
                                                             (when (= "roots/list" (:method message))

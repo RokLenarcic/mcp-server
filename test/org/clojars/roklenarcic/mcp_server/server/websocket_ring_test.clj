@@ -26,7 +26,8 @@
           extra)))
 
 (defn- make-template []
-  (let [ctx (server/create-server (server/server-info "Ring WS" "1.0" nil :debug) serde {})]
+  (let [ctx (server/create-server {:server-info (server/server-info "Ring WS" "1.0" :logging :debug)
+                                   :serde serde})]
     (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))
     (server/add-tool ctx (server/tool "greet"
                                       (server/obj-schema nil {:name (server/str-schema "Name" nil)} ["name"])

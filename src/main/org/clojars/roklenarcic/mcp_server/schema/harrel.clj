@@ -7,7 +7,7 @@
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel])
-    (server/set-params-validator session (harrel/validator))"
+    (server/create-server {:server-info info :serde serde :params-validator (harrel/validator)})"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common])
   (:import (dev.harrel.jsonschema InvalidSchemaException JsonNode ValidatorFactory Validator Validator$Result)
            (dev.harrel.jsonschema.providers JacksonNode$Factory)

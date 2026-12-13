@@ -18,7 +18,7 @@
        (string? (get-key client-info :version))))
 
 (defn initialize-handler [rpc-session _req-meta {:keys [protocolVersion capabilities clientInfo]}]
-  (let [{::mcp/keys [server-info handlers] :as sess} @rpc-session
+  (let [{:keys [server-info handlers] :as sess} @rpc-session
         enabled (era/enabled-versions sess)
         enabled-legacy (filterv allowed-protocol-versions enabled)]
     (cond

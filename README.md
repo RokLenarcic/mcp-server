@@ -98,7 +98,7 @@ Here's a complete weather service example:
 (def server-info
   (server/server-info "Weather Service"
                       "1.0.0"
-                      "This service provides various weather data"))
+                      :instructions "This service provides various weather data"))
 
 (defn get-weather [exchange {:keys [location]}]
   (format "Weather at location %s is %s, temperature is %s degrees"
@@ -115,18 +115,12 @@ Here's a complete weather service example:
             :description "Reports current weather based on the location"))
 
 (defn start []
-  ;; Create server context
-  (let [server (-> (server/create-server
-                    ;; plug in some general server config
-                    server-info
-                    ;; pick a JSON serialization implementation
-                    (json/serde {})
-                    ;; additional server context
-                    {})
-                   ;; add a tool to it
-                   (server/add-tool tool))]
+  (let [server (server/create-server
+                {:server-info server-info
+                 :serde (json/serde {})
+                 :tools [tool]})]
     ;; Start STDIO server
-    (server/start-server-on-streams server System/in System/out {})))
+    (server/start-server-on-streams server System/in System/out)))
 ```
 
 This creates a mock weather service that communicates over STDIO. The key components are:
@@ -160,8 +154,10 @@ versions, pass a non-empty subset of the table above in the server context:
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server :as mcp])
 
-(server/create-server info (json/serde {})
-                      {mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
+(server/create-server
+  {mcp/server-info info
+   mcp/serde (json/serde {})
+   mcp/supported-versions #{"2026-07-28" "2025-06-18"}})
 ```
 
 The selection applies to both HTTP and stdio, and `server/discover` advertises
@@ -176,7 +172,7 @@ tools, prompts, and resource providers once; the library selects the dispatch
 table and passes a unified `core/Request` to your handler:
 
 - **Era-neutral (`core/Request`, `org.clojars.roklenarcic.mcp-server.core`):**
-  Every handler receives a `core/Request` exposing `core/context`,
+  Every handler receives a `core/Request` exposing `core/server`, `core/state`,
   `core/transport-meta`, `core/request-meta`, `core/client-spec`
   (`{:clientInfo ... :capabilities ... :protocolVersion ...}`),
   `core/protocol-version`, `core/report-progress`, `core/cancelled-future`,
@@ -206,7 +202,7 @@ and [Session Management](#session-management) for how state is scoped.
 ### Extensions
 
 In the modern era, advertise [MCP extensions](https://modelcontextprotocol.io/extensions/overview)
-your application implements by passing `:extensions` to `server/server-info-ext`.
+your application implements by passing `:extensions` to `server/server-info`.
 The value is a map of extension identifiers to settings maps, advertised in
 `server/discover` capabilities. Advertising a capability does not implement the
 extension's behavior. The library does not implement the Tasks extension.
@@ -229,11 +225,10 @@ This example is for a local endpoint used by CLI and desktop clients:
             [org.clojars.roklenarcic.mcp-server.server.http :as http]))
 
 (defn start []
-  (let [server (-> (server/create-server
-                    (server/server-info "My Service" "1.0.0" "Description")
-                    (json/serde {})
-                    {})
-                   (server/add-tool my-tool))
+  (let [server (server/create-server
+                {:server-info (server/server-info "My Service" "1.0.0" :instructions "Description")
+                 :serde (json/serde {})
+                 :tools [my-tool]})
         handler (http/ring-handler server
                                    {:allowed-hosts ["127.0.0.1" "localhost"]
                                     :allowed-origins []})]
@@ -300,10 +295,10 @@ Options:
 - `:prefer-sse?` — prefer request-scoped SSE over JSON for modern requests when the client accepts both (default: false)
 - `:sse-queue-capacity` — legacy per-session buffer for server-to-client messages produced while no SSE stream is attached (default: 1024)
 - `:sse-replay-capacity` — legacy per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`)
-- `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; zero or negative disables). Writes also detect disconnects and cancel the request.
-- `:sse-executor` — optional `java.util.concurrent.Executor` used to drain modern SSE writes (notifications, keep-alives, and final responses) asynchronously through a bounded per-stream buffer. `nil` (default) writes inline and shares a single keep-alive timer thread; pass an executor (such as virtual threads on JDK 21+ or a sized thread pool) for remote deployments so a stalled client cannot block keep-alives, subscription fan-out, or `server/stop-subscriptions`.
-- `:sse-buffer-size` — max queued outbound events per modern SSE stream when `:sse-executor` is set (default: 256). Overflow cancels and closes the stalled stream.
-- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses. For SSE, cancellation drops queued events and closes the stream after any active write, even if the handler is still running. Calling `cancel` after dispatch finishes is a no-op. It can also be configured with the `mcp/register-cancel` key in the server context.
+- `:sse-keep-alive-ms` — interval between keep-alive comments on modern SSE responses (default: 15000; `nil` disables). Writes also detect disconnects and cancel the request.
+- `:sse-executor` — optional `java.util.concurrent.Executor` used to drain modern SSE writes (notifications, keep-alives, and final responses) asynchronously through a per-stream buffer. `nil` (default) writes inline and shares a single keep-alive timer thread; pass an executor (such as virtual threads on JDK 21+ or a sized thread pool) for remote deployments so a stalled client cannot block keep-alives, subscription fan-out, or `server/stop-subscriptions`.
+- `:sse-buffer-size` — max queued outbound events per modern SSE stream when `:sse-executor` is set (default: 256; `nil` = unlimited). Overflow cancels and closes the stalled stream.
+- `:register-cancel` — `(fn [ring-request cancel] ...)`, called before every modern request handler. Connect `cancel` (which accepts zero arguments or a reason) to your HTTP adapter's disconnect callback. This is how disconnects are detected for JSON responses. For SSE, cancellation drops queued events and closes the stream after any active write, even if the handler is still running. Calling `cancel` after dispatch finishes is a no-op.
 
 For custom legacy session storage, implement the `Sessions` protocol.
 
@@ -330,7 +325,7 @@ Two layers are provided:
 > `:outbound-executor` left at its default of `nil`, pings run on one scheduler
 > thread shared by all WebSocket connections in the process. A blocked ping can
 > delay keep-alive pings and configured ping timeout checks for every connection.
-> Pass an outbound executor as shown below, or set `:ping-interval-ms` to `0` to
+> Pass an outbound executor as shown below, or set `:ping-interval-ms` to `nil` to
 > disable keep-alive if you don't need it.
 
 ```clojure
@@ -361,9 +356,9 @@ Each WebSocket connection enforces four independent **per-connection** limits (t
 | Option | Default | What it limits | When reached |
 |---|---|---|---|
 | `:max-in-flight` | `8` (`nil` = unlimited) | Concurrent unfinished non-subscription requests and async notifications on one connection | Pauses inbound draining (no thread blocked); further frames queue in `:inbound-buffer-size` until a running handler finishes |
-| `:inbound-buffer-size` | `256` (`nil` = default) | Incoming frames queued waiting to be dispatched | Closes the connection with `1008` |
-| `:outbound-buffer-size` | `256` (`nil` = default) | Outbound frames/events queued waiting to be written to the socket | Closes the connection with `1008` |
-| `:max-subscriptions` | `16` (`0` = disabled, `nil` = unlimited) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
+| `:inbound-buffer-size` | `256` (`nil` = unlimited) | Incoming frames queued waiting to be dispatched | Closes the connection with `1008` |
+| `:outbound-buffer-size` | `256` (`nil` = unlimited) | Outbound frames/events queued waiting to be written to the socket | Closes the connection with `1008` |
+| `:max-subscriptions` | `16` (`nil` = unlimited; `:subscriptions? false` disables) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
 
 A few interactions worth knowing:
 
@@ -376,14 +371,15 @@ A few interactions worth knowing:
 `ws/connect` and `ws-ring/ring-handler` accept:
 
 - `:max-message-bytes` — max UTF-8 bytes per incoming text frame (default: 4 MiB, `nil` disables; violation closes with `1009`). Binary frames close with `1003`.
-- `:outbound-buffer-size` — max queued outbound frames/events per connection (default: 256; overflow closes with `1008`).
-- `:inbound-buffer-size` — max queued incoming frames waiting to dispatch (default: 256; overflow closes with `1008`).
+- `:outbound-buffer-size` — max queued outbound frames/events per connection (default: 256, `nil` disables; overflow closes with `1008`).
+- `:inbound-buffer-size` — max queued incoming frames waiting to dispatch (default: 256, `nil` disables; overflow closes with `1008`).
 - `:max-in-flight` — max concurrent non-subscription requests and async notifications per connection (default: 8, `nil` disables); when reached, inbound draining pauses and further frames wait in the inbound mailbox up to `:inbound-buffer-size`.
-- `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `0` disables subscriptions, `nil` removes the cap; excess gets `-32000`).
+- `:subscriptions?` — boolean enabling modern `subscriptions/listen` streams on this connection (default: `true`; `false` rejects with `-32000`).
+- `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `nil` removes the cap; excess gets `-32000`).
 - `:inbound-executor` / `:outbound-executor` — optional `java.util.concurrent.Executor`s for draining inbound and outbound mailboxes (`nil` by default, drains inline). Set `:outbound-executor` for Ring keep-alive as described above. Use separate pools if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
-- `:ping-interval-ms` — idle keep-alive ping interval in ms (default: 15000; `<= 0` or `nil` disables).
+- `:ping-interval-ms` — idle keep-alive ping interval in ms (default: 15000; `nil` disables).
 - `:ping-timeout-ms` — dead-peer timeout in ms after an unanswered ping (default: 45000, closes with `1011`; `nil` disables). Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout-ms nil` (at their own risk for half-open peers).
-- `:client-req-timeout-ms` — legacy server-to-client request timeout in ms (default: 120000).
+- `:client-req-timeout-ms` — legacy server-to-client request timeout in ms (default: 120000; `nil` disables).
 - `:connections` — optional set from `(ws/connections)` for tracking connections and graceful `ws/close-all!`.
 
 `ws-ring/ring-handler` additionally accepts:
@@ -424,15 +420,13 @@ Two additional limits are opt-in:
   truncated content. This is not a limit on already-materialized byte arrays
   or strings, sampling inputs, or the total serialized response size.
 
-Limits must be positive integers (at most `Integer/MAX_VALUE`), except
-`mcp/max-subscription-listeners` and `:max-subscriptions` which also accept `0`
-to disable modern `subscriptions/listen` streams (useful on synchronous Ring
-servers). Passing `nil` disables cap options (`mcp/max-subscription-*`,
-`:max-in-flight`, `:max-subscriptions`, `:max-message-bytes`,
-`:max-request-body-bytes`), while `nil` on mailbox buffer sizes
-(`:sse-buffer-size`, `:inbound-buffer-size`, `:outbound-buffer-size`) falls back
-to the default (`256`). These limits are not a substitute for HTTP server limits
-on total connections, timeouts, or request rates; see
+All limits, buffer sizes, and intervals follow one universal rule: **omitted =
+library default; `nil` = disabled / unlimited; positive integer = active
+bound/interval** (`0` or negative throws). To disable modern
+`subscriptions/listen` streams (useful on synchronous Ring servers), pass
+`:subscriptions? false` to `server/create-server` (or `ws/connect`). These
+limits are not a substitute for HTTP server limits on total connections,
+timeouts, or request rates; see
 [Denial of Service Mitigation](doc/dos-mitigation.md) for deployment guidance.
 
 ## Authentication
@@ -555,17 +549,22 @@ Optional JSON Schema validator adapters live under
 
 ## Session Management
 
-`server/create-server` creates the mutable server context atom. It holds server
-configuration, tools, prompts, resources, and application data such as database
-pools or stores.
+`server/create-server` creates the mutable server context atom from an options
+map, keeping your application data separated in its own `:state` atom (accessed
+via `core/state` inside handlers and `server/state` outside).
 
-- **Modern:** all requests served by an instance share this atom, exposed through
-  `core/context`. On HTTP this includes different clients. Mutations persist
-  across requests; handlers dereference it to read current server state. Client
-  capabilities, client info, and transport metadata stay request-local.
-- **Legacy HTTP:** each initialized MCP session gets its own atom, copied from the
-  current server template. Later mutations of the template affect new sessions;
-  mutations of a live session affect that session's subsequent requests.
+Inside a handler, pass `(core/server request)` to operations such as
+`server/add-tool` or `server/configure!`. On legacy HTTP and WebSocket this
+targets the live client session.
+
+- **Modern:** all requests served by an instance share the server atom and its
+  `:state` atom. On HTTP this includes different clients. Mutations persist
+  across requests; client capabilities, client info, and transport metadata stay
+  request-local.
+- **Legacy HTTP & WebSocket:** each initialized MCP session gets its own atom,
+  copied from the current server template. Maps passed to `:state` are cloned
+  into a fresh atom per client session; a user-supplied atom passed to `:state`
+  is shared across sessions.
 - **Stdio:** the running stream uses the supplied atom, so its state naturally
   persists across requests in either era.
 
@@ -574,13 +573,15 @@ state by authenticated identity or explicit workflow handles as needed.
 
 ```clojure
 (defn count-call [request _arguments]
-  (str (:calls (swap! (core/context request) update :calls (fnil inc 0)))))
+  (str (:calls (swap! (core/state request) update :calls (fnil inc 0)))))
 ```
 
-See the [Session Guide](doc/session.md) for more on state and
-[manual configuration](doc/session.md#manual-configuration). The root
+Use `server/configure!` to update server configuration options on a live server
+atom at runtime. See the [Session Guide](doc/session.md) for more on state and
+lifecycle. The root
 [`org.clojars.roklenarcic.mcp-server` namespace](src/main/org/clojars/roklenarcic/mcp_server.clj)
-documents the public context and request metadata keys as vars.
+documents all server option keys (as plain-keyword Vars) and request metadata
+keys.
 
 ## Dispatch Table and Application Handlers
 
@@ -588,8 +589,8 @@ The context atom holds two registries with different responsibilities:
 
 | Context key | Purpose | Configuration API |
 |---|---|---|
-| `mcp/dispatch-table` | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass the resulting dispatch to `server/create-server` |
-| `mcp/handlers` | Holds application tools, prompts, static resources / custom resource provider, templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/add-resource`, `server/set-resources-provider`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` |
+| `:dispatch` (`mcp/dispatch`) | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record that retains middleware stacks for `assoc-method` | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass as `:dispatch` to `server/create-server` |
+| `:handlers` | Holds application tools, prompts, static resources / custom resource provider, templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/add-resource`, `server/set-resources-provider`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` (or declaratively in `server/create-server`) |
 
 For example, a tool call follows this path:
 
@@ -597,7 +598,7 @@ For example, a tool call follows this path:
 JSON-RPC "tools/call" with params.name = "weather"
   → transport selects the legacy or modern dispatch table
   → built-in tools-call handler validates and routes the operation
-  → looks up "weather" under [mcp/handlers :tools]
+  → looks up "weather" under [:handlers :tools]
   → calls its application :handler with the era-specific request and arguments
 ```
 
@@ -647,7 +648,7 @@ See the [Sync/Async Guide](doc/async.md) and the [Denial of Service Mitigation G
 
 Most handlers receive a `request` parameter first implementing `core/Request`:
 
-- **Era-neutral operations (`core`):** `core/context`, `core/transport-meta`,
+- **Era-neutral operations (`core`):** `core/server`, `core/state`, `core/transport-meta`,
   `core/request-meta`, `core/client-spec`, `core/protocol-version`,
   `core/report-progress`, `core/cancelled-future`, `core/notification-sender`,
   and `core/log-msg` work uniformly in both eras.
@@ -679,7 +680,7 @@ changes. Pass the shared server context atom (or live legacy session atom) to
 
 ### Supporting Both Eras
 
-Era-neutral operations (`core/context`, `core/transport-meta`, `core/request-meta`,
+Era-neutral operations (`core/server`, `core/state`, `core/transport-meta`, `core/request-meta`,
 `core/client-spec`, `core/report-progress`, `core/cancelled-future`, `core/log-msg`)
 work directly on any request without branching. When a handler needs client input
 in both eras, check `legacy/legacy-exchange?`:
@@ -707,29 +708,32 @@ in both eras, check `legacy/legacy-exchange?`:
 
 MCP clients (especially stdio clients) often enforce short startup timeouts
 while waiting for `initialize` and `tools/list`. Wrap heavy handlers with
-`server/cold-handler` or `server/warm-handler` so your entrypoint can register
-tool schemas and start the transport without requiring heavy namespaces upfront:
+`server/lazy-handler` so your entrypoint can register tool schemas and start
+the transport without requiring heavy namespaces upfront:
 
 ```clojure
 ;; Do not :require my.app.tools in the entrypoint namespace.
 (server/tool "search" search-schema
-             (server/warm-handler 'my.app.tools/search)
+             (server/lazy-handler 'my.app.tools/search)
              :description "Search documents")
 
 (server/tool "export_pdf" export-schema
-             (server/cold-handler
-               (fn [] ((requiring-resolve 'my.app.export/make-handler) {:dpi 300})))
+             (server/lazy-handler
+               (fn [] ((requiring-resolve 'my.app.export/make-handler) {:dpi 300}))
+               {:warm? false})
              :description "Export PDF")
 ```
 
-- `server/cold-handler` resolves on first invocation and caches the result.
-- `server/warm-handler` resolves on first invocation and also queues the handler
-  to warm up in registration order on a single background daemon thread as soon
-  as a transport starts (`start-server-on-streams`, `http/ring-handler`,
-  `ws-ring/ring-handler`, `ws/connect`) or when `server/warm-up!` is called.
+- `(server/lazy-handler target)` (default `{:warm? true}`) resolves on first
+  invocation and automatically warms up in registration order on a per-server
+  background daemon thread as soon as that server's transport starts
+  (`start-server-on-streams`, `http/ring-handler`, `ws-ring/ring-handler`,
+  `ws/connect`), or immediately when registered after startup.
+- `(server/lazy-handler target {:warm? false})` resolves strictly on first
+  invocation and caches the result.
 
 Targets can be a namespace-qualified symbol (resolved via `requiring-resolve`)
-or a 0-arg factory function returning a callable handler. Both wrappers work
+or a 0-arg factory function returning a callable handler. `lazy-handler` works
 anywhere a handler is accepted (tools, prompts, static resources, completions,
 roots callbacks, and custom dispatch methods).
 
@@ -1152,15 +1156,17 @@ Adding a template whose `:name` matches an existing template replaces it.
 
 The `tools/list`, `prompts/list`, `resources/list`, and `resources/templates/list` operations support cursor-based pagination. Pagination is **opt-in** and disabled by default (`nil`). If your server exposes a large catalog of tools, prompts, or resources over a network, configure a page size so small list requests cannot trigger oversized responses (and use a custom indexed `Resources` provider for very large resource sets).
 
-To enable it, set a page size on the session using `server/set-page-size`:
+To enable it, pass `:page-size` (`mcp/page-size`) to `server/create-server` (or update it at runtime with `server/configure!`):
 
 ```clojure
-(-> (server/create-server ...)
-    (server/set-page-size 50)
-    (server/add-tool my-tool))
+(server/create-server
+  {:server-info info
+   :serde serde
+   :page-size 50
+   :tools [my-tool]})
 ```
 
-When `mcp/page-size` is set, list responses include a `:nextCursor` field whenever more items follow. Pass that value as the `cursor` parameter in the next request. Items are returned sorted alphabetically by name (or URI for resources). A stale or unknown cursor silently returns the first page.
+When `:page-size` is set, list responses include a `:nextCursor` field whenever more items follow. Pass that value as the `cursor` parameter in the next request. Items are returned sorted alphabetically by name (or URI for resources). A stale or unknown cursor silently returns the first page.
 
 ## Tool Parameter Validation
 
@@ -1182,10 +1188,11 @@ NetworkNT 3.x uses Jackson 3 and requires Java 17 or later.
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
 
-(-> (server/create-server ...)
-    (server/set-params-validator (nnt/validator)) ; Draft 2020-12 by default
-    ;; Or use (nnt/validator {:draft :draft-07}) above.
-    (server/add-tool my-tool))
+(server/create-server
+  {:server-info info
+   :serde serde
+   :params-validator (nnt/validator) ; Draft 2020-12 by default (or {:draft :draft-07})
+   :tools [my-tool]})
 ```
 
 `nnt/validator` options:
@@ -1207,9 +1214,11 @@ metaschemas only; it never fetches external schemas.
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])
 
-(-> (server/create-server ...)
-    (server/set-params-validator (skema/validator))
-    (server/add-tool my-tool))
+(server/create-server
+  {:server-info info
+   :serde serde
+   :params-validator (skema/validator)
+   :tools [my-tool]})
 ```
 
 ### Using harrel/json-schema
@@ -1225,9 +1234,11 @@ Harrel defaults to Draft 2020-12 when `$schema` is absent. The adapter uses Jack
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel])
 
-(-> (server/create-server ...)
-    (server/set-params-validator (harrel/validator))
-    (server/add-tool my-tool))
+(server/create-server
+  {:server-info info
+   :serde serde
+   :params-validator (harrel/validator)
+   :tools [my-tool]})
 ```
 
 ### How validation works
@@ -1242,10 +1253,10 @@ When a `tools/call` request arrives:
 
 Tools that have no `:inputSchema` are never validated even when a validator is configured.
 
-To remove the validator at runtime, pass `nil`:
+To remove the validator at runtime, pass `nil` to `server/configure!`:
 
 ```clojure
-(server/set-params-validator session nil)
+(server/configure! server {:params-validator nil})
 ```
 
 ### Custom validators
@@ -1262,7 +1273,7 @@ Any object satisfying the `SchemaValidator` protocol works. The `json-impl` para
       (when-not (contains? data :required-field)
         ["required-field is missing"]))))
 
-(server/set-params-validator session my-validator)
+(server/configure! server {:params-validator my-validator})
 ```
 
 ## Completions
@@ -1811,10 +1822,12 @@ needs to explain an expected failure, return a `core/invalid-params`,
 `core/internal-error`, or another `JSONRPCError` with a client-safe message and data.
 
 In a trusted development environment, opt into sending handler exception messages
-to clients by aliasing `org.clojars.roklenarcic.mcp-server` as `mcp` and setting:
+to clients by setting `:expose-error-messages?` (`mcp/expose-error-messages?`):
 
 ```clojure
-(server/create-server server-info serde {mcp/expose-error-messages? true})
+(server/create-server {:server-info server-info
+                       :serde serde
+                       :expose-error-messages? true})
 ```
 
 This applies to both protocol eras. Transport fallback errors, such as HTTP

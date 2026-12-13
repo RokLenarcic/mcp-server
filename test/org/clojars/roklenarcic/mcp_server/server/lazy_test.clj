@@ -1,59 +1,61 @@
 (ns org.clojars.roklenarcic.mcp-server.server.lazy-test
   (:require [charred.api :as json]
             [clojure.java.io :as io]
-            [clojure.test :refer [are deftest is testing use-fixtures]]
+            [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging.test :as log-test]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
             [org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io BufferedReader PipedInputStream PipedOutputStream)
            (java.util.concurrent CompletableFuture CountDownLatch TimeUnit)))
 
-(defn- drain-and-wait! []
-  (when-let [^CompletableFuture fut (server/warm-up!)]
-    (.get fut 5 TimeUnit/SECONDS)))
-
-(use-fixtures :each
-  (fn [f]
-    (drain-and-wait!)
-    (try
-      (f)
-      (finally
-        (drain-and-wait!)))))
-
 (defn- unload-ns! [ns-sym]
   (remove-ns ns-sym)
   (dosync (alter @#'clojure.core/*loaded-libs* disj ns-sym)))
 
-(deftest target-validation-test
-  (testing "cold-handler and warm-handler reject invalid targets eagerly"
-    (are [ctor bad-target]
-         (thrown-with-msg? clojure.lang.ExceptionInfo #"qualified symbol or a 0-arg factory"
-                           (ctor bad-target))
-      server/cold-handler nil
-      server/cold-handler 'unqualified
-      server/cold-handler :keyword
-      server/cold-handler "string"
-      server/cold-handler 42
-      server/cold-handler {}
-      server/warm-handler nil
-      server/warm-handler 'unqualified
-      server/warm-handler :keyword
-      server/warm-handler "string"
-      server/warm-handler 42
-      server/warm-handler {})))
+(defn- make-test-server
+  ([] (make-test-server {}))
+  ([extra]
+   (server/create-server
+    (merge {:server-info (server/server-info "LazyTest" "1.0")
+            :serde (charred/serde {})}
+           extra))))
 
-(deftest cold-handler-symbol-test
+(defn- tool-spec [tool-name handler]
+  (server/tool tool-name (server/obj-schema nil {} []) handler :description tool-name))
+
+(deftest target-and-opts-validation-test
+  (testing "lazy-handler rejects invalid targets eagerly"
+    (are [bad-target]
+         (thrown-with-msg? clojure.lang.ExceptionInfo #"qualified symbol or a 0-arg factory"
+                           (server/lazy-handler bad-target))
+      nil
+      'unqualified
+      :keyword
+      "string"
+      42
+      {}))
+
+  (testing "lazy-handler rejects invalid options eagerly"
+    (are [bad-opts]
+         (thrown? clojure.lang.ExceptionInfo
+                  (server/lazy-handler (fn [] identity) bad-opts))
+      :not-a-map
+      {:unknown true}
+      {:warm? "yes"}
+      {:warm? nil})))
+
+(deftest cold-lazy-handler-symbol-test
   (let [ns-sym 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture]
     (unload-ns! ns-sym)
-    (let [echo (server/cold-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/echo-tool)
-          async-h (server/cold-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/async-echo)
-          varargs (server/cold-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/varargs-fn)]
+    (let [echo (server/lazy-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/echo-tool {:warm? false})
+          async-h (server/lazy-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/async-echo {:warm? false})
+          varargs (server/lazy-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/varargs-fn {:warm? false})]
       (is (nil? (find-ns ns-sym)) "namespace is not loaded until first invocation")
       (is (= {:first "cold:hi"
               :loaded? true
@@ -70,11 +72,12 @@
                         (varargs 1 2 3 4 5)
                         (varargs 1 2 3 4 5 6 7)]})))))
 
-(deftest cold-handler-factory-test
+(deftest cold-lazy-handler-factory-test
   (let [calls (atom 0)
-        h (server/cold-handler (fn []
+        h (server/lazy-handler (fn []
                                  (swap! calls inc)
-                                 (fn [_ex args] (str "built:" (:x args)))))]
+                                 (fn [_ex args] (str "built:" (:x args))))
+                               {:warm? false})]
     (is (= {:before 0
             :first "built:1"
             :second "built:2"
@@ -88,17 +91,18 @@
   (testing "symbol resolution errors"
     (are [sym pattern]
          (thrown-with-msg? clojure.lang.ExceptionInfo pattern
-                           ((server/cold-handler sym) nil {}))
+                           ((server/lazy-handler sym {:warm? false}) nil {}))
       'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/does-not-exist #"Could not resolve handler var"
       'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/unbound-var #"unbound"
       'org.clojars.roklenarcic.mcp-server.server.lazy-cold-fixture/not-callable #"not callable"))
 
   (testing "factory returning non-callable fails without poisoning cache"
     (let [attempt (atom 0)
-          h (server/cold-handler (fn []
+          h (server/lazy-handler (fn []
                                    (if (= 1 (swap! attempt inc))
                                      nil
-                                     (fn [_ex args] (:ok args)))))]
+                                     (fn [_ex args] (:ok args))))
+                                 {:warm? false})]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"did not return a callable"
                             (h nil {:ok true})))
       (is (= {:result :recovered :attempts 2}
@@ -110,25 +114,29 @@
     (unload-ns! ns-sym)
     (let [order (atom [])
           thread-info (atom nil)
-          h1 (server/warm-handler (fn []
+          h1 (server/lazy-handler (fn []
                                     (reset! thread-info {:name (.getName (Thread/currentThread))
                                                          :daemon? (.isDaemon (Thread/currentThread))})
                                     (swap! order conj :h1)
                                     (fn [_ _] :r1)))
-          h-bad (server/warm-handler (fn []
+          h-bad (server/lazy-handler (fn []
                                        (swap! order conj :bad)
                                        (throw (ex-info "boom" {}))))
-          h2 (server/warm-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-warm-fixture/warm-tool)
-          h3 (server/warm-handler (fn []
+          h2 (server/lazy-handler 'org.clojars.roklenarcic.mcp-server.server.lazy-warm-fixture/warm-tool)
+          h3 (server/lazy-handler (fn []
                                     (swap! order conj :h3)
-                                    (fn [_ _] :r3)))]
+                                    (fn [_ _] :r3)))
+          srv (make-test-server {:tools [(tool-spec "t1" h1)
+                                         (tool-spec "tbad" h-bad)
+                                         (tool-spec "t2" h2)
+                                         (tool-spec "t3" h3)]})]
       (is (= {:order-before [] :ns-before nil}
              {:order-before @order :ns-before (find-ns ns-sym)}))
       (log-test/with-log
-        (let [^CompletableFuture fut (server/warm-up!)]
+        (let [^CompletableFuture fut (lazy/start-warmup! srv)]
           (is (instance? CompletableFuture fut))
           (.get fut 5 TimeUnit/SECONDS)
-          (is (nil? (server/warm-up!)) "second warm-up! is a no-op once drained")
+          (is (nil? (lazy/start-warmup! srv)) "second start-warmup! is a no-op once drained")
           (is (= {:order [:h1 :bad :h3]
                   :thread {:name "mcp-server-warmup" :daemon? true}
                   :ns-loaded? true
@@ -146,41 +154,75 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"boom"
                             (h-bad nil {}))))))
 
+(deftest per-server-isolation-and-post-start-registration-test
+  (testing "starting one server only warms its own registered lazy handlers"
+    (let [a-ran (CountDownLatch. 1)
+          b-builds (atom 0)
+          srv-a (make-test-server {:tools [(tool-spec "a" (server/lazy-handler
+                                                           (fn [] (.countDown a-ran) (fn [_ _] :a))))]})
+          srv-b (make-test-server {:tools [(tool-spec "b" (server/lazy-handler
+                                                           (fn [] (swap! b-builds inc) (fn [_ _] :b))))]})]
+      (http/ring-handler srv-a)
+      (is (.await a-ran 5 TimeUnit/SECONDS))
+      (is (= 0 @b-builds) "server B's handler is untouched when server A starts")
+      (.get ^CompletableFuture (lazy/start-warmup! srv-b) 5 TimeUnit/SECONDS)
+      (is (= 1 @b-builds))))
+
+  (testing "registering a warm handler on an already-started server warms it automatically"
+    (let [srv (make-test-server)
+          late-ran (CountDownLatch. 1)]
+      (http/ring-handler srv)
+      (server/add-tool srv (tool-spec "late" (server/lazy-handler
+                                              (fn [] (.countDown late-ran) (fn [_ _] :late)))))
+      (is (.await late-ran 5 TimeUnit/SECONDS)))))
+
 (deftest warm-up-drains-transitive-registrations-test
-  (let [builds (atom [])
+  (let [srv (make-test-server)
+        builds (atom [])
         register! (fn register! [step next-steps]
-                    (server/warm-handler
-                     (fn []
-                       (swap! builds conj [step (Thread/currentThread)])
-                       (when-let [[next-step & more] (seq next-steps)]
-                         (register! next-step more))
-                       (constantly step))))]
+                    (server/add-tool
+                     srv
+                     (tool-spec (name step)
+                                (server/lazy-handler
+                                 (fn []
+                                   (swap! builds conj [step (Thread/currentThread)])
+                                   (when-let [[next-step & more] (seq next-steps)]
+                                     (register! next-step more))
+                                   (constantly step))))))]
     (register! :parent [:child :grandchild])
     (register! :sibling nil)
-    (.get ^CompletableFuture (server/warm-up!) 5 TimeUnit/SECONDS)
+    (.get ^CompletableFuture (lazy/start-warmup! srv) 5 TimeUnit/SECONDS)
     (let [[[_ worker]] @builds]
       (is (= {:builds [[:parent worker] [:sibling worker] [:child worker] [:grandchild worker]]
               :remaining nil}
              {:builds @builds
-              :remaining (server/warm-up!)})))))
+              :remaining (lazy/start-warmup! srv)})))))
 
 (deftest concurrent-warm-up-waits-for-the-active-drain-test
-  (let [registered (CountDownLatch. 1)
+  (let [srv (make-test-server)
+        registered (CountDownLatch. 1)
         release (CountDownLatch. 1)
         builds (atom [])]
-    (server/warm-handler
-     (fn []
-       (swap! builds conj (Thread/currentThread))
-       (server/warm-handler (fn []
-                              (swap! builds conj (Thread/currentThread))
-                              (constantly :child)))
-       (.countDown registered)
-       (.await release 5 TimeUnit/SECONDS)
-       (constantly :parent)))
-    (let [^CompletableFuture first-run (server/warm-up!)]
+    (server/add-tool
+     srv
+     (tool-spec "parent"
+                (server/lazy-handler
+                 (fn []
+                   (swap! builds conj (Thread/currentThread))
+                   (server/add-tool
+                    srv
+                    (tool-spec "child"
+                               (server/lazy-handler
+                                (fn []
+                                  (swap! builds conj (Thread/currentThread))
+                                  (constantly :child)))))
+                   (.countDown registered)
+                   (.await release 5 TimeUnit/SECONDS)
+                   (constantly :parent)))))
+    (let [^CompletableFuture first-run (lazy/start-warmup! srv)]
       (try
         (is (.await registered 5 TimeUnit/SECONDS))
-        (let [^CompletableFuture concurrent-run (server/warm-up!)
+        (let [^CompletableFuture concurrent-run (lazy/start-warmup! srv)
               worker (first @builds)]
           (.cancel first-run false)
           (.countDown release)
@@ -193,12 +235,13 @@
   (let [started (CountDownLatch. 1)
         release (CountDownLatch. 1)
         builds (atom 0)
-        h (server/warm-handler (fn []
+        h (server/lazy-handler (fn []
                                  (.countDown started)
                                  (.await release 5 TimeUnit/SECONDS)
                                  (swap! builds inc)
                                  (fn [_ex args] (str "val:" (:v args)))))
-        ^CompletableFuture warm-fut (server/warm-up!)]
+        srv (make-test-server {:tools [(tool-spec "concurrent" h)]})
+        ^CompletableFuture warm-fut (lazy/start-warmup! srv)]
     (try
       (is (.await started 5 TimeUnit/SECONDS))
       (let [caller (CompletableFuture/supplyAsync (reify java.util.function.Supplier
@@ -211,31 +254,40 @@
       (finally
         (.countDown release)))))
 
+(deftest assoc-method-lazy-handler-warms-with-server-test
+  (let [ran (CountDownLatch. 1)
+        dispatch (server/assoc-method
+                  (server/make-dispatch)
+                  "x/lazy"
+                  (server/lazy-handler (fn [] (.countDown ran) (fn [_ _ _] {:ok true}))))
+        srv (make-test-server {:dispatch dispatch})]
+    (is (= 1 (.getCount ran)))
+    (http/ring-handler srv)
+    (is (.await ran 5 TimeUnit/SECONDS))))
+
 (deftest stdio-transport-drains-warm-queue-without-blocking-init-test
   (let [warm-started (CountDownLatch. 1)
         warm-release (CountDownLatch. 1)
         warm-builds (atom 0)
         cold-builds (atom 0)
-        warm-fn (server/warm-handler (fn []
+        warm-fn (server/lazy-handler (fn []
                                        (.countDown warm-started)
                                        (.await warm-release 5 TimeUnit/SECONDS)
                                        (swap! warm-builds inc)
                                        (fn [_ex {:keys [msg]}] (str "warm:" msg))))
-        cold-fn (server/cold-handler (fn []
+        cold-fn (server/lazy-handler (fn []
                                        (swap! cold-builds inc)
-                                       (fn [_ex {:keys [msg]}] (str "cold:" msg))))
-        session (-> (server/create-server (server/server-info "LazyTest" "1.0" nil)
-                                          (charred/serde {})
-                                          {})
-                    (server/add-tool (server/tool "warm_tool" (server/obj-schema nil {} []) warm-fn :description "Warm"))
-                    (server/add-tool (server/tool "cold_tool" (server/obj-schema nil {} []) cold-fn :description "Cold")))
+                                       (fn [_ex {:keys [msg]}] (str "cold:" msg)))
+                                     {:warm? false})
+        session (make-test-server {:tools [(tool-spec "warm_tool" warm-fn)
+                                           (tool-spec "cold_tool" cold-fn)]})
         is-pipe (PipedInputStream.)
         os-in (PipedOutputStream. is-pipe)
         os-out (PipedOutputStream.)
         is-out (PipedInputStream. os-out)
         stdin (io/writer os-in)
         ^BufferedReader stdout (io/reader is-out)
-        server-fut (future (try (server/start-server-on-streams session is-pipe os-out {})
+        server-fut (future (try (server/start-server-on-streams session is-pipe os-out)
                                 (finally (.close os-out))))
         srv {:server session :stdin stdin :stdout stdout}]
     (try
@@ -245,11 +297,9 @@
       (let [list-resp (json/read-json (.readLine stdout))]
         (is (.await warm-started 5 TimeUnit/SECONDS) "stdio startup triggered warmup")
         (is (= {:tools ["cold_tool" "warm_tool"]
-                :cold-builds-before-call 0
-                :queue-drained? true}
+                :cold-builds-before-call 0}
                {:tools (mapv #(get % "name") (get-in list-resp ["result" "tools"]))
-                :cold-builds-before-call @cold-builds
-                :queue-drained? (nil? (server/warm-up!))}))
+                :cold-builds-before-call @cold-builds}))
         (.countDown warm-release)
         (test-in/print-req stdin "tools/call" {:name "warm_tool" :arguments {:msg "a"}})
         (test-in/print-req stdin "tools/call" {:name "cold_tool" :arguments {:msg "b"}})
@@ -267,32 +317,32 @@
         (deref server-fut 5000 nil)))))
 
 (deftest other-transports-drain-warm-queue-test
-  (let [session (server/create-server (server/server-info "Test" "1.0" nil)
-                                      (charred/serde {})
-                                      {})]
-    (testing "invalid http/ring-handler does not drain warm queue"
-      (let [ran (CountDownLatch. 1)]
-        (server/warm-handler (fn [] (.countDown ran) (fn [_ _] :ok)))
-        (is (thrown? clojure.lang.ExceptionInfo
-                     (http/ring-handler session {:legacy-sessions nil})))
-        (is (= 1 (.getCount ran)))
-        (http/ring-handler session)
-        (is (.await ran 5 TimeUnit/SECONDS))
-        (is (nil? (server/warm-up!)))))
+  (testing "invalid http/ring-handler does not drain warm queue"
+    (let [ran (CountDownLatch. 1)
+          session (make-test-server {:tools [(tool-spec "t" (server/lazy-handler
+                                                             (fn [] (.countDown ran) (fn [_ _] :ok))))]})]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (http/ring-handler session {:legacy-sessions nil})))
+      (is (= 1 (.getCount ran)))
+      (http/ring-handler session)
+      (is (.await ran 5 TimeUnit/SECONDS))
+      (is (nil? (lazy/start-warmup! session)))))
 
-    (testing "websocket.ring/ring-handler drains warm queue"
-      (let [ran (CountDownLatch. 1)]
-        (server/warm-handler (fn [] (.countDown ran) (fn [_ _] :ok)))
-        (ws-ring/ring-handler session {})
-        (is (.await ran 5 TimeUnit/SECONDS))
-        (is (nil? (server/warm-up!)))))
+  (testing "websocket.ring/ring-handler drains warm queue"
+    (let [ran (CountDownLatch. 1)
+          session (make-test-server {:tools [(tool-spec "t" (server/lazy-handler
+                                                             (fn [] (.countDown ran) (fn [_ _] :ok))))]})]
+      (ws-ring/ring-handler session {})
+      (is (.await ran 5 TimeUnit/SECONDS))
+      (is (nil? (lazy/start-warmup! session)))))
 
-    (testing "standalone websocket/connect drains warm queue"
-      (let [ran (CountDownLatch. 1)]
-        (server/warm-handler (fn [] (.countDown ran) (fn [_ _] :ok)))
-        (let [conn (ws/connect session {:send-fn (fn [_])} {})]
-          (try
-            (is (.await ran 5 TimeUnit/SECONDS))
-            (is (nil? (server/warm-up!)))
-            (finally
-              ((:close! conn)))))))))
+  (testing "standalone websocket/connect drains warm queue"
+    (let [ran (CountDownLatch. 1)
+          session (make-test-server {:tools [(tool-spec "t" (server/lazy-handler
+                                                             (fn [] (.countDown ran) (fn [_ _] :ok))))]})
+          conn (ws/connect session {:send-fn (fn [_])} {})]
+      (try
+        (is (.await ran 5 TimeUnit/SECONDS))
+        (is (nil? (lazy/start-warmup! session)))
+        (finally
+          ((:close! conn)))))))

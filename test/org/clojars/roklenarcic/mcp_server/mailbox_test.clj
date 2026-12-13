@@ -325,13 +325,35 @@
                 :done-before-fail? done-before-fail?
                 :abort-outcome (deref abort-fut 2000 ::timeout)}))))))
 
-(deftest create-validation-test
+(deftest create-validation-and-unbounded-buffer-test
   (are [opts] (thrown? clojure.lang.ExceptionInfo (mailbox/create opts))
     {}
     {:write-fn identity :write-async-fn (fn [_ s _] (s))}
     {:write-fn identity :buffer-size 0}
     {:write-fn identity :buffer-size -1}
-    {:write-fn identity :buffer-size nil}
     {:write-fn identity :max-batch 0}
     {:write-fn identity :max-batch -2}
-    {:write-fn identity :max-batch nil}))
+    {:write-fn identity :max-batch nil})
+
+  (testing ":buffer-size nil allows unbounded queueing beyond default-buffer-size"
+    (let [written (atom [])
+          entered (CountDownLatch. 1)
+          release (CountDownLatch. 1)
+          exec (Executors/newSingleThreadExecutor)]
+      (try
+        (let [mb (mailbox/create {:write-fn (fn [v]
+                                              (when (zero? v)
+                                                (.countDown entered)
+                                                (.await release 5 TimeUnit/SECONDS))
+                                              (swap! written conj v))
+                                  :executor exec
+                                  :buffer-size nil})]
+          (mailbox/offer! mb 0)
+          (is (.await entered 2 TimeUnit/SECONDS))
+          (let [n (+ mailbox/default-buffer-size 20)
+                statuses (mapv #(mailbox/offer! mb %) (range 1 n))]
+            (.countDown release)
+            @(mailbox/close! mb)
+            (is (= {:all-ok? true :count n}
+                   {:all-ok? (every? #{:ok} statuses) :count (count @written)}))))
+        (finally (.shutdownNow exec))))))

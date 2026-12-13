@@ -80,8 +80,8 @@
                   (tools/tools-list ctx {} {}))))))
 
 (deftest tools-list-pagination-test
-  (testing "tools sorted and paginated when ::mcp/page-size is set"
-    (let [ctx (atom {::mcp/page-size 1})
+  (testing "tools sorted and paginated when :page-size is set"
+    (let [ctx (atom {:page-size 1})
           slim (fn [r] (update r :tools #(mapv (fn [t] (select-keys t [:name :description])) %)))]
       (server/add-tool ctx (server/tool "charlie" (server/obj-schema nil {} []) (fn [_ _] nil) :description "C"))
       (server/add-tool ctx (server/tool "alpha" (server/obj-schema nil {} []) (fn [_ _] nil) :description "A"))
@@ -205,7 +205,7 @@
       (is (true? @called?))))
 
   (testing "Validator returns nil (valid) → tool handler is invoked"
-    (let [ctx (atom {::mcp/serde :test-serde})
+    (let [ctx (atom {:serde :test-serde})
           called? (atom false)
           json-impl-got (atom nil)
           schema-got (atom nil)
@@ -216,7 +216,7 @@
                                     :data-atom data-got)]
       (server/add-tool ctx (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
                                         (fn [_ _] (reset! called? true) "ok") :description "desc"))
-      (server/set-params-validator ctx validator)
+      (server/configure! ctx {:params-validator validator})
       (tools/tools-call ctx {} {:name "t" :arguments {:x 42}})
       (is (= {:called? true :serde :test-serde :has-x? true :data {:x 42}}
              {:called? @called? :serde @json-impl-got :has-x? (contains? (:properties @schema-got) :x) :data @data-got}))))
@@ -227,7 +227,7 @@
           validator (mock-validator ["x must be a number" "x is required"])]
       (server/add-tool ctx (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
                                         (fn [_ _] (reset! called? true) "ok") :description "desc"))
-      (server/set-params-validator ctx validator)
+      (server/configure! ctx {:params-validator validator})
       (is (match? {:code -32602
                    :data "Schema validation failed: x must be a number; x is required"}
                   (tools/tools-call ctx {} {:name "t" :arguments {}})))
@@ -237,30 +237,31 @@
     (let [ctx (atom {})
           called? (atom false)
           validator (mock-validator ["should not see this"])]
-      (swap! ctx assoc-in [::mcp/handlers :tools "bare"]
+      (swap! ctx assoc-in [:handlers :tools "bare"]
              {:name "bare" :handler (fn [_ _] (reset! called? true) "ok")})
-      (server/set-params-validator ctx validator)
+      (server/configure! ctx {:params-validator validator})
       (tools/tools-call ctx {} {:name "bare" :arguments {}})
       (is (true? @called?))))
 
-  (testing "set-params-validator with nil removes the validator"
+  (testing "configure! with :params-validator nil removes the validator"
     (let [ctx (atom {})
           validator (mock-validator ["oops"])]
       (server/add-tool ctx (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
                                         (fn [_ _] "ok") :description "desc"))
-      (server/set-params-validator ctx validator)
+      (server/configure! ctx {:params-validator validator})
       (is (match? {:code -32602} (tools/tools-call ctx {} {:name "t" :arguments {}})))
-      (server/set-params-validator ctx nil)
+      (server/configure! ctx {:params-validator nil})
       (is (match? {:isError false} (tools/tools-call ctx {} {:name "t" :arguments {:x 1}}))))))
 
 (deftest tools-call-schema-validation-exception-test
   (let [called? (atom false)
-        ctx (server/create-server (server/server-info "Test" "1" nil) (charred/serde {})
-                                  {::mcp/initialized? true})
-        dispatch (rpc/dispatch-for (::mcp/dispatch-table @ctx) false)
+        ctx (doto (server/create-server {:server-info (server/server-info "Test" "1")
+                                         :serde (charred/serde {})})
+              (swap! assoc ::mcp/initialized? true))
+        dispatch (rpc/dispatch-for (:dispatch @ctx) false)
         invoke (fn [validator expose?]
-                 (server/set-params-validator ctx validator)
-                 (swap! ctx assoc ::mcp/expose-error-messages? expose?)
+                 (server/configure! ctx {:params-validator validator
+                                         :expose-error-messages? expose?})
                  (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
                                              :params {:name "t" :arguments {}}}
                                             dispatch ctx {})))
@@ -292,8 +293,8 @@
       (is (= [{}] @seen)))
 
     (testing "an empty error list from the validator is not a failure"
-      (server/set-params-validator ctx (reify p/SchemaValidator
-                                         (-validate [_ _ _ _] [])))
+      (server/configure! ctx {:params-validator (reify p/SchemaValidator
+                                                  (-validate [_ _ _ _] []))})
       (tools/tools-call ctx {} {:name "t" :arguments {:x 1}})
       (is (= [{} {:x 1}] @seen)))))
 

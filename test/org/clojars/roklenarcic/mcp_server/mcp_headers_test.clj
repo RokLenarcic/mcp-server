@@ -61,7 +61,7 @@
         parsed {:method "tools/call" :item-type :request
                 :params {"name" "weather" "arguments" {"city" "Paris"}
                          "_meta" {era/meta-protocol-version version}}}
-        session {mcp/handlers {:tools {"weather" {:inputSchema {:properties {:city {:type "string" :x-mcp-header "City"}}}}}}}]
+        session {:handlers {:tools {"weather" {:inputSchema {:properties {:city {:type "string" :x-mcp-header "City"}}}}}}}]
     (are [message request] (= (some-> message c/header-mismatch) (mcp-headers/validate req request session))
       nil parsed
       "Header mismatch: Mcp-Param-City header value does not match body value"
@@ -82,7 +82,7 @@
     (server/add-tool session tool)
     (with-redefs [mcp-headers/header-annotations (fn [& _] (throw (AssertionError. "Unexpected schema walk")))]
       (is (nil? (validate "mcp-param-city"))))
-    (swap! session assoc-in [mcp/handlers :tools "weather" :inputSchema :properties :city :x-mcp-header] "Location")
+    (swap! session assoc-in [:handlers :tools "weather" :inputSchema :properties :city :x-mcp-header] "Location")
     (is (= [nil (c/header-mismatch "Missing Mcp-Param-Location header")]
            [(validate "mcp-param-location") (validate "mcp-param-city")]))))
 

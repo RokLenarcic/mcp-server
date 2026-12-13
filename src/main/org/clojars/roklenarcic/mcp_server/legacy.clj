@@ -3,7 +3,7 @@
    SEP-2577 sampling/roots helpers.
 
    Legacy handlers receive a request object that implements both `core/Request`
-   (for era-neutral operations: context, transport-meta, request-meta,
+   (for era-neutral operations: server, state, transport-meta, request-meta,
    client-spec, report-progress, cancelled-future, log-msg, notification-sender)
    and `LegacyExchange` (for server-to-client RPC: sampling, elicitation,
    elicitation-url, list-roots).
@@ -18,6 +18,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.util :refer [map-of]])
   (:import (java.util.concurrent CompletableFuture)))
 
@@ -123,7 +124,8 @@
         _meta (:_meta params)]
     (reify
       c/Request
-      (context [_] rpc-session)
+      (server [_] rpc-session)
+      (state [_] (:state @rpc-session))
       (transport-meta [_] transport-meta)
       (notification-sender [_]
         (when (::mcp/send-to-client @rpc-session)
@@ -203,9 +205,10 @@
   [session callback]
   (if callback
     (do (log/info "Setting roots changed callback")
-        (swap! session update mcp/handlers assoc :roots-changed-callback callback))
+        (swap! session update :handlers assoc :roots-changed-callback callback)
+        (lazy/register! session callback))
     (do (log/info "Unsetting roots changed callback")
-        (swap! session update mcp/handlers dissoc :roots-changed-callback)))
+        (swap! session update :handlers dissoc :roots-changed-callback)))
   session)
 
 (def handle-changed-root
@@ -214,7 +217,7 @@
    (fn [rpc-session req-meta params]
      (log/debug "Client reported root directory changes")
      (swap! rpc-session dissoc ::mcp/roots)
-     (when-let [cb (-> @rpc-session mcp/handlers :roots-changed-callback)]
+     (when-let [cb (-> @rpc-session :handlers :roots-changed-callback)]
        (cb (create-req-session rpc-session req-meta params)))
      nil)))
 

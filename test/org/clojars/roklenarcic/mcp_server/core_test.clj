@@ -233,7 +233,7 @@
   (testing "Progress reporting functionality"
     (let [progress-calls (atom [])
           mock-request (reify c/Request
-                         (context [_] (atom {}))
+                         (server [_] (atom {}))
                          (transport-meta [_] {})
                          (notification-sender [_] nil)
                          (request-meta [_] nil)
@@ -258,7 +258,7 @@
   (testing "Request cancellation functionality"
     (let [cancelled-future (atom (CompletableFuture/completedFuture nil))
           mock-request (reify c/Request
-                         (context [_] (atom {}))
+                         (server [_] (atom {}))
                          (transport-meta [_] {})
                          (notification-sender [_] nil)
                          (request-meta [_] nil)

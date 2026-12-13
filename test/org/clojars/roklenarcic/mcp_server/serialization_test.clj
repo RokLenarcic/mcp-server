@@ -167,7 +167,7 @@
             :method (:method (rpc/parse-string "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" serde))
             :response (rpc/json-deserialize serde (:body (http-util/json-resp 200 {:ok true} serde)))
             :notification (let [sent (atom nil)]
-                            (rpc/send-notification (atom {:org.clojars.roklenarcic.mcp-server/serde serde
+                            (rpc/send-notification (atom {:serde serde
                                                           :org.clojars.roklenarcic.mcp-server/send-to-client #(reset! sent %)})
                                                    "notifications/test" nil)
                             (select-keys (rpc/json-deserialize serde @sent) [:method]))}))))

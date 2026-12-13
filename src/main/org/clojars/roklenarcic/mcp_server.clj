@@ -1,57 +1,113 @@
 (ns org.clojars.roklenarcic.mcp-server
-  "Public keys for server configuration, context, and request metadata.
+  "Documented option keys for `server/create-server` and `server/configure!`,
+   plus request metadata keys placed in `core/transport-meta`.
 
-   Each var holds a namespaced keyword, not a setting's value. With this
-   namespace aliased as `mcp`, `mcp/supported-versions` and
-   `::mcp/supported-versions` are the same map key.")
+   Server option vars hold plain `:kebab-case` keywords (so `{mcp/page-size 50}`
+   and `{:page-size 50}` are identical — use vars for compile-time typo checks
+   and REPL `(doc mcp/...)`, or plain keywords in EDN config). Request metadata
+   vars (`request-id`, `operation`) hold namespaced keywords so they never
+   collide with Ring request keys.")
 
-;; Server configuration
+;; Required server options
+
+(def server-info
+  "Required option for `server/create-server` (also accepted by `server/configure!`).
+   Server information map created by `server/server-info`."
+  :server-info)
+
+(def serde
+  "Required option for `server/create-server` (also accepted by `server/configure!`).
+   A `json-rpc/JSONSerialization` instance used for wire messages."
+  :serde)
+
+;; Application state & dispatch
+
+(def state
+  "Option for `server/create-server`. Application state exposed to handlers via
+   `core/state` (and outside handlers via `server/state`), completely separated
+   from library internals.
+
+   Accepts a map/record (wrapped in an atom and cloned per client session under
+   legacy HTTP/WebSocket), an existing atom (shared as-is across all requests and
+   sessions), or nil/omitted (defaults to `(atom {})`)."
+  :state)
+
+(def dispatch
+  "Option for `server/create-server` and `server/configure!`. A `json-rpc/Dispatch`
+   record built with `server/make-dispatch` and `server/assoc-method`. Defaults
+   to `(server/make-dispatch)`."
+  :dispatch)
+
+;; Server configuration options
 
 (def supported-versions
-  "Server context option for `server/create-server`. A non-empty set or sequence
-   of implemented MCP version strings. Defaults to all implemented versions.
-   Applies to both HTTP and stdio, and `server/discover` advertises only the
-   enabled versions. For modern-only HTTP, `server.http/ring-handler` skips
-   creating a legacy session store automatically."
-  ::supported-versions)
+  "Option for `server/create-server` and `server/configure!`. A non-empty set or
+   sequence of implemented MCP version strings. Defaults to all implemented
+   versions. Applies to HTTP, WebSocket, and stdio, and `server/discover`
+   advertises only the enabled versions. For modern-only HTTP,
+   `server.http/ring-handler` skips creating a legacy session store automatically."
+  :supported-versions)
 
-(def max-subscription-listeners
-  "Server context option for `server/create-server`. The maximum number of active
-   modern `subscriptions/listen` requests sharing one registry, across all
-   clients using it. Defaults to 1024. At capacity, new listeners receive a
-   JSON-RPC error (-32000) without an acknowledgement.
+(def page-size
+  "Option for `server/create-server` and `server/configure!`. A positive integer
+   enables cursor pagination for built-in tool, prompt, static resource, and
+   resource-template lists. Custom `ResourceListing` providers control their own
+   pagination. Defaults to nil (no pagination); configure a page size if your
+   server exposes large catalogs to avoid unbounded list-response amplification."
+  :page-size)
 
-   Set to a non-negative integer (at most Integer/MAX_VALUE), or nil for no cap.
-   Setting 0 disables modern `subscriptions/listen` streams (useful on
+(def params-validator
+  "Option for `server/create-server` and `server/configure!`. A `SchemaValidator`
+   instance (from one of the `schema/*` adapter namespaces) used to check
+   `tools/call` arguments against the tool's `:inputSchema` before the
+   application handler runs. Defaults to nil (no schema validation)."
+  :params-validator)
+
+(def subscriptions?
+  "Option for `server/create-server` and `server/configure!`. Boolean controlling
+   whether modern `subscriptions/listen` streams are enabled. Defaults to true.
+   Set to false to disable modern `subscriptions/listen` (omitting `listChanged`
+   and `subscribe` from modern `server/discover` capabilities — useful on
    synchronous Ring servers that should not pin worker threads on long-lived
    subscription streams). Does not affect legacy resource subscriptions."
-  ::max-subscription-listeners)
+  :subscriptions?)
+
+(def max-subscription-listeners
+  "Option for `server/create-server` and `server/configure!`. Maximum number of
+   active modern `subscriptions/listen` requests sharing one registry, across
+   all clients. Defaults to 1024. At capacity, new listeners receive a JSON-RPC
+   error (-32000) without an acknowledgement.
+
+   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited.
+   To disable modern subscriptions completely, set `:subscriptions? false`.
+   Does not affect legacy resource subscriptions."
+  :max-subscription-listeners)
 
 (def max-subscription-uris
-  "Server context option for `server/create-server`. The maximum number of
+  "Option for `server/create-server` and `server/configure!`. Maximum number of
    requested resource URI entries in one modern `subscriptions/listen` request,
    counting duplicates. Defaults to 1024. Larger lists are rejected with
    JSON-RPC Invalid Params (-32602) rather than partially accepted.
 
-   Set to a positive integer (at most Integer/MAX_VALUE), or nil for no cap.
+   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited.
    Does not affect legacy resource subscriptions."
-  ::max-subscription-uris)
+  :max-subscription-uris)
 
 (def on-subscribe
-  "Server context option for `server/create-server`. Optional admission callback
-   `(fn [request accepted] ...)` invoked before acknowledging a modern
+  "Option for `server/create-server` and `server/configure!`. Optional admission
+   callback `(fn [request accepted] ...)` invoked before acknowledging a modern
    `subscriptions/listen` request. Receives the `core/Request` (or nil when
    invoked without modern request middleware) and the capability-filtered
    `accepted` notifications map. Must return the filtered `accepted` map to
    acknowledge, or a `JSONRPCError` to reject the subscription."
-  ::on-subscribe)
+  :on-subscribe)
 
 (def can-receive-event?
-  "Server context option for `server/create-server`. Optional delivery-time
-   eligibility callback `(fn [listener event] ...)` invoked before enqueuing a
-   modern subscription notification. `listener` is a map with `:request`,
-   `:subscription-id`, and `:accepted`; `event` describes the notification
-   (`{:type :list-changed :kind ... :meta ...}` or
+  "Option for `server/create-server` and `server/configure!`. Optional
+   delivery-time eligibility callback `(fn [listener event] ...)` invoked before
+   enqueuing a modern subscription notification. `listener` is a map with
+   `:request`, `:subscription-id`, and `:accepted`; `event` describes the
+   notification (`{:type :list-changed :kind ... :meta ...}` or
    `{:type :resource-updated :uri ... :meta ...}`).
 
    Return `:allow` (or any other truthy value) to deliver, `:skip` (or nil/false)
@@ -59,87 +115,75 @@
    this listener, or `:close` to immediately close the listener (dropping
    pending notifications). If the callback throws an Exception, that event is
    skipped for this listener."
-  ::can-receive-event?)
+  :can-receive-event?)
 
 (def auto-notify-list-changes?
-  "Server context option for `server/create-server`. When true (default),
+  "Option for `server/create-server` and `server/configure!`. When true (default),
    mutations to tools, prompts, static resources, and resource templates on the
    server context atom automatically notify modern `subscriptions/listen`
    listeners. Set to false in multi-server setups where local mutations are
    broadcast through an external event bus to avoid duplicate notifications."
-  ::auto-notify-list-changes?)
+  :auto-notify-list-changes?)
 
 (def max-content-stream-bytes
-  "Server context option for `server/create-server`. The maximum raw bytes read
-   from each binary InputStream returned in built-in tool, prompt, or resource
-   results, before base64 encoding. An oversized stream is closed and the
-   request fails with JSON-RPC Internal Error (-32603).
+  "Option for `server/create-server` and `server/configure!`. Maximum raw bytes
+   read from each binary InputStream returned in built-in tool, prompt, or
+   resource results, before base64 encoding. An oversized stream is closed and
+   the request fails with JSON-RPC Internal Error (-32603).
 
-   Set to a positive integer (at most Integer/MAX_VALUE). Defaults to nil
-   (unlimited). Does not limit byte arrays, strings, or total response size."
-  ::max-content-stream-bytes)
+   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited
+   (default). Does not limit byte arrays, strings, or total response size."
+  :max-content-stream-bytes)
 
 (def expose-error-messages?
-  "Server context option for `server/create-server`. Set to true to send uncaught
-   handler exception messages to JSON-RPC clients. Defaults to false. Intended
-   for trusted development environments only. Transport fallback errors remain
-   generic, and explicitly returned JSONRPCError values are unaffected."
-  ::expose-error-messages?)
+  "Option for `server/create-server` and `server/configure!`. Set to true to send
+   uncaught handler exception messages to JSON-RPC clients. Defaults to false.
+   Intended for trusted development environments only. Transport fallback errors
+   remain generic, and explicitly returned JSONRPCError values are unaffected."
+  :expose-error-messages?)
 
-(def page-size
-  "Context key set by `server/set-page-size`. A positive integer enables cursor
-   pagination for built-in tool, prompt, static resource, and resource-template
-   lists. Custom `ResourceListing` providers control their own pagination.
-   Defaults to nil (no pagination); configure a page size if your server exposes
-   large catalogs to avoid unbounded list-response amplification."
-  ::page-size)
+;; Declarative initial registrations for `server/create-server`
 
-(def params-validator
-  "Context key set by `server/set-params-validator`. A SchemaValidator instance
-   used to check `tools/call` arguments against the tool's input schema before
-   the application handler runs. Defaults to nil (no schema validation)."
-  ::params-validator)
+(def tools
+  "Option for `server/create-server`. Optional sequence of tool specification
+   maps (created with `server/tool`) registered at creation time."
+  :tools)
 
-(def register-cancel
-  "Optional server context callback `(fn [ring-request cancel] ...)`, called
-   before dispatching a modern HTTP request. The HTTP adapter can call `cancel`
-   with zero arguments or a reason when the client disconnects. Calling it after
-   the request finishes is a no-op.
+(def prompts
+  "Option for `server/create-server`. Optional sequence of prompt specification
+   maps (created with `server/prompt`) registered at creation time."
+  :prompts)
 
-   Defaults to nil. A non-nil `:register-cancel` option on `server.http/ring-handler`
-   overrides this key. Not used for legacy HTTP or stdio."
-  ::register-cancel)
+(def resources
+  "Option for `server/create-server`. Optional sequence of static resource
+   specification maps (created with `server/resource-spec`) registered at
+   creation time. Mutually exclusive with `:resources-provider`."
+  :resources)
 
-;; Manual context setup
+(def resource-templates
+  "Option for `server/create-server`. Optional sequence of resource template
+   specification maps (created with `server/resource-template`) registered at
+   creation time."
+  :resource-templates)
 
-(def server-info
-  "Context key holding the server information map created by `server/server-info`.
-   `server/create-server` populates it from its server-info argument; supply it
-   explicitly when constructing a context atom by hand."
-  ::server-info)
+(def completions
+  "Option for `server/create-server`. Optional sequence of completion
+   specification maps (created with `server/completion`) registered at creation
+   time."
+  :completions)
 
-(def serde
-  "Context key holding the JSONSerialization instance used for wire messages.
-   `server/create-server` populates it from its json-serialization argument;
-   supply it explicitly when constructing a context atom by hand."
-  ::serde)
+(def default-completion-handler
+  "Option for `server/create-server`. Optional 2-arity default completion handler
+   `(fn [request {:keys [ref argument context]}] ...)` called when no specific
+   completion handler matches the incoming ref."
+  :default-completion-handler)
 
-(def dispatch-table
-  "Context key holding the JSON-RPC Dispatch record with `:legacy` and `:modern`
-   method tables. Use `server/make-dispatch` and `server/assoc-method` to build
-   it. Pass it to `server/create-server` as the optional dispatch argument, or
-   supply it explicitly when constructing a context atom by hand."
-  ::dispatch-table)
+(def resources-provider
+  "Option for `server/create-server`. Optional custom dynamic resources provider
+   satisfying `resources/Resources`. Mutually exclusive with `:resources`."
+  :resources-provider)
 
-(def handlers
-  "Context key holding registered application tools, prompts, static resources,
-   resource providers and templates, and completion handlers. Starts empty in a
-   normal server context. Prefer the registration functions in `server` to
-   modifying it directly; supply a registry explicitly when constructing a
-   context atom by hand."
-  ::handlers)
-
-;; Request metadata
+;; Request / transport metadata (namespaced so they never collide with Ring keys)
 
 (def request-id
   "Read-only dispatch metadata key holding the incoming JSON-RPC request ID (a

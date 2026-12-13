@@ -114,37 +114,37 @@
     (throw (ex-info ":connections must be a mutable java.util.Set or nil" {:connections conns})))
   conns)
 
-(defn- validate-ping-interval [ping-interval-ms]
-  (when-let [interval (http-util/validate-ms :ping-interval-ms ping-interval-ms Long/MIN_VALUE)]
-    (when (pos? interval) interval)))
+(defn- validate-boolean! [option v]
+  (when-not (boolean? v)
+    (throw (ex-info (str option " must be a boolean") {option v})))
+  v)
 
 (defn validate-opts
-  "Validates and normalizes WebSocket transport options."
-  [{:keys [max-message-bytes outbound-buffer-size inbound-buffer-size
-           max-in-flight max-subscriptions inbound-executor outbound-executor
-           ping-interval-ms ping-timeout-ms client-req-timeout-ms connections]
-    :or {max-message-bytes default-max-message-bytes
-         outbound-buffer-size mailbox/default-buffer-size
-         inbound-buffer-size mailbox/default-buffer-size
-         max-in-flight default-max-in-flight
-         max-subscriptions default-max-subscriptions
-         ping-interval-ms default-ping-interval-ms
-         ping-timeout-ms default-ping-timeout-ms
-         client-req-timeout-ms default-client-req-timeout-ms}}]
-  {:max-message-bytes (bounded/validate-limit :max-message-bytes max-message-bytes)
-   :outbound-buffer-size (or (bounded/validate-limit :outbound-buffer-size outbound-buffer-size)
-                             mailbox/default-buffer-size)
-   :inbound-buffer-size (or (bounded/validate-limit :inbound-buffer-size inbound-buffer-size)
-                            mailbox/default-buffer-size)
-   :max-in-flight (bounded/validate-limit :max-in-flight max-in-flight)
-   :max-subscriptions (bounded/validate-limit :max-subscriptions max-subscriptions 0)
-   :inbound-executor (validate-executor! :inbound-executor inbound-executor)
-   :outbound-executor (validate-executor! :outbound-executor outbound-executor)
-   :ping-interval-ms (validate-ping-interval ping-interval-ms)
-   :ping-timeout-ms (http-util/validate-ms :ping-timeout-ms ping-timeout-ms 1)
-   :client-req-timeout-ms (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1)
-                              default-client-req-timeout-ms)
-   :connections (validate-connections! connections)})
+  "Validates and normalizes WebSocket transport options.
+   Follows the universal rule: omitted = library default, nil = disabled/unlimited,
+   positive integer (>= 1) = active bound/interval, 0 or negative throws."
+  [{:keys [inbound-executor outbound-executor connections] :as opts}]
+  (let [opts (or opts {})]
+    {:max-message-bytes (bounded/validate-limit :max-message-bytes
+                                                (get opts :max-message-bytes default-max-message-bytes))
+     :outbound-buffer-size (bounded/validate-limit :outbound-buffer-size
+                                                   (get opts :outbound-buffer-size mailbox/default-buffer-size))
+     :inbound-buffer-size (bounded/validate-limit :inbound-buffer-size
+                                                  (get opts :inbound-buffer-size mailbox/default-buffer-size))
+     :max-in-flight (bounded/validate-limit :max-in-flight
+                                            (get opts :max-in-flight default-max-in-flight))
+     :subscriptions? (validate-boolean! :subscriptions? (get opts :subscriptions? true))
+     :max-subscriptions (bounded/validate-limit :max-subscriptions
+                                                (get opts :max-subscriptions default-max-subscriptions))
+     :inbound-executor (validate-executor! :inbound-executor inbound-executor)
+     :outbound-executor (validate-executor! :outbound-executor outbound-executor)
+     :ping-interval-ms (http-util/validate-ms :ping-interval-ms
+                                              (get opts :ping-interval-ms default-ping-interval-ms) 1)
+     :ping-timeout-ms (http-util/validate-ms :ping-timeout-ms
+                                             (get opts :ping-timeout-ms default-ping-timeout-ms) 1)
+     :client-req-timeout-ms (http-util/validate-ms :client-req-timeout-ms
+                                                   (get opts :client-req-timeout-ms default-client-req-timeout-ms) 1)
+     :connections (validate-connections! connections)}))
 
 (defn- exceeds-utf8-limit?
   [^String s ^long limit]
@@ -258,13 +258,18 @@
       (some? cur) cur
       :else
       (let [candidate (atom (-> @session-template
+                                rpc/clone-session-state
                                 (assoc ::mcp/id (str (UUID/randomUUID))
                                        ::mcp/timeout-ms client-req-timeout-ms
                                        ::mcp/send-to-client send-text!)
                                 (dissoc ::mcp/subscriptions
-                                        ::mcp/on-subscribe
-                                        ::mcp/can-receive-event?
-                                        ::mcp/auto-notify-list-changes?)))]
+                                        ::mcp/warmup
+                                        :subscriptions?
+                                        :max-subscription-listeners
+                                        :max-subscription-uris
+                                        :on-subscribe
+                                        :can-receive-event?
+                                        :auto-notify-list-changes?)))]
         (add-watch candidate ::watcher l.client/change-watcher)
         (if (compare-and-set! legacy-session nil candidate)
           candidate
@@ -480,14 +485,13 @@
      :send-async-fn (fn [text succeed fail]), :send-fn (fn [text]),
      optional :ping-async-fn / :ping-fn, :close-fn (fn [code reason]),
      and :transport-meta (merged into every message's `req-meta`)
-   - opts: optional configuration map (validated by `validate-opts`):
+   - opts: optional configuration map (validated by `validate-opts`; omitted =
+     library default, nil = disabled/unlimited, positive integer = active bound):
      :max-message-bytes (4 MiB), :outbound-buffer-size / :inbound-buffer-size (256),
-     :max-in-flight (8), :max-subscriptions (16), :inbound-executor / :outbound-executor,
-     :ping-interval-ms (15000), :ping-timeout-ms (45000; pass nil when pings are
-     wired without :on-pong), :client-req-timeout-ms (120000), :connections (`(connections)`)
-
-   Returns a connection handle map with :on-text, :on-binary, :on-pong,
-   :on-error, :on-close, :close!, :closed (CompletableFuture), and :open?."
+     :max-in-flight (8), :subscriptions? (true), :max-subscriptions (16),
+     :inbound-executor / :outbound-executor, :ping-interval-ms (15000),
+     :ping-timeout-ms (45000; pass nil when pings are wired without :on-pong),
+     :client-req-timeout-ms (120000), :connections (`(connections)`)"
   ([session-template transport] (connect session-template transport {}))
   ([session-template {:keys [send-fn send-async-fn] :as transport} opts]
    (when-not (or send-fn send-async-fn)
@@ -500,5 +504,5 @@
      (when-let [^Set conns (:connections opts)]
        (.add conns conn))
      (start-keep-alive! ctx)
-     (lazy/warm-up!)
+     (lazy/start-warmup! session-template)
      conn)))
