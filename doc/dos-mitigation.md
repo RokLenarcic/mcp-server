@@ -125,3 +125,29 @@ Apply these regardless of whether you run sync or async:
      This library intentionally does not provide a generic handler timeout wrapper: returning a timeout error without actually aborting the underlying database query or upstream call just frees the client to retry immediately while piling work onto your downstream systems. Set timeouts at the downstream resource boundary (JDBC statement timeout, HTTP client timeout) where the work is truly cancelled.
    - Configure HTTP server idle/read/write timeouts, total open connection limits, and rate limits at your web server or reverse proxy. `mailbox.clj` deliberately has no stuck-write watchdog because cross-thread `OutputStream.close()` is unsafe on Servlet streams.
    - On WebSocket, `:ping-timeout-ms` defaults to `45000` (45 s) alongside `:ping-interval-ms` (`15000`) so half-open peers are evicted. Ring WebSockets wire `on-pong` automatically; if you use low-level `ws/connect` without wiring `:on-pong`, pass `:ping-timeout-ms nil` and rely on your container's idle timeout instead (accepting the risk of lingering half-open peers).
+
+---
+
+## Resource Limits Reference
+
+All limit, buffer-size, and interval options across `server/create-server`,
+`http/ring-handler`, `ws/connect`, `ws-ring/ring-handler`,
+`server/start-server-on-streams`, and `request-state/memory-store` follow one
+universal rule:
+
+> **Key omitted = library default; `nil` = disabled / unlimited; positive integer = active bound/interval** (`0` or negative throws).
+
+| Option | Where | Default | Behavior when exceeded |
+|---|---|---|---|
+| `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Fast-rejects declared `Content-Length` and enforces while streaming; returns HTTP `413` without dispatch. |
+| `:sse-buffer-size` | `http/ring-handler` (with `:sse-executor`) | `256` events | Cancels and closes the stalled modern SSE stream. |
+| `:max-message-bytes` | `ws/connect` / `ws-ring/ring-handler` | `4 MiB` | Closes connection with WebSocket `1009` (binary frames close with `1003`). |
+| `:max-in-flight` | `ws/connect` / `ws-ring/ring-handler` | `8` | Pauses inbound draining (no thread blocked); extra frames queue in `:inbound-buffer-size`. |
+| `:inbound-buffer-size` / `:outbound-buffer-size` | `ws/connect` / `ws-ring/ring-handler` | `256` | Closes connection with WebSocket `1008`. |
+| `:max-subscriptions` | `ws/connect` / `ws-ring/ring-handler` | `16` | Rejects excess `subscriptions/listen` on that connection with JSON-RPC `-32000`. |
+| `:subscriptions?` | `server/create-server` / `ws/connect` | `true` | Boolean; `false` disables modern `subscriptions/listen` (`-32000`). |
+| `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP & WS; excess gets JSON-RPC `-32000`. |
+| `:max-subscription-uris` | `server/create-server` | `1024` | Max URI entries per listen request (including duplicates); excess gets `-32602`. Also bounds coalesced pending updates per listener. |
+| `:max-line-bytes` | `server/start-server-on-streams` | `nil` (opt-in) | Bounds incoming stdio line in UTF-8 bytes (excluding terminator); stops the read loop without dispatching or closing caller-owned streams. |
+| `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Bounds raw bytes read from each binary `InputStream` returned as tool/prompt/resource content before base64 encoding; closes oversized stream and returns `-32603`. |
+| `:page-size` | `server/create-server` | `nil` (opt-in) | Enables cursor pagination on built-in `*/list` responses. |

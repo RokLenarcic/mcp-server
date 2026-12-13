@@ -29,17 +29,18 @@
     (p/delay (* 1000 (+ 0.04 (* beat-seconds (count notes)))))))
 
 (defn- render! [state]
-  (let [{:keys [elements app connection-status connection-error melody busy? message]} @state
+  (let [{:keys [elements app melody busy? message]} @state
+        {:keys [stage connected? error]} (when app @app)
         {:keys [^js title ^js notes ^js status ^js play-button ^js next-button]} elements]
     (set! (.-textContent title) (or (:title melody) "Waiting for a phrase"))
     (set! (.-textContent notes) (str/join " · " (map :name (:notes melody))))
     (set! (.-textContent status) (or message
-                                     (case connection-status
+                                     (case stage
                                        :connecting "Connecting to MCP host…"
-                                       :failed (str "Could not connect: " (error-message connection-error))
+                                       :failed (str "Could not connect: " (error-message error))
                                        "")))
-    (set! (.-disabled play-button) (or (nil? app) (= :suspended connection-status) (nil? melody) (true? busy?)))
-    (set! (.-disabled next-button) (or (not= :connected connection-status) (nil? melody) (true? busy?)))))
+    (set! (.-disabled play-button) (or (nil? app) (nil? melody) (true? busy?)))
+    (set! (.-disabled next-button) (or (not connected?) (nil? melody) (true? busy?)))))
 
 (defn- update! [state & kvs]
   (apply swap! state assoc kvs)
@@ -62,9 +63,14 @@
         (swap! state assoc :audio context)
         context)))
 
+(defn- close-audio! [state]
+  (when-let [^js audio (:audio @state)]
+    (swap! state assoc :audio nil)
+    (p/catch (.close audio) #(js/console.error "Could not close audio" %))))
+
 (defn- play! [state]
-  (let [{:keys [app connection-status melody busy?]} @state]
-    (when (and app melody (not busy?) (not= :suspended connection-status))
+  (let [{:keys [app melody busy?]} @state]
+    (when (and app melody (not busy?))
       (update! state :busy? true :message nil)
       (complete! state
                  (p/let [^js context (audio-context! state)]
@@ -75,21 +81,13 @@
                  "Could not play the phrase: "))))
 
 (defn- next! [state]
-  (let [{:keys [app connection-status melody busy?]} @state]
-    (when (and (= :connected connection-status) melody (not busy?))
+  (let [{:keys [app melody busy?]} @state]
+    (when (and app (:connected? @app) melody (not busy?))
       (update! state :busy? true :message "Getting the next phrase…")
       (complete! state
                  (p/then (apps/call-server-tool! app "next_melody" {:id (:id melody)})
                          (partial show-result! state))
                  "Could not get the next phrase: "))))
-
-(defn- connection-state! [state {:keys [status error]}]
-  (if (= :suspended status)
-    (let [^js audio (:audio @state)]
-      (update! state :connection-status status :connection-error nil :audio nil :message nil)
-      (when audio
-        (p/catch (.close audio) #(js/console.error "Could not close audio" %))))
-    (update! state :connection-status status :connection-error error)))
 
 (defn- practice-state [state _ {:keys [detail]}]
   (let [{:keys [id title notes]} (:melody @state)]
@@ -106,17 +104,19 @@
               :annotations (tools/tool-annotations :read-only-hint true)))
 
 (defn- start-app! [state]
-  (let [app (apps/start-page-app! {:name "Melody Practice" :version "1.0.0"}
-                                  {:on-connection-state (partial connection-state! state)
-                                   :tools [(practice-state-tool state)]
-                                   :params-validator (cfworker/validator)})]
+  (let [app (apps/connect! {:name "Melody Practice" :version "1.0.0"}
+                           {:on-state-change (fn [_ _] (render! state))
+                            :on-teardown (fn [_] (close-audio! state) {})
+                            :tools [(practice-state-tool state)]
+                            :params-validator (cfworker/validator)})]
     (update! state :app app)
     (-> (apps/initial-tool-result app)
         (p/then (fn [{:keys [stage output reason]}]
                   (case stage
                     :completed (show-result! state output)
                     :cancelled (update! state :message (or reason "The opening tool was cancelled.")))))
-        (p/catch #(when-not (= "AbortError" (some-> % .-name))
+        (p/catch #(when-not (or (= "AbortError" (some-> % .-name))
+                                (= :failed (:stage @app)))
                     (update! state :message (str "Could not get the first phrase: " (error-message %))))))))
 
 (defn init []

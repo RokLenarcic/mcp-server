@@ -87,10 +87,26 @@ Changes from the previous release:
 - Resource provider pagination envelopes use `:nextCursor`.
 - `server/tool-annotations` builds tool annotation maps from kebab-case options.
 
+## ClojureScript `mcp-apps`
+
+- `apps/start-page-app!` and `apps/start-connection!` are removed; **`apps/connect!`**
+  is now the single entry point for both default iframe `PostMessageTransport`
+  and custom `:transport`, returning a derefable `AppHandle` (`@app`,
+  `(:app handle)`, `(:connection-promise handle)`).
+- `:on-connection-state` and `pagehide`/`pageshow` bfcache suspend/reconnect
+  machinery are removed in favor of a single, strictly forward-only lifecycle
+  in `@app` and `:on-state-change` (`:stage` progresses `:connecting` ->
+  `:waiting-for-input` -> `:inputs-finalized` -> `:completed` / `:cancelled`,
+  or `:failed` with `:error`, plus `:connected?`).
+- `apps/initial-tool-result` now rejects with the handshake error if the
+  initial handshake fails (instead of remaining pending until `disconnect!`).
+- Optional `:on-teardown` registers `app.onteardown` (`ui/resource-teardown`)
+  before connecting.
+
 ## Protocol eras
 
 - Requests are served under the legacy (2025-11-25, 2025-06-18) or modern
-  (2026-07-28) era; see [Eras](../README.md#eras).
+  (2026-07-28) era; see [Legacy 2025 Support & Dual-Era Handlers](legacy.md).
   Handlers in both eras receive a unified `core/Request`. Legacy exchanges
   additionally implement `legacy/LegacyExchange` (`org.clojars.roklenarcic.mcp-server.legacy`);
   use `legacy/legacy-exchange?` when branching for legacy server-to-client RPC.
@@ -100,7 +116,7 @@ Changes from the previous release:
   is read via `core/request-meta`, `core/transport-meta`, and `core/client-spec`
   (`{:clientInfo ... :capabilities ... :protocolVersion ...}`).
 - Under MCP 2026-07-28 handlers get client input by returning
-  `core/input-required` (see [Multi Round-Trip Requests](../README.md#multi-round-trip-requests));
+  `core/input-required` (see [MRTR Continuations & Request State](mrtr.md));
   the server cannot send requests to the client.
 
 ## Dispatch and middleware

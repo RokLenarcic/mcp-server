@@ -1,18 +1,24 @@
 (ns org.clojars.roklenarcic.mcp-apps.opening
-  "State of the tool call that opened a page app, independent of its connection."
+  "Single-lifecycle state of an MCP Apps connection and its opening tool call."
   (:require [org.clojars.roklenarcic.mcp-apps.promise :as promise]))
 
 (defn create [on-change]
-  {:state (volatile! {:snapshot {:stage :connecting :context nil :host-capabilities nil
-                                 :input nil :input-final? false :output nil}})
+  {:state (volatile! {:snapshot {:stage :connecting
+                                 :connected? false
+                                 :error nil
+                                 :context nil
+                                 :host-capabilities nil
+                                 :input nil
+                                 :input-final? false
+                                 :output nil}})
    :outcome (promise/deferred)
    :on-change on-change})
 
 (defn snapshot [{:keys [state]}]
   (:snapshot @state))
 
-(defn- terminal? [stage]
-  (contains? #{:completed :cancelled} stage))
+(defn- outcome-settled? [stage]
+  (contains? #{:completed :cancelled :failed} stage))
 
 (defn- publish! [{:keys [state outcome on-change] :as opening} after]
   (let [before (snapshot opening)]
@@ -23,7 +29,8 @@
           (on-change before after)
           (catch :default error
             (js/console.error "MCP Apps state callback failed" error))))
-      (when (and (not (terminal? (:stage before))) (terminal? (:stage after)))
+      (when (and (not (outcome-settled? (:stage before)))
+                 (contains? #{:completed :cancelled} (:stage after)))
         ((:resolve outcome) after)))))
 
 (defn- next-snapshot [snapshot {:keys [preview input outcome] :as pending}]
@@ -48,10 +55,21 @@
 
 (defn connected! [{:keys [state] :as opening} context host-capabilities]
   (let [before (snapshot opening)]
-    (publish! opening (cond-> (assoc before :context context :host-capabilities host-capabilities)
-                        (= :connecting (:stage before))
-                        (assoc :stage :waiting-for-input :input (get-in @state [:pending :preview]))))
-    (advance! opening)))
+    (when (= :connecting (:stage before))
+      (publish! opening (assoc before
+                               :stage :waiting-for-input
+                               :connected? true
+                               :context context
+                               :host-capabilities host-capabilities
+                               :input (get-in @state [:pending :preview])))
+      (advance! opening))))
+
+(defn fail! [{:keys [state outcome] :as opening} error]
+  (let [before (snapshot opening)]
+    (when (and (not (:stopped? @state)) (= :connecting (:stage before)))
+      (publish! opening (assoc before :stage :failed :connected? false :error error))
+      (vswap! state assoc :stopped? true)
+      ((:reject outcome) error))))
 
 (defn update-context! [opening patch]
   (publish! opening (update (snapshot opening) :context merge patch)))
@@ -81,11 +99,15 @@
     :tool-cancelled (buffer-tool-cancelled pending params)))
 
 (defn receive! [{:keys [state] :as opening} connected? event params]
-  (when-not (or (:stopped? @state) (terminal? (:stage (snapshot opening))))
+  (when-not (or (:stopped? @state) (outcome-settled? (:stage (snapshot opening))))
     (vswap! state update :pending buffer-event event params)
     (when connected? (advance! opening))))
 
 (defn stop! [{:keys [state outcome] :as opening} error]
-  (vswap! state assoc :stopped? true)
-  (when-not (terminal? (:stage (snapshot opening)))
-    ((:reject outcome) error)))
+  (when-not (:stopped? @state)
+    (let [before (snapshot opening)]
+      (when (:connected? before)
+        (publish! opening (assoc before :connected? false)))
+      (vswap! state assoc :stopped? true)
+      (when-not (outcome-settled? (:stage before))
+        ((:reject outcome) error)))))

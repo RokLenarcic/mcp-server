@@ -1,0 +1,147 @@
+# Subscriptions, Notifications & ACL Hooks
+
+## Request-Scoped Notifications
+
+Inside a handler, `core/notification-sender` returns a sender function
+`(fn [method params] ...)` for emitting JSON-RPC notifications over the active
+request's channel (for example, a modern HTTP SSE response stream or stdio). It
+returns `nil` when no notification channel is available (such as an HTTP
+request answered with plain JSON). Sending failures propagate as exceptions;
+the sender's return value is not a delivery acknowledgement.
+
+## Modern `subscriptions/listen` Streams
+
+Modern (`2026-07-28`) clients open `subscriptions/listen` streams to receive
+list-changed (`tools`, `prompts`, `resources`) and `resources/updated`
+notifications:
+
+- **HTTP:** each listen request owns its own SSE response stream.
+- **WebSocket:** multiplexed over the connection (up to `:max-subscriptions`,
+  default `16` per connection).
+- **Stdio:** shared over the output stream and tagged by subscription ID.
+
+### Automatic & Manual Notifications
+
+By default (`:auto-notify-list-changes? true`), adding or removing tools,
+prompts, static resources, or resource templates on the server context atom
+automatically notifies matching active listeners.
+
+For changes originating outside the atom (background jobs, database triggers,
+external event buses), pass the server context atom (or live legacy session
+atom) directly:
+
+```clojure
+;; Notify subscribers of a resource content update
+(server/notify-resource-changed server "file:///a-resource.txt")
+
+;; Notify subscribers of a list change (:tools, :prompts, or :resources)
+(server/notify-list-changed server :resources)
+```
+
+In multi-server deployments where local mutations are broadcast through an
+external event bus, pass `:auto-notify-list-changes? false` to
+`server/create-server` so you don't emit duplicate notifications.
+
+On shutdown, call `(server/stop-subscriptions server)` to close all active
+modern subscription streams gracefully.
+
+## Subscription ACL & Filtering Hooks
+
+Three composable hooks let you enforce authorization, existence checks, and
+per-tenant caps on modern `subscriptions/listen` streams:
+
+### 1. Provider-Level URI Filtering (`resources/ResourceSubscriptions`)
+
+Custom dynamic resource providers can implement
+`org.clojars.roklenarcic.mcp-server.resources/ResourceSubscriptions`:
+
+- `(supports-subscriptions? [this])` — declares whether resource subscriptions
+  are advertised.
+- `(filter-subscriptions [this request uris])` — runs during
+  `subscriptions/listen` **before** `:on-subscribe`. Receives the incoming
+  `core/Request` and the deduplicated vector of requested URI strings; returns
+  a sequential collection of accepted URI strings or a `JSONRPCError` to reject
+  the listen request.
+
+See [Static Resources & Custom Resource Providers](resource-lookup.md) for a
+full example.
+
+### 2. Admission Control (`:on-subscribe`)
+
+Pass `:on-subscribe (fn [request accepted] ...)` to `server/create-server` (or
+`server/configure!`). It runs after capability and provider URI filtering,
+before the subscription is acknowledged.
+
+- `request` is the incoming `core/Request` (read verified caller identity from
+  `core/transport-meta`).
+- `accepted` is the filtered map of accepted notification kinds and resource
+  URIs.
+- Return the (optionally further filtered) `accepted` map to acknowledge, or
+  return a `JSONRPCError` to reject the subscription.
+
+Example enforcing a per-user active subscription cap using
+`server/subscription-listeners`:
+
+```clojure
+(server/create-server
+  {:server-info info
+   :serde serde
+   :on-subscribe
+   (fn [request accepted]
+     (let [uid (:id (::principal (core/transport-meta request)))
+           active (count (filter #(= uid (:id (::principal (core/transport-meta (:request %)))))
+                                 (server/subscription-listeners (core/server request))))]
+       (if (>= active 5)
+         (core/->JSONRPCError -32000 "Per-user subscription limit reached" {:limit 5})
+         accepted)))})
+```
+
+### 3. Delivery-Time Eligibility (`:can-receive-event?`)
+
+Pass `:can-receive-event? (fn [listener event] ...)` to `server/create-server`
+(or override per call via `:can-receive-event?` in `notify-resource-changed` /
+`notify-list-changed` options). It runs before enqueuing each notification so
+revoked permissions or tenant scoping can be enforced at delivery time:
+
+- `listener` — map with `:request`, `:subscription-id`, and `:accepted`.
+- `event` — `{:type :list-changed :kind ... :meta ...}` or
+  `{:type :resource-updated :uri ... :meta ...}`.
+
+Return value controls delivery:
+
+| Return value | Behavior |
+|---|---|
+| `:allow` (or any other truthy value) | Deliver the notification to this listener. |
+| `:skip` (or `nil` / `false`) | Drop this event for this listener; keep subscription open. |
+| `:unsubscribe` | Remove the matching URI or list kind from this listener. |
+| `:close` | Immediately close this listener and drop pending notifications. |
+
+If `:can-receive-event?` throws an `Exception`, that event is skipped for that
+listener. If your callback performs I/O, pass `:fanout-executor` to
+`notify-resource-changed` / `notify-list-changed` (and configure `:sse-executor`
+on `http/ring-handler`) so slow callbacks or sockets cannot stall fan-out.
+
+## Subscription Limits
+
+Configure in `server/create-server` (or `server/configure!`):
+
+- `:subscriptions?` — boolean enabling modern `subscriptions/listen` (default:
+  `true`). Set to `false` on synchronous Ring servers to reject
+  `subscriptions/listen` with `-32000` and omit `listChanged` / `subscribe`
+  from `server/discover`.
+- `:max-subscription-listeners` — server-wide cap across HTTP and WebSocket
+  (default: `1024`; `nil` = unlimited; excess gets `-32000`).
+- `:max-subscription-uris` — max requested URI entries per listen request,
+  including duplicates (default: `1024`; `nil` = unlimited; excess gets
+  `-32602`). Because updates coalesce per list kind and per subscribed URI,
+  this also bounds pending updates per listener.
+
+## Legacy Resource Subscriptions
+
+Legacy (`2025-*`) clients use per-session `resources/subscribe` and
+`resources/unsubscribe` requests rather than `subscriptions/listen`. Built-in
+static resources handle these automatically; custom providers can opt in by
+implementing `legacy/LegacyResourceSubscriptions` (see
+[Static Resources & Custom Resource Providers](resource-lookup.md) and
+[Legacy 2025 Support](legacy.md)). The modern listener limits above do not
+apply to legacy per-session subscriptions.

@@ -2,8 +2,9 @@
 
 The browser helpers are packaged as `org.clojars.roklenarcic/mcp-apps`, a
 ClojureScript source JAR with no Maven dependencies. It includes the shared
-tool builders but does not bring the JVM server or `tools.analyzer.jvm` onto
-the CLJS build classpath.
+tool, content, and schema namespaces (`mcp-tools`, `mcp-content`, `mcp-schema`)
+without bringing the JVM server or `tools.analyzer.jvm` onto the CLJS build
+classpath.
 
 Add the Apps artifact to your CLJS project's `deps.edn` (replace `VERSION`
 with a release version):
@@ -21,7 +22,7 @@ npm install @modelcontextprotocol/ext-apps@2.0.4
 ```
 
 Use the same release version if `mcp-apps` and `mcp-server` are on the same
-classpath, since both contain the shared tool builders. For a build from a
+classpath, since both contain the shared namespaces. For a build from a
 checkout instead of the JAR, add `src/apps` and `src/shared` to your CLJS
 source paths. The helpers return native JavaScript promises and do not require
 Promesa or a validator package. Those dependencies belong to the Melody example.
@@ -31,7 +32,7 @@ Promesa or a validator package. Those dependencies belong to the Melody example.
   (:require [org.clojars.roklenarcic.mcp-apps :as apps]))
 
 (defn start! [render!]
-  (let [app (apps/start-page-app! {:name "Score Player" :version "1.0.0"})]
+  (let [app (apps/connect! {:name "Score Player" :version "1.0.0"})]
     (-> (apps/initial-tool-result app)
         (.then (fn [{:keys [stage output]}]
                  (when (= :completed stage)
@@ -44,93 +45,99 @@ Promesa or a validator package. Those dependencies belong to the Melody example.
          (fn [result] (render! (:structuredContent result)))))
 ```
 
-`start!` returns one app object for the page's lifetime. The library disconnects on
-`pagehide` and starts a fresh handshake with the same host if the browser
-restores the page from its back/forward cache. Tool calls on the handle wait for
-the current handshake. Calls made while the page is suspended, or interrupted
-by a disconnect, reject with `AbortError`; they aren't retried. Pass the handle
-to `apps/disconnect!` if you unmount the UI without leaving the page. That also
-removes the page listeners and prevents future reconnects.
+## Connection Lifecycle & Snapshots
 
-Use `(:app app)` to access the underlying JavaScript SDK `App` for methods the
-wrapper doesn't expose. It's available immediately, before the handshake
-finishes, and is the same instance after a reconnect. Call SDK methods that
-require a connection only once connected. Let the page wrapper manage the
-connection rather than calling `.connect` or `.close` on the SDK instance.
+`apps/connect!` starts the handshake over the default iframe
+`PostMessageTransport` (or a custom `:transport`) and immediately returns a
+derefable handle:
 
-Dereference the app (`@app`) for its current snapshot, or pass
-`:on-state-change (fn [before after] ...)` to get the snapshots for each change.
-The opening tool goes through these stages:
+- **`@app`** — current lifecycle snapshot.
+- **`(:app app)`** — the underlying JavaScript SDK `App` instance, available
+  immediately before the handshake finishes. Call host-bound SDK methods only
+  once `:connected?` is `true` (or after `:connection-promise` resolves).
+- **`(:connection-promise app)`** — JS promise resolving to `app` once the
+  handshake completes, or rejecting on handshake failure or `apps/disconnect!`.
 
-| `:stage` | What's available |
-| --- | --- |
-| `:connecting` | Initial state; `:context`, `:host-capabilities`, and `:input` are `nil`. |
-| `:waiting-for-input` | Initial host `:context`, `:host-capabilities`, and the latest input preview, if any. Previews replace one another. |
-| `:inputs-finalized` | `:input` contains the exact arguments (`{}` for no arguments), and `:input-final?` is `true`. |
-| `:completed` | `:output` contains the full MCP tool result, including tool errors. |
-| `:cancelled` | Whatever input was available and the host's `:reason`, if provided. |
+Pass `:on-state-change (fn [before after] ...)` to observe every snapshot
+transition. An app moves strictly forward through one linear lifecycle:
 
-Early events are buffered for snapshots, so callbacks still see each reached
-stage in order. Cancellation before final input skips `:inputs-finalized`.
-Completion requires the final input notification; the library doesn't infer
-empty arguments from a result alone. Raw handlers remain available if a host
-omits the final input event.
-`initial-tool-result` resolves once to the terminal snapshot, or rejects with
-`AbortError` if you permanently disconnect first. Reconnecting doesn't replay
-the opening stages or change the promise's result. The live `:context` can
-still change afterward.
+| `:stage` | `:connected?` | What's available |
+| --- | --- | --- |
+| `:connecting` | `false` | Initial state; `:context`, `:host-capabilities`, and `:input` are `nil`. |
+| `:waiting-for-input` | `true` | Handshake complete; `:context`, `:host-capabilities`, and the latest `:input` preview (if any). Previews replace one another. |
+| `:inputs-finalized` | `true` | `:input` contains the exact arguments (`{}` for no arguments), and `:input-final?` is `true`. |
+| `:completed` | `true` | `:output` contains the full MCP tool result, including tool errors. |
+| `:cancelled` | `true` | Whatever `:input` was available and the host's `:reason`, if provided. |
+| `:failed` | `false` | Handshake failed; `:error` holds the failure error. |
 
-`:host-capabilities` is a keyword-keyed map of features the host advertised,
-such as `:serverTools` or `:openLinks`. It's `{}` if the host advertises none.
-Like `:context`, it retains its last known value while suspended and is replaced
-on a successful reconnect. It's separate from the `:capabilities` option,
-which describes what the app itself supports.
+Early tool and host-context notifications that arrive before the handshake
+finishes are buffered, so `@app`, `:on-state-change`, and
+`apps/initial-tool-result` only see tool inputs and results once `:context` and
+`:host-capabilities` are populated. Cancellation before final input skips
+`:inputs-finalized`. Completion requires the final `tool-input` notification;
+raw `:handlers` remain available if a host omits it.
 
-Raw `:handlers` still see events as they arrive, even during the handshake.
-Use the optional `:on-connection-state` callback for transport status
-(`:connecting`, `:connected`, `:suspended`, or `:failed` with `:error`).
+`apps/initial-tool-result` resolves once to the `:completed` or `:cancelled`
+snapshot, rejects with the handshake error if the handshake fails, or rejects
+with `AbortError` if `apps/disconnect!` is called first. Later
+`host-context-changed` notifications keep updating `:context` in `@app` without
+changing the resolved promise.
 
-For manual lifecycle control or a custom transport, use `apps/start-connection!`.
-Its handle has a `:connection-promise` and can be passed to `apps/disconnect!`
-even during setup. `apps/connect!` is shorthand for getting just that promise.
-Pass the resolved connection to `apps/call-server-tool!` or `apps/disconnect!`.
-The underlying SDK instance is available as `(:app connection)`.
+`:host-capabilities` is a keyword-keyed map of features the host advertised
+(such as `:serverTools` or `:openLinks`), or `{}` if the host advertised none.
+It is separate from the `:capabilities` option passed to `connect!`, which
+describes what the app itself supports.
 
-`apps/call-server-tool!` returns a promise of a CLJS map. Tool failures resolve
-with `:isError true`; transport and JSON-RPC failures reject. Arguments and
-results use MCP field names, including namespaced keys under `:_meta`.
+### Calling Server Tools, Teardown & Disconnecting
+
+- **`apps/call-server-tool!`** waits for the initial handshake if called while
+  `:connecting`, then returns a JS promise of a keyword-keyed CLJS map. Tool
+  failures resolve with `:isError true`; transport and JSON-RPC failures reject.
+  Calls made after `apps/disconnect!` reject with `AbortError`. Arguments and
+  results use MCP wire field names, including namespaced keys (e.g.
+  `:example.org/id` encodes as `"example.org/id"`).
+- **`:on-teardown`** registers `app.onteardown` before connecting so you can
+  clean up resources (such as an `AudioContext` or timers) when the host sends
+  `ui/resource-teardown` before unmounting the iframe. Return a CLJS map (or
+  `nil` for `{}`) or a JS promise of one.
+- **`:handlers`** installs raw event callbacks (`:tool-input`,
+  `:tool-input-partial`, `:tool-result`, `:tool-cancelled`,
+  `:host-context-changed`) before connecting; they see events as they arrive.
+- **`apps/disconnect!`** aborts a pending handshake or closes the active
+  connection, removes listeners, stops the auto-resize `ResizeObserver`, and
+  sets `:connected?` to `false`. Repeated calls return the same promise.
 
 ## Tools provided by the app
 
-Pass `:tools` to `start-page-app!` (or `start-connection!`) to let the host
-discover and call tools that run in the iframe, not on the MCP server:
+Pass `:tools` to `apps/connect!` to let the host discover and call tools that
+run in the iframe rather than on the MCP server:
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-tools :as tools])
+(require '[org.clojars.roklenarcic.mcp-tools :as tools]
+         '[org.clojars.roklenarcic.mcp-content :as content])
 
 (def greet-tool
   (tools/tool "greet"
               (tools/obj-schema nil {:name (tools/str-schema nil nil)} ["name"])
               (fn [_ {:keys [name]}]
-                {:content [{:type "text" :text (str "Hello, " name "!")}]})
+                (content/tool-result (str "Hello, " name "!")))
               :description "Greet someone by name"))
 
-(apps/start-page-app! {:name "Greeting App" :version "1.0.0"}
-                      {:tools [greet-tool]})
+(apps/connect! {:name "Greeting App" :version "1.0.0"}
+               {:tools [greet-tool]})
 ```
 
-The `mcp-tools` and `mcp-content` builders work on both JVM and CLJS; the
-existing JVM `server/tool` and `core/*` helpers alias them. You can also supply
-plain wire maps directly.
-Use the same descriptor keys as on the server: `:name`, `:description`,
-`:inputSchema`, and optionally `:title`, `:outputSchema`, `:annotations`, and
-`:_meta`. The handler receives a request map with `:app` (the SDK instance),
-`:signal` (an `AbortSignal`), and `:sdk-context` (the original SDK request
-context), followed by an arguments map (`{}` for no arguments). Return an MCP
-tool result map or a native JS promise of one. The SDK registers the tools
-before the handshake and keeps them across reconnects; these calls do not
-affect the opening-tool snapshot. The host decides whether to expose app
-tools to the model.
+The `mcp-tools` and `mcp-content` builders work on both JVM and CLJS; the JVM
+`server/tool` and `core/*` helpers alias them. You can also supply plain wire
+maps directly (`:name`, `:description`, `:inputSchema`, and optionally `:title`,
+`:outputSchema`, `:annotations`, and `:_meta`).
+
+The handler receives a request map with `:app` (the SDK instance), `:signal`
+(an `AbortSignal`), and `:sdk-context` (the original SDK request context),
+followed by an arguments map (`{}` for no arguments). Return an MCP tool result
+map or a native JS promise of one. App-provided tool calls do not affect the
+opening-tool snapshot. The host decides whether to expose app tools to the
+model.
 
 Schemas are advertised as plain JSON Schema. **By default no schema
 validation runs**, and no validator dependency or import is needed. To check
@@ -146,16 +153,15 @@ implementation of its `SchemaValidator` protocol as `:params-validator`:
       (when-not (string? name)
         ["name must be a string"]))))
 
-(apps/start-page-app! {:name "Greeting App" :version "1.0.0"}
-                      {:tools [greet-tool] :params-validator greet-validator})
+(apps/connect! {:name "Greeting App" :version "1.0.0"}
+               {:tools [greet-tool] :params-validator greet-validator})
 ```
 
 `-validate` takes the tool's input schema and arguments as CLJS maps. Return
 `nil` on success or a sequence of error strings to reject the request before
 the handler runs. The validator doesn't change the arguments, and output
-schemas are advertised but not checked. The example validator is specific to
-`greet`; a general implementation can delegate to the app's chosen validator.
-Melody demonstrates this with a [cfworker adapter](../examples/apps/melody/src/example/cfworker_schema.cljs)
+schemas are advertised but not checked. Melody demonstrates a general adapter
+with [cfworker](../examples/apps/melody/src/example/cfworker_schema.cljs)
 and an npm dependency scoped to the example.
 
 ## Testing
@@ -168,9 +174,9 @@ npm run test:apps
 ```
 
 The test build uses `src/apps`, `src/shared`, and `test-apps`, separate from the
-JVM `test` folder. It exercises the SDK handshake, tool calls, and simulated page
-lifecycle events against an in-memory host in Node; no browser or external host
-is required.
+JVM `test` folder. It exercises the SDK handshake, tool calls, opening-tool
+buffering, failure cleanup, and teardown against an in-memory host in Node; no
+browser or external host is required.
 
 For a browser build and a matching stdio server, see the runnable
 [Melody Practice example](../examples/README.md#mcp-apps-build-and-open-melody-practice).

@@ -1,9 +1,17 @@
-# MRTR Continuations
+# MRTR Continuations & Request State
 
-Multi Round-Trip Requests (MRTR) let modern handlers pause to ask the client for
-input (elicitation, sampling, roots) and resume on a later request. Instead of
-managing state tokens and branching by hand with `core/input-required`, the
-`mrtr` namespace lets you write multi-step flows as ordinary Clojure functions.
+Multi Round-Trip Requests (MRTR, MCP `2026-07-28` only) let modern handlers
+pause to ask the client for input (`core/elicitation-input`,
+`core/elicitation-url-input`, and deprecated SEP-2577 `legacy/sampling-input` /
+`legacy/roots-input`) and resume on a later request. If the client did not
+declare the required capability (e.g. `elicitation`), the request fails with
+`-32021` (`MissingRequiredClientCapability`). Returning `input-required` from a
+legacy `2025-*` handler produces an internal error (use
+[Legacy 2025 RPC](legacy.md) instead).
+
+Instead of managing state tokens and branching by hand with
+`core/input-required`, the `mrtr` namespace lets you write multi-step flows as
+ordinary Clojure functions.
 
 ## Basic Usage
 
@@ -109,7 +117,29 @@ you want to configure capacity/TTL or call `request-state/cleanup!` explicitly:
 
 To keep state off the server heap—or share tokens across processes—pass a
 stateless token provider (`aes-gcm-provider`, `hmac-provider`,
-`ed25519-provider`) with a serializer, or a shared `kv-provider`.
+`ed25519-provider`) with a serializer, or a shared `kv-provider`:
+
+| Provider | `requestState` contents | Client can read the value |
+|---|---|---|
+| `hmac-provider` | serialized value + HMAC-SHA256 | yes |
+| `ed25519-provider` | serialized value + Ed25519 signature | yes |
+| `aes-gcm-provider` | AES-GCM encrypted value (128- or 256-bit key) | no |
+| `kv-provider` | random 256-bit handle, value kept in a `KVStore` (`memory-store` provided) | no |
+
+Any JSON `Serializer` works as `:serializer`, or use one of the built-in
+non-JSON `serialization/Serializer` adapters (which preserve Clojure types and
+are rejected if accidentally passed as wire `:serde` to `server/create-server`):
+
+- `org.clojars.roklenarcic.mcp-server.serialization.edn/serde` (no extra dependency)
+- `org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde` (`io.github.tonsky/fast-edn`)
+- `org.clojars.roklenarcic.mcp-server.serialization.nippy/serde` (`com.taoensso/nippy`, base64url encoded)
+
+> [!NOTE]
+> The EDN adapters round-trip EDN data (not arbitrary JVM objects) and do not
+> preserve metadata. Only thaw trusted or authenticated Nippy data: base64url
+> is not authentication, and a permissive `:serializable-allowlist` in
+> `thaw-opts` is unsafe. Passing Clojure `nil` directly to any built-in
+> deserializer throws `EOFException`; serialize `nil` first to round-trip it.
 
 For a single process where restarting may reset in-flight flows, start with
 `:auto` instead of managing key material:
@@ -273,6 +303,39 @@ preserve the values from the initial call. If you also want to bind a token to
 salient request parameters without embedding them directly, include
 `(rs/params-digest args)` in the map returned by `additional-binding`.
 
+## Low-Level `core/input-required` API
+
+If you prefer explicit state management over `mrtr/defn`, return
+`core/input-required` directly and read echoed state with `core/request-state`
+and responses with `core/input-responses`:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[org.clojars.roklenarcic.mcp-server.request-state :as rs]
+         '[org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
+
+(def states (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
+
+(fn [request {:keys [paths]}]
+  (let [principal (::principal (core/transport-meta request))
+        _ (when-not (:id principal)
+            (throw (ex-info "Authenticated caller required" {})))
+        binding {:principal (:id principal) :operation ["tools/call" "delete-files"]}]
+    (if-let [token (core/request-state request)]
+      (let [{:keys [step]} (rs/recall-state states binding token)
+            {:keys [confirm]} (core/input-responses request)]
+        (if (= "accept" (:action confirm))
+          (do (delete! paths) "Deleted")
+          "Cancelled"))
+      (core/input-required {"confirm" (core/elicitation-input "Delete?" schema)}
+                           (rs/emit-state states binding {:step 1})))))
+```
+
+`rs/recall-state` throws `ex-info` with message `"Invalid request state"`,
+`:type ::rs/invalid-state`, and `:reason` in `#{:missing :malformed
+:verification-failed :expired :binding-mismatch :not-found}` (keep `:reason` in
+server logs, not client error responses).
+
 ---
 
 ## Under the Hood & Troubleshooting
@@ -283,9 +346,13 @@ testing notes.
 ### Compilation & Resumption
 
 - The compiler lives in `mrtr.compiler` and uses
-  `org.clojure/tools.analyzer.jvm` (1.3.2) to CPS-transform `mrtr/defn` bodies
-  and compute minimal lexical captures. The generated functions use the
-  runtime in `mrtr.analysis`, which does not load the compiler.
+  `org.clojure/tools.analyzer.jvm` (1.3.2) on demand at compile time to
+  CPS-transform `mrtr/defn` bodies and compute minimal lexical captures. The
+  generated functions use the runtime in `mrtr.analysis`, which does not load
+  the compiler. Applications that do not compile MRTR functions at runtime
+  (including AOT-only deployments) can exclude `org.clojure/tools.analyzer.jvm`
+  and its transitive dependencies from their runtime classpath (keep it on the
+  AOT build classpath).
 - Code after branches (`if`/`case`) becomes a single shared join step, so
   generated code grows linearly with the number of branches. Loops run through a
   trampoline in constant stack space.
