@@ -2,7 +2,7 @@
   "Multi Round-Trip Requests (MRTR) helpers (modern era only).
 
   Handlers for tools/call, prompts/get and resources/read may return a
-  modern/input-required value. Under MCP 2026-07-28 it is sent to the client as
+  core/input-required value. Under MCP 2026-07-28 it is sent to the client as
   an InputRequiredResult (resultType \"input_required\"). Legacy handlers
   returning it get an internal error."
   (:require [org.clojars.roklenarcic.mcp-server.core :as c]

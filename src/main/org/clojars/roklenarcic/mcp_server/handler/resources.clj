@@ -10,7 +10,6 @@
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply pcompose ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -48,7 +47,7 @@
                 (fn [result]
                   (cond
                     (instance? JSONRPCError result) result
-                    (m/input-required? result) (c/internal-error nil "resources/list does not support input-required")
+                    (c/input-required? result) (c/internal-error nil "resources/list does not support input-required")
                     :else (?assoc {:resources (:resources result)}
                                   :nextCursor (:nextCursor result)
                                   :_meta (:_meta result)
@@ -140,7 +139,7 @@
    optional :_meta keys."
   ([resp req-uri] (get-resource-result resp req-uri nil))
   ([resp req-uri stream-limit]
-   (if (or (instance? JSONRPCError resp) (m/input-required? resp))
+   (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
      (let [envelope? (and (map? resp) (contains? resp :contents))
            items (extract-resource-items (if envelope? (:contents resp) resp))
@@ -160,7 +159,8 @@
    Returns the resource content or an error."
   [exchange res]
   (log/info "Reading resource:" (:uri res))
-  (let [limit (some-> (common/exchange-session exchange) deref mcp/max-content-stream-bytes)]
+  (let [limit (when (satisfies? c/Request exchange)
+                (some-> (c/context exchange) deref mcp/max-content-stream-bytes))]
     (-> (common/invoke exchange #((:handler res) % (:uri res)))
         (content/convert-result get-resource-result (:uri res) limit))))
 

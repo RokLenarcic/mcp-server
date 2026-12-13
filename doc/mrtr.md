@@ -2,7 +2,7 @@
 
 Multi Round-Trip Requests (MRTR) let modern handlers pause to ask the client for
 input (elicitation, sampling, roots) and resume on a later request. Instead of
-managing state tokens and branching by hand with `modern/input-required`, the
+managing state tokens and branching by hand with `core/input-required`, the
 `mrtr` namespace lets you write multi-step flows as ordinary Clojure functions.
 
 ## Basic Usage
@@ -13,13 +13,13 @@ MCP handler with `mrtr/handler`:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
-         '[org.clojars.roklenarcic.mcp-server.modern :as modern])
+         '[org.clojars.roklenarcic.mcp-server.core :as core])
 
 (mrtr/defn book-flight [{:keys [flight-id amount]}]
   (let [principal (current-user (mrtr/current-request))
         {:keys [seat confirmation]}
-        (mrtr/=> {:seat (modern/elicitation-input "Seat?" seat-schema)
-                  :confirmation (modern/elicitation-input "Book?" confirmation-schema)})]
+        (mrtr/=> {:seat (core/elicitation-input "Seat?" seat-schema)
+                  :confirmation (core/elicitation-input "Book?" confirmation-schema)})]
     (if (and (= "accept" (:action confirmation))
              (true? (get-in confirmation [:content :confirmed])))
       (finish-booking principal flight-id amount (:content seat))
@@ -38,11 +38,11 @@ MCP handler with `mrtr/handler`:
   mapped to the client's raw result maps.
 - Code before a suspension runs once; code after it runs when the client
   retries. Local bindings and intermediate values are captured automatically.
-- Use `(mrtr/current-request)` to read the **active round's** `modern/Request`
+- Use `(mrtr/current-request)` to read the **active round's** `core/Request`
   on either the initial call or a retry (throws `::mrtr/no-current-request`
   when called outside an active invocation). Call it in the round where you
   need it—do not capture the returned request or its per-round hooks
-  (`req-cancelled-future`, `notification-sender`, etc.) across `=>` or `=*>`.
+  (`cancelled-future`, `notification-sender`, etc.) across `=>` or `=*>`.
 - `inputResponses` must be an object, `null`, or omitted. Missing answers become
   `nil`, and unexpected response keys are ignored. Decline and cancel responses
   are ordinary maps—inspect them and decide how to proceed (or prompt again
@@ -71,7 +71,7 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 ```clojure
 (mrtr/defn handler [arguments]
   (let [data (with-open [r (open-reader arguments)] (read-data r))
-        answer (mrtr/=> {:confirmation (modern/elicitation-input "Proceed?" schema)})]
+        answer (mrtr/=> {:confirmation (core/elicitation-input "Proceed?" schema)})]
     (process data answer)))
 ```
 
@@ -243,14 +243,14 @@ invocation and must return a value that stays equal across retries (mismatches
 fail with `:binding-mismatch`).
 
 Read verified caller identity attached by your auth middleware from
-`modern/transport-meta` (the Ring request map on HTTP)—**never** from
-client-controlled `modern/request-meta` (`params._meta`). If identity is
+`core/transport-meta` (the Ring request map on HTTP)—**never** from
+client-controlled `core/request-meta` (`params._meta`). If identity is
 required, fail when it is missing rather than returning `nil` (which would bind
 all unauthenticated callers to the same value):
 
 ```clojure
 (defn caller-binding [request & _args]
-  (let [principal (::principal (modern/transport-meta request))]
+  (let [principal (::principal (core/transport-meta request))]
     (when-not (:id principal)
       (throw (ex-info "Authenticated caller required" {:type ::unauthenticated})))
     {:principal (:id principal)
@@ -321,12 +321,12 @@ testing notes.
   sweeps on `store!` (`:cleanup-interval-ms`, default 1000 ms); call
   `request-state/cleanup!` explicitly if an idle store needs reclaiming.
 - `mrtr/handler` owns incoming `requestState` dispatch; use the low-level
-  `modern/input-required` API directly if you need a custom state protocol.
+  `core/input-required` API directly if you need a custom state protocol.
 - **Testing directly:** `mrtr/defn` functions can be called directly in unit
   tests (non-suspending paths return their value; suspending paths return an
   unencoded `input-required` value); wrap direct calls in
   `(mrtr/with-request req ...)` if the function calls `(mrtr/current-request)`.
   When calling an `mrtr/handler` directly outside HTTP/stdio dispatch, include
   `mcp/operation` (e.g. `{:method "tools/call" :name "my-tool"}`) in
-  `modern/transport-meta`; missing operation metadata fails with
+  `core/transport-meta`; missing operation metadata fails with
   `::mrtr/missing-operation`.

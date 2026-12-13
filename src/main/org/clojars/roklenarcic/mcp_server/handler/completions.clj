@@ -7,7 +7,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -22,7 +21,7 @@
   [resp]
   (cond
     (instance? JSONRPCError resp) resp
-    (m/input-required? resp) (c/internal-error nil "completion/complete does not support input-required")
+    (c/input-required? resp) (c/internal-error nil "completion/complete does not support input-required")
     (and (map? resp) (contains? resp :completion)) resp
     (and (map? resp) (contains? resp :values)) {:completion resp}
     (sequential? resp) (c/completion-result resp)

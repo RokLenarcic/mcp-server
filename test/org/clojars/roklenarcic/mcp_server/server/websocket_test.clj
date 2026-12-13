@@ -6,7 +6,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.modern :as mo]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
@@ -33,10 +33,10 @@
      (server/add-tool ctx (server/tool "echo" "Echo"
                                        (server/obj-schema nil {:text (server/str-schema "Text" nil)} ["text"])
                                        (fn [ex {:keys [text]}]
-                                         (if (c/legacy-exchange? ex)
+                                         (if (legacy/legacy-exchange? ex)
                                            (str "legacy:" text)
-                                           (do (mo/report-progress ex {:progress 1 :total 1})
-                                               (str "modern:" (:user (mo/transport-meta ex)) ":" text))))))
+                                           (do (c/report-progress ex {:progress 1 :total 1})
+                                               (str "modern:" (:user (c/transport-meta ex)) ":" text))))))
      ctx)))
 
 (defn- harness
@@ -144,7 +144,7 @@
 (defn- add-roots-tool! [ctx roots-fut-ref]
   (server/add-tool ctx (server/tool "ask-roots" "Ask roots" (server/obj-schema nil {} [])
                                     (fn [ex _]
-                                      (let [f (c/list-roots ex)]
+                                      (let [f (legacy/list-roots ex)]
                                         (reset! roots-fut-ref f)
                                         (.thenApply f (fn [rs] (str "roots:" (count rs)))))))))
 
@@ -245,7 +245,7 @@
       (server/add-tool ctx (server/tool "slow" "Slow"
                                         (server/obj-schema nil {} [])
                                         (fn [ex _]
-                                          (let [fut (mo/req-cancelled-future ex)]
+                                          (let [fut (c/cancelled-future ex)]
                                             (.thenAccept fut (fn [reason]
                                                                (deliver callback-thread (Thread/currentThread))
                                                                (deliver cancelled-reason reason)))
@@ -482,7 +482,7 @@
       (server/add-tool ctx (server/tool "cancellable" "Cancellable" (server/obj-schema nil {} [])
                                         (fn [ex _]
                                           (let [f (CompletableFuture.)]
-                                            (.thenAccept (mo/req-cancelled-future ex)
+                                            (.thenAccept (c/cancelled-future ex)
                                                          (fn [_] (.complete f "cancelled")))
                                             f))))
       (server/add-tool ctx (server/tool "stuck" "Stuck" (server/obj-schema nil {} [])

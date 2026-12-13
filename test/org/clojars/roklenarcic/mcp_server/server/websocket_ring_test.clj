@@ -4,7 +4,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.modern :as mo]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
@@ -32,11 +32,11 @@
     (server/add-tool ctx (server/tool "greet" "Greet"
                                       (server/obj-schema nil {:name (server/str-schema "Name" nil)} ["name"])
                                       (fn [ex {:keys [name]}]
-                                        (if (c/legacy-exchange? ex)
-                                          (let [roots @(c/list-roots ex)]
+                                        (if (legacy/legacy-exchange? ex)
+                                          (let [roots @(legacy/list-roots ex)]
                                             (str "legacy:" name ":" (count roots)))
-                                          (do (mo/report-progress ex {:progress 1 :total 2})
-                                              (str "hello " name " (" (:identity (mo/transport-meta ex)) ")"))))))
+                                          (do (c/report-progress ex {:progress 1 :total 2})
+                                              (str "hello " name " (" (:identity (c/transport-meta ex)) ")"))))))
     ctx))
 
 (defn- upgrade-req

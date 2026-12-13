@@ -4,6 +4,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -45,7 +46,7 @@
                          (json-serialize [_ value] (rpc/json-serialize serde value))
                          (json-deserialize [_ input] (swap! parsed inc) (rpc/json-deserialize serde input)))
             ctx (context {} serializer)
-            sessions (http/memory-sessions-store)
+            sessions (legacy-http/memory-sessions-store)
             req {:request-method :post
                  :headers (cond-> {"content-type" "application/json" "accept" "application/json, text/event-stream"}
                             (= method "server/discover")
@@ -67,7 +68,7 @@
   (let [closed? (atom false)
         in (proxy [ByteArrayInputStream] [(byte-array 123)]
              (close [] (reset! closed? true)))
-        handler (http/ring-handler (context {}) (http/memory-sessions-store) {:max-request-body-bytes 10})
+        handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes 10})
         result (handler {:request-method :post :headers {"content-type" "application/json"} :body in})]
     (is (= {:status 413 :closed? true :remaining 112}
            {:status (:status result) :closed? @closed? :remaining (.available in)})))
@@ -77,7 +78,7 @@
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array 123)]
                  (close [] (reset! closed? true)))
-            handler (http/ring-handler (context {}) (http/memory-sessions-store) {:max-request-body-bytes 10})
+            handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes 10})
             result (handler (merge {:request-method :post :headers {"content-type" "application/json"} :body in}
                                    extra))]
         (is (= {:status 413 :closed? true :remaining 123}
@@ -85,7 +86,7 @@
 
 (deftest deeply-nested-json-returns-parse-error-test
   (let [deep (str (apply str (repeat 20000 "[")) (apply str (repeat 20000 "]")))
-        handler (http/ring-handler (context {}) (http/memory-sessions-store) {})
+        handler (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {})
         http-resp (handler {:request-method :post
                             :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
                             :body (ByteArrayInputStream. (utf8 deep))})
@@ -175,7 +176,7 @@
         ctx (context {::mcp/max-subscription-listeners 0
                       ::mcp/on-subscribe (fn [_ accepted] (swap! on-sub-calls inc) accepted)})
         _ (server/add-tool ctx (server/tool "ping" "Ping" (server/obj-schema nil {} []) (fn [_ _] "pong")))
-        handler (http/ring-handler ctx (http/memory-sessions-store) {})
+        handler (http/ring-handler ctx (legacy-http/memory-sessions-store) {})
         body (rpc/json-serialize serde {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
                                         :params {:_meta metadata :notifications {:toolsListChanged true}}})
         resp (handler {:request-method :post
@@ -219,6 +220,6 @@
     {::mcp/max-subscription-uris -2}
     {::mcp/max-content-stream-bytes 2.5})
   (is (thrown? clojure.lang.ExceptionInfo
-               (http/ring-handler (context {}) (http/memory-sessions-store) {:max-request-body-bytes false})))
+               (http/ring-handler (context {}) (legacy-http/memory-sessions-store) {:max-request-body-bytes false})))
   (is (thrown? clojure.lang.ExceptionInfo
                (server/start-server-on-streams (context {}) nil nil {:max-line-bytes 0}))))

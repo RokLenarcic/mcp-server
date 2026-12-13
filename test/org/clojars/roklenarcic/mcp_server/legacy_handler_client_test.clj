@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resources :as resources])
@@ -54,11 +55,11 @@
 (deftest elicitation-capability-test
   (testing "form elicitation needs a form capability, or a bare elicitation object for backward compatibility"
     (are [capabilities expected] (= expected
-                                    (let [exchange (client/create-req-session (atom {::mcp/client-capabilities capabilities}) nil nil)]
+                                    (let [exchange (legacy/create-req-session (atom {::mcp/client-capabilities capabilities}) nil nil)]
                                       (with-redefs [client/do-elicitation (fn [& _] :form-sent)
                                                     client/do-elicitation-url (fn [& _] :url-sent)]
-                                        [(c/elicitation exchange "msg" {})
-                                         (c/elicitation-url exchange "msg" "https://example.com" "id")])))
+                                        [(legacy/elicitation exchange "msg" {})
+                                         (legacy/elicitation-url exchange "msg" "https://example.com" "id")])))
       {:elicitation {}} [:form-sent nil]
       {:elicitation {:form {}}} [:form-sent nil]
       {:elicitation {:url {}}} [nil :url-sent]
@@ -70,31 +71,80 @@
                        ::mcp/roots (delay [])
                        ::mcp/handlers {:roots-changed-callback
                                        (fn [exchange]
-                                         (reset! seen (contains? @(c/get-session exchange) ::mcp/roots)))}})]
-    (client/handle-changed-root session nil nil)
+                                         (reset! seen (contains? @(c/context exchange) ::mcp/roots)))}})]
+    (legacy/handle-changed-root session nil nil)
     (is (false? @seen))))
 
-(deftest req-cancelled-future-fallback-and-capture-test
+(deftest legacy-request-protocol-test
+  (testing "legacy exchange implements unified core/Request protocol"
+    (let [sent (atom [])
+          session (atom {::mcp/serde serde
+                         ::mcp/client-info {:name "old-client" :version "1.0"}
+                         ::mcp/client-capabilities {:roots {}}
+                         ::mcp/protocol-version "2025-11-25"
+                         ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
+          exchange (legacy/create-req-session session
+                                              {:ring :req
+                                               ::mcp/request-id 7
+                                               ::mcp/exchange-fn identity
+                                               ::mcp/send-to-client identity}
+                                              {:_meta {"com.example/trace" "abc" :progressToken "p1"}
+                                               :inputResponses {:k {:action "accept"}}
+                                               :requestState "ignored"})
+          sender (c/notification-sender exchange)
+          progress-sent? (c/report-progress exchange {:progress 1 :total 2})
+          custom-sent? (sender "notifications/custom" {:x 1})]
+      (is (= {:request? true
+              :legacy? true
+              :same-context? true
+              :transport-meta {:ring :req ::mcp/request-id 7}
+              :request-meta {"com.example/trace" "abc" :progressToken "p1"}
+              :client-spec {:clientInfo {:name "old-client" :version "1.0"}
+                            :capabilities {:roots {}}
+                            :protocolVersion "2025-11-25"}
+              :protocol-version "2025-11-25"
+              :input-responses nil
+              :request-state nil
+              :has-sender? true
+              :progress-sent? true
+              :custom-sent? true
+              :sent [{:jsonrpc "2.0" :method "notifications/progress" :params {:progress 1 :total 2 :progressToken "p1"}}
+                     {:jsonrpc "2.0" :method "notifications/custom" :params {:x 1}}]}
+             {:request? (satisfies? c/Request exchange)
+              :legacy? (legacy/legacy-exchange? exchange)
+              :same-context? (identical? session (c/context exchange))
+              :transport-meta (c/transport-meta exchange)
+              :request-meta (c/request-meta exchange)
+              :client-spec (c/client-spec exchange)
+              :protocol-version (c/protocol-version exchange)
+              :input-responses (c/input-responses exchange)
+              :request-state (c/request-state exchange)
+              :has-sender? (fn? sender)
+              :progress-sent? progress-sent?
+              :custom-sent? custom-sent?
+              :sent @sent})))))
+
+(deftest cancelled-future-fallback-and-capture-test
   (testing "untracked exchange returns nil when cancellation is unavailable"
-    (let [exchange (client/create-req-session (atom {}) {} {})]
-      (is (nil? (c/req-cancelled-future exchange)))))
+    (let [exchange (legacy/create-req-session (atom {}) {} {})]
+      (is (nil? (c/cancelled-future exchange)))))
 
   (testing "exchange retains its copy and reason after cancellation completes the future"
     (let [cancelled (CompletableFuture.)
           session (atom {})
-          exchange (client/create-req-session session {::mcp/request-id 42
+          exchange (legacy/create-req-session session {::mcp/request-id 42
                                                        ::mcp/cancelled-future cancelled
                                                        ::mcp/cancel-request (fn [_ _])} {})
-          copy (c/req-cancelled-future exchange)]
+          copy (c/cancelled-future exchange)]
       (common/handle-request-cancelled session
                                        {::mcp/cancel-request (fn [id reason]
                                                                (when (= 42 id)
                                                                  (.complete cancelled reason)))}
                                        {:requestId 42 :reason "user aborted"})
-      (let [fut (c/req-cancelled-future exchange)]
-        (is (= {:req-meta {::mcp/request-id 42}
+      (let [fut (c/cancelled-future exchange)]
+        (is (= {:transport-meta {::mcp/request-id 42}
                 :same-copy? true :original? false :reason "user aborted"}
-               {:req-meta (c/req-meta exchange)
+               {:transport-meta (c/transport-meta exchange)
                 :same-copy? (identical? copy fut)
                 :original? (identical? cancelled fut)
                 :reason (.getNow fut ::missing)}))))))

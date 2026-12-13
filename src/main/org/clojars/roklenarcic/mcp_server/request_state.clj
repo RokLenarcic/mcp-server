@@ -37,11 +37,11 @@
 
     ;; in a tool handler
     (let [binding {:principal user :operation [\"tools/call\" \"book-flight\"]}]
-      (if-let [token (modern/request-state request)]
+      (if-let [token (core/request-state request)]
         (let [state (request-state/recall-state states binding token)]
           ...continue with state...)
-        (modern/input-required {\"confirm\" (modern/elicitation-input ...)}
-                               (request-state/emit-state states binding {:step 1}))))
+        (core/input-required {\"confirm\" (core/elicitation-input ...)}
+                             (request-state/emit-state states binding {:step 1}))))
 
   recall-state throws ex-info with message \"Invalid request state\", :type
   ::invalid-state, and a :reason (:missing, :malformed, :verification-failed,

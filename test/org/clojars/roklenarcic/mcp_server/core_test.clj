@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.io ByteArrayInputStream)
            (java.util.concurrent CompletableFuture)))
@@ -30,14 +30,14 @@
      :uri "file:///test.txt"}))
 
 (deftest content-annotations-test
-  (are [options expected] (= expected (apply modern/content-annotations options))
+  (are [options expected] (= expected (apply c/content-annotations options))
     [] {}
     [:audience :user] {:audience ["user"]}
     [:audience :example/reviewer] {:audience ["reviewer"]}
     [:audience [:user :assistant] :priority 0 :last-modified "2026-08-01T00:00:00Z"]
     {:audience ["user" "assistant"] :priority 0 :lastModified "2026-08-01T00:00:00Z"})
   (is (= {"user" 1 "assistant" 1}
-         (frequencies (:audience (modern/content-annotations :audience #{:user "assistant"}))))))
+         (frequencies (:audience (c/content-annotations :audience #{:user "assistant"}))))))
 
 (deftest virtual-thread-detection-observes-compile-binding-test
   (let [available? (try
@@ -221,61 +221,55 @@
 
 (deftest model-preferences-and-sampling-request-test
   (let [content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})
-        prefs (c/model-preferences [{:name "gpt-4"}] 0.8 0.2)]
+        prefs (legacy/model-preferences [{:name "gpt-4"}] 0.8 0.2)]
     (is (= {:hints [{:name "gpt-4"}] :intelligence-priority 0.8 :speed-priority 0.2}
            prefs))
     (is (= {:messages [content] :model-preferences prefs :system-prompt "System prompt" :max-tokens 1000}
-           (c/sampling-request [content] prefs "System prompt" 1000)))
+           (legacy/sampling-request [content] prefs "System prompt" 1000)))
     (is (= {:messages [] :model-preferences nil :system-prompt nil :max-tokens nil}
-           (c/sampling-request [] nil nil nil)))))
+           (legacy/sampling-request [] nil nil nil)))))
 
 (deftest request-exchange-test
   (testing "Progress reporting functionality"
     (let [progress-calls (atom [])
-          mock-exchange (reify c/RequestExchange
-                          (req-meta [this] nil)
-                          (client-spec [this] {:info {} :capabilities {}})
-                          (get-session [this] (atom {}))
-                          (log-msg [this level logger msg data] nil)
-                          (list-roots [this] nil)
-                          (list-roots [this progress-callback] nil)
-                          (sampling [this req] nil)
-                          (sampling [this req progress-callback] nil)
-                          (elicitation [this message json-schema] nil)
-                          (elicitation [this message json-schema progress-callback] nil)
-                          (elicitation-url [this message url elicitation-id] nil)
-                          (elicitation-url [this message url elicitation-id progress-callback] nil)
-                          (report-progress [this msg]
-                            (swap! progress-calls conj msg))
-                          (req-cancelled-future [this] (CompletableFuture/completedFuture nil)))]
-      (c/report-progress mock-exchange {:progress 25 :total 100 :message "Starting..."})
-      (c/report-progress mock-exchange {:progress 100 :total 100 :message "Completed!"})
-      (c/report-progress mock-exchange {:message "Simple update"})
-      (is (= [{:progress 25 :total 100 :message "Starting..."}
-              {:progress 100 :total 100 :message "Completed!"}
-              {:message "Simple update"}]
-             @progress-calls)))))
+          mock-request (reify c/Request
+                         (context [_] (atom {}))
+                         (transport-meta [_] {})
+                         (notification-sender [_] nil)
+                         (request-meta [_] nil)
+                         (client-spec [_] {:clientInfo {} :capabilities {} :protocolVersion "2026-07-28"})
+                         (input-responses [_] nil)
+                         (request-state [_] nil)
+                         (log-msg [_ _ _ _ _] nil)
+                         (report-progress [_ msg]
+                           (swap! progress-calls conj msg))
+                         (cancelled-future [_] (CompletableFuture/completedFuture nil)))]
+      (c/report-progress mock-request {:progress 25 :total 100 :message "Starting..."})
+      (c/report-progress mock-request {:progress 100 :total 100 :message "Completed!"})
+      (c/report-progress mock-request {:message "Simple update"})
+      (is (= {:version "2026-07-28"
+              :progress [{:progress 25 :total 100 :message "Starting..."}
+                         {:progress 100 :total 100 :message "Completed!"}
+                         {:message "Simple update"}]}
+             {:version (c/protocol-version mock-request)
+              :progress @progress-calls})))))
 
 (deftest request-cancellation-test
   (testing "Request cancellation functionality"
     (let [cancelled-future (atom (CompletableFuture/completedFuture nil))
-          mock-exchange (reify c/RequestExchange
-                          (req-meta [this] nil)
-                          (client-spec [this] {:info {} :capabilities {}})
-                          (get-session [this] (atom {}))
-                          (log-msg [this level logger msg data] nil)
-                          (list-roots [this] nil)
-                          (list-roots [this progress-callback] nil)
-                          (sampling [this req] nil)
-                          (sampling [this req progress-callback] nil)
-                          (elicitation [this message json-schema] nil)
-                          (elicitation [this message json-schema progress-callback] nil)
-                          (elicitation-url [this message url elicitation-id] nil)
-                          (elicitation-url [this message url elicitation-id progress-callback] nil)
-                          (report-progress [this msg] false)
-                          (req-cancelled-future [this] @cancelled-future))]
-      (let [f1 (c/req-cancelled-future mock-exchange)]
+          mock-request (reify c/Request
+                         (context [_] (atom {}))
+                         (transport-meta [_] {})
+                         (notification-sender [_] nil)
+                         (request-meta [_] nil)
+                         (client-spec [_] {:clientInfo {} :capabilities {} :protocolVersion "2026-07-28"})
+                         (input-responses [_] nil)
+                         (request-state [_] nil)
+                         (log-msg [_ _ _ _ _] nil)
+                         (report-progress [_ _] false)
+                         (cancelled-future [_] @cancelled-future))]
+      (let [f1 (c/cancelled-future mock-request)]
         (is (= [true nil] [(.isDone f1) (.get f1)])))
       (reset! cancelled-future (CompletableFuture/completedFuture "User requested cancellation"))
-      (let [f2 (c/req-cancelled-future mock-exchange)]
+      (let [f2 (c/cancelled-future mock-request)]
         (is (= [true "User requested cancellation"] [(.isDone f2) (.get f2)]))))))

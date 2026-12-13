@@ -89,7 +89,7 @@ library accepts a handler function:
 - Prompts (`server/prompt`)
 - Lookup resources (`lookup/add-resource`)
 - Completions (`server/add-completion`, `server/set-completion-handler`)
-- Legacy roots-changed callbacks (`server/set-roots-changed-callback`)
+- Legacy roots-changed callbacks (`legacy/set-roots-changed-callback`)
 - Custom dispatch methods (`server/assoc-method`)
 
 Both synchronous handlers and asynchronous handlers returning

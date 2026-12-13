@@ -12,7 +12,8 @@ The library follows a layered architecture:
 
 - **Core protocol** (src/main/org/clojars/roklenarcic/mcp_server/protocol.clj) - `SchemaValidator` protocol for tool argument validation
 - **Shared content & result builders** (src/shared/org/clojars/roklenarcic/mcp_content.cljc) - Plain wire-map constructors for MCP content blocks, resources, messages, and results shared by JVM and CLJS
-- **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with error/content/result helpers (aliasing `mcp-content`) and legacy `RequestExchange`
+- **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with unified `Request` protocol, MRTR (`input-required`), error helpers, and content/result helpers (aliasing `mcp-content`)
+- **Legacy API** (src/main/org/clojars/roklenarcic/mcp_server/legacy.clj) - Legacy (2025-11-25 and earlier) `LegacyExchange` server-to-client RPC (`sampling`, `elicitation`, `elicitation-url`, `list-roots`), `legacy-exchange?`, `exchange`, `notify-elicitation-complete`, `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers
 - **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Session management, handler registration, server lifecycle
 - **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `cold-handler`, `warm-handler`, and `warm-up!` (aliased in `server`) to defer namespace loading/handler construction past startup and warm queued handlers on a background daemon thread when transports start
 - **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS
@@ -32,9 +33,9 @@ Two eras are served side by side:
 
 The only era branching is at dispatch: `::mcp/dispatch-table` is a `json-rpc/Dispatch` record with `:legacy` and `:modern` tables (built by `legacy.handler.dispatch/legacy-table` and `handler.modern/modern-table` from the shared handlers in `server/shared-functions`). Transports decide the era per message (`server.streams/modern?`, `server.http/legacy-request?`) and pick the table with `rpc/dispatch-for`.
 
-Shared handlers stay era neutral: they create exchanges via `handler.common/exchange` and call user handlers via `handler.common/invoke`; era middleware puts the request constructor under `::mcp/exchange-fn` into req-meta (absent = legacy). `common/invoke` constructs the request, calls the application callback, and rejects input-required results when the request is a legacy exchange, including asynchronous results. Dispatch receives a context atom in both eras: the shared server atom for modern, the client session atom for legacy HTTP. Cancellation is transport-owned and passed uniformly via `::mcp/cancelled-future` in `req-meta` (absent/`nil` when unavailable): stdio (`server.streams`) and legacy HTTP (`legacy.server.http` via `StreamableSession`) track in-flight wire IDs in a per-connection/per-session `server.cancel` tracker and supply `::mcp/cancel-request` on `notifications/cancelled`; modern HTTP manages a per-request future directly on its response stream/disconnect callback. Modern Request implementations capture client metadata, notification senders and cancellation futures in closures; modern/context exposes the server atom and modern/transport-meta exposes request-local transport data.
+Shared handlers stay era neutral: they create requests via `handler.common/exchange` and call user handlers via `handler.common/invoke`; era middleware puts the request constructor under `::mcp/exchange-fn` into req-meta (absent = legacy). `common/invoke` constructs the request, calls the application callback, and rejects input-required results when the request is a legacy exchange, including asynchronous results. Dispatch receives a context atom in both eras: the shared server atom for modern, the client session atom for legacy HTTP. Cancellation is transport-owned and passed uniformly via `::mcp/cancelled-future` in `req-meta` (absent/`nil` when unavailable): stdio (`server.streams`) and legacy HTTP (`legacy.server.http` via `StreamableSession`) track in-flight wire IDs in a per-connection/per-session `server.cancel` tracker and supply `::mcp/cancel-request` on `notifications/cancelled`; modern HTTP manages a per-request future directly on its response stream/disconnect callback. Both eras implement `core/Request`, exposing `core/context`, `core/transport-meta`, `core/request-meta`, `core/client-spec`, `core/protocol-version`, `core/notification-sender`, `core/report-progress`, `core/cancelled-future`, `core/log-msg`, `core/input-responses`, and `core/request-state`.
 
-User handlers receive era-specific objects that are deliberately NOT unified: legacy gets a `core/RequestExchange` (server-to-client requests, session atom), modern gets a `modern/Request` (namespace `mcp-server.modern`; MRTR via `modern/input-required`, no server-to-client requests). Handlers serving both eras branch on `core/legacy-exchange?`. There is no legacy MRTR emulation: legacy handlers returning input-required get an internal error. Progress reporting is implemented by each era's request object: legacy uses a private helper in `legacy.handler.client`, modern uses its captured request-local sender.
+User handlers always receive a `core/Request` for era-neutral operations. Legacy exchanges additionally implement `legacy/LegacyExchange` (server-to-client requests: `sampling`, `elicitation`, `elicitation-url`, `list-roots`), while modern requests use MRTR via `core/input-required`. Handlers calling legacy client RPC branch on `legacy/legacy-exchange?`. There is no legacy MRTR emulation: legacy handlers returning `input-required` get an internal error. Progress reporting is implemented by each era's request object: legacy uses `legacy.handler.client/notify-progress`, modern uses its captured request-local sender.
 
 ## Session Architecture
 
@@ -100,8 +101,8 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 
 ## Key Namespaces
 
-- `org.clojars.roklenarcic.mcp-server.core` - Main API for creating MCP objects and the legacy `RequestExchange`
-- `org.clojars.roklenarcic.mcp-server.modern` - Modern (2026-07-28) `Request` protocol, MRTR (`input-required`), re-exports core constructors
+- `org.clojars.roklenarcic.mcp-server.core` - Primary API: unified `Request` protocol, MRTR (`input-required`), errors, and plain wire-map content/result constructors
+- `org.clojars.roklenarcic.mcp-server.legacy` - Legacy 2025-* `LegacyExchange` RPC, `legacy-exchange?`, `exchange`, `notify-elicitation-complete`, `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers
 - `org.clojars.roklenarcic.mcp-server.server` - Server lifecycle and session management
 - `org.clojars.roklenarcic.mcp-server.json-rpc` - JSON-RPC protocol implementation
 - `org.clojars.roklenarcic.mcp-server.apps` - MCP Apps helpers; the browser-side ClojureScript counterpart is in `src/apps` (tested in `test-apps`)
@@ -115,7 +116,7 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 - Error handling uses JSON-RPC error objects with specific error codes
 - The library uses clojure.tools.logging for internal logging
 - Session modifications (adding/removing tools, prompts, etc.) automatically notify clients
-- Cancellation is handled via `req-cancelled-future` which returns a CompletableFuture that completes with the cancellation reason
+- Cancellation is handled via `core/cancelled-future` which returns a CompletableFuture that completes with the cancellation reason
 
 ## Common Patterns
 
@@ -124,7 +125,7 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 
 - Use `server/make-session` to create session templates
 - Add tools, prompts, and resources to sessions using server namespace functions
-- Handlers receive an `exchange` parameter (`core/RequestExchange` for legacy, `modern/Request` for modern)
+- Handlers receive a `core/Request` parameter (which also implements `legacy/LegacyExchange` under legacy sessions)
 - Content objects are created using helper functions in the core namespace
 - Resource handling is protocol-based with pluggable implementations
 
@@ -132,6 +133,6 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 
 HTTP authentication is supplied by application Ring middleware. Attach verified
 identity to the Ring request map for dispatch middleware and handlers to read;
-modern handlers access it through `modern/transport-meta`. Modern HTTP shares its
+handlers access it through `core/transport-meta`. Modern HTTP shares its
 server context across clients, so request-specific identity belongs in transport
 metadata.

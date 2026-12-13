@@ -2,7 +2,7 @@
   "Lexically scoped MRTR suspension with automatic lexical capture.
    Define suspending functions with mrtr/defn and adapt the entry function once
    with mrtr/handler. => returns client answers on retry without rerunning the
-   preceding code. Access the active round's modern/Request with
+   preceding code. Access the active round's core/Request with
    (mrtr/current-request). Suspension does not cross ordinary function-call
    boundaries."
   (:refer-clojure :exclude [defn])
@@ -16,7 +16,7 @@
     (requiring-resolve sym)))
 
 (clojure.core/defn current-request
-  "Returns the active round's `modern/Request` during an `mrtr/handler`
+  "Returns the active round's `core/Request` during an `mrtr/handler`
    invocation (or inside `mrtr/with-request`). Throws `ex-info` with
    `:type ::no-current-request` when no request is bound.
 
@@ -66,11 +66,11 @@
    With three arguments, `additional-binding` receives `(request & args)` once
    per invocation and returns a value (e.g. a map) that must remain equal across
    retries. Read verified caller identity from auth middleware in
-   `modern/transport-meta`, not client-controlled `modern/request-meta`
+   `core/transport-meta`, not client-controlled `core/request-meta`
    (`params._meta`); if identity is required, fail when it is missing rather
    than binding all unauthenticated callers to nil. Tokens are automatically
    bound to the dispatched operation (from `mcp/operation` in
-   `modern/transport-meta`). Arguments are not compared automatically; captures
+   `core/transport-meta`). Arguments are not compared automatically; captures
    preserve original values.
 
    Retries invoke the continuation instead of the initial function. Missing

@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.adapter.jetty :refer [run-jetty]]))
@@ -15,7 +16,7 @@
                       "This service provides data about rainfall based on location"))
 
 (defn get-rainfall [exchange {:keys [location]}]
-  (let [session (core/get-session exchange)
+  (let [session (core/context exchange)
         {:keys [report-count]} (swap! session update :report-count inc)]
     (format "Mock rainfall for %s last month: %d mm (session report #%d)."
             location (rand-int 120) report-count)))
@@ -35,7 +36,7 @@
                       ;; Copied into a separate atom for each initialize handshake.
                       :report-count 0})
                     (server/add-tool tool))]
-    (run-jetty (http/ring-handler session (http/memory-sessions-store)
+    (run-jetty (http/ring-handler session (legacy-http/memory-sessions-store)
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})
                {:host "127.0.0.1" :port 5556})))

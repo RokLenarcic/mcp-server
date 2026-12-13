@@ -39,7 +39,7 @@
 (def on-subscribe
   "Server context option for `server/make-session`. Optional admission callback
    `(fn [request accepted] ...)` invoked before acknowledging a modern
-   `subscriptions/listen` request. Receives the `modern/Request` (or nil when
+   `subscriptions/listen` request. Receives the `core/Request` (or nil when
    invoked without modern request middleware) and the capability-filtered
    `accepted` notifications map. Must return the filtered `accepted` map to
    acknowledge, or a `JSONRPCError` to reject the subscription."
@@ -144,14 +144,14 @@
 
 (def request-id
   "Read-only dispatch metadata key holding the incoming JSON-RPC request ID (a
-   string or number). Absent on notifications. Available to dispatch middleware,
-   via `modern/transport-meta`, and via `core/req-meta` on legacy exchanges."
+   string or number). Absent on notifications. Available to dispatch middleware
+   and via `core/transport-meta`."
   ::request-id)
 
 (def operation
   "Read-only dispatch metadata key identifying the parsed operation. The value
    is a map with `:method` and, for `tools/call` and `prompts/get`, `:name`,
    or for `resources/read`, `:uri`. Available to dispatch middleware and via
-   `modern/transport-meta`; MRTR uses it to bind continuation state to the
+   `core/transport-meta`; MRTR uses it to bind continuation state to the
    original operation."
   ::operation)

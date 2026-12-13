@@ -2,7 +2,8 @@
   (:require [clojure.test :refer [are deftest is]]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as core]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]))
+            [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]))
 
 (deftest meta-test
   (let [uri "ui://example/app.html"]
@@ -12,12 +13,10 @@
     nil))
 
 (defn- legacy-request [capabilities]
-  (reify core/RequestExchange
-    (client-spec [_] {:capabilities capabilities})))
+  (legacy/create-req-session (atom {:org.clojars.roklenarcic.mcp-server/client-capabilities capabilities}) nil nil))
 
 (defn- modern-request [capabilities]
-  (reify modern/Request
-    (request-meta [_] {"io.modelcontextprotocol/clientCapabilities" capabilities})))
+  (h.modern/create-exchange (atom {}) {} {:_meta {"io.modelcontextprotocol/clientCapabilities" capabilities}}))
 
 (deftest client-supports-apps-test
   (are [capabilities expected]

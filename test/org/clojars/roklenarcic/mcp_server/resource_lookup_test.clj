@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
@@ -128,7 +129,7 @@
 (deftest resource-protocol-implementation-test
   (testing "List resources when none exist"
     (let [lookup-impl (lookup/lookup-map false)
-          exchange (server/exchange (atom {}))
+          exchange (legacy/exchange (atom {}))
           result (res/list-resources lookup-impl exchange nil)]
       (is (match? {:resources []}
                   result))))
@@ -139,7 +140,7 @@
           resource2 {:uri "file:///test2.txt" :name "Test File 2" :description "Second" :mimeType "text/plain" :handler (fn [e u] "content2")}
           session (atom {::mcp/resource-list {"file:///test1.txt" resource1
                                               "file:///test2.txt" resource2}})
-          exchange (server/exchange session)
+          exchange (legacy/exchange session)
           result (res/list-resources lookup-impl exchange nil)]
       (is (match? {:resources [{:uri "file:///test1.txt"
                                 :name "Test File 1"
@@ -154,13 +155,13 @@
   (testing "Get existing resource"
     (let [lookup-impl (lookup/lookup-map false)
           resource {:uri "file:///test.txt" :name "Test" :handler (fn [e u] "content")}
-          exchange (server/exchange (atom {::mcp/resource-list {"file:///test.txt" resource}}))
+          exchange (legacy/exchange (atom {::mcp/resource-list {"file:///test.txt" resource}}))
           result (res/get-resource lookup-impl exchange "file:///test.txt")]
       (is (= resource result))))
 
   (testing "Get non-existent resource"
     (let [lookup-impl (lookup/lookup-map false)
-          exchange (server/exchange (atom {}))
+          exchange (legacy/exchange (atom {}))
           result (res/get-resource lookup-impl exchange "file:///nonexistent.txt")]
       (is (nil? result)))))
 
@@ -168,7 +169,7 @@
   (testing "Subscribe to resource"
     (let [lookup-impl (lookup/lookup-map true)
           session (atom {::mcp/resource-subscriptions #{}})
-          exchange (server/exchange session)
+          exchange (legacy/exchange session)
           uri "file:///test.txt"
           subscribed (res/subscribe lookup-impl exchange uri)
           before-unsubscribe [(res/subscribed? lookup-impl exchange uri) (::mcp/resource-subscriptions @session)]
@@ -181,7 +182,7 @@
   (testing "Subscription management with multiple resources"
     (let [lookup-impl (lookup/lookup-map true)
           session (atom {::mcp/resource-subscriptions #{}})
-          exchange (server/exchange session)]
+          exchange (legacy/exchange session)]
 
       ;; Subscribe to multiple resources
       (res/subscribe lookup-impl exchange "file:///test1.txt")
@@ -202,7 +203,7 @@
   (testing "End-to-end resource workflow"
     (let [lookup-impl (lookup/lookup-map true)
           session (atom {})
-          exchange (server/exchange session)
+          exchange (legacy/exchange session)
 
           ;; Add several different types of resources
           text-resource {:uri "file:///text.txt" :name "Text File" :description "Plain text" :mimeType "text/plain"}
@@ -345,8 +346,8 @@
                     :mimeType "text/plain"
                     :handler (fn [e u] "content")}
           exchange-atom (atom {::mcp/resource-list {"file:///test.txt" resource}})
-          exchange (reify c/RequestExchange
-                     (get-session [this] exchange-atom))
+          exchange (reify c/Request
+                     (context [_] exchange-atom))
           result (res/list-resources lookup-impl exchange nil)]
 
       (is (= {:resources [(dissoc resource :handler)]}

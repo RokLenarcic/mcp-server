@@ -8,9 +8,10 @@
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.modern :as mo]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
@@ -35,13 +36,13 @@
                                                           :days (server/mcp-header (server/int-schema "Days") "Days")}
                                                      ["city"])
                                   (fn [ex {:keys [city]}]
-                                    (mo/report-progress ex {:progress 1 :total 1})
+                                    (c/report-progress ex {:progress 1 :total 1})
                                     (str "sunny in " city))))))
 
 (defn- start
   ([template async?] (start template async? {}))
   ([template async? opts]
-   (let [handler (http/ring-handler template (http/memory-sessions-store) opts)]
+   (let [handler (http/ring-handler template (legacy-http/memory-sessions-store) opts)]
      (jetty/run-jetty handler {:port 0 :join? false :async? async?}))))
 
 (defmacro ^{:clj-kondo/lint-as (quote clojure.core/let)} with-server
@@ -79,7 +80,7 @@
                                       :modern)
         call (fn [context]
                (let [session (server/make-session (server/server-info "Test" "1" nil) (charred/serde {}) context dispatch)
-                     handler (http/ring-handler session (http/memory-sessions-store) {})
+                     handler (http/ring-handler session (legacy-http/memory-sessions-store) {})
                      response (handler {:request-method :post
                                         :headers {"content-type" "application/json"
                                                   "accept" "application/json"
@@ -113,7 +114,7 @@
         initialize #(call %1 "initialize" {} {:protocolVersion %2
                                               :capabilities {}
                                               :clientInfo {:name "c" :version "1"}})
-        legacy (setup #{older} (http/memory-sessions-store))
+        legacy (setup #{older} (legacy-http/memory-sessions-store))
         modern (setup #{version} nil)
         accepted (initialize legacy older)
         session-id (get-in accepted [:headers "Mcp-Session-Id"])
@@ -192,7 +193,7 @@
 
 (deftest ring-handler-validates-options-at-creation-test
   (let [template (create-template)
-        sessions (http/memory-sessions-store)]
+        sessions (legacy-http/memory-sessions-store)]
     (are [opts] (= opts (try (http/ring-handler template sessions opts)
                              (catch clojure.lang.ExceptionInfo e (ex-data e))))
       {:allowed-hosts "localhost"}
@@ -222,12 +223,12 @@
                  {:id (:id event) :tools (mapv :name (get-in event [:result :tools]))})))))))
 
 (deftest modern-accept-negotiation-test
-  (let [make-handler #(http/ring-handler (create-template) (http/memory-sessions-store) %)
+  (let [make-handler #(http/ring-handler (create-template) (legacy-http/memory-sessions-store) %)
         ordinary (make-handler {})
         prefer-sse (make-handler {:prefer-sse? true})
         string-token-serde (charred/serde {:key-fn (fn [key] (if (= "progressToken" key) key (keyword key)))})
         string-token (http/ring-handler (doto (create-template) (swap! assoc ::mcp/serde string-token-serde))
-                                        (http/memory-sessions-store) {})
+                                        (legacy-http/memory-sessions-store) {})
         call (fn [handler accept method metadata]
                (handler {:request-method :post
                          :headers {"content-type" "Application/JSON; charset=utf-8"
@@ -268,12 +269,12 @@
         (server/add-tool template
                          (server/tool "context" "Inspect shared context" (server/obj-schema nil {} [])
                                       (fn [request _]
-                                        (let [client-name (get-in (mo/client-spec request) [:info :name])]
+                                        (let [client-name (get-in (c/client-spec request) [:clientInfo :name])]
                                           (swap! requests assoc client-name request)
                                           (deliver (get arrived client-name) true)
                                           (.thenApply release
                                                       (fn [_]
-                                                        (str (:counter (swap! (mo/context request) update :counter inc)))))))))
+                                                        (str (:counter (swap! (c/context request) update :counter inc)))))))))
         (swap! template assoc :counter 0)
         (let [calls (mapv (fn [client-name]
                             (future
@@ -286,19 +287,19 @@
           (try
             (is (= [true true] (mapv #(deref % 5000 ::timeout) (map arrived ["a" "b"]))))
             (is (= {:same-context? true
-                    :clients [{:info {:name "a"} :capabilities {:a {}} :protocol-version version}
-                              {:info {:name "b"} :capabilities {:b {}} :protocol-version version}]
+                    :clients [{:clientInfo {:name "a"} :capabilities {:a {}} :protocolVersion version}
+                              {:clientInfo {:name "b"} :capabilities {:b {}} :protocolVersion version}]
                     :methods [:post :post]
                     :request-data {}}
-                   {:same-context? (every? #(identical? template (mo/context %)) (vals @requests))
-                    :clients (mapv #(mo/client-spec (get @requests %)) ["a" "b"])
-                    :methods (mapv #(:request-method (mo/transport-meta (get @requests %))) ["a" "b"])
+                   {:same-context? (every? #(identical? template (c/context %)) (vals @requests))
+                    :clients (mapv #(c/client-spec (get @requests %)) ["a" "b"])
+                    :methods (mapv #(:request-method (c/transport-meta (get @requests %))) ["a" "b"])
                     :request-data (select-keys @template [::mcp/client-info ::mcp/client-capabilities
                                                           ::mcp/protocol-version ::mcp/log-level
                                                           ::mcp/send-to-client ::mcp/transport])}))
             ;; Existing request objects expose live context, while their client
             ;; information and transport metadata remain request-local.
-            (swap! (mo/context (get @requests "a")) assoc :counter 40)
+            (swap! (c/context (get @requests "a")) assoc :counter 40)
             (finally (.complete release nil)))
           (is (= {:results ["41" "42"] :counter 42}
                  {:results (sort (map #(get-in (body (deref % 5000 nil)) [:result :content 0 :text]) calls))
@@ -400,7 +401,7 @@
     (with-server [template async?]
       (server/add-tool template
                        (server/tool "ask" "Ask" (server/obj-schema nil {} [])
-                                    (fn [_ _] (mo/input-required {"answer" (mo/elicitation-input "Answer?" {:type "object"})}))))
+                                    (fn [_ _] (c/input-required {"answer" (c/elicitation-input "Answer?" {:type "object"})}))))
       (doseq [[method name params status code]
               [["nope/nope" nil {:_meta (assoc (meta*) :progressToken "t")} 404 -32601]
                ["tools/list" nil {:_meta {:progressToken "t" "io.modelcontextprotocol/protocolVersion" version}} 400 -32602]
@@ -449,7 +450,7 @@
    (server/tool "slow" "Slow" (server/obj-schema nil {} [])
                 (fn [ex _]
                   (when started (deliver started true))
-                  (deliver seen (deref (mo/req-cancelled-future ex) 5000 ::not-cancelled))
+                  (deliver seen (deref (c/cancelled-future ex) 5000 ::not-cancelled))
                   "finished"))))
 
 (def ^:private slow-req {:jsonrpc "2.0" :id 7 :method "tools/call" :params {:_meta (meta*) :name "slow" :arguments {}}})
@@ -480,7 +481,7 @@
         cancels (atom [])
         results [(CompletableFuture.) (CompletableFuture.)]
         responses [(promise) (promise)]
-        handler (http/ring-handler template (http/memory-sessions-store)
+        handler (http/ring-handler template (legacy-http/memory-sessions-store)
                                    {:register-cancel (fn [_ cancel] (swap! cancels conj cancel))})]
     (server/add-tool template
                      (server/tool "pending" "Pending" (server/obj-schema nil {} [])
@@ -502,7 +503,7 @@
                #(deliver response %)))
     ((first @cancels) "cancel first")
     (is (= ["cancel first" ::pending]
-           (mapv #(.getNow ^CompletableFuture (mo/req-cancelled-future %) ::pending) @requests)))
+           (mapv #(.getNow ^CompletableFuture (c/cancelled-future %) ::pending) @requests)))
     (doseq [[result value] (map vector results ["first" "second"])]
       (.complete ^CompletableFuture result value))
     (is (= {:first-status 202 :second {:id 1 :text "second"} :senders [nil nil]
@@ -510,18 +511,18 @@
            {:first-status (:status (deref (first responses) 1000 nil))
             :second (let [result (body (deref (second responses) 1000 nil))]
                       {:id (:id result) :text (get-in result [:result :content 0 :text])})
-            :senders (mapv mo/notification-sender @requests)
-            :cancellation-outcomes (mapv #(.getNow ^CompletableFuture (mo/req-cancelled-future %) ::pending)
+            :senders (mapv c/notification-sender @requests)
+            :cancellation-outcomes (mapv #(.getNow ^CompletableFuture (c/cancelled-future %) ::pending)
                                          @requests)}))))
 
 (deftest modern-json-without-register-cancel-has-no-cancellation-future-test
   (let [template (create-template)
         seen (atom [])
-        handler (http/ring-handler template (http/memory-sessions-store) {})]
+        handler (http/ring-handler template (legacy-http/memory-sessions-store) {})]
     (server/add-tool template
                      (server/tool "probe" "Probe" (server/obj-schema nil {} [])
                                   (fn [request _]
-                                    (swap! seen conj (some? (mo/req-cancelled-future request)))
+                                    (swap! seen conj (some? (c/cancelled-future request)))
                                     "ok")))
     (let [req (fn [accept]
                 {:request-method :post
@@ -612,7 +613,7 @@
                (handler req #(deliver async-status (:status %)) #(deliver async-status %))
                (= [405 405 expected-cleanups] [sync-status (deref async-status 1000 nil) @cleanups]))))
       {::mcp/supported-versions #{version}} nil []
-      {} (http/memory-sessions-store) [1234 1234]))
+      {} (legacy-http/memory-sessions-store) [1234 1234]))
   (testing "validates :sse-executor and :sse-buffer-size"
     (are [opts] (thrown? clojure.lang.ExceptionInfo
                          (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil opts))
@@ -622,7 +623,7 @@
       {:sse-buffer-size "64"})))
 
 (deftest async-ring-callback-contract-test
-  (let [handler (http/ring-handler (atom {}) (http/memory-sessions-store) {})
+  (let [handler (http/ring-handler (atom {}) (legacy-http/memory-sessions-store) {})
         req {:request-method :get :headers {"mcp-protocol-version" version}}]
     (testing "legacy cleanup errors reach raise before routing"
       (let [error (AssertionError. "Legacy cleanup failed")

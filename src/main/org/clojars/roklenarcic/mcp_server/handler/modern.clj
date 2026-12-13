@@ -2,13 +2,13 @@
   "Modern (MCP 2026-07-28) request handling.
 
   Every modern request carries its protocol version, client capabilities and
-   client info in `params._meta`. Dispatch receives the shared server context
-   atom and request-local transport metadata. User handlers receive a modern/Request exposing
-   the shared mutable server context atom (the server cannot send requests to the
-  client, handlers return modern/input-required instead).
+  client info in `params._meta`. Dispatch receives the shared server context
+  atom and request-local transport metadata. User handlers receive a `core/Request`
+  exposing the shared mutable server context atom (the server cannot send
+  requests to the client; handlers return `core/input-required` instead).
 
   This namespace provides the middleware that validates the per-request
-   `_meta`, installs the modern request constructor into req-meta,
+  `_meta`, installs the modern request constructor into req-meta,
   and decorates results (resultType, serverInfo, cache hints), and builds the
   modern dispatch table."
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
@@ -20,14 +20,13 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- request ----------------------------------------------------------------
 
 (defn create-exchange
-  "Creates a modern/Request."
+  "Creates an MCP 2026-07-28 `core/Request`."
   [rpc-session req-meta params]
   (let [session-map @rpc-session
         {:keys [_meta inputResponses requestState]} params
@@ -41,18 +40,20 @@
                (when sender
                  (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
-        transport-meta (dissoc req-meta ::mcp/exchange-fn
-                               ::mcp/send-to-client ::mcp/outbound-mailbox ::mcp/outbound-batch?
-                               ::mcp/cancelled-future ::mcp/cancel-request)]
-    (reify m/Request
+        transport-meta (rpc/sanitize-transport-meta req-meta)]
+    (reify c/Request
       (context [_] rpc-session)
       (transport-meta [_] transport-meta)
       (notification-sender [_] (when sender send))
       (request-meta [_] _meta)
+      (client-spec [_]
+        {:clientInfo (era/meta-get _meta era/meta-client-info)
+         :capabilities (era/meta-get _meta era/meta-client-capabilities)
+         :protocolVersion (era/meta-get _meta era/meta-protocol-version)})
       (input-responses [_] inputResponses)
       (request-state [_] requestState)
       (log-msg [_ level logger msg data]
-        (m/log-deprecation-warning)
+        (c/log-deprecation-warning)
         (h.logging/log-locally level logger msg data)
         (when (and (h.logging/loggable? server-level level)
                    (h.logging/loggable? client-level level))
@@ -61,7 +62,7 @@
         (boolean
          (when-let [token (era/meta-get _meta "progressToken")]
            (send "notifications/progress" (assoc msg :progressToken token)))))
-      (req-cancelled-future [_]
+      (cancelled-future [_]
         cancelled))))
 
 ;; --- result decoration ------------------------------------------------------
@@ -92,7 +93,7 @@
   [result rpc-session _meta]
   (let [server-info (mcp/server-info @rpc-session)
         client-capabilities (era/meta-get _meta era/meta-client-capabilities)]
-    (-> (if (m/input-required? result)
+    (-> (if (c/input-required? result)
           (input-required/input-required->result client-capabilities result)
           result)
         remap-error

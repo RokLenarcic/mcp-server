@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -164,7 +165,7 @@
       (let [template (doto (server/make-session (server/server-info "Fanout" "1" nil) (json/serde {}) {})
                        (server/set-resources-handler (lookup/lookup-map true))
                        (server/add-tool (server/tool "t0" "d" (server/obj-schema nil {} []) (fn [_ _] "x"))))
-            handler (http/ring-handler template (http/memory-sessions-store)
+            handler (http/ring-handler template (legacy-http/memory-sessions-store)
                                        {:sse-executor executor :sse-buffer-size 2 :sse-keep-alive-ms 0})
             listen-req (fn [id]
                          {:request-method :post
@@ -251,7 +252,7 @@
     (try
       (server/set-resources-handler template (lookup/lookup-map true))
       (server/add-tool template (server/tool "t0" "d" (server/obj-schema nil {} []) (fn [_ _] "x")))
-      (let [handler (http/ring-handler template (http/memory-sessions-store)
+      (let [handler (http/ring-handler template (legacy-http/memory-sessions-store)
                                        {:sse-keep-alive-ms 0
                                         :sse-executor executor
                                         :sse-buffer-size 8})
@@ -402,7 +403,7 @@
     (let [failure (ex-info "Response preparation failed" {})
           result (CompletableFuture.)
           callbacks (atom [])
-          handler (http/ring-handler (atom {}) (http/memory-sessions-store) {})]
+          handler (http/ring-handler (atom {}) (legacy-http/memory-sessions-store) {})]
       (when already-failed? (.completeExceptionally result failure))
       (with-redefs [http/handle-common (fn [& _] result)]
         (handler {} #(swap! callbacks conj [:respond %])

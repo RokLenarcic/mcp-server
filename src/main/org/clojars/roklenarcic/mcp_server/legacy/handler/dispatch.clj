@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch
   "Builds the legacy (initialize handshake) dispatch table."
-  (:require [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
+  (:require [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as logging]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as resources]
@@ -36,6 +37,6 @@
                                      logging/wrap-logging-enabled
                                      client/wrap-check-init)
                                  :request]
-             "notifications/roots/list_changed" [client/handle-changed-root :notification]
+             "notifications/roots/list_changed" [legacy/handle-changed-root :notification]
              "notifications/progress" [client/handle-progress :notification])
       init/add-init-handlers))

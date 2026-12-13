@@ -2,36 +2,26 @@
   "Functionality shared by handlers of both protocol eras.
 
   Shared handlers (tools, prompts, resources, completions) don't know which
-   protocol era they're serving. The era's dispatch middleware installs the
-   request constructor in req-meta under ::mcp/exchange-fn, a function of
-   [rpc-session req-meta params]. When absent, the legacy constructor is used.
+  protocol era they're serving. The era's dispatch middleware installs the
+  request constructor in req-meta under ::mcp/exchange-fn, a function of
+  [rpc-session req-meta params]. When absent, the legacy constructor is used.
 
-  User handlers receive a core/RequestExchange under the legacy era and a
-  modern/Request under the modern era. The two are deliberately not unified;
-  handlers that serve both eras check which one they got with
-   core/legacy-exchange?."
+  User handlers always receive a `core/Request`. Under the legacy era the
+  request object also implements `legacy/LegacyExchange`; check
+  `legacy/legacy-exchange?` when calling legacy server-to-client RPC."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
-            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn exchange
-  "Creates the exchange for the request, appropriate for its protocol era:
-   a core/RequestExchange (legacy) or a modern/Request (modern)."
+  "Creates the `core/Request` for the incoming request, appropriate for its
+   protocol era (also implementing `legacy/LegacyExchange` under legacy eras)."
   [rpc-session req-meta params]
-  ((or (::mcp/exchange-fn req-meta) l.client/create-req-session) rpc-session req-meta params))
-
-(defn exchange-session
-  "Returns the session/context atom from either a legacy RequestExchange or a
-   modern Request, or nil otherwise."
-  [exchange]
-  (cond
-    (c/legacy-exchange? exchange) (c/get-session exchange)
-    (satisfies? m/Request exchange) (m/context exchange)))
+  ((or (::mcp/exchange-fn req-meta) legacy/create-req-session) rpc-session req-meta params))
 
 (defn paginated-list
   "Sorts `items` by `:name`, paginates using the session's configured page size,
@@ -45,19 +35,19 @@
       (?assoc {result-key (:items res)} :nextCursor (:nextCursor res)))))
 
 (defn- reject-input-required [result]
-  (if (m/input-required? result)
+  (if (c/input-required? result)
     (c/internal-error nil "input-required is only supported under MCP 2026-07-28")
     result))
 
 (defn invoke
-  "Invokes a user handler via `call` (fn [exchange] result).
+  "Invokes a user handler via `call` (fn [request] result).
 
-   Returns the result (possibly a CompletableFuture). Under the modern era an
+   Returns the result (possibly a CompletableFuture). Under MCP 2026-07-28 an
    input-required result is returned as-is (converted to the wire by the era
    middleware); under the legacy era it is turned into an internal error."
   ([request call]
    (let [result (call request)]
-     (if (c/legacy-exchange? request)
+     (if (legacy/legacy-exchange? request)
        (papply result reject-input-required)
        result)))
   ([rpc-session req-meta params call]

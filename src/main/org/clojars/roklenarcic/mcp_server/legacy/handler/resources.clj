@@ -8,7 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.resources :as h.resources]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply pcompose]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -39,7 +39,7 @@
       (c/invalid-params "Param 'uri' needs to be a string.")
 
       :else
-      (let [exchange (client/create-req-session rpc-session req-meta params)]
+      (let [exchange (legacy/create-req-session rpc-session req-meta params)]
         (pcompose (res/get-resource resources exchange uri)
                   (fn [res]
                     (cond
@@ -68,7 +68,7 @@
 
       :else
       (do (log/debug "Unsubscribing from resource:" uri)
-          (papply (res/unsubscribe resources (client/create-req-session rpc-session req-meta params) uri)
+          (papply (res/unsubscribe resources (legacy/create-req-session rpc-session req-meta params) uri)
                   subscription-result)))))
 
 (defn notify-changed
@@ -80,13 +80,13 @@
    - uri: URI of the resource that changed"
   [rpc-session uri]
   (let [resources (h.resources/resources' rpc-session)
-        exchange (client/create-req-session rpc-session nil nil)]
+        exchange (legacy/create-req-session rpc-session nil nil)]
     (when (and resources
                (res/supports-subscriptions? resources)
                (::mcp/initialized? @rpc-session)
                (res/subscribed? resources exchange uri))
       (log/debug "Sending resource change notification for:" uri)
-      (rpc/send-notification (c/get-session exchange) "notifications/resources/updated" {:uri uri}))))
+      (rpc/send-notification (c/context exchange) "notifications/resources/updated" {:uri uri}))))
 
 (defn notify-changed-list
   "Notifies the client that the resource list changed, when the session is

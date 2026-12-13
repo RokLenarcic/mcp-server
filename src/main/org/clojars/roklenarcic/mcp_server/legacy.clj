@@ -1,0 +1,233 @@
+(ns org.clojars.roklenarcic.mcp-server.legacy
+  "API for legacy MCP protocol versions (2025-11-25 and earlier) and deprecated
+   SEP-2577 sampling/roots helpers.
+
+   Legacy handlers receive a request object that implements both `core/Request`
+   (for era-neutral operations: context, transport-meta, request-meta,
+   client-spec, report-progress, cancelled-future, log-msg, notification-sender)
+   and `LegacyExchange` (for server-to-client RPC: sampling, elicitation,
+   elicitation-url, list-roots).
+
+   For legacy HTTP session storage, see `org.clojars.roklenarcic.mcp-server.legacy.server.http`."
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
+            [org.clojars.roklenarcic.mcp-server.util :refer [map-of]])
+  (:import (java.util.concurrent CompletableFuture)))
+
+(def ^:private sep-2577
+  "deprecated in MCP 2026-07-28 by SEP-2577, eligible for removal in the first revision on or after 2027-07-28")
+
+(defprotocol LegacyExchange
+  "Server-to-client RPC operations available only on legacy (2025-11-25 and
+   earlier) session exchanges. Legacy exchanges also implement `core/Request`.
+
+   Use `legacy-exchange?` to check whether a handler's request supports these
+   operations."
+  (^CompletableFuture list-roots [this] [this progress-callback]
+    "Lists the client's root directories/URIs.
+
+     If progress-callback is supplied, it will be called when client reports progress.
+
+     Returns a CompletableFuture containing a vector of root objects. If the
+     client supports roots list-change notifications, the request is shared
+     and cancelling this future only cancels the caller's wait.")
+  (^CompletableFuture sampling [this sampling-request] [this sampling-request progress-callback]
+    "Requests the client to perform LLM sampling/completion.
+     Returns CompletableFuture with result, or nil if client doesn't support sampling.
+
+     If progress-callback is supplied, it will be called when client reports progress.
+
+     sampling-request should be created with the sampling-request function.")
+  (^CompletableFuture elicitation [this message json-schema] [this message json-schema progress-callback]
+    "Requests structured input from the user via the client (MCP elicitation/create, form mode).
+     Returns CompletableFuture with result, or nil if client doesn't support form-mode elicitation.
+
+     Parameters:
+     - message: human-readable prompt presented to the user
+     - json-schema: JSON Schema (a map) describing the expected response shape;
+       MCP restricts this to a flat object schema with primitive properties
+
+     If progress-callback is supplied, it will be called when client reports progress.")
+  (^CompletableFuture elicitation-url [this message url elicitation-id]
+    [this message url elicitation-id progress-callback]
+    "Requests the client to open a URL for out-of-band interaction (MCP 2025-11-25 URL mode elicitation).
+     Returns CompletableFuture with result, or nil if client doesn't support URL-mode elicitation.
+
+     Parameters:
+     - message: human-readable message explaining why the interaction is needed
+     - url: the URL that the user should navigate to
+     - elicitation-id: a unique identifier for the elicitation
+
+     If progress-callback is supplied, it will be called when client reports progress."))
+
+(defn legacy-exchange?
+  "True if x is a legacy exchange implementing `LegacyExchange`, false otherwise
+   (e.g. an MCP 2026-07-28 Request)."
+  [x]
+  (satisfies? LegacyExchange x))
+
+(defn- when-client-capability [rpc-session cap-path f]
+  (when (era/has-capability? (::mcp/client-capabilities @rpc-session) cap-path)
+    (f)))
+
+(defn create-req-session
+  "Creates a legacy exchange object implementing both `core/Request` and
+   `LegacyExchange` from a session atom.
+
+   Parameters:
+   - rpc-session: the session atom
+   - req-meta: request metadata, including `mcp/request-id` if available
+   - params: the parsed request params; :_meta is exposed through `core/request-meta`."
+  [rpc-session req-meta params]
+  (let [cancelled (some-> (rpc/cancelled-future req-meta) .copy)
+        transport-meta (rpc/sanitize-transport-meta req-meta)
+        _meta (:_meta params)]
+    (reify
+      c/Request
+      (context [_] rpc-session)
+      (transport-meta [_] transport-meta)
+      (notification-sender [_]
+        (when (::mcp/send-to-client @rpc-session)
+          (fn [method notif-params]
+            (rpc/send-notification rpc-session method notif-params)
+            true)))
+      (request-meta [_] _meta)
+      (client-spec [_]
+        (let [{::mcp/keys [client-info client-capabilities protocol-version]} @rpc-session]
+          {:clientInfo client-info
+           :capabilities client-capabilities
+           :protocolVersion protocol-version}))
+      (input-responses [_] nil)
+      (request-state [_] nil)
+      (log-msg [_ level logger msg data]
+        (l.logging/do-log rpc-session level logger msg data))
+      (report-progress [_ msg]
+        (l.client/notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))
+      (cancelled-future [_]
+        cancelled)
+
+      LegacyExchange
+      (list-roots [_] (l.client/list-roots rpc-session nil))
+      (list-roots [_ progress-callback] (l.client/list-roots rpc-session progress-callback))
+      (sampling [this req] (sampling this req nil))
+      (sampling [_ req progress-callback]
+        (when (-> @rpc-session ::mcp/client-capabilities :sampling)
+          (l.client/do-sampling rpc-session req progress-callback)))
+      (elicitation [this message json-schema] (elicitation this message json-schema nil))
+      (elicitation [_ message json-schema progress-callback]
+        (when-client-capability rpc-session [:elicitation :form]
+                                #(l.client/do-elicitation rpc-session message json-schema progress-callback)))
+      (elicitation-url [this message url elicitation-id]
+        (elicitation-url this message url elicitation-id nil))
+      (elicitation-url [_ message url elicitation-id progress-callback]
+        (when-client-capability rpc-session [:elicitation :url]
+                                #(l.client/do-elicitation-url rpc-session message url elicitation-id progress-callback))))))
+
+(defn exchange
+  "Creates a legacy session-level exchange (implementing `core/Request` and
+   `LegacyExchange`) for background client communication (logging, roots,
+   sampling, elicitation) outside a handler.
+
+   For stdio, supply the running server's session atom. For legacy HTTP,
+   supply the actual live client session, not the server template. The session
+   must have a transport sender installed for client communication.
+
+   This does not represent an inbound request: it has no request params or
+   progress token. Cancellation tracking is unavailable unless `req-meta`
+   supplies `::mcp/cancelled-future`. Inside handlers, use the supplied request."
+  ([session] (exchange session nil))
+  ([session req-meta] (create-req-session session req-meta {})))
+
+(defn notify-elicitation-complete
+  "Sends notifications/elicitation/complete to the client (MCP 2025-11-25,
+   legacy sessions only; removed in 2026-07-28).
+
+   Call this when an out-of-band URL-mode elicitation interaction completes on
+   the server side, to inform the client that it may retry the original request.
+
+   Parameters:
+   - session: the session atom
+   - elicitation-id: the elicitationId from the original elicitation/create request"
+  [session elicitation-id]
+  (rpc/send-notification session "notifications/elicitation/complete"
+                         {:elicitationId elicitation-id}))
+
+(defn set-roots-changed-callback
+  "Sets (or unsets if nil) a callback that is called whenever a legacy client's
+   roots change.
+
+   Parameters:
+   - session: the session atom
+   - callback: function (fn [exchange] ...) to call on root changes, or nil to unset
+
+   Returns the session atom."
+  [session callback]
+  (if callback
+    (do (log/info "Setting roots changed callback")
+        (swap! session update mcp/handlers assoc :roots-changed-callback callback))
+    (do (log/info "Unsetting roots changed callback")
+        (swap! session update mcp/handlers dissoc :roots-changed-callback)))
+  session)
+
+(def handle-changed-root
+  "Handler for root change notifications from a legacy client."
+  (l.client/wrap-check-init
+   (fn [rpc-session req-meta params]
+     (log/debug "Client reported root directory changes")
+     (swap! rpc-session dissoc ::mcp/roots)
+     (when-let [cb (-> @rpc-session mcp/handlers :roots-changed-callback)]
+       (cb (create-req-session rpc-session req-meta params)))
+     nil)))
+
+;; --- Sampling & deprecated SEP-2577 MRTR input constructors --------------
+
+(defn model-preferences
+  "Create model preferences for a sampling request.
+
+   Parameters:
+   - hints: vector of model hints (e.g., [{:name \"claude-3-sonnet\"}])
+   - intelligence-priority: priority for intelligence vs speed (double)
+   - speed-priority: priority for speed vs intelligence (double)"
+  [hints intelligence-priority speed-priority]
+  (map-of hints intelligence-priority speed-priority))
+
+(defn sampling-request
+  "Create a sampling request for LLM completion.
+
+   Parameters:
+   - messages: one or more message maps, content block maps, or strings
+   - model-preferences: map created by model-preferences function
+   - system-prompt: string containing the system prompt
+   - max-tokens: maximum number of tokens to generate"
+  [messages model-preferences system-prompt max-tokens]
+  (map-of messages model-preferences system-prompt max-tokens))
+
+(defn sampling-input
+  "DEPRECATED: Sampling is deprecated in MCP 2026-07-28 (SEP-2577). Integrate
+   with LLM provider APIs directly instead.
+
+   Create a sampling input request for use with `core/input-required`.
+
+   Parameters:
+   - sampling-request: map created with `sampling-request`"
+  {:deprecated "2026-07-28"}
+  [sampling-request]
+  (c/warn-deprecated ::sampling (str "Sampling is " sep-2577 ". Integrate with LLM provider APIs directly instead."))
+  (c/->InputRequest "sampling/createMessage" (content/sampling-params sampling-request)))
+
+(defn roots-input
+  "DEPRECATED: Roots are deprecated in MCP 2026-07-28 (SEP-2577). Pass
+   directories or files via tool parameters, resource URIs or server
+   configuration instead.
+
+   Create a roots/list input request for use with `core/input-required`."
+  {:deprecated "2026-07-28"}
+  []
+  (c/warn-deprecated ::roots (str "Roots are " sep-2577 ". Pass directories or files via tool parameters, resource URIs or server configuration instead."))
+  (c/->InputRequest "roots/list" nil))

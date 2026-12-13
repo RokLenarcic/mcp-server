@@ -42,6 +42,18 @@
   [^CompletableFuture fut]
   (boolean (and fut (.isDone fut))))
 
+(defn sanitize-transport-meta
+  "Strips internal library transport keys from `req-meta` before exposing it to
+   handlers via `core/transport-meta`."
+  [req-meta]
+  (dissoc (or req-meta {})
+          ::mcp/exchange-fn
+          ::mcp/send-to-client
+          ::mcp/outbound-mailbox
+          ::mcp/outbound-batch?
+          ::mcp/cancelled-future
+          ::mcp/cancel-request))
+
 ;; --- Dispatch ---------------------------------------------------------------
 
 (defrecord Dispatch [legacy modern])

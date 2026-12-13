@@ -30,7 +30,7 @@ In 1-arity synchronous Ring mode, every open HTTP response pins a server worker 
 - **Modern `subscriptions/listen` pins a thread indefinitely.** `server/discover` advertises `listChanged` automatically whenever tools or prompts are registered, and `mcp/max-subscription-listeners` defaults to **`1024`**—far larger than typical sync Jetty thread pools (50–200 threads). Fifty open `subscriptions/listen` POSTs completely lock out a 50-thread synchronous server, starving health checks, `server/discover`, and tool calls.
   - **Staying sync?** Set `{mcp/max-subscription-listeners 0}` in `server/make-session` to reject `subscriptions/listen` with JSON-RPC `-32000` without blocking a thread.
   - **Need subscriptions?** Use an async Ring adapter (3-arity) or run your sync Ring adapter on JDK 21+ virtual threads (and cap downstream DB/CPU concurrency separately).
-- **Legacy POSTs waiting on client input.** Legacy POST responses block the Ring thread until the handler finishes. If a handler calls `core/elicitation` or `core/sampling`, a client that never responds pins a worker thread for `:client-req-timeout-ms` (default **120 s**).
+- **Legacy POSTs waiting on client input.** Legacy POST responses block the Ring thread until the handler finishes. If a handler calls `legacy/elicitation` or `legacy/sampling`, a client that never responds pins a worker thread for `:client-req-timeout-ms` (default **120 s**).
 - **Slowloris / slow-reader clients.** Slow POST body uploads (`parse-body` reads synchronously up to `:max-request-body-bytes`) and clients that stop reading responses pin worker threads until your HTTP server's read/write/idle timeouts fire.
 
 ### 2. Modern HTTP SSE with `:sse-executor nil` (Default) — Shared Keep-Alive & Fan-Out Stalls
@@ -52,12 +52,12 @@ With `:sse-executor nil`:
 ### 4. Stdio (`server/streams`)
 
 - **Head-of-line blocking:** `streams/run` reads one line at a time on a single loop. While a synchronous handler runs, `notifications/cancelled` cannot be read.
-- **Self-deadlock on legacy client requests:** Never deref `@(core/elicitation ...)`, `@(core/sampling ...)`, or `@(core/list-roots ...)` inside a synchronous stdio handler—the read loop is the only thread reading the client's reply, so it will deadlock until `:client-req-timeout-ms` (120 s). Compose on the returned `CompletableFuture` with `.thenApply` instead.
+- **Self-deadlock on legacy client requests:** Never deref `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or `@(legacy/list-roots ...)` inside a synchronous stdio handler—the read loop is the only thread reading the client's reply, so it will deadlock until `:client-req-timeout-ms` (120 s). Compose on the returned `CompletableFuture` with `.thenApply` instead.
 - **Socket-backed streams:** `:max-line-bytes` defaults to `nil` (unlimited). Always set `:max-line-bytes` if feeding `streams/run` from an untrusted socket or pipe.
 
 ### 5. Legacy HTTP SSE (`legacy/server/sse`)
 
-- Each legacy session holds its `send-mutex` across blocking `OutputStream.write`/`.flush`. Broadcasting across all sessions (for example, iterating `http/all-sessions` to add a tool) blocks on any stalled client's socket write.
+- Each legacy session holds its `send-mutex` across blocking `OutputStream.write`/`.flush`. Broadcasting across all sessions (for example, iterating `legacy.server.http/all-sessions` to add a tool) blocks on any stalled client's socket write.
 
 ---
 
@@ -82,19 +82,19 @@ Apply these regardless of whether you run sync or async:
 
 1. **Disable legacy versions if you only serve modern clients.**
    - `server/make-session` enables both modern and legacy versions by default. Pass `{mcp/supported-versions #{"2026-07-28"}}` and `nil` as the session store to `http/ring-handler` to eliminate stateful legacy sessions entirely.
-   - If you must serve legacy HTTP clients, configure `http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout-ms`, default 30 minutes; `:init-timeout-ms`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
+   - If you must serve legacy HTTP clients, configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout-ms`, default 30 minutes; `:init-timeout-ms`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
 2. **Tighten payload and output size limits.**
    - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).
    - Set `mcp/max-content-stream-bytes` if tools, prompts, or resources return `InputStream`s (defaults to `nil`, unbounded, and base64 encoding expands raw bytes by ~33%).
    - Enable cursor pagination with `server/set-page-size` when exposing large tool, prompt, or resource catalogs to prevent response amplification.
 3. **Guard global caps against single-tenant exhaustion.**
-   - `mcp/max-subscription-listeners` (default `1024`) is server-wide across all clients. Use `(server/subscription-listeners (modern/context request))` inside `mcp/on-subscribe` (reading verified identity from `modern/transport-meta`) to enforce per-principal caps so one user cannot claim every slot:
+   - `mcp/max-subscription-listeners` (default `1024`) is server-wide across all clients. Use `(server/subscription-listeners (core/context request))` inside `mcp/on-subscribe` (reading verified identity from `core/transport-meta`) to enforce per-principal caps so one user cannot claim every slot:
      ```clojure
      {mcp/on-subscribe
       (fn [request accepted]
-        (let [uid (:id (::principal (modern/transport-meta request)))
-              active (count (filter #(= uid (:id (::principal (modern/transport-meta (:request %)))))
-                                    (server/subscription-listeners (modern/context request))))]
+        (let [uid (:id (::principal (core/transport-meta request)))
+              active (count (filter #(= uid (:id (::principal (core/transport-meta (:request %)))))
+                                    (server/subscription-listeners (core/context request))))]
           (if (>= active 5)
             (core/->JSONRPCError -32000 "Per-user subscription limit reached" {:limit 5})
             accepted)))}
@@ -113,10 +113,10 @@ Apply these regardless of whether you run sync or async:
             (httpkit/on-close ch (fn [_status] (cancel "Client disconnected")))))}
        ```
      - Standard `ring-jetty-adapter` does not expose `HttpServletRequest` or a disconnect callback in the Ring request map, so plain JSON responses cannot detect disconnects there. For slow modern tools on `ring-jetty-adapter`, enable `:prefer-sse? true` (alongside `:sse-executor`) so MCP-compliant clients receive SSE responses and periodic keep-alive writes (`:sse-keep-alive-ms`) detect disconnects automatically.
-   - **Cooperate with cancellation and time out downstream I/O:** Detecting a disconnect does nothing unless your handler observes `modern/req-cancelled-future` (or `core/req-cancelled-future`) to stop work—for example, propagating cancellation to an interruptible downstream future or checking `(.isDone cancelled)` between steps:
+   - **Cooperate with cancellation and time out downstream I/O:** Detecting a disconnect does nothing unless your handler observes `core/cancelled-future` to stop work—for example, propagating cancellation to an interruptible downstream future or checking `(.isDone cancelled)` between steps:
      ```clojure
      (defn search-tool [request {:keys [query]}]
-       (let [cancelled (modern/req-cancelled-future request)
+       (let [cancelled (core/cancelled-future request)
              work (start-cancellable-query query {:timeout-ms 10000})]
          (when cancelled
            (.thenAccept cancelled (fn [_] (.cancel work true))))

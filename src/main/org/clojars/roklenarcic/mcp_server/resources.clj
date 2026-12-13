@@ -12,7 +12,8 @@
    - Support subscriptions for change notifications
    - Handle resource lifecycle management
 
-   Listing and lookup receive a legacy RequestExchange or a modern Request.
+   Listing and lookup receive a `core/Request` (which also implements
+   `legacy/LegacyExchange` under legacy sessions).
    The subscribe, unsubscribe and subscribed? methods are currently used only
    for legacy subscriptions. Modern subscriptions/listen uses
    supports-subscriptions? to advertise support and tracks accepted URIs in the
@@ -44,7 +45,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: legacy RequestExchange or modern Request for accessing client context
+     - exchange: `core/Request` for accessing client context
      - cursor: optional pagination cursor (string or nil)
      
       Returns a map, JSONRPCError, or CompletableFuture of either. A result
@@ -62,7 +63,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: legacy RequestExchange or modern Request for accessing client context
+     - exchange: `core/Request` for accessing client context
      - uri: string URI of the requested resource
      
      Returns a resource description map with an additional :handler key,
@@ -78,7 +79,7 @@
      
      Parameters:
      - this: the resource provider instance  
-     - exchange: RequestExchange object for accessing client context
+     - exchange: legacy `core/Request` for accessing client context
      - uri: string URI of the resource to subscribe to
      
      This method should track the subscription internally and ensure that
@@ -92,7 +93,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: RequestExchange object for accessing client context  
+     - exchange: legacy `core/Request` for accessing client context  
      - uri: string URI of the resource to unsubscribe from
      
      This method should remove the subscription tracking and stop sending
@@ -106,7 +107,7 @@
      
      Parameters:
      - this: the resource provider instance
-     - exchange: RequestExchange object for accessing client context
+     - exchange: legacy `core/Request` for accessing client context
      - uri: string URI to check subscription status for
      
      Returns true if the client is subscribed to notifications for this

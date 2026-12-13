@@ -41,20 +41,6 @@
            (java.util.concurrent CancellationException CompletableFuture Executor ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory TimeUnit)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-;; --- legacy session store API (re-exported) --------------------------------
-
-(def Sessions
-  "Storage protocol for legacy HTTP transport sessions, see legacy.server.http/Sessions."
-  l.http/Sessions)
-
-(def get-session l.http/get-session)
-(def delete-session l.http/delete-session)
-(def add-session l.http/add-session)
-(def all-sessions l.http/all-sessions)
-(def memory-sessions-store l.http/memory-sessions-store)
-(def cleanup-sessions! l.http/cleanup-sessions!)
-(def create-session l.http/create-session)
-
 ;; --- era routing -------------------------------------------------------------
 
 (defn legacy-request?

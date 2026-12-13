@@ -9,7 +9,6 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
@@ -371,7 +370,7 @@
 (deftest on-subscribe-admission-filtering-and-rejection-test
   (let [ctx (context {mcp/on-subscribe
                       (fn [req accepted]
-                        (case (:user (modern/transport-meta req))
+                        (case (:user (c/transport-meta req))
                           :banned (c/->JSONRPCError -32001 "Forbidden" nil)
                           :alice (update accepted "resourceSubscriptions"
                                          (fn [uris] (filterv #(= "file:///public" %) uris)))))})
@@ -400,7 +399,7 @@
   (let [decisions (atom {:alice :allow :bob :skip :carol :unsubscribe :dave :close})
         ctx (context {mcp/can-receive-event?
                       (fn [listener event]
-                        (let [user (:user (modern/transport-meta (:request listener)))]
+                        (let [user (:user (c/transport-meta (:request listener)))]
                           (if (= :secret (:visibility (:meta event)))
                             (get @decisions user :skip)
                             :allow)))})
@@ -482,11 +481,11 @@
     (server/notify-prompts-list-changed ctx)
     (server/notify-resources-list-changed ctx)
     ;; Surgical URI revocation removes file:///a for alice only without closing her stream
-    (server/unsubscribe-resource ctx #(= :alice (:user (modern/transport-meta (:request %)))) "file:///a")
+    (server/unsubscribe-resource ctx #(= :alice (:user (c/transport-meta (:request %)))) "file:///a")
     (server/notify-resource-changed ctx "file:///a")
     (server/notify-resource-changed ctx "file:///b")
     ;; Selective stream revocation closes bob only
-    (server/close-subscriptions ctx #(= :bob (:user (modern/transport-meta (:request %)))))
+    (server/close-subscriptions ctx #(= :bob (:user (c/transport-meta (:request %)))))
     (let [state-after-close {:bob-done? (.isDone ^CompletableFuture bob)
                              :alice-done? (.isDone ^CompletableFuture alice)
                              :active (count (subscriptions/listeners (::mcp/subscriptions @ctx)))}]
@@ -736,9 +735,9 @@
 (deftest subscription-listeners-and-per-user-cap-test
   (let [ctx (context {mcp/on-subscribe
                       (fn [request accepted]
-                        (let [user (:user (modern/transport-meta request))
-                              active (count (filter #(= user (:user (modern/transport-meta (:request %))))
-                                                    (server/subscription-listeners (modern/context request))))]
+                        (let [user (:user (c/transport-meta request))
+                              active (count (filter #(= user (:user (c/transport-meta (:request %))))
+                                                    (server/subscription-listeners (c/context request))))]
                           (if (>= active 1)
                             (c/->JSONRPCError -32000 "Per-user subscription limit reached" {:limit 1})
                             accepted)))})

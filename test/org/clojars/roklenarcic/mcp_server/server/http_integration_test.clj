@@ -11,6 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -31,7 +32,7 @@
 (defn start-test-server
   ([session-template] (start-test-server session-template {}))
   ([session-template {:keys [async?] :or {async? false}}]
-   (let [sessions (http/memory-sessions-store)
+   (let [sessions (legacy-http/memory-sessions-store)
          handler (http/ring-handler session-template sessions
                                     {:allowed-origins ["http://localhost:3000" "http://127.0.0.1:3000"]
                                      :client-req-timeout-ms 30000})
@@ -143,7 +144,7 @@
                                  "serverInfo" map?}
                        "id" 1}
                       (json/read-json (:body response))))
-          (is (some? (http/get-session (:sessions server-info) session-id))))
+          (is (some? (legacy-http/get-session (:sessions server-info) session-id))))
         (finally
           (stop-test-server server-info))))))
 
@@ -248,7 +249,7 @@
                                    (server/obj-schema "params" {} [])
                                    (fn [exchange _]
                                      (rpc/send-notification
-                                      (c/get-session exchange)
+                                      (c/context exchange)
                                       "notifications/message"
                                       {:level "info" :data "piggyback"})
                                      "ok"))
@@ -301,7 +302,7 @@ notification is sent."
                                 (fn [exchange params]
                                   (let [tag (:tag params)]
                                     (rpc/send-notification
-                                     (c/get-session exchange)
+                                     (c/context exchange)
                                      "notifications/message"
                                      {:level "info" :data tag})
                                     (.countDown latch)
@@ -464,7 +465,7 @@ before dispatch() is invoked."
         tool (server/tool "async-notify-then-reply" "Notify before completing"
                           (server/obj-schema nil {} [])
                           (fn [exchange _]
-                            (rpc/send-notification (c/get-session exchange)
+                            (rpc/send-notification (c/context exchange)
                                                    "notifications/message"
                                                    {:level "info" :data "starting"})
                             result))
@@ -569,7 +570,7 @@ before dispatch() is invoked."
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)
-          session (http/get-session (:sessions server-info) session-id)]
+          session (legacy-http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue two notifications while no SSE stream is attached.
         (rpc/send-notification (:session session) "notifications/message"
@@ -596,7 +597,7 @@ before dispatch() is invoked."
     (try
       (let [session-id (initialize-session server-info)
             headers {"Mcp-Session-Id" session-id}
-            session (:session (http/get-session sessions session-id))
+            session (:session (legacy-http/get-session sessions session-id))
             notify! #(rpc/send-notification session "notifications/message" {:level "info" :data %})]
         (notify! "queued")
         (let [response (get-request base-url headers {:as :stream})]
@@ -617,7 +618,7 @@ before dispatch() is invoked."
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)
-          session (http/get-session (:sessions server-info) session-id)]
+          session (legacy-http/get-session (:sessions server-info) session-id)]
       (try
         (let [fut (l.rpc/send-request (:session session) "sampling/createMessage"
                                       {:question "hi"} (fn [_]))
@@ -649,7 +650,7 @@ before dispatch() is invoked."
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-a-id (initialize-session server-info)
           session-b-id (initialize-session server-info)
-          session-a (http/get-session (:sessions server-info) session-a-id)]
+          session-a (legacy-http/get-session (:sessions server-info) session-a-id)]
       (try
         (let [fut-a (l.rpc/send-request (:session session-a) "sampling/createMessage"
                                         {:question "a"} (fn [_]))
@@ -684,7 +685,7 @@ before dispatch() is invoked."
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)
-          session (http/get-session (:sessions server-info) session-id)]
+          session (legacy-http/get-session (:sessions server-info) session-id)]
       (try
          ;; Queue three notifications before any SSE stream is attached.
         (rpc/send-notification (:session session) "notifications/message" {:level "info" :data "a"})
@@ -889,12 +890,12 @@ before dispatch() is invoked."
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
       (try
-        (is (some? (http/get-session (:sessions server-info) session-id)))
+        (is (some? (legacy-http/get-session (:sessions server-info) session-id)))
 
         (let [response (delete-request base-url {"Mcp-Session-Id" session-id})]
           (is (= 200 (:status response))))
 
-        (is (nil? (http/get-session (:sessions server-info) session-id)))
+        (is (nil? (legacy-http/get-session (:sessions server-info) session-id)))
         (finally
           (stop-test-server server-info))))))
 
@@ -915,7 +916,7 @@ before dispatch() is invoked."
                   :sessions 0}
                  {:status (:status response)
                   :session-id (get-in response [:headers "mcp-session-id"])
-                  :sessions (count (http/all-sessions (:sessions server-info)))}))
+                  :sessions (count (legacy-http/all-sessions (:sessions server-info)))}))
           (is (match? {"jsonrpc" "2.0"
                        "error" {"code" -32602 "message" "Invalid Params"}
                        "id" 1}
@@ -928,7 +929,7 @@ before dispatch() is invoked."
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)
-          session (http/get-session (:sessions server-info) session-id)
+          session (legacy-http/get-session (:sessions server-info) session-id)
           os (java.io.ByteArrayOutputStream.)]
       (try
          ;; Pretend an SSE stream is attached.
@@ -938,7 +939,7 @@ before dispatch() is invoked."
         (let [response (delete-request base-url {"Mcp-Session-Id" session-id})]
           (is (= 200 (:status response))))
 
-        (is (nil? (http/get-session (:sessions server-info) session-id))
+        (is (nil? (legacy-http/get-session (:sessions server-info) session-id))
             "Session removed from store")
         (is (nil? @(:os session))
             "Attached SSE stream is detached on DELETE")

@@ -15,7 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.modern :as mo]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -42,11 +42,11 @@
   []
   (server/tool "ask" "Asks for a name" (server/obj-schema nil {} [])
                (fn [ex _]
-                 (if-let [r (mo/input-responses ex)]
-                   (str "hello " (get-in r [:name :content :name]) " " (mo/request-state ex))
-                   (mo/input-required {"name" (mo/elicitation-input "Name?" {:type "object"
-                                                                             :properties {:name {:type "string"}}})}
-                                      "state-1")))))
+                 (if-let [r (c/input-responses ex)]
+                   (str "hello " (get-in r [:name :content :name]) " " (c/request-state ex))
+                   (c/input-required {"name" (c/elicitation-input "Name?" {:type "object"
+                                                                           :properties {:name {:type "string"}}})}
+                                     "state-1")))))
 
 (defn make-session
   ([] (make-session {}))
@@ -60,9 +60,9 @@
      (server/add-tool session (ask-tool))
      (server/add-tool session (server/tool "echo" "Echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
                                            (fn [ex {:keys [text]}]
-                                             (mo/log-msg ex :info "echo" "debugging" nil)
-                                             (mo/log-msg ex :debug "echo" "verbose" nil)
-                                             (mo/report-progress ex {:progress 1 :total 2})
+                                             (c/log-msg ex :info "echo" "debugging" nil)
+                                             (c/log-msg ex :debug "echo" "verbose" nil)
+                                             (c/report-progress ex {:progress 1 :total 2})
                                              text)))
      {:session session :sent sent :tracker (cancel/make-tracker)})))
 
@@ -179,7 +179,7 @@
         result {:resources [] :nextCursor "next"
                 :_meta {:example/trace "listed"}
                 :ttlMs 0 :cacheScope "private"}
-        input-required (mo/input-required nil "state")]
+        input-required (c/input-required nil "state")]
     (doseq [async? [false true]]
       (is (= {:result (-> result
                           (assoc :resultType "complete")
@@ -211,7 +211,7 @@
   (let [s (make-session)]
     (server/add-tool (:session s)
                      (server/tool "unknown-input" "d" (server/obj-schema nil {} [])
-                                  (fn [_ _] (mo/input-required {"input" (mo/->InputRequest "unknown/method" nil)}))))
+                                  (fn [_ _] (c/input-required {"input" (c/->InputRequest "unknown/method" nil)}))))
     (is (match? {:error {:code -32603
                          :data {:method "unknown/method"}}}
                 (call s {:id 1 :method "tools/call"
@@ -243,12 +243,12 @@
                                       (reset! resolved request)
                                       {:uri uri :handler (fn [read-request _]
                                                            (reset! same-request? (identical? request read-request))
-                                                           (CompletableFuture/completedFuture (mo/input-required nil "state")))})))
+                                                           (CompletableFuture/completedFuture (c/input-required nil "state")))})))
     (let [response (call s {:id 1 :method "resources/read"
                             :params {:_meta (meta*) :uri "test://resource"}})]
       (is (= {:same-request? true :modern? true :result-type "input_required" :state "state"}
              {:same-request? @same-request?
-              :modern? (not (c/legacy-exchange? @resolved))
+              :modern? (not (legacy/legacy-exchange? @resolved))
               :result-type (get-in response [:result :resultType])
               :state (get-in response [:result :requestState])})))))
 
@@ -257,11 +257,11 @@
     (server/add-tool (:session s)
                      (server/tool "multi" "d" (server/obj-schema nil {} [])
                                   (fn [_ _]
-                                    (mo/input-required
-                                     {"s" (mo/sampling-input (mo/sampling-request [(mo/message :user (mo/text-content "Q?"))]
-                                                                                  nil "sys" 10))
-                                      "r" (mo/roots-input)
-                                      "u" (mo/elicitation-url-input "Log in" "https://example.com")}))))
+                                    (c/input-required
+                                     {"s" (legacy/sampling-input (legacy/sampling-request [(c/message :user (c/text-content "Q?"))]
+                                                                                          nil "sys" 10))
+                                      "r" (legacy/roots-input)
+                                      "u" (c/elicitation-url-input "Log in" "https://example.com")}))))
     (is (match? {:result {:resultType "input_required"
                           :inputRequests {:s {:method "sampling/createMessage"
                                               :params {:messages [{:role "user" :content {:type "text" :text "Q?"}}]
@@ -308,16 +308,16 @@
                      (server/tool "probe" "d" (server/obj-schema nil {} [])
                                   (fn [ex _]
                                     (deliver captured
-                                             {:legacy? (c/legacy-exchange? ex)
-                                              :server (some? (::mcp/handlers @(mo/context ex)))
-                                              :client (mo/client-spec ex)})
+                                             {:legacy? (legacy/legacy-exchange? ex)
+                                              :server (some? (::mcp/handlers @(c/context ex)))
+                                              :client (c/client-spec ex)})
                                     "ok")))
     (call s {:id 1 :method "tools/call" :params {:_meta (meta* {:sampling {}}) :name "probe" :arguments {}}})
     (is (match? {:legacy? false
                  :server true
-                 :client {:protocol-version version
+                 :client {:protocolVersion version
                           :capabilities {:sampling {}}
-                          :info {:name "c" :version "1"}}}
+                          :clientInfo {:name "c" :version "1"}}}
                 @captured))))
 
 (deftest resource-not-found-code-test
@@ -510,9 +510,9 @@
   (testing "a legacy handler returning input-required (sync or async) gets an internal error"
     (let [{:keys [server stdout stdin] :as srv} (test-in/create-server)]
       (server/add-tool server (server/tool "ask" "d" (server/obj-schema nil {} [])
-                                           (fn [_ _] (mo/input-required nil "s"))))
+                                           (fn [_ _] (c/input-required nil "s"))))
       (server/add-tool server (server/tool "ask-async" "d" (server/obj-schema nil {} [])
-                                           (fn [_ _] (CompletableFuture/completedFuture (mo/input-required nil "s")))))
+                                           (fn [_ _] (CompletableFuture/completedFuture (c/input-required nil "s")))))
       (test-in/initialize srv)
       (are [tool id] (match? {"id" id "error" {"code" -32603 "message" #"only supported under MCP 2026-07-28"}}
                              (do (test-in/print-req stdin "tools/call" {:name tool :arguments {}} id)
@@ -525,14 +525,14 @@
   (let [context (atom {})
         params {:_meta {"permission" "write"}}
         req-meta {::mcp/exchange-fn h.modern/create-exchange :permissions #{:write}}
-        input (mo/input-required nil "state")]
+        input (c/input-required nil "state")]
     (doseq [async? [false true]]
       (let [result (common/invoke context req-meta params
                                   (fn [request]
                                     (is (= {:context? true :permissions #{:write} :meta {"permission" "write"}}
-                                           {:context? (identical? context (mo/context request))
-                                            :permissions (:permissions (mo/transport-meta request))
-                                            :meta (mo/request-meta request)}))
+                                           {:context? (identical? context (c/context request))
+                                            :permissions (:permissions (c/transport-meta request))
+                                            :meta (c/request-meta request)}))
                                     (if async? (CompletableFuture/completedFuture input) input)))]
         (is (identical? input (if async? @result result)))))))
 
@@ -541,14 +541,14 @@
     (binding [log/*logger-factory* (impl/jul-factory)]
       (with-redefs [log/log* (fn [_ level _ msg] (swap! logged conj [level msg]))]
         (dotimes [_ 2]
-          (mo/warn-deprecated ::test-feature "feature is deprecated"))))
+          (c/warn-deprecated ::test-feature "feature is deprecated"))))
     (is (= [[:warn "feature is deprecated"]] @logged))))
 
 (deftest request-params-accessors-test
   (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {})
         params {:name "t" :arguments {:a 1} :_meta {"x/y" 1}
                 :inputResponses {:k {:action "accept"}} :requestState "st"}]
-    (testing "untracked request returns nil for req-cancelled-future"
+    (testing "untracked request returns nil for cancelled-future"
       (let [req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
                       ::mcp/cancel-request (fn [_ _])}
             r (h.modern/create-exchange session req-meta params)
@@ -560,12 +560,12 @@
                 :request-state "st"
                 :cancelled-fut nil
                 :explicit-nil nil}
-               {:transport-meta (mo/transport-meta r)
-                :_meta (mo/request-meta r)
-                :input-responses (mo/input-responses r)
-                :request-state (mo/request-state r)
-                :cancelled-fut (mo/req-cancelled-future r)
-                :explicit-nil (mo/req-cancelled-future explicit-nil)}))))
+               {:transport-meta (c/transport-meta r)
+                :_meta (c/request-meta r)
+                :input-responses (c/input-responses r)
+                :request-state (c/request-state r)
+                :cancelled-fut (c/cancelled-future r)
+                :explicit-nil (c/cancelled-future explicit-nil)}))))
     (testing "handlers observe cancellation through a copy and transport-meta hides the original"
       (let [cancelled (CompletableFuture.)
             req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
@@ -573,10 +573,10 @@
                       ::mcp/outbound-batch? true
                       ::mcp/cancelled-future cancelled}
             r (h.modern/create-exchange session req-meta params)
-            ^CompletableFuture copy (mo/req-cancelled-future r)
+            ^CompletableFuture copy (c/cancelled-future r)
             other (h.modern/create-exchange session req-meta params)
             seen (promise)]
-        (.thenAccept (mo/req-cancelled-future other) #(deliver seen %))
+        (.thenAccept (c/cancelled-future other) #(deliver seen %))
         (.complete copy "handler value")
         (.complete cancelled "client disconnected")
         (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
@@ -584,8 +584,8 @@
                 :handler-value "handler value"
                 :server-value "client disconnected"
                 :observed-value "client disconnected"}
-               {:transport-meta (mo/transport-meta r)
-                :same-copy? (identical? copy (mo/req-cancelled-future r))
+               {:transport-meta (c/transport-meta r)
+                :same-copy? (identical? copy (c/cancelled-future r))
                 :handler-value (.getNow copy ::pending)
                 :server-value (.getNow cancelled ::pending)
                 :observed-value (deref seen 1000 ::pending)}))))))
@@ -602,24 +602,23 @@
         notification (rpc/json-serialize (charred/serde {})
                                          {:jsonrpc "2.0" :method "notifications/progress"
                                           :params {:progressToken "t" :progress 1}})]
-    ((mo/notification-sender request) "notifications/progress" {:progressToken "t" :progress 1})
+    ((c/notification-sender request) "notifications/progress" {:progressToken "t" :progress 1})
     (is (= {:sent [notification] :no-channel nil}
-           {:sent @sent :no-channel (mo/notification-sender without-channel)}))
+           {:sent @sent :no-channel (c/notification-sender without-channel)}))
     (let [failure (ex-info "Send failed" {})
           failing (h.modern/create-exchange context {::mcp/send-to-client (fn [_] (throw failure))} {})]
       (is (identical? failure
-                      (try ((mo/notification-sender failing) "notifications/custom" {})
+                      (try ((c/notification-sender failing) "notifications/custom" {})
                            (catch Exception e e)))))))
 
 (deftest jsonrpc-error-reexport-test
   (is (= (c/->JSONRPCError -32099 "custom" {:a 1})
-         (mo/->JSONRPCError -32099 "custom" {:a 1})
-         (mo/map->JSONRPCError {:code -32099 :message "custom" :data {:a 1}}))))
+         (c/map->JSONRPCError {:code -32099 :message "custom" :data {:a 1}}))))
 
 (deftest legacy-exchange?-test
   (let [session (server/make-session (server/server-info "S" "1" nil) (charred/serde {}) {})]
-    (are [x expected] (= expected (c/legacy-exchange? x))
-      (server/exchange session) true
+    (are [x expected] (= expected (legacy/legacy-exchange? x))
+      (legacy/exchange session) true
       (h.modern/create-exchange session {} {}) false
       {} false
       nil false)))
@@ -642,8 +641,8 @@
     (server/add-tool session
                      (server/tool "increment" "Increment shared state" (server/obj-schema nil {} [])
                                   (fn [request _]
-                                    (swap! contexts conj (mo/context request))
-                                    (str (:counter (swap! (mo/context request) update :counter (fnil inc 0)))))))
+                                    (swap! contexts conj (c/context request))
+                                    (str (:counter (swap! (c/context request) update :counter (fnil inc 0)))))))
     (let [results (mapv (fn [id]
                           (get-in (call s {:id id :method "tools/call"
                                            :params {:_meta (meta*) :name "increment" :arguments {}}})

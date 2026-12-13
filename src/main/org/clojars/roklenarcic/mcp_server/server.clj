@@ -98,22 +98,6 @@
   [session prompt-name]
   (remove-handler! session :prompts "prompt" prompt-name))
 
-(defn set-roots-changed-callback
-  "Sets (or unsets if nil) a callback that is called whenever the client's roots change.
-   
-   Parameters:
-   - session: the session atom
-   - callback: function (fn [exchange] ...) to call on root changes, or nil to unset
-   
-   Returns the session atom."
-  [session callback]
-  (if callback
-    (do (log/info "Setting roots changed callback")
-        (swap! session update mcp/handlers assoc :roots-changed-callback callback))
-    (do (log/info "Unsetting roots changed callback")
-        (swap! session update mcp/handlers dissoc :roots-changed-callback)))
-  session)
-
 (defn add-resource-template
   "Add a resource template to a session.
 
@@ -540,38 +524,6 @@
    template, e.g. on shutdown."
   [session]
   (some-> (::mcp/subscriptions @session) h.subscriptions/close-all))
-
-(defn notify-elicitation-complete
-  "Sends notifications/elicitation/complete to the client (MCP 2025-11-25,
-   legacy sessions only; removed in 2026-07-28).
-
-   Call this when an out-of-band URL-mode elicitation interaction completes on the
-   server side, to inform the client that it may retry the original request.
-
-   Parameters:
-   - session: the session atom
-   - elicitation-id: the elicitationId from the original elicitation/create request"
-  [session elicitation-id]
-  (rpc/send-notification session "notifications/elicitation/complete"
-                         {:elicitationId elicitation-id}))
-
-(defn exchange
-  "Creates a legacy session-level RequestExchange for background client
-   communication (logging, roots, sampling, elicitation) outside a handler.
-
-   For stdio, supply the running server's session atom. For legacy HTTP,
-   supply the actual live client session, not the server template. The session
-   must have a transport sender installed for client communication.
-
-   This does not represent an inbound request: it has no request params or
-   progress token. Cancellation tracking is unavailable unless `req-meta`
-   supplies `::mcp/cancelled-future`. Inside handlers, use the supplied exchange.
-
-   It always creates a legacy exchange. For modern background resource
-   notifications use notify-resource-changed or notify-resources-list-changed
-   with the server context atom; these deliver through subscriptions."
-  ([session] (exchange session nil))
-  ([session req-meta] (l.client/create-req-session session req-meta {})))
 
 (defn server-info
   "Creates server information and capabilities configuration.

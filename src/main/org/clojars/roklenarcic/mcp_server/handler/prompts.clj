@@ -8,7 +8,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -75,7 +74,7 @@
    :description and :_meta keys."
   ([resp] (get-prompt-result resp nil))
   ([resp stream-limit]
-   (if (or (instance? JSONRPCError resp) (m/input-required? resp))
+   (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
      (let [envelope? (and (map? resp) (contains? resp :messages))
            messages (->messages resp)]

@@ -3,8 +3,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
+            [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
@@ -32,14 +32,14 @@
                      ["id" "title" "notes"]))
 
 (defn- melody-result [{:keys [id title notes]}]
-  (modern/tool-result (str title ": " (str/join " " notes))
-                      :structured {:id id :title title :notes (mapv #(hash-map :name % :hz (frequencies %)) notes)}))
+  (core/tool-result (str title ": " (str/join " " notes))
+                    :structured {:id id :title title :notes (mapv #(hash-map :name % :hz (frequencies %)) notes)}))
 
 (defn- next-melody [_ {:keys [id]}]
   ;; The iframe holds the selected phrase; the server only supplies the catalog.
   (if-some [index (first (keep-indexed #(when (= id (:id %2)) %1) melodies))]
     (melody-result (nth melodies (mod (inc index) (count melodies))))
-    (modern/invalid-params {:id id} "Unknown phrase ID")))
+    (core/invalid-params {:id id} "Unknown phrase ID")))
 
 (defn start []
   (let [file (io/file "target/apps-example/melody.html")]
@@ -51,7 +51,7 @@
                                        (json/serde {}) {})]
       (server/set-resources-handler session (lookup/lookup-map false))
       (lookup/add-resource session
-                           (modern/resource-desc ui-uri "melody" "Melody practice UI" apps/html-mime-type nil)
+                           (core/resource-desc ui-uri "melody" "Melody practice UI" apps/html-mime-type nil)
                            (fn [_ _] (apps/html-resource ui-uri html)))
       (server/add-tool session (server/tool "show_melody" "Open the melody practice app"
                                             (server/obj-schema nil {} [])

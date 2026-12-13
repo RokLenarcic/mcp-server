@@ -4,10 +4,10 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.analyzer.ast :as ast]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as handler]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
             [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
             [org.clojars.roklenarcic.mcp-server.mrtr.compiler :as compiler]
@@ -26,7 +26,7 @@
 (def schema {:type "object"})
 (defn input
   ([] (input "Answer?"))
-  ([message] (modern/elicitation-input message schema)))
+  ([message] (c/elicitation-input message schema)))
 
 (def default-operation {:method "tools/call" :name "test"})
 
@@ -55,7 +55,7 @@
   [handler args answers]
   (loop [r (resolved (handler (request) args)) answers (seq answers) rounds []]
     (cond
-      (not (modern/input-required? r)) {:rounds rounds :result r}
+      (not (c/input-required? r)) {:rounds rounds :result r}
       (> (count rounds) 1000) {:rounds rounds :result ::too-many-rounds}
       (nil? answers) {:rounds (conj rounds (set (keys (:input-requests r)))) :result ::pending}
       :else (recur (resolved (handler (request (:request-state r) (first answers)) ::retry-args))
@@ -837,7 +837,7 @@
             token (:request-state (wrapped (request) 1 2 3))]
         (is (= [:a 1 2 3] (wrapped (request token {:x :a}) ::retry))))
       (let [wrapped (mrtr/handler variadic-recur (make))]
-        (is (modern/input-required? (wrapped (request) 1 2 3))))
+        (is (c/input-required? (wrapped (request) 1 2 3))))
       (let [wrapped (mrtr/handler arities (make))
             r1 (wrapped (request))
             r2 (wrapped (request) 5)]
@@ -1069,7 +1069,7 @@
   (testing "mrtr/defn functions can be called directly"
     (is (= [[:value 6] [:value :none] true 120]
            [(pure-with-control-flow 4) (pure-with-control-flow 0)
-            (modern/input-required? (pure-with-control-flow 3)) (factorial 5)])))
+            (c/input-required? (pure-with-control-flow 3)) (factorial 5)])))
   (testing "a helper's suspension can be returned from the caller's tail"
     (check caller 1 [{:h :answer}] {:rounds [#{:h}] :result [:helper 8 :answer]})
     (check caller 0 [] {:rounds [] :result :none})))
@@ -1408,7 +1408,7 @@
 
 (deftest ordinary-results-pass-through-test
   (are [result] (= result ((mrtr/handler (fn [& _] result)) (request) nil))
-    nil false {:done true} (modern/input-required nil "application state"))
+    nil false {:done true} (c/input-required nil "application state"))
   (let [failure (ex-info "failure" {})]
     (is (identical? failure
                     (try @((mrtr/handler (fn [& _] (CompletableFuture/failedFuture failure))) (request) nil)
@@ -1421,7 +1421,7 @@
     (testing (name provider-name)
       (let [calls (atom 0)
             wrapped (mrtr/handler async-start (make)
-                                  (fn [r _] (swap! calls inc) {:principal (:principal (modern/transport-meta r))}))
+                                  (fn [r _] (swap! calls inc) {:principal (:principal (c/transport-meta r))}))
             metadata {::mcp/operation {:method "tools/call" :name "a"} :principal "alice"}
             r (resolved (wrapped (request nil nil metadata) 10))
             denied (mapv (fn [m] (try (wrapped (request (:request-state r) {} m) 999)
@@ -1686,7 +1686,7 @@
                   (eval source)
                   (let [after (analysis/registered-ids owner)
                         result (loop [r first-round remaining (seq answers)]
-                                 (if (and (modern/input-required? r) remaining)
+                                 (if (and (c/input-required? r) remaining)
                                    (recur (resumer (request (:request-state r) (first remaining)) ::retry)
                                           (next remaining))
                                    r))]
@@ -1819,16 +1819,16 @@
 ;; --- current-request --------------------------------------------------------------------
 
 (mrtr/defn current-request-flow [label]
-  (let [r1-round (:round (modern/transport-meta (mrtr/current-request)))
+  (let [r1-round (:round (c/transport-meta (mrtr/current-request)))
         {:keys [a]} (mrtr/=> {:a (input)})
-        r2-round (:round (modern/transport-meta (mrtr/current-request)))
+        r2-round (:round (c/transport-meta (mrtr/current-request)))
         {:keys [b]} (mrtr/=*> {:b (input)})
-        r3-round (:round (modern/transport-meta (mrtr/current-request)))]
+        r3-round (:round (c/transport-meta (mrtr/current-request)))]
     [label [r1-round r2-round r3-round] [a b]]))
 
 (mrtr/defn async-jump-current-request-helper []
   (mrtr/=> {:a (input)})
-  (:round (modern/transport-meta (mrtr/current-request))))
+  (:round (c/transport-meta (mrtr/current-request))))
 
 (mrtr/defn async-current-request-flow [mode]
   (case mode
@@ -1852,7 +1852,7 @@
      executor)
 
     :bound-fn
-    (let [f (bound-fn [] (:round (modern/transport-meta (mrtr/current-request))))]
+    (let [f (bound-fn [] (:round (c/transport-meta (mrtr/current-request))))]
       (CompletableFuture/supplyAsync (reify Supplier (get [_] (f))) executor))
 
     :with-request
@@ -1861,7 +1861,7 @@
        (reify Supplier
          (get [_]
            (mrtr/with-request req
-             (:round (modern/transport-meta (mrtr/current-request))))))
+             (:round (c/transport-meta (mrtr/current-request))))))
        executor))))
 
 (deftest current-request-test

@@ -2,11 +2,11 @@
   "Runtime for compiled MRTR functions. Keeps the namespace used by existing
    compiled code and continuation IDs. The compiler is loaded separately."
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.request-state :as state])
   (:import (java.util.concurrent CompletableFuture)
            (java.util.function Function)
-           (org.clojars.roklenarcic.mcp_server.modern InputRequest)))
+           (org.clojars.roklenarcic.mcp_server.core InputRequest)))
 
 ;; :entries maps a step id to its implementation (fn [captures values]).
 ;; :captures maps a portable step id to its diagnostic capture names.
@@ -78,8 +78,8 @@
 (defn suspend [id captures requests]
   (validate-input-requests! requests)
   (let [input-keys (mapv (fn [k] [(keyword? k) (wire-key k)]) (keys requests))]
-    (modern/input-required (not-empty requests)
-                           (->Continuation id captures input-keys))))
+    (c/input-required (not-empty requests)
+                      (->Continuation id captures input-keys))))
 
 (defn- portable-value! [capture path value]
   (let [visit #(portable-value! capture %1 %2)]
@@ -127,12 +127,12 @@
        (= (count input-keys) (count (set (map second input-keys))))))
 
 (def ^:dynamic *current-request*
-  "Dynamic var bound to the active round's modern/Request during an MRTR
+  "Dynamic var bound to the active round's core/Request during an MRTR
    handler invocation. Prefer `mrtr/current-request` and `mrtr/with-request`."
   nil)
 
 (defn current-request
-  "Returns the active round's modern/Request inside an MRTR handler invocation.
+  "Returns the active round's core/Request inside an MRTR handler invocation.
    Throws ex-info with :type :org.clojars.roklenarcic.mcp-server.mrtr/no-current-request
    when called outside an active invocation (or on a thread without binding conveyance)."
   []
@@ -155,7 +155,7 @@
                           (let [r (finish request provider state-binding value)]
                             (if (instance? CompletableFuture r) r (CompletableFuture/completedFuture r)))))))
 
-      (and (modern/input-required? result) (instance? Continuation (:request-state result)))
+      (and (c/input-required? result) (instance? Continuation (:request-state result)))
       (let [{:keys [id captures input-keys]} (:request-state result)]
         (assoc result :request-state
                (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys})))
@@ -163,7 +163,7 @@
       :else result)))
 
 (defn- require-operation! [request]
-  (let [operation (mcp/operation (modern/transport-meta request))]
+  (let [operation (mcp/operation (c/transport-meta request))]
     (when-not (and (map? operation) (string? (:method operation)))
       (throw (ex-info "MRTR handler requires ::mcp/operation metadata with :method on the request"
                       {:type :org.clojars.roklenarcic.mcp-server.mrtr/missing-operation
@@ -198,7 +198,7 @@
 
 (defn- run-mrtr-request [{:keys [f provider additional-binding]} request args responses]
   (let [operation (require-operation! request)
-        token (modern/request-state request)]
+        token (c/request-state request)]
     (binding [*current-request* request]
       (let [state-binding {:operation operation
                            :additional (when additional-binding (apply additional-binding request args))}
@@ -210,7 +210,7 @@
 (defn make-handler [f provider additional-binding]
   (let [ctx {:f f :provider provider :additional-binding additional-binding}]
     (fn [request & args]
-      (let [responses (modern/input-responses request)]
+      (let [responses (c/input-responses request)]
         (if (or (nil? responses) (map? responses))
           (run-mrtr-request ctx request args responses)
-          (modern/invalid-params "inputResponses must be an object or null"))))))
+          (c/invalid-params "inputResponses must be an object or null"))))))

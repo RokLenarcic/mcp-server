@@ -10,6 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
@@ -727,14 +728,14 @@
                    {"id" int? "jsonrpc" "2.0" "result" {"completion" {"values" ["G"]}}}]
                   (mapv json/read-json (line-seq stdout))))
       (is (= [{:arguments {:arg1 "v1"}} nil] @captured))))
-  (testing "Inbound request :_meta is exposed to handlers via core/request-_meta verbatim"
+  (testing "Inbound request :_meta is exposed to handlers via core/request-meta verbatim"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
           captured (atom [])
           tool (server/tool "echo-meta"
                             "Captures inbound :_meta"
                             (server/obj-schema "Args" {} [])
                             (fn [exchange _]
-                              (swap! captured conj (c/request-_meta exchange))
+                              (swap! captured conj (c/request-meta exchange))
                               "ok"))]
       (server/add-tool server tool)
       (test-in/initialize s)
@@ -744,7 +745,7 @@
                           :arguments {}
                           :_meta {:com.example/trace-id "abc-123"
                                   :other-key "v"}})
-      ;; Call without :_meta — request-_meta should return nil
+      ;; Call without :_meta — request-meta should return nil
       (test-in/print-req stdin "tools/call"
                          {:name "echo-meta"
                           :arguments {}})
@@ -764,7 +765,7 @@
                             "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (-> (c/list-roots exchange)
+                              (-> (legacy/list-roots exchange)
                                   (.thenApply (fn [roots]
                                                 (str "Here's your roots " roots))))))]
       (server/add-tool server tool)
@@ -790,8 +791,8 @@
                             "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (-> (c/list-roots exchange (fn [notif]
-                                                           (swap! callback-results conj notif)))
+                              (-> (legacy/list-roots exchange (fn [notif]
+                                                                (swap! callback-results conj notif)))
                                   (.thenApply (fn [roots] (str "Here's your roots " roots))))))]
       (server/add-tool server tool)
       (test-in/initialize s)
@@ -842,7 +843,7 @@
                             "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (.cancel (c/list-roots exchange) true)
+                              (.cancel (legacy/list-roots exchange) true)
                               "Whatever"))]
       (server/add-tool server tool)
       (test-in/initialize s)
@@ -882,12 +883,12 @@
 (deftest sampling-test
   (testing "Create message"
     (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
-          sreq (c/sampling-request "Hello" (c/model-preferences [{:name "claude-3"}] nil nil) nil nil)
+          sreq (legacy/sampling-request "Hello" (legacy/model-preferences [{:name "claude-3"}] nil nil) nil nil)
           tool (server/tool "Test"
                             "Desc"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (-> (c/sampling exchange sreq)
+                              (-> (legacy/sampling exchange sreq)
                                   (.thenApply (fn [sampling]
                                                 (str "Here's your sampling " sampling))))))]
       (server/add-tool server tool)
@@ -925,7 +926,7 @@
                             "Ask the user for their name"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (-> (c/elicitation exchange "Please provide your name" schema)
+                              (-> (legacy/elicitation exchange "Please provide your name" schema)
                                   (.thenApply (fn [resp]
                                                 (str "Got " resp))))))]
       (server/add-tool server tool)
@@ -958,7 +959,7 @@
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (reset! tool-result
-                                      (c/elicitation exchange "Please provide your name" {:type "object"}))
+                                      (legacy/elicitation exchange "Please provide your name" {:type "object"}))
                               "done"))]
       (server/add-tool server tool)
        ;; Initialize with capabilities that omit :elicitation
@@ -1149,7 +1150,7 @@
                                  "Tool that runs slowly and checks for cancellation"
                                  (server/obj-schema "Parameters" {} [])
                                  (fn [exchange arguments]
-                                   (.thenApply (c/req-cancelled-future exchange)
+                                   (.thenApply (c/cancelled-future exchange)
                                                #(deliver reason %))))]
 
       (server/add-tool server slow-tool)
@@ -1442,9 +1443,9 @@
     (with-open [_ stdin]
       (test-in/initialize s)
       (swap! server assoc ::mcp/roots (delay []))
-      (server/set-roots-changed-callback
+      (legacy/set-roots-changed-callback
        server (fn [exchange]
-                (deliver seen [(c/get-session exchange) (contains? @server ::mcp/roots)])))
+                (deliver seen [(c/context exchange) (contains? @server ::mcp/roots)])))
       (test-in/print-notif stdin "notifications/roots/list_changed" {})
       (is (= [server false] (deref seen 5000 ::timeout))))))
 
@@ -1452,7 +1453,7 @@
   (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
     (with-open [_ stdin]
       (test-in/initialize s)
-      (server/notify-elicitation-complete server "elicitation-123")
+      (legacy/notify-elicitation-complete server "elicitation-123")
       (.close stdin)
       (is (= [{"jsonrpc" "2.0" "method" "notifications/elicitation/complete"
                "params" {"elicitationId" "elicitation-123"}}]
@@ -1500,7 +1501,7 @@
                        (server/tool "needs-roots" "Blocks waiting for list-roots"
                                     (server/obj-schema nil {} [])
                                     (fn [ex _]
-                                      (let [roots (.get ^CompletableFuture (c/list-roots ex) 5 TimeUnit/SECONDS)]
+                                      (let [roots (.get ^CompletableFuture (legacy/list-roots ex) 5 TimeUnit/SECONDS)]
                                         (str "roots=" (count roots))))))
       (server/add-tool session
                        (server/tool "waits-cancel" "Blocks waiting for cancellation"
@@ -1508,7 +1509,7 @@
                                     (fn [ex _]
                                       (.countDown cancel-started)
                                       (deliver cancel-seen
-                                               (.get ^CompletableFuture (c/req-cancelled-future ex) 5 TimeUnit/SECONDS))
+                                               (.get ^CompletableFuture (c/cancelled-future ex) 5 TimeUnit/SECONDS))
                                       "should-be-suppressed")))
       (try
         ;; 1. Saturate the single worker thread with a handler waiting on :client-resp.
@@ -1845,10 +1846,10 @@
                             "Connect to external API"
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
-                              (-> (c/elicitation-url exchange
-                                                     "Please authorize access"
-                                                     "https://auth.example.com/connect"
-                                                     "elicit-123")
+                              (-> (legacy/elicitation-url exchange
+                                                          "Please authorize access"
+                                                          "https://auth.example.com/connect"
+                                                          "elicit-123")
                                   (.thenApply (fn [resp]
                                                 (str "Got " (:action resp)))))))]
       (server/add-tool server tool)
@@ -1880,7 +1881,7 @@
                             (server/obj-schema "D" {} [])
                             (fn [exchange _]
                               (reset! tool-result
-                                      (c/elicitation-url exchange "msg" "https://example.com" "id-1"))
+                                      (legacy/elicitation-url exchange "msg" "https://example.com" "id-1"))
                               "done"))]
       (server/add-tool server tool)
        ;; Initialize with only form-mode elicitation (no :url sub-key)

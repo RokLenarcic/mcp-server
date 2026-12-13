@@ -19,7 +19,7 @@ protocol's own field names, unconverted, in both directions.**
 {:name "lookup" :inputSchema schema :outputSchema out-schema
  :annotations {:readOnlyHint true}}
 (:stopReason sampling-result)
-(get-in (modern/client-spec request) [:capabilities :roots :listChanged])
+(get-in (core/client-spec request) [:capabilities :roots :listChanged])
 ```
 
 Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
@@ -27,7 +27,7 @@ Constructors (`server/tool`, `server/icon`, `server/server-info-ext`,
 `core/tool-result`, `core/prompt-result`, `core/resource-result`,
 `core/completion-result`, ...) return plain wire-shaped maps. Data received from
 the client (client info and
-capabilities, roots, sampling and elicitation results, `modern/input-responses`,
+capabilities, roots, sampling and elicitation results, `core/input-responses`,
 progress notifications, request `:_meta`) is returned exactly as sent. Application
 payloads (arguments, structured content, JSON Schema, `:_meta`) are never
 rewritten.
@@ -45,13 +45,15 @@ Changes from the previous release:
 
 - Requests are served under the legacy (2025-11-25, 2025-06-18) or modern
   (2026-07-28) era; see [Eras](../README.md#eras).
-  Legacy handlers receive a `core/RequestExchange`, modern handlers a
-  `modern/Request`. Use `core/legacy-exchange?` to support both.
-- `modern/context` returns the server context atom shared by all modern
-  requests. Request-local data is read via `modern/request-meta`,
-  `modern/transport-meta` and `modern/client-spec`.
-- Under the modern era handlers get client input by returning
-  `modern/input-required` (see [Multi Round-Trip Requests](../README.md#multi-round-trip-requests));
+  Handlers in both eras receive a unified `core/Request`. Legacy exchanges
+  additionally implement `legacy/LegacyExchange` (`org.clojars.roklenarcic.mcp-server.legacy`);
+  use `legacy/legacy-exchange?` when branching for legacy server-to-client RPC.
+- `core/context` returns the context atom (the shared server context atom under
+  2026-07-28, or the per-client session atom under legacy). Request-local data
+  is read via `core/request-meta`, `core/transport-meta`, and `core/client-spec`
+  (`{:clientInfo ... :capabilities ... :protocolVersion ...}`).
+- Under MCP 2026-07-28 handlers get client input by returning
+  `core/input-required` (see [Multi Round-Trip Requests](../README.md#multi-round-trip-requests));
   the server cannot send requests to the client.
 
 ## Dispatch and middleware
@@ -66,14 +68,14 @@ Changes from the previous release:
 
 ## Request cancellation
 
-`core/req-cancelled-future` and `modern/req-cancelled-future` complete with a
+`core/cancelled-future` completes with a
 cancellation reason when the request is cancelled (the server supplies a
-default if omitted), and remain uncompleted otherwise.
+default if omitted), and remains uncompleted otherwise.
 
-- They now return `nil` when cancellation is unavailable: out-of-band
+- It returns `nil` when cancellation is unavailable: out-of-band
   exchanges, notifications, and modern HTTP JSON responses when
   `:register-cancel` is not configured. Guard callers with `when-let` or
-  `some->` (e.g. `(some-> (modern/req-cancelled-future req) .isDone)`).
+  `some->` (e.g. `(some-> (core/cancelled-future req) .isDone)`).
 - Handlers receive a defensive `.copy()` of the server's future, so completing
   or cancelling it inside a handler does not affect the request.
 
@@ -92,10 +94,11 @@ default if omitted), and remain uncompleted otherwise.
 
 ## Namespaces
 
-- Legacy-only code moved under `legacy.*`: `server.sse` is now
-  `legacy.server.sse`; the initialize handshake, client requests (roots,
-  sampling, elicitation) and logging now live in `legacy.handler.*`.
-  `handler.init` was removed and `handler.common` no longer re-exports content
-  conversion or client request functions.
-- `server.http` keeps `ring-handler` and re-exports the session store functions
-  (`memory-sessions-store`, `get-session`, ...) from `legacy.server.http`.
+- Legacy-only code lives under `legacy` and `legacy.*`: `org.clojars.roklenarcic.mcp-server.legacy`
+  holds `LegacyExchange` (`sampling`, `elicitation`, `elicitation-url`, `list-roots`),
+  `legacy-exchange?`, `exchange`, `notify-elicitation-complete`,
+  `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers.
+  `legacy.server.http` holds the HTTP session store (`Sessions`,
+  `memory-sessions-store`, `get-session`, `all-sessions`, ...); `server.http`
+  only exports `ring-handler` and `legacy-request?`. `legacy.server.sse` and
+  `legacy.handler.*` hold internal legacy transport and handshake handlers.

@@ -12,11 +12,11 @@ key as `::mcp/supported-versions`, so existing Clojure and EDN configuration sti
 
 Modern MCP (2026-07-28) has no protocol-level client sessions. All modern requests
 served by an instance share the atom supplied to its transport. Handlers access
-that exact atom with `modern/context`, so mutations persist across calls:
+that exact atom with `core/context`, so mutations persist across calls:
 
 ```clojure
 (defn my-tool-handler [request arguments]
-  (let [context (modern/context request)
+  (let [context (core/context request)
         db-pool (:db-pool @context)]
     (swap! context update :calls (fnil inc 0))
     ...))
@@ -32,10 +32,10 @@ across calls.
 
 Dispatch and handlers receive the live server context atom and can dereference it
 to read current configuration. Request-specific client info, capabilities,
-input responses, and state are exposed through `modern/client-spec`,
-`modern/request-meta`, `modern/input-responses`, and `modern/request-state`.
+input responses, and state are exposed through `core/client-spec`,
+`core/request-meta`, `core/input-responses`, and `core/request-state`.
 HTTP and WebSocket handshake middleware data is available through
-`modern/transport-meta`. These values are not written into the shared context.
+`core/transport-meta`. These values are not written into the shared context.
 
 ## Manual Configuration
 
@@ -115,7 +115,7 @@ Your handlers can access these dependencies through the exchange object:
 
 ```clojure
 (defn my-tool-handler [exchange arguments]
-  (let [session (core/get-session exchange)
+  (let [session (core/context exchange)
         db-pool (:db-pool @session)]
     ;; Use db-pool for database operations
     ...))
@@ -165,12 +165,13 @@ Create and retain a store implementing the `Sessions` protocol to access all
 of them. `http/ring-handler` takes this store and returns the Ring handler:
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server.server.http :as http])
+(require '[org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
+         '[org.clojars.roklenarcic.mcp-server.server.http :as http])
 
-(let [sessions (http/memory-sessions-store)
+(let [sessions (legacy-http/memory-sessions-store)
       handler (http/ring-handler session-template sessions opts)]
   ;; Add the tool to every connected legacy session:
-  (doseq [ss (http/all-sessions sessions)]
+  (doseq [ss (legacy-http/all-sessions sessions)]
     (server/add-tool (:session ss) new-tool)))
 ```
 
@@ -180,8 +181,8 @@ of them. `http/ring-handler` takes this store and returns the Ring handler:
 Monitor when the client's filesystem roots change (legacy sessions only):
 
 ```clojure
-(server/set-roots-changed-callback session 
-  (fn [exchange] 
+(legacy/set-roots-changed-callback session
+  (fn [exchange]
     (println "Client roots changed")
     ;; Update available resources based on new roots
     ))
@@ -233,12 +234,12 @@ add user-specific tools before starting, then hold the atom for ongoing access:
     session))
 ```
 
-For legacy HTTP, iterate `http/all-sessions` externally, as described in
+For legacy HTTP, iterate `legacy.server.http/all-sessions` externally, as described in
 [Legacy HTTP Transport — Accessing Live Sessions](#legacy-http-transport--accessing-live-sessions).
 
 Modern HTTP and WebSocket have no initialize handshake or per-client protocol
 session. Their server context is shared across clients; use authenticated
-identity in `modern/transport-meta` to select application-managed user state
+identity in `core/transport-meta` to select application-managed user state
 and permissions.
 
 This pattern allows you to create personalised MCP servers for different users

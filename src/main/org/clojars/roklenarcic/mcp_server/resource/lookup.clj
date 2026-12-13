@@ -10,24 +10,16 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
-
-(defn- session-of
-  "Session map of a legacy exchange or a modern request."
-  [exchange]
-  (if (c/legacy-exchange? exchange)
-    @(c/get-session exchange)
-    @(m/context exchange)))
 
 (defrecord LookupMapResources [support-subscriptions?]
   res/Resources
   (supports-list-changed? [this] true)
   (supports-subscriptions? [this] support-subscriptions?)
   (list-resources [this exchange cursor]
-    (let [session-val (session-of exchange)
+    (let [session-val @(c/context exchange)
           page-size   (mcp/page-size session-val)
           resources   (sort-by :uri
                                (mapv #(dissoc % :handler)
@@ -37,15 +29,15 @@
         result
         (?assoc {:resources (:items result)} :nextCursor (:nextCursor result)))))
   (get-resource [this exchange uri]
-    (get-in (session-of exchange) [::mcp/resource-list uri]))
+    (get-in @(c/context exchange) [::mcp/resource-list uri]))
   (subscribe [this exchange uri]
-    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions (fnil conj #{}) uri)
+    (swap! (c/context exchange) update ::mcp/resource-subscriptions (fnil conj #{}) uri)
     this)
   (unsubscribe [this exchange uri]
-    (swap! (c/get-session exchange) update ::mcp/resource-subscriptions disj uri)
+    (swap! (c/context exchange) update ::mcp/resource-subscriptions disj uri)
     this)
   (subscribed? [this exchange uri]
-    (contains? (::mcp/resource-subscriptions (session-of exchange)) uri)))
+    (contains? (::mcp/resource-subscriptions @(c/context exchange)) uri)))
 
 (defn lookup-map
   "Creates a lookup map resources implementation.

@@ -4,7 +4,6 @@
   (:require [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (def html-mime-type
@@ -28,13 +27,11 @@
   {:ui {:visibility ["app"]}})
 
 (defn client-supports-apps?
-  "True if the client advertised support for MCP App HTML. Takes a modern
-   Request or legacy RequestExchange from a handler. This is a capability
+  "True if the client advertised support for MCP App HTML. Takes a
+   `core/Request` from a handler (either protocol era). This is a capability
    hint, not proof that a particular UI will render or that a call is authorized."
   [request]
-  (let [client (if (c/legacy-exchange? request)
-                 (c/client-spec request)
-                 (modern/client-spec request))
+  (let [client (c/client-spec request)
         mime-types (-> (:capabilities client)
                        (era/meta-get "extensions")
                        (era/meta-get "io.modelcontextprotocol/ui")

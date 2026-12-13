@@ -3,6 +3,7 @@
             [clojure.test :refer [deftest is testing]]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -251,7 +252,7 @@
 (deftest legacy-http-cancellation-and-delete-test
   (let [serde (charred/serde {})
         template (server/make-session (server/server-info "Legacy" "1.0" nil) serde {})
-        sessions (http/memory-sessions-store)
+        sessions (legacy-http/memory-sessions-store)
         handler (http/ring-handler template sessions {})
         pending (atom {})
         reasons (atom {})
@@ -260,7 +261,7 @@
                                         (fn [exchange {:keys [key]}]
                                           (let [p (CompletableFuture.)]
                                             (swap! pending assoc key p)
-                                            (.thenAccept (c/req-cancelled-future exchange)
+                                            (.thenAccept (c/cancelled-future exchange)
                                                          #(swap! reasons assoc key %))
                                             p))))
         post-req (fn [sid body]
@@ -276,7 +277,7 @@
                                                    :clientInfo {:name "c" :version "1"}}}))
         sid (get-in init-resp [:headers "Mcp-Session-Id"])
         _ (handler (post-req sid {:method "notifications/initialized"}))
-        ss (http/get-session sessions sid)
+        ss (legacy-http/get-session sessions sid)
         watches (atom 0)
         _ (add-watch (:session ss) ::watch (fn [_ _ _ _] (swap! watches inc)))
         start-sse (fn [id key]

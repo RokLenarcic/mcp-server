@@ -8,7 +8,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -31,7 +30,7 @@
      (do (log/debug "Tool returned JSONRPCError - code:" (:code resp))
          resp)
 
-     (m/input-required? resp)
+     (c/input-required? resp)
      resp
 
      (and (map? resp) (contains? resp :content) (not (contains? resp :role)))

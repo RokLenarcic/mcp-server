@@ -5,7 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.completions :as completions]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
-            [org.clojars.roklenarcic.mcp-server.modern :as modern])
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy])
   (:import (java.util.concurrent CompletableFuture)))
 
 (deftest completion-invocation-test
@@ -16,10 +16,10 @@
     (testing (str {:modern modern? :fallback fallback? :async async? :input-required input-required?})
       (let [seen (atom nil)
             response (if input-required?
-                       (modern/input-required nil "state")
+                       (c/input-required nil "state")
                        (c/completion-result ["apple"] :total 1 :has-more? false))
             handler (fn [request & args]
-                      (reset! seen {:legacy? (c/legacy-exchange? request) :args args})
+                      (reset! seen {:legacy? (legacy/legacy-exchange? request) :args args})
                       (if async? (CompletableFuture/completedFuture response) response))
             context (atom {::mcp/handlers (if fallback?
                                             {:def-completion handler}
