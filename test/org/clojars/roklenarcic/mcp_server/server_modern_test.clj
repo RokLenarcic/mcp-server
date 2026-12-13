@@ -48,21 +48,23 @@
                                                                              :properties {:name {:type "string"}}})}
                                       "state-1")))))
 
-(defn make-session []
-  (let [sent (atom [])
-        session (server/make-session (-> (server/server-info "Modern" "1.0" "Use it well" :debug)
-                                         (server/server-info-ext :cache {:ttl-ms 60000 :scope "public"}))
-                                     (charred/serde {})
-                                     {})]
-    (swap! session assoc ::mcp/send-to-client #(swap! sent conj (json/read-json % :key-fn keyword)))
-    (server/add-tool session (ask-tool))
-    (server/add-tool session (server/tool "echo" "Echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
-                                          (fn [ex {:keys [text]}]
-                                            (mo/log-msg ex :info "echo" "debugging" nil)
-                                            (mo/log-msg ex :debug "echo" "verbose" nil)
-                                            (mo/report-progress ex {:progress 1 :total 2})
-                                            text)))
-    {:session session :sent sent :tracker (cancel/make-tracker)}))
+(defn make-session
+  ([] (make-session {}))
+  ([ctx]
+   (let [sent (atom [])
+         session (server/make-session (-> (server/server-info "Modern" "1.0" "Use it well" :debug)
+                                          (server/server-info-ext :cache {:ttl-ms 60000 :scope "public"}))
+                                      (charred/serde {})
+                                      ctx)]
+     (swap! session assoc ::mcp/send-to-client #(swap! sent conj (json/read-json % :key-fn keyword)))
+     (server/add-tool session (ask-tool))
+     (server/add-tool session (server/tool "echo" "Echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
+                                           (fn [ex {:keys [text]}]
+                                             (mo/log-msg ex :info "echo" "debugging" nil)
+                                             (mo/log-msg ex :debug "echo" "verbose" nil)
+                                             (mo/report-progress ex {:progress 1 :total 2})
+                                             text)))
+     {:session session :sent sent :tracker (cancel/make-tracker)})))
 
 (defn call
   "Processes a request map and returns the parsed response (keyword keys)."
@@ -115,12 +117,15 @@
                                      (server/server-info "Versions" "1" nil)
                                      (charred/serde {})
                                      {::mcp/supported-versions %}))
-        initialize #(call %1 {:id 1 :method "initialize" :params {:protocolVersion %2}})
+        initialize #(call %1 {:id 1 :method "initialize"
+                              :params {:protocolVersion %2
+                                       :capabilities {}
+                                       :clientInfo {:name "c" :version "1"}}})
         discover #(call % {:id 2 :method "server/discover" :params {:_meta (meta*)}})]
     (let [mixed (context [older version older])]
-      (is (= {:advertised [version older] :disabled [version older] :initialized older}
+      (is (= {:advertised [version older] :negotiated older :initialized older}
              {:advertised (get-in (discover mixed) [:result :supportedVersions])
-              :disabled (get-in (initialize mixed newer) [:error :data :supported])
+              :negotiated (get-in (initialize (context [older version older]) newer) [:result :protocolVersion])
               :initialized (get-in (initialize mixed older) [:result :protocolVersion])})))
     (is (match? {:error {:code -32022 :data {:supported [older] :requested version}}}
                 (discover (context #{older}))))
@@ -160,6 +165,28 @@
                             :ttlMs m/absent
                             :_meta server-info-meta}}
                   (call s {:id 2 :method "tools/call" :params {:_meta (meta*) :name "echo" :arguments {:text "hi"}}}))))))
+
+(deftest resources-list-result-decoration-test
+  (let [{:keys [session] :as s} (make-session)
+        call-list (fn [result async?]
+                    (server/set-resources-handler session
+                                                  (reify resources/Resources
+                                                    (list-resources [_ _ _]
+                                                      (if async?
+                                                        (CompletableFuture/completedFuture result)
+                                                        result))))
+                    (call s {:id 1 :method "resources/list" :params {:_meta (meta*)}}))
+        result {:resources [] :nextCursor "next"
+                :_meta {:example/trace "listed"}
+                :ttlMs 0 :cacheScope "private"}
+        input-required (mo/input-required nil "state")]
+    (doseq [async? [false true]]
+      (is (= {:result (-> result
+                          (assoc :resultType "complete")
+                          (update :_meta merge server-info-meta))}
+             (select-keys (call-list result async?) [:result :error])))
+      (is (= {:error {:code -32603 :message "resources/list does not support input-required"}}
+             (select-keys (call-list input-required async?) [:result :error]))))))
 
 (deftest mrtr-modern-test
   (let [s (make-session)]
@@ -262,7 +289,17 @@
                         :name "echo" :arguments {:text "x"}}})
       (is (match? [{:method "notifications/message" :params {:level "info" :logger "echo" :data {:message "debugging"}}}
                    {:method "notifications/progress" :params {:progress 1 :total 2 :progressToken "tok"}}]
-                  @sent)))))
+                  @sent))))
+  (testing "client log level cannot override the server's minimum or enable logging"
+    (are [server-level forwarded-levels] (= forwarded-levels
+                                            (let [{:keys [session sent] :as s} (make-session)]
+                                              (swap! session assoc-in [::mcp/server-info :logging] server-level)
+                                              (call s {:id 1 :method "tools/call"
+                                                       :params {:_meta (meta* {} {"io.modelcontextprotocol/logLevel" "debug"})
+                                                                :name "echo" :arguments {:text "x"}}})
+                                              (mapv #(get-in % [:params :level]) @sent)))
+      :info ["info"]
+      nil [])))
 
 (deftest modern-request-test
   (let [s (make-session)
@@ -286,7 +323,7 @@
 (deftest resource-not-found-code-test
   (let [s (make-session)]
     (server/set-resources-handler (:session s) (lookup/lookup-map false))
-    (is (match? {:error {:code -32602 :data "file:///nope"}}
+    (is (match? {:error {:code -32602 :data {:uri "file:///nope"}}}
                 (call s {:id 1 :method "resources/read" :params {:_meta (meta*) :uri "file:///nope"}})))))
 
 (deftest subscriptions-listen-test
@@ -360,7 +397,32 @@
     (is (= {:resources {:subscribe false :listChanged false}}
            (discover/->capabilities {} {:resources (reify resources/Resources
                                                      (supports-subscriptions? [_] nil)
-                                                     (supports-list-changed? [_] nil))})))))
+                                                     (supports-list-changed? [_] nil))}))))
+  (testing "resource templates advertise :resources even without a resource provider"
+    (is (= {:legacy {:resources {:subscribe false :listChanged true}}
+            :modern {:resources {:subscribe false :listChanged true}}
+            :modern-no-subs {:resources {}}}
+           (let [handlers {:resource-templates [{:name "t" :uriTemplate "file:///{x}"}]}]
+             {:legacy (discover/->capabilities {} handlers false true)
+              :modern (discover/->capabilities {} handlers true true)
+              :modern-no-subs (discover/->capabilities {} handlers true false)}))))
+  (testing "max-subscription-listeners 0 omits listChanged and subscribe on modern discover, not legacy initialize"
+    (let [s (make-session {::mcp/max-subscription-listeners 0})
+          session (:session s)]
+      (server/add-prompt session (server/prompt "p" "d" {} {} (fn [_ _] "x")))
+      (server/set-resources-handler session (lookup/lookup-map true))
+      (is (= {:modern {:logging {} :tools {} :prompts {} :resources {}}
+              :legacy {:logging {}
+                       :tools {:listChanged true}
+                       :prompts {:listChanged true}
+                       :resources {:subscribe true :listChanged true}}}
+             {:modern (get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}})
+                              [:result :capabilities])
+              :legacy (get-in (call s {:id 2 :method "initialize"
+                                       :params {:protocolVersion "2025-11-25"
+                                                :capabilities {}
+                                                :clientInfo {:name "c" :version "1"}}})
+                              [:result :capabilities])})))))
 
 (deftest completions-capability-follows-handlers-test
   (let [{:keys [session] :as s} (make-session)
@@ -504,6 +566,7 @@
       (let [cancelled (CompletableFuture.)
             req-meta {:ring :req ::mcp/request-id 5 ::mcp/exchange-fn identity
                       ::mcp/outbound-mailbox :internal-mailbox
+                      ::mcp/outbound-batch? true
                       ::mcp/cancelled-future cancelled}
             r (h.modern/create-exchange session req-meta params)
             ^CompletableFuture copy (mo/req-cancelled-future r)

@@ -167,13 +167,15 @@
   [handler executor]
   (fn executor-middleware [context req-meta params]
     (let [cancelled (cancelled-future req-meta)]
-      (-> #(when-not (cancelled? cancelled)
-             (handler context req-meta params))
-          (CompletableFuture/supplyAsync executor)
-          (.thenCompose (fn [ret]
-                          (if (instance? CompletableFuture ret)
-                            ret
-                            (CompletableFuture/completedFuture ret))))))))
+      (if (cancelled? cancelled)
+        (CompletableFuture/completedFuture nil)
+        (-> #(when-not (cancelled? cancelled)
+               (handler context req-meta params))
+            (CompletableFuture/supplyAsync executor)
+            (.thenCompose (fn [ret]
+                            (if (instance? CompletableFuture ret)
+                              ret
+                              (CompletableFuture/completedFuture ret)))))))))
 
 (defn method-not-found-handler
   "Creates a handler that always reports that a method hasn't been found.
@@ -198,10 +200,11 @@
 
 (defn- recover-dispatch
   [context {:keys [id method item-type]} cancelled e]
-  (let [cause (unwrap-exception e)]
-    (log/logp (if (and (some? id) (cancelled? cancelled)) :debug :error) cause
+  (let [cause (unwrap-exception e)
+        req-cancelled? (and (some? id) (cancelled? cancelled))]
+    (log/logp (if req-cancelled? :debug :error) cause
               "Error handling JSON-RPC" item-type method "ID" id)
-    (when (some? id)
+    (when (and (some? id) (not req-cancelled?))
       (make-response (exception-error cause (expose-error-messages? context)) id))))
 
 (defn- invoke-resolved
@@ -209,9 +212,12 @@
   (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
         finish (fn [resp]
                  (when (some? id)
-                   (if (and (map? resp) (= "2.0" (:jsonrpc resp)))
-                     (assoc resp :id id)
-                     (make-response resp id))))]
+                   (if (cancelled? cancelled)
+                     (do (log/debugf "Request %s cancelled, response ignored" id)
+                         nil)
+                     (if (and (map? resp) (= "2.0" (:jsonrpc resp)))
+                       (assoc resp :id id)
+                       (make-response resp id)))))]
     (try
       ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
       (let [result (if (or (nil? params) (map? params))

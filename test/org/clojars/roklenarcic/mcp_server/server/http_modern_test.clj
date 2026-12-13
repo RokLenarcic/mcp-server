@@ -9,6 +9,7 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.modern :as mo]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -17,7 +18,7 @@
   (:import (java.io BufferedReader)
            (java.nio.charset StandardCharsets)
            (java.util Base64)
-           (java.util.concurrent CompletableFuture Executors)))
+           (java.util.concurrent CompletableFuture CompletionException ExecutionException Executors TimeUnit)))
 
 (def ^:dynamic *base-url* nil)
 (def version "2026-07-28")
@@ -109,22 +110,32 @@
                                 (json/write-json-str {:jsonrpc "2.0" :id 1 :method method :params params}))}))
         discover #(call % "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"}
                         {:_meta (meta*)})
-        initialize #(call %1 "initialize" {} {:protocolVersion %2})
+        initialize #(call %1 "initialize" {} {:protocolVersion %2
+                                              :capabilities {}
+                                              :clientInfo {:name "c" :version "1"}})
         legacy (setup #{older} (http/memory-sessions-store))
         modern (setup #{version} nil)
         accepted (initialize legacy older)
         session-id (get-in accepted [:headers "Mcp-Session-Id"])
         disabled-header (call legacy "ping" {"mcp-session-id" session-id "mcp-protocol-version" newer} {})]
-    (is (= {:accepted older :disabled-init -32600 :disabled-header 400
+    (is (= {:accepted older :negotiated older :disabled-header 400
             :legacy-discover 400 :advertised [version] :modern-only-init 400}
            {:accepted (get-in (body accepted) [:result :protocolVersion])
-            :disabled-init (get-in (body (initialize legacy newer)) [:error :code])
+            :negotiated (get-in (body (initialize legacy newer)) [:result :protocolVersion])
             :disabled-header (:status disabled-header)
             :legacy-discover (:status (discover legacy))
             :advertised (get-in (body (discover modern)) [:result :supportedVersions])
             :modern-only-init (:status (initialize modern older))}))
     (is (match? {:error {:code -32022 :data {:supported [older] :requested version}}}
-                (body (discover legacy))))))
+                (body (discover legacy))))
+    (testing "A modern-only endpoint allows only POST"
+      (are [method] (match? {:status 405 :headers {"Allow" "POST"}}
+                            (modern {:request-method method}))
+        :get :delete :put))
+    (testing "Legacy POST is rejected before Accept negotiation"
+      (let [response (call modern "ping" {"accept" "text/plain"} {})]
+        (is (= [400 "Legacy protocol versions are disabled"]
+               [(:status response) (get-in (body response) [:error :message])]))))))
 
 (defn- b64 [s] (str "=?base64?" (.encodeToString (Base64/getEncoder) (.getBytes ^String s StandardCharsets/UTF_8)) "?="))
 
@@ -179,6 +190,26 @@
         {:allowed-hosts ["mcp.example"]} request 403
         {:allowed-hosts ["mcp.example"]} (assoc-in request [:headers "x-forwarded-host"] "mcp.example") 403))))
 
+(deftest ring-handler-validates-options-at-creation-test
+  (let [template (create-template)
+        sessions (http/memory-sessions-store)]
+    (are [opts] (= opts (try (http/ring-handler template sessions opts)
+                             (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      {:allowed-hosts "localhost"}
+      {:allowed-origins [false]}
+      {:client-req-timeout-ms 0}
+      {:client-req-timeout-ms (inc (bigint Long/MAX_VALUE))}
+      {:sse-queue-capacity (inc (long Integer/MAX_VALUE))}
+      {:sse-replay-capacity -1}
+      {:sse-keep-alive-ms 1.5}
+      {:prefer-sse? "true"}
+      {:register-cancel true})
+    (are [opts] (fn? (http/ring-handler template sessions opts))
+      {:client-req-timeout-ms nil :sse-queue-capacity nil :sse-replay-capacity nil}
+      {:sse-keep-alive-ms nil}
+      {:sse-keep-alive-ms 0}
+      {:sse-keep-alive-ms -1})))
+
 (deftest modern-prefer-sse-test
   (doseq [async? [false true]]
     (testing (str "async? " async?)
@@ -194,6 +225,9 @@
   (let [make-handler #(http/ring-handler (create-template) (http/memory-sessions-store) %)
         ordinary (make-handler {})
         prefer-sse (make-handler {:prefer-sse? true})
+        string-token-serde (charred/serde {:key-fn (fn [key] (if (= "progressToken" key) key (keyword key)))})
+        string-token (http/ring-handler (doto (create-template) (swap! assoc ::mcp/serde string-token-serde))
+                                        (http/memory-sessions-store) {})
         call (fn [handler accept method metadata]
                (handler {:request-method :post
                          :headers {"content-type" "Application/JSON; charset=utf-8"
@@ -214,12 +248,16 @@
         prefer-sse "application/json" [200 "application/json"]
         prefer-sse "*/*, TEXT/EVENT-STREAM;Q=0" [200 "application/json"]))
     (testing "requests that need a stream are rejected when SSE is not acceptable"
-      (are [method metadata] (= [406 "Accept must include text/event-stream"]
-                                (let [resp (call ordinary "application/json" method metadata)]
-                                  [(:status resp) (get-in (body resp) [:error :data])]))
-        "tools/list" {:progressToken "t"}
-        "tools/list" {"io.modelcontextprotocol/logLevel" "debug"}
-        "subscriptions/listen" {}))))
+      (are [handler method metadata] (= [406 "Accept must include text/event-stream"]
+                                        (let [resp (call handler "application/json" method metadata)]
+                                          [(:status resp) (get-in (body resp) [:error :data])]))
+        ordinary "tools/list" {:progressToken "t"}
+        string-token "tools/list" {"progressToken" "t"}
+        ordinary "tools/list" {"io.modelcontextprotocol/logLevel" "debug"}
+        ordinary "subscriptions/listen" {}))
+    (testing "a string-keyed progress token selects SSE when both formats are accepted"
+      (let [resp (call string-token "application/json, text/event-stream" "tools/list" {"progressToken" 0})]
+        (is (= [200 "text/event-stream"] [(:status resp) (get-in resp [:headers "Content-Type"])]))))))
 
 (deftest modern-shared-context-and-request-isolation-test
   (doseq [async? [false true]]
@@ -337,6 +375,18 @@
       (is (match? {:result {:content [{:text "sunny in Zürich"}]}}
                   (body (post (call-tool-req {:city "Zürich"})
                               (merge (std-headers "tools/call" (b64 "weather")) {"Mcp-Param-City" (b64 "Zürich")}))))))))
+
+(deftest modern-notification-method-header-test
+  (with-server [_ false]
+    (let [method "notifications/example"
+          req {:jsonrpc "2.0" :method method :params {:_meta (meta*)}}
+          status #(-> (post req %) :status)
+          mismatch (post req (std-headers "notifications/other"))]
+      (is (= [202 202 400 -32020]
+             [(status {"MCP-Protocol-Version" version})
+              (status (std-headers method))
+              (:status mismatch)
+              (when (seq (:body mismatch)) (get-in (body mismatch) [:error :code]))])))))
 
 (deftest modern-get-delete-test
   (with-server [_ false]
@@ -551,6 +601,18 @@
     (is (thrown? clojure.lang.ExceptionInfo (http/ring-handler (atom {}) nil {}))))
   (testing "a modern-only server does not"
     (is (fn? (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil {}))))
+  (testing "both Ring arities run legacy cleanup only when a session store is configured"
+    (are [context sessions expected-cleanups]
+         (let [cleanups (atom [])
+               handler (http/ring-handler (atom context) sessions {:client-req-timeout-ms 1234})
+               req {:request-method :get :headers {"mcp-protocol-version" version}}
+               async-status (promise)]
+           (with-redefs [l.rpc/cleanup-requests #(swap! cleanups conj %)]
+             (let [sync-status (:status (handler req))]
+               (handler req #(deliver async-status (:status %)) #(deliver async-status %))
+               (= [405 405 expected-cleanups] [sync-status (deref async-status 1000 nil) @cleanups]))))
+      {::mcp/supported-versions #{version}} nil []
+      {} (http/memory-sessions-store) [1234 1234]))
   (testing "validates :sse-executor and :sse-buffer-size"
     (are [opts] (thrown? clojure.lang.ExceptionInfo
                          (http/ring-handler (atom {::mcp/supported-versions #{"2026-07-28"}}) nil opts))
@@ -558,6 +620,40 @@
       {:sse-buffer-size 0}
       {:sse-buffer-size -5}
       {:sse-buffer-size "64"})))
+
+(deftest async-ring-callback-contract-test
+  (let [handler (http/ring-handler (atom {}) (http/memory-sessions-store) {})
+        req {:request-method :get :headers {"mcp-protocol-version" version}}]
+    (testing "legacy cleanup errors reach raise before routing"
+      (let [error (AssertionError. "Legacy cleanup failed")
+            calls (atom [])]
+        (with-redefs [l.rpc/cleanup-requests (fn [_] (throw error))]
+          (handler req #(swap! calls conj [:respond %]) #(swap! calls conj [:raise %])))
+        (is (= [[:raise error]] @calls))))
+    (testing "future completion selects one callback and unwraps request errors"
+      (let [response {:status 200}
+            request-error (AssertionError. "Response construction failed")
+            callback-error (ex-info "Callback failed" {})]
+        (are [failure expected-calls]
+             (let [pending (CompletableFuture.)
+                   calls (atom [])
+                   callback (fn [kind]
+                              (fn [value]
+                                (swap! calls conj [kind value])
+                                (throw callback-error)))
+                   ^CompletableFuture completion (with-redefs [http/handle-common (constantly pending)]
+                                                   (handler req (callback :respond) (callback :raise)))
+                   before-completion @calls]
+               (if failure
+                 (.completeExceptionally pending failure)
+                 (.complete pending response))
+               (let [cause (try
+                             (.get completion 1 TimeUnit/SECONDS)
+                             (catch ExecutionException e (ex-cause e)))]
+                 (= [[] expected-calls callback-error]
+                    [before-completion @calls cause])))
+          nil [[:respond response]]
+          (CompletionException. (CompletionException. request-error)) [[:raise request-error]])))))
 
 (deftest modern-subscriptions-with-sse-executor-test
   (let [executor (Executors/newFixedThreadPool 2)]

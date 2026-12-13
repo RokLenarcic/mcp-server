@@ -78,6 +78,7 @@
    If a SchemaValidator is configured on the session (via set-params-validator) and
    the tool has an :inputSchema, arguments are validated before the handler is called.
    Invalid arguments produce an invalid-params error; the handler is never invoked.
+   Validator exceptions are handled by the JSON-RPC dispatcher as internal errors.
    
    Returns the result of tool execution, or an error if the tool is not found
    or if argument validation fails."
@@ -92,12 +93,8 @@
           (c/invalid-params "Tool arguments must be an object")
           (let [validator (mcp/params-validator session)
                 schema (:inputSchema tool)
-                errors (when schema
-                         (try
-                           (p/-validate validator (mcp/serde session) schema arguments)
-                           (catch Exception e
-                             (log/warn e "Schema validator threw an exception for tool:" name)
-                             [(str "Schema validation error: " (ex-message e))])))]
+                errors (when (some? schema)
+                         (p/-validate validator (mcp/serde session) schema arguments))]
             (if (seq errors)
               (do (log/debug "Tool argument validation failed:" name errors)
                   (c/invalid-params (str "Schema validation failed: " (str/join "; " errors))))

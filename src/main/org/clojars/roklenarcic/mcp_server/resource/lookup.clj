@@ -12,7 +12,8 @@
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn- session-of
   "Session map of a legacy exchange or a modern request."
@@ -31,8 +32,10 @@
           resources   (sort-by :uri
                                (mapv #(dissoc % :handler)
                                      (vals (::mcp/resource-list session-val))))
-          {:keys [items nextCursor]} (pagination/paginate resources :uri cursor page-size)]
-      (?assoc {:resources items} :nextCursor nextCursor)))
+          result      (pagination/paginate resources :uri cursor page-size)]
+      (if (instance? JSONRPCError result)
+        result
+        (?assoc {:resources (:items result)} :nextCursor (:nextCursor result)))))
   (get-resource [this exchange uri]
     (get-in (session-of exchange) [::mcp/resource-list uri]))
   (subscribe [this exchange uri]

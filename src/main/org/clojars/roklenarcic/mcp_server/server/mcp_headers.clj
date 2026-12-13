@@ -10,7 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (java.nio ByteBuffer)
            (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
-           (java.util Base64)))
+           (java.util Base64 Locale)))
 
 ;; --- value encoding ------------------------------------------------------------
 
@@ -56,6 +56,9 @@
 
 (def ^:private token-re #"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
+(defn- lower-header-name [^String name]
+  (.toLowerCase name Locale/ROOT))
+
 (defn property-errors
   "Problems with a single x-mcp-header annotated property schema (name token
    and type), empty when valid."
@@ -67,54 +70,72 @@
     (nil? (primitive-type type))
     (conj "x-mcp-header may only be applied to string, integer or boolean properties (optionally nullable)")))
 
+(defn- annotation-present? [schema]
+  (and (map? schema)
+       (or (contains? schema "x-mcp-header") (contains? schema :x-mcp-header))))
+
 (defn header-annotations
   "Returns the x-mcp-header annotations reachable from the schema root via
    `properties` chains, as a vector of {:path [...] :name .. :type .. :raw-type ..}
    where :type is the primitive type (see primitive-type)."
   ([schema] (header-annotations schema []))
   ([schema path]
-   (reduce-kv (fn [acc k prop]
-                (let [p (conj path k)
-                      acc (if-let [n (get-key prop "x-mcp-header")]
-                            (let [t (get-key prop "type")]
-                              (conj acc {:path p :name n :type (primitive-type t) :raw-type t}))
-                            acc)]
-                  (into acc (header-annotations prop p))))
-              []
-              (or (get-key schema "properties") {}))))
+   (let [properties (get-key schema "properties")]
+     (if (map? properties)
+       (reduce-kv (fn [acc k prop]
+                    (let [p (conj path k)
+                          acc (if (annotation-present? prop)
+                                (let [t (get-key prop "type")]
+                                  (conj acc {:path p :name (get-key prop "x-mcp-header")
+                                             :type (primitive-type t) :raw-type t}))
+                                acc)]
+                      (into acc (header-annotations prop p))))
+                  []
+                  properties)
+       []))))
 
 (defn- count-all-annotations
   "Counts x-mcp-header keys anywhere in the schema."
   [schema]
   (cond
-    (map? schema) (+ (if (some? (get-key schema "x-mcp-header")) 1 0)
-                     (reduce + 0 (map count-all-annotations (vals schema))))
+    (map? schema) (reduce-kv (fn [n k v]
+                               ;; Keys in a properties map are argument names; its values are schemas.
+                               (+ n (if (and (#{"properties" :properties} k) (map? v))
+                                      (count-all-annotations (vals v))
+                                      (count-all-annotations v))))
+                             (if (annotation-present? schema) 1 0)
+                             schema)
     (sequential? schema) (reduce + 0 (map count-all-annotations schema))
     :else 0))
 
-(defn annotation-errors
-  "Returns a vector of problems with the x-mcp-header annotations of an input
-   schema, empty when valid."
-  [schema]
-  (let [anns (header-annotations schema)
-        names (map :name anns)]
+(defn- header-annotation-errors [schema anns]
+  (let [names (->> anns (map :name) (filter string?) (map lower-header-name))]
     (-> (cond-> []
           (not= (count anns) (count-all-annotations schema))
           (conj "x-mcp-header may only be used on properties statically reachable via `properties` from the schema root")
 
-          (not= (count names) (count (distinct (map #(str/lower-case (str %)) names))))
+          (not= (count names) (count (distinct names)))
           (conj "x-mcp-header values must be case-insensitively unique"))
         (into (mapcat #(property-errors (:name %) (:raw-type %))) anns)
         distinct
         vec)))
 
+(defn annotation-errors
+  "Returns a vector of problems with the x-mcp-header annotations of an input
+   schema, empty when valid."
+  [schema]
+  (header-annotation-errors schema (header-annotations schema)))
+
 (defn validate-tool!
-  "Throws if the tool's input schema has invalid x-mcp-header annotations."
-  [{:keys [name inputSchema]}]
-  (let [errors (annotation-errors inputSchema)]
+  "Returns the tool with its validated x-mcp-header annotations cached in
+   metadata. Throws if the schema contains invalid annotations."
+  [{:keys [name inputSchema] :as tool}]
+  (let [annotations (header-annotations inputSchema)
+        errors (header-annotation-errors inputSchema annotations)]
     (when (seq errors)
       (throw (ex-info (str "Invalid x-mcp-header annotations on tool " name ": " (str/join "; " errors))
-                      {:tool name :errors errors})))))
+                      {:tool name :errors errors})))
+    (vary-meta tool assoc ::cached-annotations [inputSchema annotations])))
 
 ;; --- request validation ---------------------------------------------------------
 
@@ -136,7 +157,7 @@
   [req tool arguments]
   (some (fn [{:keys [path name type]}]
           (let [value (reduce get-key arguments path)
-                hdr (header req (str "mcp-param-" (str/lower-case name)))]
+                hdr (header req (str "mcp-param-" (lower-header-name name)))]
             (cond
               (nil? value)
               (when (some? hdr)
@@ -153,7 +174,11 @@
 
                   (not (value-matches? type value decoded))
                   (c/header-mismatch (format "Header mismatch: Mcp-Param-%s header value does not match body value" name)))))))
-        (header-annotations (:inputSchema tool))))
+        (let [schema (:inputSchema tool)
+              [cached-schema annotations] (::cached-annotations (meta tool))]
+          (if (and annotations (identical? schema cached-schema))
+            annotations
+            (header-annotations schema)))))
 
 (def ^:private name-source
   {"tools/call" :name
@@ -165,8 +190,9 @@
    body. Returns a JSONRPCError, or nil when valid."
   [req {:keys [method params item-type]} session-map]
   (let [hdr-version (header req "mcp-protocol-version")
-        meta-version (era/meta-get (:_meta params) era/meta-protocol-version)
-        hdr-method (header req "mcp-method")]
+        meta-version (era/meta-get (get-key params :_meta) era/meta-protocol-version)
+        hdr-method (header req "mcp-method")
+        notification? (= :notification item-type)]
     (cond
       (nil? hdr-version)
       (c/header-mismatch "Missing MCP-Protocol-Version header")
@@ -178,19 +204,18 @@
       (not (and (era/modern-versions hdr-version) (era/version-enabled? session-map hdr-version)))
       (c/unsupported-protocol-version (era/enabled-versions session-map) hdr-version)
 
-      ;; header requirements for notifications are not defined by 2026-07-28
-      (= :notification item-type)
-      nil
-
-      (nil? hdr-method)
+      (and (not notification?) (nil? hdr-method))
       (c/header-mismatch "Missing Mcp-Method header")
 
-      (not= hdr-method method)
+      (and (some? hdr-method) (not= hdr-method method))
       (c/header-mismatch (format "Header mismatch: Mcp-Method header value '%s' does not match body value '%s'"
                                  hdr-method method))
 
+      notification?
+      nil
+
       (name-source method)
-      (let [body-name (get params (name-source method))
+      (let [body-name (get-key params (name-source method))
             hdr-name (header req "mcp-name")
             decoded (some-> hdr-name decode-value)]
         (cond
@@ -201,4 +226,4 @@
                                             decoded body-name))
           (= "tools/call" method)
           (when-let [tool (get-in session-map [mcp/handlers :tools body-name])]
-            (param-errors req tool (:arguments params))))))))
+            (param-errors req tool (get-key params :arguments))))))))

@@ -56,7 +56,8 @@
    Return `:allow` (or any other truthy value) to deliver, `:skip` (or nil/false)
    to drop this event, `:unsubscribe` to remove the matching URI/list-kind from
    this listener, or `:close` to immediately close the listener (dropping
-   pending notifications)."
+   pending notifications). If the callback throws an Exception, that event is
+   skipped for this listener."
   ::can-receive-event?)
 
 (def auto-notify-list-changes?

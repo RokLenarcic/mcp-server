@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.serialization-test
-  (:require [clojure.test :refer [deftest is are testing]]
+  (:require [babashka.json :as bb-json]
+            [clojure.test :refer [deftest is are testing]]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.babashka :as babashka]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
@@ -64,7 +65,11 @@
       :already-keyword :already-keyword)
     (testing "bounded cache continues to convert keys past max-entries"
       (let [ks (mapv #(str "key_" %) (range 20))]
-        (is (= (mapv keyword ks) (mapv key-fn ks)))))))
+        (is (= (mapv keyword ks) (mapv key-fn ks)))))
+    (testing "identifier keys longer than 256 characters stay strings"
+      (let [max-key (apply str (repeat 256 "k"))
+            long-key (str max-key "k")]
+        (is (= [(keyword max-key) long-key] (mapv key-fn [max-key long-key])))))))
 
 (deftest json-safe-key-fn-adapters-test
   (let [raw-json (str "{"
@@ -118,7 +123,7 @@
       (jsonista/serde {:decode-key-fn true}) {:city "Paris" :io.modelcontextprotocol/ui 1})))
 
 (deftest clj-data-custom-writer-options-test
-  (let [serde (clj-data/serde {:key-fn name
+  (let [serde (clj-data/serde {:encode-key-fn name
                                :value-fn (fn transform [k v]
                                            (case k
                                              :example/replace (if (= :old/value v) [:new/value] v)
@@ -128,6 +133,17 @@
                                       :example/array (object-array ['example/sym :example/kw])})]
     (is (= {:replace ["new/value"] :array ["example/sym" "example/kw"]}
            (ser/deserialize (clj-data/serde {}) encoded)))))
+
+(deftest json-key-options-are-directional-test
+  (with-redefs [bb-json/get-provider (constantly 'org.clojure/data.json)]
+    (doseq [make-serde [clj-data/serde babashka/serde]]
+      (let [opts {:key-fn keyword :escape-unicode false :escape-slash false}
+            value {:example/city "Malmö"}
+            codec (make-serde opts)]
+        (is (= ["{\"example/city\":\"Malmö\"}" value "{\"city\":\"Malmö\"}"]
+               [(rpc/json-serialize codec value)
+                (rpc/json-deserialize codec "{\"example/city\":\"Malmö\"}")
+                (rpc/json-serialize (make-serde (assoc opts :encode-key-fn name)) value)]))))))
 
 (deftest json-parse-edge-cases-test
   (doseq [[adapter serde] json-adapters]
@@ -205,3 +221,8 @@
 
 (deftest edn-nil-opts-test
   (is (= {:a 1} (ser/deserialize (edn/serde nil) "{:a 1}"))))
+
+(deftest deeply-nested-edn-returns-a-parse-exception-test
+  (let [nested (str (apply str (repeat 50000 "[")) (apply str (repeat 50000 "]")))
+        result (ser/deserialize (edn/serde) nested)]
+    (is (instance? Exception result))))

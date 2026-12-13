@@ -1,7 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.server.sse-test
   (:require [clojure.test :refer :all]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse])
+            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
+            [ring.core.protocols :as ring])
   (:import (java.io ByteArrayOutputStream IOException OutputStream)
            (java.util.concurrent LinkedBlockingDeque)
            (java.util.concurrent.atomic AtomicLong)))
@@ -322,11 +323,11 @@ one that threw) and events k+1..end are re-queued at the head."
           os2 (ByteArrayOutputStream.)]
       (is (empty? @(:post-streams ss)))
       (sse/register-post-stream ss os1)
-      (is (= #{os1} @(:post-streams ss)))
+      (is (= #{os1} (set (keys @(:post-streams ss)))))
       (sse/register-post-stream ss os2)
-      (is (= #{os1 os2} @(:post-streams ss)))
+      (is (= #{os1 os2} (set (keys @(:post-streams ss)))))
       (sse/deregister-post-stream ss os1)
-      (is (= #{os2} @(:post-streams ss)))
+      (is (= #{os2} (set (keys @(:post-streams ss)))))
       (sse/deregister-post-stream ss os2)
       (is (empty? @(:post-streams ss))))))
 
@@ -336,7 +337,7 @@ one that threw) and events k+1..end are re-queued at the head."
           os (ByteArrayOutputStream.)]
       (sse/deregister-post-stream ss os)
       (is (empty? @(:post-streams ss))
-          "Disj on a missing entry must not throw"))))
+          "Removing a missing entry must not throw"))))
 
 ;; --- send-to-client-fn routing priority -----------------------------------
 
@@ -354,7 +355,7 @@ the GET stream wins and the POST stream receives nothing."
           "GET-SSE stream received the message")
       (is (= "" (.toString post-os "UTF-8"))
           "POST-SSE stream received nothing")
-      (is (= #{post-os} @(:post-streams ss))
+      (is (= #{post-os} (set (keys @(:post-streams ss))))
           "POST stream remains registered"))))
 
 (deftest send-to-client-fn-falls-back-to-post-stream-when-no-get-test
@@ -372,7 +373,7 @@ resumption)."
       (is (= "id: 1\ndata: msg\n\n" (.toString post-os "UTF-8")))
       (is (zero? (.size q)) "Queue is not drained nor enqueued to")
       (is (zero? (.size replay)) "Replay buffer is not appended for POST writes")
-      (is (= #{post-os} @(:post-streams ss))
+      (is (= #{post-os} (set (keys @(:post-streams ss))))
           "Successful POST write does not deregister the stream"))))
 
 (deftest send-to-client-fn-post-stream-write-failure-queues-event-test
@@ -418,7 +419,7 @@ correlate with the originating request's response)."
           "Bound POST stream received the message")
       (is (= "" (.toString get-os "UTF-8"))
           "GET-SSE stream received nothing")
-      (is (= #{bound-os} @(:post-streams ss))
+      (is (= #{bound-os} (set (keys @(:post-streams ss))))
           "Successful bound write does not deregister the stream"))))
 
 (deftest send-to-client-fn-bound-post-stream-routes-without-get-test
@@ -436,7 +437,7 @@ over a sibling POST stream registered for a different in-flight request."
           "Bound POST stream received the message")
       (is (= "" (.toString sibling-os "UTF-8"))
           "Sibling POST stream received nothing")
-      (is (= #{bound-os sibling-os} @(:post-streams ss))
+      (is (= #{bound-os sibling-os} (set (keys @(:post-streams ss))))
           "Neither stream was deregistered"))))
 
 (deftest send-to-client-fn-bound-write-failure-falls-through-to-get-test
@@ -467,7 +468,7 @@ already-attempted bound stream)."
           send!      (sse/send-to-client-fn ss)]
       (binding [sse/*post-stream* bound-os]
         (send! "msg"))
-      (is (= #{sibling-os} @(:post-streams ss))
+      (is (= #{sibling-os} (set (keys @(:post-streams ss))))
           "Failed bound stream is deregistered; sibling remains")
       (is (= "id: 1\ndata: msg\n\n" (.toString sibling-os "UTF-8"))
           "Sibling POST stream took over delivery"))))
@@ -505,7 +506,7 @@ healthy delivery: exactly one of the streams receives the event."
         (is (or (and (= "id: 1\ndata: msg\n\n" s1) (= "" s2))
                 (and (= "id: 1\ndata: msg\n\n" s2) (= "" s1)))
             "Exactly one POST stream receives the message; `some` short-circuits"))
-      (is (= #{os1 os2} @(:post-streams ss))
+      (is (= #{os1 os2} (set (keys @(:post-streams ss))))
           "Neither stream is deregistered (both writes succeeded or were skipped)"))))
 
 (deftest send-to-client-fn-iterates-all-failing-post-streams-and-queues-test
@@ -539,7 +540,7 @@ stream, routing delivers directly to it (no queueing, no replay)."
       (is (= "id: 1\ndata: msg\n\n" (.toString bound-os "UTF-8")))
       (is (zero? (.size q)) "Queue is not drained nor enqueued to")
       (is (zero? (.size replay)) "Replay buffer is not appended for POST writes")
-      (is (= #{bound-os} @(:post-streams ss))
+      (is (= #{bound-os} (set (keys @(:post-streams ss))))
           "Successful bound write does not deregister"))))
 
 ;; --- write-post-response-and-deregister -----------------------------------
@@ -600,3 +601,51 @@ streaming body returns normally; the stream is still deregistered."
       (is (= {:stale "" :get "id: 1\ndata: after-close\n\n"}
              {:stale (.toString stale-post-os "UTF-8")
               :get (.toString get-os "UTF-8")})))))
+
+(deftest async-get-stream-closes-on-write-replay-and-initial-flush-failure-test
+  (let [tracking-failing-os (fn [ex-fn closed?]
+                              (proxy [OutputStream] []
+                                (write
+                                  ([_] (throw (ex-fn)))
+                                  ([_ _ _] (throw (ex-fn))))
+                                (flush [] (throw (ex-fn)))
+                                (close [] (reset! closed? true))))]
+    (testing "write-responses and replay-events close detached streams on IOException and IllegalStateException"
+      (let [ss (streamable-session)
+            q (::mcp/q @(:session ss))
+            replay (:replay-buffer ss)
+            c1 (atom false)
+            c2 (atom false)
+            c3 (atom false)
+            os1 (tracking-failing-os #(IOException. "broken") c1)
+            os2 (tracking-failing-os #(IllegalStateException. "async timeout") c2)
+            os3 (tracking-failing-os #(IOException. "replay broken") c3)]
+        (sse/set-os! ss os1)
+        (sse/write-responses ss os1 q (record 1 "m1"))
+        (sse/set-os! ss os2)
+        (sse/write-responses ss os2 q (record 2 "m2"))
+        (.offer replay (record 3 "m3"))
+        (sse/set-os! ss os3)
+        (sse/replay-events ss os3 0)
+        (is (= {:os nil :c1 true :c2 true :c3 true}
+               {:os @(:os ss) :c1 @c1 :c2 @c2 :c3 @c3}))))
+
+    (testing "get-resp closes failing stream on initial flush error without clobbering an existing stream"
+      (let [ss (streamable-session)
+            existing-os (ByteArrayOutputStream.)
+            failed-closed? (atom false)
+            failing-new-os (tracking-failing-os #(IOException. "flush fail") failed-closed?)]
+        (sse/set-os! ss existing-os)
+        (ring/write-body-to-stream (sse/get-resp ss false nil) {} failing-new-os)
+        (is (= {:existing-preserved? true :failed-closed? true}
+               {:existing-preserved? (identical? existing-os @(:os ss))
+                :failed-closed? @failed-closed?}))))
+
+    (testing "set-os! swallows IllegalStateException from closing a timed-out async stream"
+      (let [ss (streamable-session)
+            timed-out-os (proxy [ByteArrayOutputStream] []
+                           (close [] (throw (IllegalStateException. "AsyncContext timed out"))))
+            fresh-os (ByteArrayOutputStream.)]
+        (sse/set-os! ss timed-out-os)
+        (sse/set-os! ss fresh-os)
+        (is (identical? fresh-os @(:os ss)))))))

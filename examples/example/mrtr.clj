@@ -27,7 +27,7 @@
     (modern/input-required
      {"confirm" (modern/elicitation-input (str "Show the forecast for " city "?") confirmation-schema)})))
 
-(mrtr/defn plan-outing [_request {:keys [city]}]
+(mrtr/defn plan-outing [{:keys [city]}]
   ;; Each => ends the current request. On retry it evaluates to the answers;
   ;; code and locals from earlier rounds don't need to be reconstructed.
   (let [{:keys [activity]}
@@ -53,9 +53,9 @@
                      {mcp/supported-versions #{"2026-07-28"}})
                     (server/add-tool (server/tool "confirm_forecast" "Ask before showing the forecast"
                                                   city-schema confirm-forecast))
-                    ;; Wrap once at registration; the in-memory store survives across retries.
+                    ;; Adapt once at registration; the in-memory store survives across retries.
                     (server/add-tool (server/tool "plan_outing" "Choose and confirm an activity"
-                                                  city-schema (mrtr/wrap-mrtr plan-outing))))]
+                                                  city-schema (mrtr/handler plan-outing))))]
     (run-jetty (http/ring-handler context nil
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})

@@ -5,7 +5,7 @@
    are compiled but never invoked. This namespace owns its benchmark vars."
   (:require [clojure.tools.analyzer.jvm :as analyzer]
             [org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
-            [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]))
+            [org.clojars.roklenarcic.mcp-server.mrtr.compiler :as compiler]))
 
 (defn- definition [kind n core?]
   (let [await (if core? nil '(mrtr/=> {}))
@@ -17,10 +17,10 @@
     (list (if core? 'clojure.core/defn 'mrtr/defn) 'compiled-flow ['flag] body)))
 
 (defn- sample [source mode]
-  (let [hash-var (ns-resolve 'org.clojars.roklenarcic.mcp-server.mrtr.analysis 'identity-string)
+  (let [hash-var (ns-resolve 'org.clojars.roklenarcic.mcp-server.mrtr.compiler 'identity-string)
         hash-fn @hash-var
         analyze-fn analyzer/analyze
-        compile-fn analysis/compile-definition
+        compile-fn compiler/compile-definition
         analyzer-depth (volatile! 0)
         timings (atom {:hash-ns 0 :hash-calls 0 :analyzer-ns 0 :expansion-ns 0})
         timed (fn [f key args]
@@ -32,7 +32,7 @@
     (with-redefs-fn {hash-var (fn [form]
                                 (swap! timings update :hash-calls inc)
                                 (if (= mode :no-hash) "benchmark" (timed hash-fn :hash-ns [form])))
-                     #'analysis/compile-definition (fn [& args] (timed compile-fn :expansion-ns args))
+                     #'compiler/compile-definition (fn [& args] (timed compile-fn :expansion-ns args))
                      #'analyzer/analyze (fn [& args]
                                           (let [outer? (zero? @analyzer-depth)]
                                             (vswap! analyzer-depth inc)

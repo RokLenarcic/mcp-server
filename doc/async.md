@@ -57,11 +57,7 @@ To wrap every handler in a dispatch table so it runs on an executor, use `server
 <details>
 <summary>Implementation Details</summary>
 
-`add-async-to-dispatch` uses the dispatch middleware system to wrap every handler in both the legacy and modern tables:
-
-```clojure
-(rpc/with-middleware dispatch [[rpc/wrap-executor executor]])
-```
+`add-async-to-dispatch` wraps handlers in both the legacy and modern tables with `rpc/wrap-executor`, leaving `:client-resp` and `"notifications/cancelled"` synchronous so incoming client responses and cancellation notifications can always unblock a saturated bounded executor (matching per-handler `CompletableFuture` mode). Keep cancellation callbacks lightweight and use `*Async` with your executor if chaining heavy or blocking work onto `sampling`, `elicitation`, or `list-roots` futures. `"notifications/progress"` remains wrapped on `executor`.
 
 </details>
 
@@ -71,7 +67,7 @@ Handler execution is only one of the sync/async axes. Depending on your transpor
 
 - **HTTP Ring adapter (1-arity sync vs. 3-arity async):** `http/ring-handler` supports both. In 1-arity sync mode, open modern SSE streams (including `subscriptions/listen`) and in-flight legacy POSTs pin Ring worker threads. Either disable subscriptions with `{mcp/max-subscription-listeners 0}`, run sync Ring on JDK 21+ virtual threads, or switch to a 3-arity async Ring adapter.
 - **HTTP modern SSE writes (`:sse-executor`):** Defaults to `nil` (inline writes and a single shared `mcp-sse-keepalive` timer thread). Pass an `:sse-executor` on remote deployments so one stalled client cannot block keep-alives, subscription fan-out, or `server/stop-subscriptions`.
-- **WebSocket executors (`:inbound-executor` / `:outbound-executor`):** Default to `nil` (inline on container I/O and shared `mcp-ws-keepalive` threads). Set `:outbound-executor` whenever keep-alive is enabled on Ring WebSockets, and set `:inbound-executor` so slow handlers do not block container I/O threads. Keep inbound and outbound pools separate if using fixed-size executors.
+- **WebSocket executors (`:inbound-executor` / `:outbound-executor`):** Default to `nil` (inline on container I/O and shared `mcp-ws-keepalive` threads). Set `:outbound-executor` whenever keep-alive is enabled on Ring WebSockets, and set `:inbound-executor` so slow handlers do not block container I/O threads. Keep inbound and outbound pools separate if using fixed-size executors. With `:inbound-executor` set, fast-path cancellations and legacy replies use a separate internal executor and a per-connection queue sized by `:inbound-buffer-size`. Candidate frames may still be parsed on the caller thread; large legacy reply candidates are only parsed there when the connection's inbound mailbox is already draining or paused.
 - **Subscription fan-out (`:fanout-executor`):** Pass `:fanout-executor` to `server/notify-*` calls when `mcp/can-receive-event?` performs I/O or when fanning out to many listeners from a latency-sensitive producer thread.
 
 See [Denial of Service Mitigation & Choosing Sync vs. Async](dos-mitigation.md) for the full threat model and configuration checklist.

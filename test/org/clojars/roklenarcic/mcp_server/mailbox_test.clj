@@ -57,6 +57,16 @@
         @(mailbox/abort! mb))
       (finally (.shutdownNow backing)))))
 
+(deftest abort-with-shut-down-executor-test
+  (let [executor (Executors/newSingleThreadExecutor)
+        new-mailbox #(mailbox/create {:write-fn (constantly nil) :executor executor})
+        aborted (new-mailbox)
+        rejected (new-mailbox)]
+    (.shutdown executor)
+    (mailbox/offer! rejected :write)
+    (is (= [nil :executor-rejected]
+           [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected))]))))
+
 (deftest batch-yielding-fairness-test
   (let [order (atom [])
         ready (CountDownLatch. 1)

@@ -1,8 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.protocol
   "This namespace defines the core protocols used throughout the MCP server
    implementation. These protocols define the contracts for different types
-   of content and responses in the MCP system."
-  (:refer-clojure :exclude [read-string]))
+   of content and responses in the MCP system.")
 
 (defprotocol ResourceContents
   "Resource payload returned by resources/read or nested in an embedded resource block."
@@ -101,8 +100,9 @@
      - schema: the JSON Schema as a Clojure map (the tool's :inputSchema)
      - data:   the tool arguments map to validate
 
-     Returns nil if valid, or a non-empty seq of human-readable error strings
-      if invalid."))
+     Returns nil if the data is valid, or a non-empty seq of human-readable
+     error strings if the data is invalid. Throws for invalid schemas or
+     other validator failures."))
 
 (extend-protocol SchemaValidator
   nil

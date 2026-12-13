@@ -8,11 +8,13 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply pcompose ?assoc]])
-  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
+  (:import (java.util Map)
+           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn resources'
   "Retrieves the resources handler from a session.
@@ -33,21 +35,34 @@
    - rpc-session: the session atom
    - params: request parameters containing optional :cursor for pagination
    
-   Returns a list of available resources or an error if resources not supported."
+   Returns a list of available resources or method-not-found if resources are
+   not supported."
   [rpc-session req-meta {:keys [cursor] :as params}]
   (log/debug "Client requested resource list" (when cursor (str " with cursor: " cursor)))
+  (let [handlers (mcp/handlers @rpc-session)
+        res (:resources handlers)]
+    (cond
+      res
+      (do
+        (log/trace "Delegating to resources handler for listing")
+        (papply (res/list-resources res (common/exchange rpc-session req-meta params) cursor)
+                (fn [result]
+                  (cond
+                    (instance? JSONRPCError result) result
+                    (m/input-required? result) (c/internal-error nil "resources/list does not support input-required")
+                    :else (?assoc {:resources (:resources result)}
+                                  :nextCursor (:nextCursor result)
+                                  :_meta (:_meta result)
+                                  :ttlMs (:ttlMs result)
+                                  :cacheScope (:cacheScope result))))))
 
-  (if-let [res (resources' rpc-session)]
-    (do
-      (log/trace "Delegating to resources handler for listing")
-      (papply (res/list-resources res (common/exchange rpc-session req-meta params) cursor)
-              (fn [result]
-                (if (instance? JSONRPCError result)
-                  result
-                  (?assoc {:resources (:resources result)} :nextCursor (:nextCursor result))))))
-    (do
-      (log/info "Resources list requested but resources not supported")
-      (c/invalid-params "Resources are not supported"))))
+      (seq (:resource-templates handlers))
+      (common/paginated-list rpc-session cursor :resources [])
+
+      :else
+      (do
+        (log/info "Resources list requested but resources not supported")
+        ((rpc/method-not-found-handler "resources/list") rpc-session req-meta params)))))
 
 (defn wrap-resource
   "Middleware that wraps resource access handlers with common validation.
@@ -66,9 +81,26 @@
   [handler]
   (fn [rpc-session req-meta {:keys [uri] :as params}]
     (log/trace "Processing resource request for URI:" uri)
+    (let [handlers (mcp/handlers @rpc-session)
+          resources (:resources handlers)
+          templates? (boolean (seq (:resource-templates handlers)))]
+      (cond
+        (and (nil? resources) (not templates?))
+        (do
+          (log/warn "Resource request but resources not supported")
+          ((rpc/method-not-found-handler "resources/read") rpc-session req-meta params))
 
-    (if-let [resources (resources' rpc-session)]
-      (if (string? uri)
+        (not (string? uri))
+        (do
+          (log/warn "Invalid URI parameter type:" (type uri))
+          (c/invalid-params "Param 'uri' needs to be a string."))
+
+        (nil? resources)
+        (do
+          (log/warn "Resource not found:" uri)
+          (c/resource-not-found uri))
+
+        :else
         (let [exchange (common/exchange rpc-session req-meta params)]
           (log/trace "Attempting to resolve resource:" uri)
           (pcompose (res/get-resource resources exchange uri)
@@ -82,13 +114,7 @@
                         :else
                         (do
                           (log/warn "Resource not found:" uri)
-                          (c/resource-not-found uri))))))
-        (do
-          (log/warn "Invalid URI parameter type:" (type uri))
-          (c/invalid-params "Param 'uri' needs to be a string.")))
-      (do
-        (log/warn "Resource request but resources not supported")
-        (c/invalid-params "Resources are not supported")))))
+                          (c/resource-not-found uri))))))))))
 
 (defn get-resource-result
   "Converts a resource read result to MCP wire format.
@@ -103,18 +129,18 @@
    optional :_meta keys."
   ([resp req-uri] (get-resource-result resp req-uri nil))
   ([resp req-uri stream-limit]
-   (cond
-     (or (instance? JSONRPCError resp) (m/input-required? resp)) resp
-
-     (satisfies? p/ResourceReadResult resp)
-     (let [contents (p/-read-contents resp)
-           contents (if (satisfies? p/ResourceContents contents) [contents] contents)]
-       (-> {:contents (mapv #(content/proto->resource req-uri % stream-limit) contents)}
-           (?assoc :_meta (p/-read-meta resp))))
-
-     :else
-     {:contents (mapv #(content/proto->resource req-uri % stream-limit)
-                      (if (satisfies? p/ResourceContents resp) [resp] resp))})))
+   (if (or (instance? JSONRPCError resp) (m/input-required? resp))
+     resp
+     (let [wrapped? (satisfies? p/ResourceReadResult resp)
+           contents (if wrapped? (p/-read-contents resp) resp)
+           items (cond
+                   (satisfies? p/ResourceContents contents) [contents]
+                   (or (map? contents) (instance? Map contents))
+                   (throw (ex-info "Resource read contents must be ResourceContents or a collection of them"
+                                   {:type (type contents)}))
+                   :else contents)]
+       (cond-> {:contents (mapv #(content/proto->resource req-uri % stream-limit) items)}
+         wrapped? (?assoc :_meta (p/-read-meta resp)))))))
 
 (defn resources-read
   "Handles resources/read requests from the client.

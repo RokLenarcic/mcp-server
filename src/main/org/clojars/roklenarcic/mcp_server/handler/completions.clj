@@ -6,6 +6,7 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -42,25 +43,42 @@
        user-defined handlers, or nil when absent.
 
    Returns a completion response or error."
-  [rpc-session req-meta {{:keys [name type uri]} :ref :keys [argument context] :as params}]
-  (let [target (if (= "ref/resource" type) uri name)]
-    (log/trace "Processing completion request - type:" type "target:" target "argument:" (:name argument))
-    (log/trace "Completion argument value:" (:value argument))
+  [rpc-session req-meta {:keys [ref argument context] :as params}]
+  (let [{:keys [completions def-completion]} (mcp/handlers @rpc-session)
+        supported? (or (some? def-completion) (boolean (seq completions)))]
+    (cond
+      (not supported?)
+      (do (log/info "Completion requested but completions are not supported")
+          ((rpc/method-not-found-handler "completion/complete") rpc-session req-meta params))
 
-    ;; Try specific completion handler first
-    (if-let [handler (get-in @rpc-session [mcp/handlers :completions [type target]])]
-      (do (log/trace "Found specific completion handler for" type "/" target)
-          (-> (common/invoke rpc-session req-meta params
-                             #(handler % (:name argument) (:value argument) context))
-              (papply completion-result)))
-      (if-let [handler (get-in @rpc-session [mcp/handlers :def-completion])]
-        (do (log/trace "Using general completion handler for" type "/" target)
-            (-> (common/invoke rpc-session req-meta params
-                               #(handler % type target (:name argument) (:value argument) context))
-                (papply completion-result)))
-        (do (log/info "No completion handler found for" type "/" target)
-            (log/trace "Available specific completions:" (keys (get-in @rpc-session [mcp/handlers :completions])))
-            (log/trace "General completion handler available:" (some? (get-in @rpc-session [mcp/handlers :def-completion])))
-            (c/invalid-params (format "Completion %s/%s not found" type target)))))))
+      (not (map? ref))
+      (c/invalid-params "Param 'ref' must be an object")
+
+      (not (map? argument))
+      (c/invalid-params "Param 'argument' must be an object")
+
+      (and (some? context) (not (map? context)))
+      (c/invalid-params "Param 'context' must be an object")
+
+      :else
+      (let [{:keys [name type uri]} ref
+            target (if (= "ref/resource" type) uri name)]
+        (log/trace "Processing completion request - type:" type "target:" target "argument:" (:name argument))
+        (log/trace "Completion argument value:" (:value argument))
+
+        ;; Try specific completion handler first
+        (if-let [handler (get completions [type target])]
+          (do (log/trace "Found specific completion handler for" type "/" target)
+              (-> (common/invoke rpc-session req-meta params
+                                 #(handler % (:name argument) (:value argument) context))
+                  (papply completion-result)))
+          (if def-completion
+            (do (log/trace "Using general completion handler for" type "/" target)
+                (-> (common/invoke rpc-session req-meta params
+                                   #(def-completion % type target (:name argument) (:value argument) context))
+                    (papply completion-result)))
+            (do (log/info "No completion handler found for" type "/" target)
+                (log/trace "Available specific completions:" (keys completions))
+                (c/invalid-params (format "Completion %s/%s not found" type target)))))))))
 
 (def handler do-completion)

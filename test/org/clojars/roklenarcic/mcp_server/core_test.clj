@@ -5,7 +5,8 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.modern :as modern]
-            [org.clojars.roklenarcic.mcp-server.protocol :as p])
+            [org.clojars.roklenarcic.mcp-server.protocol :as p]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.io ByteArrayInputStream)
            (java.util.concurrent CompletableFuture)))
 
@@ -42,8 +43,19 @@
   (are [options expected] (= expected (apply modern/content-annotations options))
     [] {}
     [:audience :user] {:audience ["user"]}
+    [:audience :example/reviewer] {:audience ["reviewer"]}
     [:audience [:user :assistant] :priority 0 :last-modified "2026-08-01T00:00:00Z"]
-    {:audience ["user" "assistant"] :priority 0 :lastModified "2026-08-01T00:00:00Z"}))
+    {:audience ["user" "assistant"] :priority 0 :lastModified "2026-08-01T00:00:00Z"})
+  (is (= {"user" 1 "assistant" 1}
+         (frequencies (:audience (modern/content-annotations :audience #{:user "assistant"}))))))
+
+(deftest virtual-thread-detection-observes-compile-binding-test
+  (let [available? (try
+                     (boolean (Class/forName "java.lang.Thread$Builder$OfVirtual"))
+                     (catch ClassNotFoundException _ false))]
+    (is (= [false available?]
+           [(binding [*compile-files* true] (util/runtime-vthreads?))
+            (binding [*compile-files* false] (util/runtime-vthreads?))]))))
 
 (deftest content-creation-test
   (let [opts {:annotations {:lastModified "2026-08-01T00:00:00Z"}
@@ -83,6 +95,13 @@
              (fields (c/resource-link uri "bar")))))))
 
 (deftest resource-test
+  (testing "A wrapped resource inherits fields and accepts explicit overrides"
+    (let [inner (c/resource "text" "text/plain" "file:///inner" :_meta {:label "inner"})
+          fields (juxt p/-res-body p/-res-mime p/-res-uri p/-res-meta)]
+      (is (= [["text" "text/plain" "file:///inner" {:label "inner"}]
+              ["text" "text/markdown" "file:///outer" {}]]
+             (mapv fields [(c/resource inner nil nil)
+                           (c/resource inner "text/markdown" "file:///outer" :_meta {})])))))
   (testing "Resource with string content"
     (let [res (c/resource "Hello, World!" "text/plain" "http://example.com/hello.txt")]
       (is (= "Hello, World!" (p/-res-body res)))
@@ -203,10 +222,10 @@
       (is (= "Database error" (:data error)))))
 
   (testing "Resource not found error"
-    (let [error (c/resource-not-found "file:///missing.txt")]
-      (is (= -32002 (:code error)))
-      (is (= "Resource Not Found" (:message error)))
-      (is (= "file:///missing.txt" (:data error))))))
+    (is (= {:code -32002
+            :message "Resource Not Found"
+            :data {:uri "file:///missing.txt"}}
+           (into {} (c/resource-not-found "file:///missing.txt"))))))
 
 (deftest tool-error-test
   (testing "Tool error with single content"

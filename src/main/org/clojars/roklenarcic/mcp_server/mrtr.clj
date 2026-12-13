@@ -1,18 +1,57 @@
 (ns org.clojars.roklenarcic.mcp-server.mrtr
   "Lexically scoped MRTR suspension with automatic lexical capture.
-   Define suspending functions with mrtr/defn and wrap the entry handler once
-   with wrap-mrtr. => returns client answers on retry without rerunning the
-   preceding code. Suspension does not cross ordinary function-call boundaries."
+   Define suspending functions with mrtr/defn and adapt the entry function once
+   with mrtr/handler. => returns client answers on retry without rerunning the
+   preceding code. Access the active round's modern/Request with
+   (mrtr/current-request). Suspension does not cross ordinary function-call
+   boundaries."
   (:refer-clojure :exclude [defn])
-  (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
+  (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as runtime]
             [org.clojars.roklenarcic.mcp-server.request-state :as state])
   (:import (clojure.lang Namespace Var)))
 
-(clojure.core/defn wrap-mrtr
-  "Wraps a handler (fn [request & args] result) with continuation dispatch.
-   Construct once. With one argument, uses a process-local memory KV provider
-   (15-minute TTL, 10000 entries). Its store is ::store in function metadata;
-   call request-state/cleanup! periodically. Captures may be arbitrary objects.
+(clojure.core/defn- compiler-var [sym]
+  ;; AOT needs the compiler while expanding macros, but should not emit classes for it.
+  (binding [*compile-files* false]
+    (requiring-resolve sym)))
+
+(clojure.core/defn current-request
+  "Returns the active round's `modern/Request` during an `mrtr/handler`
+   invocation (or inside `mrtr/with-request`). Throws `ex-info` with
+   `:type ::no-current-request` when no request is bound.
+
+   Because this reads a dynamic binding, call it in the round where you need
+   it rather than capturing the returned request (or its cancellation/progress
+   hooks) across `=>` or `=*>`. When handing work off to another thread (such as
+   `CompletableFuture/supplyAsync` or `.thenApplyAsync`), propagate the binding
+   with `bound-fn`, `mrtr/with-request`, or capture the value locally within
+   that single round."
+  []
+  (runtime/current-request))
+
+(defmacro with-request
+  "Evaluates `body` with `request` bound as `(current-request)`. Useful when
+   calling a `mrtr/defn` directly in unit tests or propagating a round's request
+   into an async callback on another thread. Like `binding`, cannot wrap a
+   suspension (`=>` / `=*>`)."
+  [request & body]
+  `(binding [runtime/*current-request* ~request]
+     ~@body))
+
+(clojure.core/defn handler
+  "Adapts a function `(fn [& args] result)`—typically defined with `mrtr/defn`—
+   into an MCP handler `(fn [request & args] result)` with continuation
+   dispatch. Construct once.
+
+   The adapted function does not receive `request` as an argument; instead,
+   `request` is bound dynamically for the active round and read via
+   `(mrtr/current-request)` on both the initial call and retries. Because this
+   is a terminal adapter, place standard `[request & args]` middleware (auth,
+   logging, rate limiting) outside `(mrtr/handler ...)`.
+
+   With one argument, uses a process-local memory KV provider (15-minute TTL,
+   10000 entries). Its store is `::store` in function metadata; call
+   `request-state/cleanup!` periodically. Captures may be arbitrary objects.
    Note: the 1-arity memory store is shared across all callers of this handler,
    so one client invoking the initial step repeatedly can fill its capacity and
    block other users until expiry. For multi-tenant or public HTTP endpoints,
@@ -24,26 +63,27 @@
    providers require serializable captures and the same definitions on every
    server that resumes tokens. Continuations are ephemeral, not durable workflows.
 
-   With three arguments, additional-binding receives (request & args) once per
-   invocation and returns a value (e.g. a map) that must remain equal across
+   With three arguments, `additional-binding` receives `(request & args)` once
+   per invocation and returns a value (e.g. a map) that must remain equal across
    retries. Read verified caller identity from auth middleware in
-   modern/transport-meta, not client-controlled modern/request-meta
-   (params._meta); if identity is required, fail when it is missing rather than
-   binding all unauthenticated callers to nil. Tokens are automatically bound to
-   the dispatched operation (from mcp/operation in modern/transport-meta).
-   Arguments are not compared automatically; captures preserve original values.
+   `modern/transport-meta`, not client-controlled `modern/request-meta`
+   (`params._meta`); if identity is required, fail when it is missing rather
+   than binding all unauthenticated callers to nil. Tokens are automatically
+   bound to the dispatched operation (from `mcp/operation` in
+   `modern/transport-meta`). Arguments are not compared automatically; captures
+   preserve original values.
 
-   Retries invoke the continuation instead of the initial handler. Missing
+   Retries invoke the continuation instead of the initial function. Missing
    input responses bind to nil; decline/cancel remain ordinary result maps.
    No inputs are automatically reissued or accumulated. Invalid tokens fail
    without restarting. Tokens are reusable until expiry. Plain values and
    CompletableFuture results work on initial and resumed invocations."
-  ([handler]
+  ([f]
    (let [store (state/memory-store)]
-     (with-meta (wrap-mrtr handler (state/kv-provider store nil)) {::store store})))
-  ([handler provider] (wrap-mrtr handler provider nil))
-  ([handler provider additional-binding]
-   (analysis/wrap-handler handler provider additional-binding)))
+     (with-meta (handler f (state/kv-provider store nil)) {::store store})))
+  ([f provider] (handler f provider nil))
+  ([f provider additional-binding]
+   (runtime/make-handler f provider additional-binding)))
 
 (defmacro =>
   "Suspend for client input within mrtr/defn. Takes a map of string or keyword
@@ -73,7 +113,7 @@
    function after a suspension. Ordinary helper calls do not suspend their
    callers."
   [requests]
-  (analysis/expand-suspension requests false))
+  ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/expand-suspension) requests false))
 
 (defmacro =*>
   "Checked, data-only suspension within mrtr/defn, with the same map-in/map-out
@@ -91,7 +131,7 @@
    A global reference spanning both => and =*> in one expression is rejected;
    use let to separate the boundaries. Other control-flow restrictions match =>."
   [requests]
-  (analysis/expand-suspension requests true))
+  ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/expand-suspension) requests true))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/defn} defn
   "Defines a function containing => or =*> continuations with automatic lexical capture.
@@ -102,16 +142,16 @@
    capture layout and type hints determine their IDs, with locals compared up
    to renaming; other changes can invalidate tokens.
    The function can also be called directly; a suspension is then returned as
-   an input-required value that only wrap-mrtr can encode."
+   an input-required value that only mrtr/handler can encode."
   [name & declarations]
   (when-not (simple-symbol? name)
     (throw (ex-info "mrtr/defn requires a simple function name" {:name name})))
   (let [^Namespace target-ns *ns*
         previous (get (ns-map target-ns) name)
-        ;; Declare before analysis so recursive references resolve like core/defn.
-        ^Var self (intern target-ns name)]
+        ;; Resolve recursive references during analysis; the generated def applies metadata.
+        ^Var self (intern target-ns (with-meta name nil))]
     (try
-      (analysis/compile-definition name declarations &env)
+      ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/compile-definition) name declarations &env)
       (catch Throwable e
         ;; Only roll back the unbound placeholder this expansion introduced.
         (when (and (not (identical? previous self))

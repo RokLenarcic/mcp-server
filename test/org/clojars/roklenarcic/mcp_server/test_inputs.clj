@@ -38,7 +38,7 @@
          (read-bytes q bytes 0 (alength bytes)))
         ([^bytes bytes off len] (read-bytes q bytes off len)))
       (close [] (reset! q nil))
-      (invoke [x] (when-let [q @q] (doseq [c (.getBytes x)] (.put q c)))))))
+      (invoke [x] (when-let [q @q] (run! #(.put q %) (.getBytes x)))))))
 
 (defonce ids (atom 0))
 

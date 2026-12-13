@@ -11,14 +11,15 @@
      session atom on the first legacy message, supporting `initialize`,
      server-to-client requests, and session change watchers.
 
-   Each connection owns two bounded single-flight FIFO mailboxes (`mailbox.clj`):
+    Each connection uses bounded single-flight FIFO mailboxes (`mailbox.clj`):
    - An outbound mailbox serializing all socket writes (blocking `:send-fn` or
      non-blocking `:send-async-fn`), pulling conflated subscription frames one
      at a time for round-robin fairness, and coalescing idle keep-alive pings.
    - An inbound mailbox bounding queued incoming frames and isolating shared
-     worker pools from flooding clients, with a fast path for
-     `notifications/cancelled` so cancellation is not blocked behind
-     synchronous handlers."
+      worker pools from flooding clients.
+    - When an inbound executor is configured, a separate mailbox dispatches
+      fast-path cancellations and legacy client replies so they can unblock
+      handlers even when the inbound executor is saturated."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
@@ -31,10 +32,10 @@
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
-            [org.clojars.roklenarcic.mcp-server.util :refer [fn-once]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [fn-once]])
   (:import (java.nio.charset StandardCharsets)
            (java.util Set UUID)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap Executor Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap Executor ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory TimeUnit)
            (java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicReference)
            (java.util.function BiConsumer)))
 
@@ -58,10 +59,15 @@
 
 (def ^:private ^ScheduledExecutorService scheduler
   (delay
-    (Executors/newSingleThreadScheduledExecutor
-     (reify ThreadFactory
-       (newThread [_ r]
-         (doto (Thread. ^Runnable r "mcp-ws-keepalive") (.setDaemon true)))))))
+    (doto (ScheduledThreadPoolExecutor.
+           1
+           (reify ThreadFactory
+             (newThread [_ r]
+               (doto (Thread. ^Runnable r "mcp-ws-keepalive") (.setDaemon true)))))
+      (.setRemoveOnCancelPolicy true))))
+
+(def ^:private fast-path-executor
+  (delay (util/new-daemon-task-executor "mcp-ws-fast-path-")))
 
 (defn- cancel-timer!
   [^ScheduledFuture sf]
@@ -101,13 +107,6 @@
                     {option exec})))
   exec)
 
-(defn- validate-ms! [option v minimum]
-  (when (some? v)
-    (when-not (and (integer? v) (<= minimum v Long/MAX_VALUE))
-      (throw (ex-info (str option " must be an integer from " minimum " to " Long/MAX_VALUE " or nil")
-                      {option v})))
-    (long v)))
-
 (defn validate-opts
   "Validates and normalizes WebSocket transport options."
   [{:keys [max-message-bytes outbound-buffer-size inbound-buffer-size
@@ -132,10 +131,10 @@
    :max-subscriptions (bounded/validate-limit :max-subscriptions max-subscriptions 0)
    :inbound-executor (validate-executor! :inbound-executor inbound-executor)
    :outbound-executor (validate-executor! :outbound-executor outbound-executor)
-   :ping-interval-ms (when-let [interval (validate-ms! :ping-interval-ms ping-interval-ms Long/MIN_VALUE)]
+   :ping-interval-ms (when-let [interval (http-util/validate-ms :ping-interval-ms ping-interval-ms Long/MIN_VALUE)]
                        (when (pos? interval) interval))
-   :ping-timeout-ms (validate-ms! :ping-timeout-ms ping-timeout-ms 1)
-   :client-req-timeout-ms (or (validate-ms! :client-req-timeout-ms client-req-timeout-ms 1)
+   :ping-timeout-ms (http-util/validate-ms :ping-timeout-ms ping-timeout-ms 1)
+   :client-req-timeout-ms (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1)
                               default-client-req-timeout-ms)
    :connections connections})
 
@@ -283,12 +282,11 @@
            close-socket! ^CompletableFuture closed-fut] :as ctx}
    code reason notify-socket?]
   (when (.compareAndSet closed? false true)
-    (let [{:keys [out-mb in-mb conn]} @runtime]
+    (let [{:keys [out-mb in-mb fast-mb conn]} @runtime]
       (cancel-timer! (first (reset-vals! keep-alive nil)))
       (when (and connections conn)
         (.remove ^Set connections conn))
-      (when in-mb
-        (mailbox/abort! in-mb nil))
+      (run! mailbox/abort! (keep identity [in-mb fast-mb]))
       ((:close! gate))
       (cancel/cancel-all! tracker (or reason "Connection closed"))
       (close-legacy-session! ctx reason)
@@ -296,14 +294,10 @@
         (mailbox/abort! out-mb nil))
       (when (and notify-socket? close-socket!)
         (close-socket! code reason))
-      (let [^CompletableFuture out-closed (or (some-> out-mb :closed-fut)
-                                              (CompletableFuture/completedFuture nil))
-            ^CompletableFuture in-closed (or (some-> in-mb :closed-fut)
-                                             (CompletableFuture/completedFuture nil))]
-        (.whenComplete (CompletableFuture/allOf (into-array CompletableFuture [out-closed in-closed]))
-                       (reify BiConsumer
-                         (accept [_ _ _]
-                           (.complete closed-fut nil)))))))
+      (.whenComplete (CompletableFuture/allOf (into-array CompletableFuture (keep :closed-fut [out-mb in-mb fast-mb])))
+                     (reify BiConsumer
+                       (accept [_ _ _]
+                         (.complete closed-fut nil))))))
   closed-fut)
 
 (defn- watch-mailbox-failure!
@@ -342,8 +336,8 @@
                          "Legacy protocol versions are disabled"))))
 
 (defn- dispatch-notification!
-  [{:keys [session-template transport-meta send-text! tracker gate] :as ctx}
-   {:keys [method] :as parsed} table modern?]
+  [{:keys [session-template transport-meta send-text! tracker] :as ctx}
+   {:keys [method] :as parsed} table modern? gate]
   (when-let [target (if modern? session-template (ensure-legacy-session! ctx))]
     (let [req-meta (cond-> (or transport-meta {})
                      modern? (assoc ::mcp/send-to-client send-text!)
@@ -351,8 +345,8 @@
                      (assoc ::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2)))
           res (rpc/handle-parsed parsed table target req-meta)]
       (when (instance? CompletableFuture res)
-        ((:acquire! gate))
-        (let [release-once! (fn-once [] ((:release! gate)))]
+        (when gate ((:acquire! gate)))
+        (let [release-once! (fn-once [] (when gate ((:release! gate))))]
           (try
             (.whenComplete ^CompletableFuture res
                            (reify BiConsumer
@@ -409,7 +403,7 @@
           (try
             (let [req-meta (cond-> (or transport-meta {})
                              modern? (assoc ::mcp/send-to-client send-text!
-                                            ::mcp/outbound-mailbox {:mailbox out-mb :batch? false}))
+                                            ::mcp/outbound-mailbox out-mb))
                   run-one (fn [cancelled-fut]
                             ;; Recheck after tracking: teardown may have already swept the tracker.
                             (when-not (.get closed?)
@@ -426,7 +420,8 @@
                   (release-once!))))))))))
 
 (defn- dispatch-parsed!
-  [{:keys [session-template legacy-session transport-meta ^AtomicBoolean closed?] :as ctx} parsed]
+  [{:keys [session-template legacy-session transport-meta ^AtomicBoolean closed?] :as ctx}
+   parsed notification-gate]
   (when-not (.get closed?)
     (let [{::mcp/keys [dispatch-table serde] :as template-map} @session-template
           {:keys [item-type method id]} parsed]
@@ -446,7 +441,7 @@
                 (rpc/handle-parsed parsed (rpc/dispatch-for dispatch-table false) ls transport-meta))
 
               (= :notification item-type)
-              (dispatch-notification! ctx parsed (rpc/dispatch-for dispatch-table modern?) modern?)
+              (dispatch-notification! ctx parsed (rpc/dispatch-for dispatch-table modern?) modern? notification-gate)
 
               (= :request item-type)
               (dispatch-request! ctx parsed serde (rpc/dispatch-for dispatch-table modern?) modern?))))
@@ -462,7 +457,7 @@
     (mailbox/create
      {:write-async-fn (fn [item continue! _fail]
                         (if (map? item)
-                          (dispatch-parsed! ctx item)
+                          (dispatch-parsed! ctx item gate)
                           (let [serde (mcp/serde @session-template)
                                 parsed (try
                                          (rpc/parse-string item serde)
@@ -470,64 +465,74 @@
                                            (recover-error! ctx serde :pre-parse nil t)
                                            nil))]
                             (when parsed
-                              (dispatch-parsed! ctx parsed))))
+                              (dispatch-parsed! ctx parsed gate))))
                         (continue-or-pause! continue!))
       :executor inbound-executor
       :buffer-size inbound-buffer-size
       :on-overflow #(teardown! ctx close-policy-violation "Inbound buffer overflow" true)})))
 
-(def ^:private ^:const fast-path-max-cancel-chars (* 64 1024))
+(def ^:private ^:const fast-path-small-frame-chars (* 64 1024))
 
 (defn- maybe-cancel-message?
   [^String msg]
-  (when (<= (.length msg) fast-path-max-cancel-chars)
-    (loop [idx (.indexOf msg "notifications")]
-      (when-not (neg? idx)
-        (let [after (+ idx 13)]
-          (if (or (.startsWith msg "/cancelled" after)
-                  (.startsWith msg "\\/cancelled" after)
-                  (.startsWith msg "\\u002fcancelled" after)
-                  (.startsWith msg "\\u002Fcancelled" after))
-            true
-            (recur (.indexOf msg "notifications" after))))))))
+  (loop [idx (.indexOf msg "notifications")]
+    (when-not (neg? idx)
+      (let [after (+ idx 13)]
+        (if (or (.startsWith msg "/cancelled" after)
+                (.startsWith msg "\\/cancelled" after)
+                (.startsWith msg "\\u002fcancelled" after)
+                (.startsWith msg "\\u002Fcancelled" after))
+          true
+          (recur (.indexOf msg "notifications" after)))))))
+
+;; Large frames containing unrelated Unicode escapes should not trigger a parse.
+;; Still recognize the actual response keys when their letters are escaped.
+(def ^:private escaped-response-key
+  #"(?x) \" (?: (?:r|\\u0072)(?:e|\\u0065)(?:s|\\u0073)(?:u|\\u0075)(?:l|\\u006[cC])(?:t|\\u0074)
+              | (?:e|\\u0065)(?:r|\\u0072)(?:r|\\u0072)(?:o|\\u006[fF])(?:r|\\u0072) ) \" \s* :")
 
 (defn- maybe-client-resp-message?
-  [^String msg]
+  [^String msg small?]
   (or (.contains msg "\"result\"")
       (.contains msg "\"error\"")
-      (.contains msg "\\u")))
+      (and (.contains msg "\\u")
+           (or small? (.find (re-matcher escaped-response-key msg))))))
 
 (defn- try-fast-path!
-  [{:keys [session-template legacy-session ^ConcurrentHashMap tracker transport-meta]} ^String msg]
-  (let [maybe-cancel? (and (not (.isEmpty tracker))
+  [{:keys [session-template legacy-session ^ConcurrentHashMap tracker in-mb fast-mb] :as ctx} ^String msg]
+  (let [small? (<= (.length msg) fast-path-small-frame-chars)
+        maybe-cancel? (and small? (not (.isEmpty tracker))
                            (maybe-cancel-message? msg))
         maybe-client-resp? (when-let [ls (active-legacy-session legacy-session)]
                              (and (l.rpc/has-pending-requests? ls)
-                                  (maybe-client-resp-message? msg)))]
+                                  (or small? (mailbox/draining? in-mb))
+                                  (maybe-client-resp-message? msg small?)))]
     (when (or maybe-cancel? maybe-client-resp?)
-      (let [parsed (try
-                     (rpc/parse-string msg (mcp/serde @session-template))
-                     (catch Throwable _ nil))]
-        (cond
-          (and parsed
-               (= :notification (:item-type parsed))
-               (= "notifications/cancelled" (:method parsed))
-               (map? (:params parsed)))
-          (let [{:keys [requestId reason]} (:params parsed)
-                reason (or reason "Client cancelled")]
-            (if (cancel/cancel-id! tracker requestId reason)
-              (do (log/infof "Request %s cancelled" requestId)
-                  ::handled)
-              parsed))
-
-          (and parsed (= :client-resp (:method parsed)))
-          (if-let [ls (active-legacy-session legacy-session)]
-            (do (l.rpc/handle-client-response ls transport-meta (:params parsed))
-                ::handled)
+      (let [{:keys [method item-type params] :as parsed}
+            (try
+              (rpc/parse-string msg (mcp/serde @session-template))
+              (catch Throwable _ nil))
+            request-id (:requestId params)]
+        (if (or (and maybe-cancel? (= :notification item-type) (= "notifications/cancelled" method)
+                     (or (string? request-id) (integer? request-id)) (.containsKey tracker request-id))
+                (and maybe-client-resp? (= :client-resp method)))
+          (do
+            (if fast-mb
+              (mailbox/offer! fast-mb parsed)
+              (dispatch-parsed! ctx parsed nil))
             ::handled)
+          ;; In particular, queue cancellations for unknown IDs behind any
+          ;; requests that have been queued but have not been tracked yet.
+          parsed)))))
 
-          parsed parsed
-          :else nil)))))
+(defn- make-fast-path-mailbox
+  [{:keys [inbound-executor inbound-buffer-size] :as ctx}]
+  (when inbound-executor
+    (mailbox/create
+     {:write-fn #(dispatch-parsed! ctx % nil)
+      :executor @fast-path-executor
+      :buffer-size inbound-buffer-size
+      :on-overflow #(teardown! ctx close-policy-violation "Inbound buffer overflow" true)})))
 
 (defn- start-keep-alive!
   [{:keys [ping-interval-ms ping-timeout-ms ping-capable? ^AtomicBoolean closed?
@@ -605,7 +610,9 @@
      - :max-in-flight        max concurrent non-subscription requests and async notifications per connection (default 8, nil = unlimited);
                              when reached, inbound draining pauses and further frames queue in the inbound mailbox
      - :max-subscriptions    max concurrent `subscriptions/listen` streams per connection (default 16, 0 disables, nil = unlimited)
-     - :inbound-executor     optional Executor for draining incoming frames
+      - :inbound-executor     optional Executor for draining incoming frames. Fast-path cancellations and
+                              legacy replies then dispatch on a separate internal executor, with their
+                              own queue of :inbound-buffer-size and without consuming :max-in-flight slots.
      - :outbound-executor    optional Executor for draining outbound frames
      - :ping-interval-ms     keep-alive ping interval in ms (default 15000, <= 0 or nil disables)
      - :ping-timeout-ms      dead-peer timeout in ms waiting for pong/activity after a ping
@@ -666,11 +673,13 @@
                                     (mailbox/offer! out-mb msg))
                                   nil))
          in-mb (make-inbound-mailbox ctx)
-         ctx (assoc ctx :in-mb in-mb)
+         fast-mb (make-fast-path-mailbox ctx)
+         ctx (assoc ctx :in-mb in-mb :fast-mb fast-mb)
          conn (make-conn-handle ctx)]
-     (reset! (:runtime ctx) {:out-mb out-mb :in-mb in-mb :conn conn})
+     (reset! (:runtime ctx) {:out-mb out-mb :in-mb in-mb :fast-mb fast-mb :conn conn})
      (watch-mailbox-failure! ctx out-mb outbound-fail-close)
      (watch-mailbox-failure! ctx in-mb inbound-fail-close)
+     (when fast-mb (watch-mailbox-failure! ctx fast-mb inbound-fail-close))
      (when-let [^Set conns (:connections opts)]
        (.add conns conn))
      (start-keep-alive! ctx)

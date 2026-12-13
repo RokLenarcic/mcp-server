@@ -5,7 +5,10 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as tools]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
+            [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
 (def sample-tool
@@ -96,9 +99,9 @@
       (server/add-tool session sample-tool)
       (is (= {:content [{:text "8"
                          :type "text"}]
-              :isError false})
-          (tools/tools-call session {} {:name "calculator"
-                                        :arguments {:operation "add" :a 5 :b 3}}))
+              :isError false}
+             (tools/tools-call session {} {:name "calculator"
+                                           :arguments {:operation "add" :a 5 :b 3}})))
       (is (= {:content [{:text "Division by zero"
                          :type "text"}]
               :isError true}
@@ -272,20 +275,28 @@
       (is (match? {:isError false} (tools/tools-call session {} {:name "t" :arguments {:x 1}}))))))
 
 (deftest tools-call-schema-validation-exception-test
-  (testing "Validator that throws returns invalid-params, handler not called"
-    (let [session (atom {})
-          called? (atom false)
-          exploding (reify p/SchemaValidator
-                      (-validate [_ _ _ _]
-                        (throw (ex-info "boom" {:reason :test}))))]
-      (server/add-tool session (server/tool "t" "desc"
-                                            (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])
-                                            (fn [_ _] (reset! called? true) "ok")))
-      (server/set-params-validator session exploding)
-      (is (match? {:code -32602
-                   :data "Schema validation failed: Schema validation error: boom"}
-                  (tools/tools-call session {} {:name "t" :arguments {:x 1}})))
-      (is (false? @called?)))))
+  (let [called? (atom false)
+        session (server/make-session (server/server-info "Test" "1" nil) (charred/serde {})
+                                     {::mcp/initialized? true})
+        dispatch (rpc/dispatch-for (::mcp/dispatch-table @session) false)
+        invoke (fn [validator expose?]
+                 (server/set-params-validator session validator)
+                 (swap! session assoc ::mcp/expose-error-messages? expose?)
+                 (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
+                                             :params {:name "t" :arguments {}}}
+                                            dispatch session {})))
+        exploding (reify p/SchemaValidator
+                    (-validate [_ _ _ _]
+                      (throw (ex-info "boom" {:reason :test}))))]
+    (server/add-tool session (server/tool "t" "desc" {:type "object" :required "invalid"}
+                                          (fn [_ _] (reset! called? true) "ok")))
+    (are [validator expose? expected] (match? {:code -32603 :message expected :data m/absent}
+                                              (invoke validator expose?))
+      exploding false "Internal server error"
+      exploding true  "boom"
+      (harrel/validator) false "Internal server error"
+      (harrel/validator) true  #"^Invalid JSON Schema: ")
+    (is (false? @called?))))
 
 (deftest tools-call-arguments-shape-test
   (let [seen (atom [])

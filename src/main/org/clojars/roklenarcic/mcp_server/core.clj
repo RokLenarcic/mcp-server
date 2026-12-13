@@ -34,7 +34,9 @@
 
      If progress-callback is supplied, it will be called when client reports progress.
 
-     Returns a CompletableFuture containing a vector of root objects.")
+     Returns a CompletableFuture containing a vector of root objects. If the
+     client supports roots list-change notifications, the request is shared
+     and cancelling this future only cancels the caller's wait.")
   (^CompletableFuture sampling [this sampling-request] [this sampling-request progress-callback]
     "Requests the client to perform LLM sampling/completion.
      Returns CompletableFuture with result, or nil if client doesn't support sampling.
@@ -76,7 +78,7 @@
 (defn legacy-exchange?
   "True if x is a legacy RequestExchange, false otherwise (e.g. a modern/Request)."
   [x]
-  (instance? org.clojars.roklenarcic.mcp_server.core.RequestExchange x))
+  (satisfies? RequestExchange x))
 
 (extend-protocol p/ResourceContents
   String
@@ -123,9 +125,10 @@
    
    Parameters:
    - data: optional error data
-   - message: error message describing the internal error"
-  [data message]
-  (->JSONRPCError rpc/INTERNAL_ERROR message data))
+   - message: optional custom error message (defaults to 'Internal Error')"
+  ([data] (internal-error data "Internal Error"))
+  ([data message]
+   (->JSONRPCError rpc/INTERNAL_ERROR message data)))
 
 (defn resource-not-found
   "Creates a resource not found error message.
@@ -133,10 +136,11 @@
    Parameters:
    - uri: the URI of the resource that was not found"
   [uri]
-  (->JSONRPCError rpc/RESOURCE_NOT_FOUND "Resource Not Found" uri))
+  (->JSONRPCError rpc/RESOURCE_NOT_FOUND "Resource Not Found" {:uri uri}))
 
 (defn header-mismatch
-  "Create a HeaderMismatch error (MCP 2026-07-28, code -32020)."
+  "Create a HeaderMismatch error (MCP 2026-07-28, code -32020).
+   Takes the required message first, followed by optional error data."
   ([message] (header-mismatch message nil))
   ([message data]
    (->JSONRPCError rpc/HEADER_MISMATCH message data)))
@@ -172,13 +176,16 @@
   "Create a resource content item for a resources/read response or embedded content.
    
    Parameters:
-   - body: the resource content (String, byte array, or InputStream)
-   - mime-type: MIME type of the resource (optional, will be inferred if nil)
-   - uri: URI of the resource (optional, request URI will be used if nil)
+   - body: a String, byte array, InputStream, or existing ResourceContents
+   - mime-type: MIME type of the resource (inherits the body's MIME type if nil)
+   - uri: URI of the resource (inherits the body's URI if nil). If neither
+     supplies one, resources/read uses the request URI. Embedded resources
+     require a non-empty URI.
 
    Optional keyword arguments:
    - :_meta - metadata map on this content item, not on the read result
-     envelope. Keys under :_meta are preserved verbatim on the wire.
+     envelope. Nil inherits the body's metadata. Keys under :_meta are
+     preserved verbatim on the wire.
    
    If body is a String, a text resource will be generated.
    If body is a byte array or InputStream, a binary resource is created."
@@ -188,8 +195,8 @@
    (reify p/ResourceContents
      (-res-body [this] (p/-res-body body))
      (-res-mime [this] (or mime-type (p/-res-mime body)))
-     (-res-uri [this] uri)
-     (-res-meta [this] _meta))))
+     (-res-uri [this] (if (nil? uri) (p/-res-uri body) uri))
+     (-res-meta [this] (if (nil? _meta) (p/-res-meta body) _meta)))))
 
 (defn resource-desc
   "Create a resource descriptor for resources/list or core/resource-link.
@@ -223,7 +230,7 @@
   "Creates a wire-format :annotations map for content blocks and resource descriptors.
 
    Optional keyword arguments:
-   - :audience - :user, :assistant, or a sequence of roles (a hint, not access control)
+   - :audience - :user, :assistant, or a sequence or set of roles (a hint, not access control)
    - :priority - importance from 0 to 1
    - :last-modified - ISO 8601 date-time string
 
@@ -237,9 +244,9 @@
 (defn audio-content
   "Create audio content for Tools and Prompts.
    
-   Takes audio data (byte array or InputStream), its MIME type, and an
-   optional map with :annotations and :_meta. Priority and audience may
-   also be passed as positional arguments instead of the options map."
+   Use (audio-content data mime-type) or (audio-content data mime-type opts),
+   where data is a byte array or InputStream and opts may contain :annotations
+   and :_meta. The legacy form is (audio-content data mime-type priority audience)."
   ([data mime-type]
    (audio-content data mime-type nil))
   ([data mime-type {:keys [annotations _meta]}]
@@ -256,9 +263,9 @@
 (defn image-content
   "Create image content for Tools and Prompts.
    
-   Takes image data (byte array or InputStream), its MIME type, and an
-   optional map with :annotations and :_meta. Priority and audience may
-   also be passed as positional arguments instead of the options map."
+   Use (image-content data mime-type) or (image-content data mime-type opts),
+   where data is a byte array or InputStream and opts may contain :annotations
+   and :_meta. The legacy form is (image-content data mime-type priority audience)."
   ([data mime-type]
    (image-content data mime-type nil))
   ([data mime-type {:keys [annotations _meta]}]
@@ -275,10 +282,10 @@
 (defn embedded-content
   "Create embedded resource content for Tools and Prompts.
    
-   Takes a ResourceContents object (including a string, byte array, or
-   InputStream) and an optional map with :annotations and :_meta for the
-   outer block. The nested resource keeps its own :_meta. Priority and
-   audience may also be passed instead of the options map."
+   Use (embedded-content resource) or (embedded-content resource opts), where
+   resource is a ResourceContents object with a non-empty URI and opts may
+   contain :annotations and :_meta for the outer block. The resource keeps
+   its own :_meta. The legacy form is (embedded-content resource priority audience)."
   ([resource] (embedded-content resource nil))
   ([resource {:keys [annotations _meta]}]
    (reify
@@ -312,8 +319,8 @@
 (defn text-content
   "Create text content for Tools and Prompts.
    
-   Takes a string and an optional map with :annotations and :_meta. Priority
-   and audience may also be passed instead of the options map."
+   Use (text-content text) or (text-content text opts), where opts may contain
+   :annotations and :_meta. The legacy form is (text-content text priority audience)."
   ([text] (text-content text nil))
   ([text {:keys [annotations _meta]}]
    (reify
@@ -343,9 +350,9 @@
    - description: description of the prompt response
    - messages: one or more prompt messages (single messages are automatically wrapped into a vector)
 
-   A message can be a core/Message, a core/Content object (which becomes a Message with nil role),
-    or a ResourceContents value such as a string. Any other value makes the prompt request fail
-    with an internal error.
+   A message can be a core/Message, a core/Content object (which becomes a Message with role \"user\"),
+   or a ResourceContents value such as a string. Any other value makes the prompt request fail
+   with an internal error.
 
    Optional keyword arguments:
    - :_meta - map of arbitrary metadata to attach to the prompt result

@@ -748,7 +748,7 @@ before dispatch() is invoked."
           (stop-test-server server-info))))))
 
 (deftest http-post-wrong-content-type-test
-  (testing "POST /mcp without application/json Content-Type returns 400"
+  (testing "POST /mcp without application/json Content-Type returns 415"
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)
           session-id (initialize-session server-info)]
@@ -757,7 +757,7 @@ before dispatch() is invoked."
                                      {:jsonrpc "2.0" :method "ping" :params {} :id 9}
                                      {"Mcp-Session-Id" session-id
                                       "Content-Type" "text/plain"})]
-          (is (= 400 (:status response))))
+          (is (= 415 (:status response))))
         (finally
           (stop-test-server server-info))))))
 
@@ -810,6 +810,13 @@ before dispatch() is invoked."
         (testing "POST without session header and invalid JSON -> 400"
           (let [response (post-request base-url "invalid json{")]
             (is (= 400 (:status response)))))
+
+        (testing "Malformed messages without an ID return Invalid Request on an initialized session"
+          (let [session-id (initialize-session server-info)
+                {:keys [status body]} (post-request base-url {:jsonrpc "2.0"} {"Mcp-Session-Id" session-id})]
+            (is (= [400 {"jsonrpc" "2.0" "id" nil
+                         "error" {"code" -32600 "message" "Invalid Request" "data" "Method must be a string"}}]
+                   [status (some-> body not-empty json/read-json)]))))
 
         (testing "POST with unknown session id -> 404"
           (let [response (post-request base-url
@@ -892,26 +899,27 @@ before dispatch() is invoked."
           (stop-test-server server-info))))))
 
 (deftest http-init-failure-no-session-leak-test
-  (testing "Initialize with an unsupported protocol version does not leave a session in the store"
+  (testing "Initialize with invalid params does not leave a session in the store"
     (let [session-template (create-test-session)
           {:keys [base-url] :as server-info} (start-test-server session-template)]
       (try
         (let [response (post-request base-url
                                      {:jsonrpc "2.0"
                                       :method "initialize"
-                                      :params {:protocolVersion "1999-01-01"
-                                               :capabilities {}
+                                      :params {:protocolVersion init/server-protocol-version
+                                               :capabilities "not-an-object"
                                                :clientInfo {:name "Test" :version "1.0.0"}}
                                       :id 1})]
-          (is (= 200 (:status response)))
-          (is (nil? (get-in response [:headers "mcp-session-id"]))
-              "Mcp-Session-Id header must NOT be sent on init failure")
+          (is (= {:status 200
+                  :session-id nil
+                  :sessions 0}
+                 {:status (:status response)
+                  :session-id (get-in response [:headers "mcp-session-id"])
+                  :sessions (count (http/all-sessions (:sessions server-info)))}))
           (is (match? {"jsonrpc" "2.0"
-                       "error" {"code" -32600 "message" "Invalid Request"}
+                       "error" {"code" -32602 "message" "Invalid Params"}
                        "id" 1}
-                      (json/read-json (:body response))))
-          (is (empty? (http/all-sessions (:sessions server-info)))
-              "No session must be left in the store after a failed initialize"))
+                      (json/read-json (:body response)))))
         (finally
           (stop-test-server server-info))))))
 
@@ -955,7 +963,7 @@ before dispatch() is invoked."
                        "id" 1}
                       (json/read-json (:body response)))))
 
-        (testing "Initialize with an unsupported version returns a JSON-RPC Invalid Request"
+        (testing "Initialize with an unknown legacy version negotiates the latest server legacy version"
           (let [response (post-request base-url
                                        {:jsonrpc "2.0"
                                         :method "initialize"
@@ -965,9 +973,7 @@ before dispatch() is invoked."
                                         :id 2})]
             (is (= 200 (:status response)))
             (is (match? {"jsonrpc" "2.0"
-                         "error" {"code" -32600
-                                  "message" "Invalid Request"
-                                  "data" #"Invalid protocol version 1999-01-01.*2025-06-18.*"}
+                         "result" {"protocolVersion" init/server-protocol-version}
                          "id" 2}
                         (json/read-json (:body response))))))
         (finally

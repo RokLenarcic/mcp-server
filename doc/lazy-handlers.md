@@ -106,8 +106,9 @@ after validating its options:
 - `ws-ring/ring-handler` (when constructing the Ring WebSocket handler)
 - `ws/connect` (when opening a standalone WebSocket connection)
 
-`server/warm-up!` atomically drains the queue and resolves the entries
-sequentially on a single background daemon thread named `"mcp-server-warmup"`:
+`server/warm-up!` resolves queued handlers sequentially on a single background
+daemon thread named `"mcp-server-warmup"`. The thread keeps draining the queue
+until it is empty, including registrations made while loading target namespaces:
 
 - Because it runs on a daemon thread, an unfinished warmup will not block JVM
   shutdown if the client disconnects early.
@@ -140,20 +141,20 @@ warmup in tests:
   - Place lightweight authorization or logging wrappers *outside* the lazy
     handler (e.g. `(wrap-admin (server/cold-handler 'my.app/admin-tool))`) so
     rejected requests do not trigger loading the handler.
-  - Place heavy wrappers—such as `mrtr/wrap-mrtr`, whose namespace pulls in
+  - Place heavy adapters—such as `mrtr/handler`, whose namespace pulls in
     `clojure.tools.analyzer.jvm`—*inside* the target namespace or a 0-arg
     factory function rather than outside the lazy wrapper. That keeps `mrtr`
     off the startup path and ensures the namespace (and its registered
     continuations) is loaded even if a retry arrives on a cold server:
 
 ```clojure
-;; Preferred when the target namespace already defines a wrapped handler:
-(server/warm-handler 'my.app.confirm/wrapped-handler)
+;; Preferred when the target namespace already defines an adapted handler:
+(server/warm-handler 'my.app.confirm/confirm-handler)
 
 ;; Or build it lazily in a 0-arg factory when wiring shared providers/bindings:
 (server/warm-handler
   (fn []
-    (let [wrap-mrtr (requiring-resolve 'org.clojars.roklenarcic.mcp-server.mrtr/wrap-mrtr)
+    (let [mrtr-handler (requiring-resolve 'org.clojars.roklenarcic.mcp-server.mrtr/handler)
           confirm (requiring-resolve 'my.app.confirm/confirm)]
-      (wrap-mrtr confirm shared-state-provider))))
+      (mrtr-handler confirm shared-state-provider))))
 ```

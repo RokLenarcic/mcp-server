@@ -6,10 +6,50 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
-            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc])
-  (:import (java.util.concurrent CancellationException CompletableFuture ExecutionException TimeUnit)))
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources])
+  (:import (java.io IOException)
+           (java.util.concurrent CancellationException CompletableFuture ExecutionException TimeUnit)))
 
 (def ^:private serde (charred/serde {}))
+
+(deftest change-watcher-continues-after-send-failure-test
+  (let [attempted (atom [])
+        observed (atom nil)
+        session (atom {::mcp/initialized? true
+                       ::mcp/serde serde
+                       ::mcp/send-to-client (fn [message]
+                                              (let [method (:method (rpc/json-deserialize serde message))]
+                                                (swap! attempted conj method)
+                                                (when (= "notifications/tools/list_changed" method)
+                                                  (throw (IOException. "Broken pipe")))))})
+        handlers {:tools {"tool" {}} :prompts {"prompt" {}} :resource-templates {"template" {}}}]
+    (add-watch session ::list-changes client/change-watcher)
+    (add-watch session ::observe (fn [_ _ _ new] (reset! observed (::mcp/handlers new))))
+    (let [updated (swap! session assoc ::mcp/handlers handlers)]
+      (is (= {:updated handlers :observed handlers
+              :attempted ["notifications/tools/list_changed"
+                          "notifications/prompts/list_changed"
+                          "notifications/resources/list_changed"]}
+             {:updated (::mcp/handlers updated) :observed @observed :attempted @attempted})))))
+
+(deftest change-watcher-respects-resources-supports-list-changed-test
+  (are [supports? expected]
+       (let [sent (atom [])
+             res (when (some? supports?)
+                   (reify resources/Resources
+                     (supports-list-changed? [_] supports?)))
+             session (atom {::mcp/initialized? true
+                            ::mcp/serde serde
+                            ::mcp/handlers (cond-> {} res (assoc :resources res))
+                            ::mcp/send-to-client (fn [msg]
+                                                   (swap! sent conj (:method (rpc/json-deserialize serde msg))))})]
+         (add-watch session ::list-changes client/change-watcher)
+         (swap! session assoc-in [::mcp/handlers :resource-templates] [{:name "t" :uriTemplate "file:///{x}"}])
+         (= expected @sent))
+    false []
+    true ["notifications/resources/list_changed"]
+    nil ["notifications/resources/list_changed"]))
 
 (deftest elicitation-capability-test
   (testing "form elicitation needs a form capability, or a bare elicitation object for backward compatibility"
@@ -98,18 +138,16 @@
         (is (= [] @seen))
         (finally (.cancel fut false))))))
 
-(deftest list-roots-cache-eviction-and-cancel-test
-  (testing "evicts cached roots delay on failure, cancellation, and sync send error so retries succeed"
-    (doseq [mode [:error :cancel :throw]]
-      (let [sent (atom [])
-            attempt (atom 0)
+(deftest list-roots-cache-eviction-test
+  (testing "evicts cached roots delay on a client error, disconnect, or synchronous send failure"
+    (doseq [mode [:error :disconnect :throw]]
+      (let [attempt (atom 0)
             session (atom {::mcp/initialized? true
                            ::mcp/serde serde
                            ::mcp/client-capabilities {:roots {:listChanged true}}})]
         (swap! session assoc ::mcp/send-to-client
                (fn [msg]
                  (let [parsed (rpc/json-deserialize serde msg)]
-                   (swap! sent conj parsed)
                    (when (= "roots/list" (:method parsed))
                      (let [n (swap! attempt inc)]
                        (cond
@@ -129,13 +167,39 @@
           :throw (is (thrown? clojure.lang.ExceptionInfo (client/list-roots session nil)))
           :error (let [f1 (client/list-roots session nil)]
                    (is (thrown? ExecutionException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS))))
-          :cancel (let [f1 (client/list-roots session nil)]
-                    (is (true? (.cancel ^CompletableFuture f1 true)))
-                    (is (thrown? CancellationException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS)))))
+          :disconnect (let [f1 (client/list-roots session nil)]
+                        (l.rpc/fail-session-requests! session)
+                        (is (thrown? ExecutionException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS)))))
         (is (not (contains? @session ::mcp/roots)) (str "mode " mode " should evict poisoned cache"))
         (let [f2 (client/list-roots session nil)]
-          (is (= [{:uri "file:///ok" :name "ok"}] (.get ^CompletableFuture f2 1 TimeUnit/SECONDS))))
-        (when (= :cancel mode)
-          (let [first-id (:id (first @sent))]
-            (is (= [{:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId first-id}}]
-                   (filterv #(= "notifications/cancelled" (:method %)) @sent)))))))))
+          (is (= [{:uri "file:///ok" :name "ok"}] (.get ^CompletableFuture f2 1 TimeUnit/SECONDS))))))))
+
+(deftest cached-list-roots-caller-cancellation-test
+  (let [sent (atom [])
+        session (atom {::mcp/serde serde
+                       ::mcp/client-capabilities {:roots {:listChanged true}}
+                       ::mcp/send-to-client #(swap! sent conj (rpc/json-deserialize serde %))})
+        roots [{:uri "file:///ok" :name "ok"}]
+        ^CompletableFuture first-caller (client/list-roots session nil)
+        ^CompletableFuture second-caller (client/list-roots session nil)]
+    (try
+      (is (.cancel first-caller true))
+      (is (thrown? CancellationException (.get first-caller 1 TimeUnit/SECONDS)))
+      (l.rpc/handle-client-response session nil {:id (:id (first @sent)) :result {:roots roots}})
+      (is (= {:second roots :later roots :methods ["roots/list"]}
+             {:second (.get second-caller 1 TimeUnit/SECONDS)
+              :later (.get ^CompletableFuture (client/list-roots session nil) 1 TimeUnit/SECONDS)
+              :methods (mapv :method @sent)}))
+      (finally (l.rpc/fail-session-requests! session)))))
+
+(deftest list-roots-invalid-capabilities-test
+  (are [caps] (let [sent (atom [])
+                    session (atom {::mcp/serde serde
+                                   ::mcp/client-capabilities caps
+                                   ::mcp/send-to-client #(swap! sent conj %)})]
+                (= [[] []] [(.get ^CompletableFuture (client/list-roots session nil) 1 TimeUnit/SECONDS) @sent]))
+    nil
+    "invalid"
+    ["roots"]
+    {:roots true}
+    {:roots []}))

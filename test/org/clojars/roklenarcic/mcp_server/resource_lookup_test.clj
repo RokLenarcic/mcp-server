@@ -274,7 +274,7 @@
                                  (lookup/remove-resource session (str "file:///test" i ".txt")))))))]
 
       ;; Wait for all operations to complete
-      (doseq [f futures] (deref f))
+      (run! deref futures)
 
       ;; Should have odd-numbered resources remaining
       (let [remaining-resources (::mcp/resource-list @session)]

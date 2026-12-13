@@ -2,7 +2,7 @@
   "Adapter for com.github.erosb/json-sKema.
 
   Add to your deps.edn:
-    com.github.erosb/json-sKema {:mvn/version \"0.32.0\"}
+    com.github.erosb/json-sKema {:mvn/version \"0.33.0\"}
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])
@@ -51,7 +51,6 @@
   instance is used to convert the schema and arguments to JSON strings."
   []
   (common/validator
-   "json-sKema"
    (fn [^String schema-json]
      (let [schema-val (.parse (JsonParser. schema-json))]
        (when-let [failure (.validate (Validator/forSchema @meta-schema) schema-val)]

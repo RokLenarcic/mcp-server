@@ -11,7 +11,8 @@
    - `run-cancellable` to arbitrate sync/async dispatch completion against
      cancellation uniformly across all transports."
   (:require [clojure.tools.logging :as log])
-  (:import (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)))
+  (:import (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)
+           (java.util.function BiFunction)))
 
 (defprotocol Cancellation
   "Per-request cancellation handle owned by a transport."
@@ -40,6 +41,14 @@
     ([_] false)
     ([_ _] false)))
 
+(defn- run-cancel-hook!
+  [id f]
+  (try
+    (f)
+    (catch Throwable t
+      (log/warn t "Error in cancellation hook for request" id)))
+  nil)
+
 ;; Holds {:fut CompletableFuture :on-cancel [fn ...]} while active, then :cancelled or :finished.
 (defrecord RequestCancellation [id default-reason state]
   Cancellation
@@ -50,7 +59,7 @@
     (when f
       (let [s (swap! state #(if (map? %) (update % :on-cancel (fnil conj []) f) %))]
         (when (= :cancelled s)
-          (f))))
+          (run-cancel-hook! id f))))
     nil)
   (claim-finish! [_]
     (= :finished (swap! state #(if (map? %) :finished %))))
@@ -61,9 +70,10 @@
         (let [{:keys [^CompletableFuture fut on-cancel]} previous
               reason (or reason default-reason "Client cancelled")]
           (log/debugf "Request %s cancelled: %s" id reason)
-          (doseq [f on-cancel]
-            (f))
-          (.complete fut reason)
+          (try
+            (run! #(run-cancel-hook! id %) on-cancel)
+            (finally
+              (.complete fut reason)))
           true)
         false))))
 
@@ -108,21 +118,55 @@
   (ConcurrentHashMap.))
 
 (defn in-flight
-  "Returns a snapshot map of currently tracked wire request IDs to cancellation futures."
+  "Returns a snapshot map of currently tracked wire request IDs to cancellation futures
+   (a single CompletableFuture, or a vector of CompletableFutures when duplicate wire IDs
+   are concurrently in flight)."
   [^ConcurrentHashMap tracker]
   (when tracker
-    (into {} tracker)))
+    (into {} (map (fn [[id tracked]]
+                    [id (if (vector? tracked) (mapv :fut tracked) (:fut tracked))])) tracker)))
+
+(defn- add-tracked!
+  [^ConcurrentHashMap tracker id tracked]
+  (.compute tracker id
+            (reify BiFunction
+              (apply [_ _ existing]
+                (cond
+                  (nil? existing) tracked
+                  (vector? existing) (conj existing tracked)
+                  :else [existing tracked]))))
+  nil)
+
+(defn- remove-tracked!
+  [^ConcurrentHashMap tracker id ^CompletableFuture fut]
+  (let [removed (volatile! nil)
+        matching (fn [tracked] (when (identical? (:fut tracked) fut) tracked))]
+    (.computeIfPresent tracker id
+                       (reify BiFunction
+                         (apply [_ _ existing]
+                           (let [duplicate? (vector? existing)
+                                 tracked (if duplicate? (some matching existing) (matching existing))]
+                             (vreset! removed tracked)
+                             (cond
+                               (nil? tracked) existing
+                               duplicate? (let [remaining (filterv #(not (identical? tracked %)) existing)]
+                                            (if (= 1 (count remaining)) (first remaining) remaining))
+                               :else nil)))))
+    @removed))
 
 (defn cancel-id!
-  "Atomically removes `id` from `tracker` and completes its cancellation future
-   with `reason` (defaulting to \"Client cancelled\"). Returns true if an
-   in-flight request was cancelled, false otherwise."
+  "Atomically removes `id` from `tracker` and completes its cancellation future(s)
+   with `reason` (defaulting to \"Client cancelled\"). Returns true if one or more
+   in-flight requests were cancelled, false otherwise."
   ([^ConcurrentHashMap tracker id] (cancel-id! tracker id nil))
   ([^ConcurrentHashMap tracker id reason]
-   (if-let [^CompletableFuture fut (when (and tracker (some? id))
-                                     (.remove tracker id))]
-     (do (.complete fut (or reason "Client cancelled"))
-         true)
+   (if-let [entry (when (and tracker (some? id))
+                    (.remove tracker id))]
+     (do
+       (if (vector? entry)
+         (run! #(cancel! (:cancellation %) reason) entry)
+         (cancel! (:cancellation entry) reason))
+       true)
      false)))
 
 (defn cancel-all!
@@ -131,37 +175,45 @@
   ([^ConcurrentHashMap tracker reason]
    (when tracker
      (let [reason (or reason "Connection closed")]
-       (doseq [id (vec (.keySet tracker))]
-         (cancel-id! tracker id reason))))
+       (run! #(cancel-id! tracker % reason) (vec (.keySet tracker)))))
    nil))
 
-(defrecord TrackedCancellation [^ConcurrentHashMap tracker id ^CompletableFuture fut owned?]
+(defn cancel-request!
+  "Cancels only the tracked request with this ID and cancellation future."
+  [tracker id ^CompletableFuture fut reason]
+  (if-let [tracked (when (and tracker (some? id) fut)
+                     (remove-tracked! tracker id fut))]
+    (cancel! (:cancellation tracked) reason)
+    false))
+
+(defrecord TrackedCancellation [^ConcurrentHashMap tracker id ^CompletableFuture fut cancellation]
   Cancellation
-  (cancelled-future [_] fut)
+  (cancelled-future [_] (cancelled-future cancellation))
   (on-cancel! [_ f]
-    (when f
-      (.thenAccept fut (fn [_] (f))))
-    nil)
+    (on-cancel! cancellation f))
   (claim-finish! [_]
-    (if owned?
-      (.remove tracker id fut)
-      (not (.isDone fut))))
+    (if (remove-tracked! tracker id fut)
+      (claim-finish! cancellation)
+      false))
   (cancel! [this] (cancel! this nil))
-  (cancel! [_ reason] (cancel-id! tracker id reason)))
+  (cancel! [_ reason]
+    (cancel-request! tracker id fut reason)))
 
 (defn track-dispatch
   "Runs `(dispatch-fn cancelled-future)` while tracking `id` in `tracker`.
 
-   Atomically arbitrates dispatch completion against `cancel-id!`: if
-   `cancel-id!` removed the entry first, the response (or async error) is
-   suppressed and nil is returned; otherwise the entry is removed on completion
-   so late cancels are no-ops. When `tracker` or `id` is nil, invokes
+   Each invocation gets its own cancellation future, even if duplicate wire IDs
+   are concurrently in flight. Atomically arbitrates dispatch completion against
+   `cancel-id!`: if `cancel-id!` removed the entry first, the response (or async
+   error) is suppressed and nil is returned; otherwise only this request's future
+   is removed on completion so late cancels are no-ops and sibling requests with
+   the same ID stay tracked. When `tracker` or `id` is nil, invokes
    `(dispatch-fn nil)` directly without tracking."
   [^ConcurrentHashMap tracker id dispatch-fn]
   (if (or (nil? tracker) (nil? id))
     (dispatch-fn nil)
-    (let [fut (CompletableFuture.)
-          existing (.putIfAbsent tracker id fut)
-          ^CompletableFuture active (or existing fut)
-          cancellation (->TrackedCancellation tracker id active (nil? existing))]
-      (run-cancellable cancellation #(dispatch-fn active)))))
+    (let [cancellation (make-cancellation id)
+          fut (cancelled-future cancellation)
+          tracked (->TrackedCancellation tracker id fut cancellation)]
+      (add-tracked! tracker id tracked)
+      (run-cancellable tracked #(dispatch-fn fut)))))

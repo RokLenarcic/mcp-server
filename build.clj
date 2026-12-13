@@ -57,8 +57,11 @@
 (defn apps-jar "Build the ClojureScript Apps source JAR." [opts]
   (build-jar (apps-opts opts)))
 
-(defn ci "Run the JVM tests and build both JARs." [opts]
+(defn ci "Run the JVM and Apps tests and build both JARs. Run npm ci first." [opts]
   (test opts)
+  (let [{:keys [exit]} (b/process {:command-args ["npm" "run" "test:apps"]})]
+    (when-not (zero? exit)
+      (throw (ex-info "Apps tests failed" {:exit exit}))))
   (jar opts)
   (apps-jar (select-keys opts [:target :version :tag])))
 

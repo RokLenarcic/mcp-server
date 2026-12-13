@@ -85,8 +85,7 @@
                                                              ((:resolve context-update))))})]
          (try
            (let [id (await (timeout (:promise initialize)))]
-             (doseq [[_ method payload] notifications]
-               (notify method payload))
+             (run! (fn [[_ method payload]] (notify method payload)) notifications)
              (await (timeout (:promise raw-ready)))
              (is (= {:stage :connecting :context nil :host-capabilities nil
                      :input nil :input-final? false :output nil} @app))

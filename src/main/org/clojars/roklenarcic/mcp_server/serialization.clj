@@ -17,4 +17,9 @@
     (if (nil? s)
       (EOFException. "Expected a serialized value")
       (parse s))
-    (catch Exception e e)))
+    (catch Exception e e)
+    (catch Error e
+      ;; Babashka does not resolve StackOverflowError as a catch type.
+      (if (= "java.lang.StackOverflowError" (.getName (class e)))
+        (ex-info "Maximum nesting depth exceeded" {:type :nesting-depth-exceeded} e)
+        (throw e)))))

@@ -13,7 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.core.protocols :as ring])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
-           (java.util.concurrent CompletableFuture CountDownLatch ExecutionException Executors ScheduledFuture TimeUnit)))
+           (java.util.concurrent CompletableFuture CountDownLatch ExecutionException Executors ScheduledFuture ScheduledThreadPoolExecutor TimeUnit)))
 
 (deftest sender-failure-closes-stream-test
   (let [attempts (atom 0)
@@ -83,9 +83,10 @@
       (finally (.shutdownNow executor)))))
 
 (deftest async-sse-buffer-overflow-cancels-stalled-client-test
-  (let [executor (Executors/newFixedThreadPool 2)]
-    (try
-      (let [write-entered (CountDownLatch. 1)
+  (doseq [direct-offer? [false true]]
+    (testing (if direct-offer? "direct mailbox offer" "SSE sender")
+      (let [executor (Executors/newSingleThreadExecutor)
+            write-entered (CountDownLatch. 1)
             release-write (CountDownLatch. 1)
             closed (promise)
             cancelled (promise)
@@ -95,21 +96,25 @@
                    (.await release-write 5 TimeUnit/SECONDS)
                    (proxy-super write bs))
                  (close []
-                   (deliver closed true)))
-            {:keys [send!]} (#'http/make-sse-stream os #(deliver cancelled %) executor 2)]
-        ;; First write occupies the drainer; next 2 fill buffer; 4th overflows without blocking caller.
-        (send! "{\"n\":1}")
-        (is (.await write-entered 2 TimeUnit/SECONDS))
-        (send! "{\"n\":2}")
-        (send! "{\"n\":3}")
-        (send! "{\"n\":4}")
-        ;; Cancellation fires immediately; stream close is deferred until the in-flight write finishes.
-        (is (= {:reason "SSE buffer overflow" :closed-during-write? false}
-               {:reason (deref cancelled 2000 ::timeout)
-                :closed-during-write? (realized? closed)}))
-        (.countDown release-write)
-        (is (true? (deref closed 2000 ::timeout))))
-      (finally (.shutdownNow executor)))))
+                   (deliver closed true)))]
+        (try
+          (let [{:keys [mailbox send!]} (#'http/make-sse-stream os #(deliver cancelled %) executor 2)]
+            ;; The first write is active, the next two fill the buffer, and the fourth overflows it.
+            (send! "{\"n\":1}")
+            (is (.await write-entered 2 TimeUnit/SECONDS))
+            (send! "{\"n\":2}")
+            (send! "{\"n\":3}")
+            (if direct-offer?
+              (mailbox/offer! mailbox (fn [] "{\"n\":4}"))
+              (send! "{\"n\":4}"))
+            (is (= {:reason "SSE buffer overflow" :closed-during-write? false}
+                   {:reason (deref cancelled 2000 ::timeout)
+                    :closed-during-write? (realized? closed)}))
+            (.countDown release-write)
+            (is (true? (deref closed 2000 ::timeout))))
+          (finally
+            (.countDown release-write)
+            (.shutdownNow executor)))))))
 
 (deftest async-sse-keep-alive-does-not-block-on-stalled-stream-test
   (let [executor (Executors/newFixedThreadPool 2)]
@@ -542,7 +547,7 @@
         os (proxy [ByteArrayOutputStream] []
              (close [] (swap! events conj :os-closed)))
         handler (fn [_ req-meta _]
-                  (let [mb (:mailbox (::mcp/outbound-mailbox req-meta))
+                  (let [mb (::mcp/outbound-mailbox req-meta)
                         ^CompletableFuture fut (::mcp/cancelled-future req-meta)]
                     (.thenAccept fut (fn [reason]
                                        (swap! events conj [:handler-callback reason (mailbox/open? mb)]))))
@@ -586,3 +591,17 @@
                                   (str/split (.toString os "UTF-8") #"\n\n"))
                     :logged (into [] (comp (filter #(identical? failure (:throwable %))) (map :level))
                                   (log-test/the-log))}))))))))
+
+(deftest keep-alive-scheduler-removes-cancelled-tasks-test
+  (let [^ScheduledThreadPoolExecutor exec @@#'http/scheduler
+        before (.size (.getQueue exec))
+        body (#'http/sse-resp-body
+              {:dispatch (fn [_ _] {:jsonrpc "2.0" :id 1 :result {:ok true}})
+               :id 1 :cancel (fn [_]) :serde (json/serde {})
+               :sync? true :keep-alive-ms 60000})]
+    (dotimes [_ 5]
+      (ring/write-body-to-stream body nil (ByteArrayOutputStream.)))
+    (is (= {:remove-on-cancel? true
+            :queue-delta 0}
+           {:remove-on-cancel? (.getRemoveOnCancelPolicy exec)
+            :queue-delta (- (.size (.getQueue exec)) before)}))))

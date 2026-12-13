@@ -40,11 +40,11 @@
                                            :required false}]}]}
                   result))))
 
-  (testing "List prompts with cursor"
+  (testing "List prompts with cursor when pagination is disabled returns invalid cursor"
     (let [session (atom {::mcp/handlers {:prompts {"prompt1" sample-prompt
-                                                   "prompt2" sample-prompt}}})
-          result (prompts/prompts-list session {} {:cursor "page-2"})]
-      (is (match? {:prompts vector?} result)))))
+                                                   "prompt2" sample-prompt}}})]
+      (is (= (c/invalid-params "Invalid cursor")
+             (prompts/prompts-list session {} {:cursor "page-2"}))))))
 
 (deftest prompts-list-pagination-test
   (testing "prompts sorted and paginated when ::mcp/page-size is set"
@@ -167,10 +167,10 @@
           result (prompts/prompts-get session {} {:name "rich-prompt"
                                                   :arguments {}})]
       (is (match? {:description "Rich content response"
-                   :messages [{:content {:type "text"}}
-                              {:content {:type "image"}}
-                              {:content {:type "text"}}
-                              {:content {:type "audio"}}]}
+                   :messages [{:role "user" :content {:type "text"}}
+                              {:role "user" :content {:type "image"}}
+                              {:role "user" :content {:type "text"}}
+                              {:role "user" :content {:type "audio"}}]}
                   result))))
 
   (testing "Prompt with resource content"
@@ -181,13 +181,17 @@
                                          (fn [exchange arguments]
                                            (c/prompt-resp
                                             "Resource response"
-                                            [(c/embedded-content "JSON data" 1.0 :user)])))
+                                            [(c/embedded-content (c/resource "JSON data" "text/plain" "resource://example/data")
+                                                                 1.0 :user)])))
           session (atom {::mcp/handlers {:prompts {"resource-prompt" resource-prompt}}
                          ::mcp/initialized? true})
           result (prompts/prompts-get session {} {:name "resource-prompt"
                                                   :arguments {}})]
       (is (match? {:description "Resource response"
-                   :messages [{:content {:type "resource"}}]}
+                   :messages [{:role "user"
+                               :content {:type "resource"
+                                         :resource {:uri "resource://example/data"
+                                                    :text "JSON data"}}}]}
                   result)))))
 
 (deftest prompt-error-handling-test
@@ -207,7 +211,7 @@
                                        (fn [_ _] "plain-string"))
           session (atom {::mcp/handlers {:prompts {"string-prompt" string-prompt}}
                          ::mcp/initialized? true})]
-      (is (= {:messages [{:content {:type "text" :text "plain-string"}}]}
+      (is (= {:messages [{:role "user" :content {:type "text" :text "plain-string"}}]}
              (prompts/prompts-get session {} {:name "string-prompt"
                                               :arguments {}}))))))
 
@@ -218,17 +222,25 @@
            (= result (#'prompts/get-prompt-result arg))
         (c/prompt-resp "Test" [text-content])
         {:description "Test"
-         :messages [{:content {:annotations {:audience ["user"]
+         :messages [{:role "user"
+                     :content {:annotations {:audience ["user"]
                                              :priority 1.0}
                                :text "Hello"
                                :type "text"}}]}
         text-content
-        {:messages [{:content {:annotations {:audience ["user"] :priority 1.0}
+        {:messages [{:role "user"
+                     :content {:annotations {:audience ["user"] :priority 1.0}
                                :text "Hello"
                                :type "text"}}]}
         [text-content]
-        {:messages [{:content {:annotations {:audience ["user"]
+        {:messages [{:role "user"
+                     :content {:annotations {:audience ["user"]
                                              :priority 1.0}
+                               :text "Hello"
+                               :type "text"}}]}
+        (c/message :assistant text-content)
+        {:messages [{:role "assistant"
+                     :content {:annotations {:audience ["user"] :priority 1.0}
                                :text "Hello"
                                :type "text"}}]})))
 
@@ -242,7 +254,8 @@
                               :_meta {:com.example/trace-id "abc-123"
                                       :other-key "v"})]
       (is (= {:description "Test"
-              :messages [{:content {:annotations {:audience ["user"]
+              :messages [{:role "user"
+                          :content {:annotations {:audience ["user"]
                                                   :priority 1.0}
                                     :text "Hello"
                                     :type "text"}}]
@@ -278,7 +291,7 @@
 (deftest nil-description-omitted-test
   (is (= {:arguments [{:name "x" :required true} {:name "y" :required false}]}
          (#'prompts/->prompt {:required-args {"x" nil} :optional-args {"y" nil}})))
-  (is (= {:messages [{:content {:type "text" :text "hi"}}]}
+  (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}]}
          (prompts/get-prompt-result [(c/text-content "hi")]))))
 
 (deftest prompts-get-validation-test
@@ -319,9 +332,9 @@
   (testing "messages, content and strings are accepted in a vector or a set"
     (let [text (c/text-content "hi")]
       (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}
-                         {:content {:type "text" :text "plain"}}]}
+                         {:role "user" :content {:type "text" :text "plain"}}]}
              (prompts/get-prompt-result [(c/message :user text) "plain"])))
-      (is (= {:messages [{:content {:type "text" :text "hi"}}]}
+      (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}]}
              (prompts/get-prompt-result #{text}))))))
 
 (deftest prompts-get-invalid-result-test

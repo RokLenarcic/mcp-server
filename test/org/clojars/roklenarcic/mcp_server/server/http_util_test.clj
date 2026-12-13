@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-util-test
   (:require [clojure.test :refer [are deftest is]]
             [clojure.tools.logging.test :as log-test]
+            [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util])
   (:import (java.util.concurrent CompletionException)))
 
@@ -22,6 +23,16 @@
     "text/plain" false
     "" false
     nil false))
+
+(deftest parse-body-uses-only-request-content-test
+  (let [serde (charred/serde {})]
+    (is (= {:item-type :request :method "ping" :id 1}
+           (select-keys (http-util/parse-body {:body "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}"} serde)
+                        [:item-type :method :id])))
+    (are [body] (= {:item-type :error :code -32700 :id nil}
+                   (let [{:keys [item-type id error]} (http-util/parse-body {:body body} serde)]
+                     {:item-type item-type :code (:code error) :id id}))
+      nil "not-a-request.json")))
 
 (deftest accepts-test
   (are [accept expected] (= expected (http-util/accepts? accept "text/event-stream"))

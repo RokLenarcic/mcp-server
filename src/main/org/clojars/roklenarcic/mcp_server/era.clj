@@ -41,6 +41,14 @@
 (defn legacy-enabled? [context]
   (boolean (some legacy-versions (enabled-versions context))))
 
+(defn has-capability?
+  "Whether the client capabilities declare an object at path. Elicitation
+   modes must be declared explicitly; an empty elicitation object also
+   implies form support for backward compatibility."
+  [capabilities path]
+  (or (map? (get-in capabilities path))
+      (and (= path [:elicitation :form]) (= {} (:elicitation capabilities)))))
+
 (def latest-legacy-version "2025-11-25")
 
 (def latest-modern-version "2026-07-28")

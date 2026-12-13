@@ -49,10 +49,10 @@
   diagnostics. Signed and encrypted providers bound encoded token length with
   :max-token-bytes (default 512 KiB; pass nil to opt out) and throw ex-info
   with :type ::token-too-large when emit-state would exceed it."
-  (:require [org.clojars.roklenarcic.mcp-server.serialization :as ser])
-  (:import (java.io ByteArrayOutputStream DataOutputStream OutputStream)
-           (java.nio.charset StandardCharsets)
-           (java.security DigestOutputStream KeyPair KeyPairGenerator MessageDigest PrivateKey PublicKey SecureRandom Signature)
+  (:require [equibytes.core :as eb]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
+  (:import (java.nio.charset StandardCharsets)
+           (java.security InvalidKeyException KeyPair KeyPairGenerator MessageDigest PrivateKey PublicKey SecureRandom Signature SignatureException)
            (java.util Arrays Base64 Iterator Map$Entry)
            (java.util.concurrent ConcurrentHashMap CountDownLatch)
            (javax.crypto Cipher Mac SecretKey)
@@ -86,8 +86,6 @@
 (def ^:private ^SecureRandom random (SecureRandom.))
 
 (defn- b64 ^String [^bytes b] (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) b))
-
-(defn- unb64 ^bytes [^String s] (.decode (Base64/getUrlDecoder) s))
 
 (defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
 
@@ -197,6 +195,12 @@
       {:kid kid :keys keys})
     :else (throw (ex-info (str key-desc ", :auto, or key-ring map is required") {}))))
 
+(defn- secret-key? [key ^String algorithm valid-size?]
+  (and (instance? SecretKey key)
+       (.equalsIgnoreCase algorithm (.getAlgorithm ^SecretKey key))
+       (when-let [encoded (.getEncoded ^SecretKey key)]
+         (valid-size? (alength encoded)))))
+
 (defn- split-token
   "Splits token into its parts if it is within max-token-bytes, starts with
    prefix, has n parts, has an empty or valid key ID in part 1, and has
@@ -215,7 +219,12 @@
     parts))
 
 (defn- decode ^bytes [^String s]
-  (try (unb64 s) (catch IllegalArgumentException _ (invalid :malformed))))
+  (let [decoded (try (.decode (Base64/getUrlDecoder) s)
+                     (catch IllegalArgumentException _ (invalid :malformed)))]
+    ;; The decoder also accepts padding and nonzero unused bits in the last digit.
+    (when-not (= s (b64 decoded))
+      (invalid :malformed))
+    decoded))
 
 (defn- signed-provider
   "Provider for tokens of the form prefix.kid.payload.signature, where
@@ -226,10 +235,11 @@
       (let [signed (str prefix "." active-kid "." (b64 (utf8 (envelope serializer ttl-ms binding value))))]
         (check-emitted-token (str signed "." (b64 (sign (utf8 signed)))) max-token-bytes)))
     (recall-state [_ binding token]
-      (let [[_ kid payload sig] (split-token token prefix 4 max-token-bytes)]
+      (let [[_ kid payload sig] (split-token token prefix 4 max-token-bytes)
+            payload-bytes (decode payload)]
         (when-not (verify kid (utf8 (str prefix "." kid "." payload)) (decode sig))
           (invalid :verification-failed))
-        (open-envelope serializer binding (String. (decode payload) StandardCharsets/UTF_8))))))
+        (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))))
 
 ;; --- HMAC-SHA256 -----------------------------------------------------------------
 
@@ -261,7 +271,8 @@
    is readable by the client; do not put secrets in it.
 
    key-or-config can be:
-   - a SecretKey (single-key mode, tokens use an empty key ID: h1..<payload>.<sig>)
+   - an HmacSHA256 SecretKey with at least 32 encoded bytes (single-key mode,
+     tokens use an empty key ID: h1..<payload>.<sig>)
    - :auto (generates a random 256-bit key once for this provider instance;
      construct once and reuse; restarting or another process invalidates tokens)
    - a key-ring map {:kid \"k2\" :keys {\"k1\" old-key \"k2\" new-key}} for
@@ -276,7 +287,9 @@
    - :max-token-bytes - maximum encoded token length in bytes, default 512 KiB
      (524288); pass nil to opt out"
   [key-or-config {:keys [serializer ttl-ms] :as opts}]
-  (let [{:keys [kid keys]} (resolve-symmetric-keys key-or-config generate-hmac-key #(instance? SecretKey %) "HMAC key")]
+  (let [{:keys [kid keys]} (resolve-symmetric-keys key-or-config generate-hmac-key
+                                                   #(secret-key? % "HmacSHA256" (fn [size] (>= size 32)))
+                                                   "HmacSHA256 SecretKey with at least 32 encoded bytes")]
     (check-required serializer ":serializer option")
     (check-ttl ttl-ms)
     (let [max-token-bytes (resolve-max-token-bytes opts)
@@ -297,29 +310,48 @@
   ^KeyPair []
   (.generateKeyPair (KeyPairGenerator/getInstance "Ed25519")))
 
+(defn- ed25519-signer ^Signature [^PrivateKey key]
+  (doto (Signature/getInstance "Ed25519") (.initSign key)))
+
+(defn- ed25519-verifier ^Signature [^PublicKey key]
+  (doto (Signature/getInstance "Ed25519") (.initVerify key)))
+
+(defn- ed25519-public-key? [key]
+  (and (instance? PublicKey key)
+       (try
+         (ed25519-verifier key)
+         true
+         (catch InvalidKeyException _ false))))
+
 (defn- ed25519-provider*
   [active-kid ^PrivateKey private-key public-keys {:keys [serializer ttl-ms] :as opts}]
   (check-required serializer ":serializer option")
   (check-ttl ttl-ms)
+  (when private-key
+    (let [^Signature signer (try (ed25519-signer private-key)
+                                 (catch InvalidKeyException e
+                                   (throw (ex-info "Invalid Ed25519 private key" {:kid active-kid} e))))]
+      (when-let [public-key (get public-keys active-kid)]
+        ;; Sign and verify an empty message to check the pair at construction.
+        (when-not (.verify (ed25519-verifier public-key) (.sign signer))
+          (throw (ex-info "Ed25519 private key does not match the active public key" {:kid active-kid}))))))
   (let [max-token-bytes (resolve-max-token-bytes opts)]
     (signed-provider "s1"
                      active-kid
                      (fn [^bytes data]
                        (when-not private-key
                          (throw (ex-info "Ed25519 provider has no private key" {})))
-                       (let [s (Signature/getInstance "Ed25519")]
-                         (.initSign s private-key)
+                       (let [s (ed25519-signer private-key)]
                          (.update s data)
                          (.sign s)))
                      (fn [token-kid ^bytes data ^bytes sig]
                        (when (empty? public-keys)
                          (throw (ex-info "Ed25519 provider has no public key" {})))
                        (if-let [^PublicKey public-key (get public-keys token-kid)]
-                         (let [s (Signature/getInstance "Ed25519")]
-                           (.initVerify s public-key)
+                         (let [s (ed25519-verifier public-key)]
                            (.update s data)
                            (try (.verify s sig)
-                                (catch java.security.SignatureException _ false)))
+                                (catch SignatureException _ false)))
                          false))
                      serializer ttl-ms max-token-bytes)))
 
@@ -332,13 +364,14 @@
      (construct once and reuse; restarting or another process invalidates tokens)
    - a key-ring map {:kid \"k2\" :private-key signing-key
      :public-keys {\"k1\" old-pub \"k2\" new-pub}} for rotation (tokens use
-     s1.<kid>.<payload>.<sig>; omit both :kid and :private-key for a
-     verify-only ring)
+     s1.<kid>.<payload>.<sig>). The private key must match the public key for
+     :kid. Omit both :kid and :private-key for a verify-only ring.
 
    3-arity: (ed25519-provider private-key public-key opts)
    - single-key mode (tokens use an empty key ID: s1..<payload>.<sig>).
      private-key is needed to emit states, public-key to recall them; pass nil
-     private-key for a verify-only provider.
+     private-key for a verify-only provider. When both are supplied, the keys
+     must match.
 
    Options:
    - :serializer - a serialization/Serialization (required)
@@ -353,7 +386,7 @@
 
      (map? key-or-config)
      (let [{:keys [kid private-key public-keys]} key-or-config
-           pubs (validate-key-map public-keys #(instance? PublicKey %) "Ed25519 public key" ":public-keys")]
+           pubs (validate-key-map public-keys ed25519-public-key? "Ed25519 public key" ":public-keys")]
        (when (not= (some? kid) (some? private-key))
          (throw (ex-info ":kid and :private-key must both be provided or both omitted" {})))
        (when (some? kid)
@@ -368,8 +401,8 @@
   ([private-key public-key opts]
    (when (and (some? private-key) (not (instance? PrivateKey private-key)))
      (throw (ex-info "Ed25519 private key must be a PrivateKey or nil" {})))
-   (when (and (some? public-key) (not (instance? PublicKey public-key)))
-     (throw (ex-info "Ed25519 public key must be a PublicKey or nil" {})))
+   (when (and (some? public-key) (not (ed25519-public-key? public-key)))
+     (throw (ex-info "Public key must be an Ed25519 public key or nil" {})))
    (ed25519-provider* "" private-key (when public-key {"" public-key}) opts)))
 
 ;; --- AES-GCM ---------------------------------------------------------------------
@@ -395,9 +428,6 @@
 
 (def ^:private aes-prefix "e1")
 
-(defn- aes-secret-key? [k]
-  (and (instance? SecretKey k) (= "AES" (.getAlgorithm ^SecretKey k))))
-
 (defn- aes-aad ^bytes [^String kid]
   (utf8 (str aes-prefix "." kid)))
 
@@ -412,7 +442,8 @@
    cannot read it.
 
    key-or-config can be:
-   - an AES SecretKey (single-key mode, tokens use an empty key ID: e1..<body>)
+   - an AES SecretKey with 16 or 32 encoded bytes (single-key mode, tokens use
+     an empty key ID: e1..<body>)
    - :auto (generates a random AES-128 key once for this provider instance;
      construct once and reuse; restarting or another process invalidates tokens)
    - a key-ring map {:kid \"k2\" :keys {\"k1\" old-key \"k2\" new-key}} for
@@ -430,7 +461,9 @@
    - :max-token-bytes - maximum encoded token length in bytes, default 512 KiB
      (524288); pass nil to opt out"
   [key-or-config {:keys [serializer ttl-ms] :as opts}]
-  (let [{:keys [kid keys]} (resolve-symmetric-keys key-or-config generate-aes-key aes-secret-key? "AES key")]
+  (let [{:keys [kid keys]} (resolve-symmetric-keys key-or-config generate-aes-key
+                                                   #(secret-key? % "AES" #{16 32})
+                                                   "AES SecretKey with 16 or 32 encoded bytes")]
     (check-required serializer ":serializer option")
     (check-ttl ttl-ms)
     (let [max-token-bytes (resolve-max-token-bytes opts)
@@ -458,14 +491,15 @@
 
 ;; --- KV store --------------------------------------------------------------------
 
-(def ^:private kv-prefix "k1")
-(def ^:private kv-token-pattern #"k1\.([A-Za-z0-9_-]{43})")
+(def ^:private kv-prefix "k1.")
 
 (defn- kv-handle [token]
   (when-not (string? token) (invalid :missing))
-  (when-not (= 46 (.length ^String token)) (invalid :malformed))
-  (or (second (re-matches kv-token-pattern token))
-      (invalid :malformed)))
+  (when-not (and (= 46 (.length ^String token)) (.startsWith ^String token kv-prefix))
+    (invalid :malformed))
+  (let [handle (subs token (count kv-prefix))]
+    (decode handle)
+    handle))
 
 (defn kv-provider
   "State provider that stores the state in a KVStore under a random 256-bit
@@ -482,13 +516,15 @@
       (let [handle (b64 (random-bytes 32))
             exp (expires-at ttl-ms)]
         (store! store handle {:value value :binding binding :expires-at exp} exp)
-        (str kv-prefix "." handle)))
+        (str kv-prefix handle)))
     (recall-state [_ binding token]
       (let [handle (kv-handle token)
-            entry (lookup store handle)]
+            entry (lookup store handle)
+            expires-at (:expires-at entry)]
         (when-not entry (invalid :not-found))
         (when-not (= binding (:binding entry)) (invalid :binding-mismatch))
-        (when-not (< (now) (:expires-at entry)) (invalid :expired))
+        (when-not (integer? expires-at) (invalid :malformed))
+        (when-not (< (now) expires-at) (invalid :expired))
         (:value entry)))))
 
 (defprotocol Cleanable
@@ -571,78 +607,28 @@
 
 ;; --- misc --------------------------------------------------------------------------
 
-(declare write-canonical!)
-
-(defn- canonical-bytes ^bytes [serializer v]
-  (let [baos (ByteArrayOutputStream.)]
-    (write-canonical! (DataOutputStream. baos) serializer v)
-    (.toByteArray baos)))
-
-(defn- write-sorted-entries! [^DataOutputStream out serializer m]
-  (let [entries (sort (fn [a b]
-                        (let [c (Arrays/compareUnsigned ^bytes (nth a 0) ^bytes (nth b 0))]
-                          (if (zero? c)
-                            (Arrays/compareUnsigned (canonical-bytes serializer (nth a 1))
-                                                    (canonical-bytes serializer (nth b 1)))
-                            c)))
-                      (map (fn [e] [(canonical-bytes serializer (key e)) (val e)]) m))]
-    (.writeInt out (count m))
-    (doseq [[^bytes kb v] entries]
-      (.write out kb)
-      (write-canonical! out serializer v))))
-
-(defn- write-canonical! [^DataOutputStream out serializer v]
-  (cond
-    (record? v)
-    (let [cls (utf8 (.getName ^Class (class v)))]
-      (.writeByte out (int \R))
-      (.writeInt out (alength cls))
-      (.write out cls)
-      (write-sorted-entries! out serializer v))
-
-    (map? v)
-    (do
-      (.writeByte out (int \M))
-      (write-sorted-entries! out serializer v))
-
-    (set? v)
-    (let [items (sort #(Arrays/compareUnsigned ^bytes %1 ^bytes %2)
-                      (map #(canonical-bytes serializer %) v))]
-      (.writeByte out (int \S))
-      (.writeInt out (count v))
-      (doseq [^bytes item items]
-        (.write out item)))
-
-    (sequential? v)
-    (let [xs (if (counted? v) v (vec v))]
-      (.writeByte out (int \Q))
-      (.writeInt out (count xs))
-      (doseq [x xs]
-        (write-canonical! out serializer x)))
-
-    :else
-    (let [b (utf8 (ser/serialize serializer v))]
-      (.writeByte out (int \L))
-      (.writeByte out (cond (keyword? v) (int \k)
-                            (symbol? v) (int \y)
-                            (char? v) (int \c)
-                            :else (int \v)))
-      (.writeInt out (alength b))
-      (.write out b))))
+(def ^:private default-digest-opts
+  (eb/options {:numbers :clojure}))
 
 (defn params-digest
-  "SHA-256 digest (base64url) of a value's canonical structure, useful in a
-   binding to tie state to the salient parameters of a request.
+  "SHA-256 digest (base64url) of a value's canonical structure via Equibytes,
+   useful in a binding to tie state to the salient parameters of a request.
 
-   Independent of map, set, and record iteration order, while preserving element
-   order for sequences (vectors, lists, seqs). Records are tagged with their
-   class name so they do not collide with plain maps. Leaf values are encoded
-   with serializer, so the digest still depends on the serializer and its leaf
-   encoding. Changing the serializer or digest format invalidates outstanding
-   tokens whose bindings include the digest."
-  [serializer v]
-  (check-required serializer "Serialization")
-  (let [md (MessageDigest/getInstance "SHA-256")
-        out (DataOutputStream. (DigestOutputStream. (OutputStream/nullOutputStream) md))]
-    (write-canonical! out serializer v)
-    (b64 (.digest md))))
+   Uses Equibytes' `:numbers :clojure` policy by default, so collections,
+   records, and numbers follow Clojure's `=` semantics independently of map,
+   set, or record iteration order and concrete sequence type, while preserving
+   element order for sequences.
+
+   Optional `opts` may be a map or pre-compiled `equibytes.core/options` object.
+   When a map omits `:numbers` (or sets it to nil), `:clojure` is used.
+   Changing options or digest format invalidates outstanding tokens whose
+   bindings include the digest."
+  ([v] (params-digest v default-digest-opts))
+  ([v opts]
+   (let [opts (cond
+                (nil? opts) default-digest-opts
+                (map? opts) (cond-> opts (nil? (:numbers opts)) (assoc :numbers :clojure))
+                :else opts)
+         md (MessageDigest/getInstance "SHA-256")]
+     (eb/write-to md v opts)
+     (b64 (.digest md)))))

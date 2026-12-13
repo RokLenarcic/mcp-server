@@ -34,11 +34,11 @@
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [post-headers-error header json-resp empty-resp parse-body]]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc fn-once papply pcatch]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc fn-once papply]]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
-           (java.util.concurrent CancellationException CompletableFuture Executor Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)
+           (java.util.concurrent CancellationException CompletableFuture Executor ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory TimeUnit)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- legacy session store API (re-exported) --------------------------------
@@ -78,10 +78,12 @@
 
 (def ^:private ^ScheduledExecutorService scheduler
   (delay
-    (Executors/newSingleThreadScheduledExecutor
-     (reify ThreadFactory
-       (newThread [_ r]
-         (doto (Thread. ^Runnable r "mcp-sse-keepalive") (.setDaemon true)))))))
+    (doto (ScheduledThreadPoolExecutor.
+           1
+           (reify ThreadFactory
+             (newThread [_ r]
+               (doto (Thread. ^Runnable r "mcp-sse-keepalive") (.setDaemon true)))))
+      (.setRemoveOnCancelPolicy true))))
 
 (defn- write-sse-frame!
   [^OutputStream os msg]
@@ -95,11 +97,12 @@
         (.flush os))
     (seq msg)
     (let [sb (StringBuilder.)]
-      (doseq [^String s msg]
-        (doto sb
-          (.append "data: ")
-          (.append s)
-          (.append "\n\n")))
+      (run! (fn [^String s]
+              (doto sb
+                (.append "data: ")
+                (.append s)
+                (.append "\n\n")))
+            msg)
       (.write os (.getBytes (.toString sb) StandardCharsets/UTF_8))
       (.flush os))))
 
@@ -149,6 +152,7 @@
         mb (mailbox/create
             {:write-fn (fn [item]
                          (write-sse-frame! os (if (fn? item) (item) item)))
+             :on-overflow #(notify-fail! (sse-fail-reason :overflow nil) nil)
              :executor sse-executor
              :buffer-size (long (or sse-buffer-size mailbox/default-buffer-size))
              :rethrow-sync-errors? (nil? sse-executor)})
@@ -166,8 +170,7 @@
                          (when-let [{:keys [cause item error]} failure]
                            (notify-fail! (sse-fail-reason cause item) error))))
         send! (fn [msg]
-                (when (= :overflow (mailbox/offer! mb msg))
-                  (notify-fail! (sse-fail-reason :overflow nil) nil))
+                (mailbox/offer! mb msg)
                 nil)]
     {:mailbox mb
      :send! send!
@@ -238,7 +241,7 @@
   [{:keys [method params]}]
   (let [_meta (:_meta params)]
     (or (= "subscriptions/listen" method)
-        (some? (:progressToken _meta))
+        (some? (era/meta-get _meta "progressToken"))
         (some? (era/meta-get _meta era/meta-log-level)))))
 
 (defn- modern-response-type [req parsed session-map]
@@ -304,9 +307,8 @@
                           (catch Exception e (log/warn e "register-cancel delegate failed"))))
                    (let [req-meta (?assoc (assoc req ::mcp/send-to-client send
                                                  ::mcp/cancelled-future cancelled)
-                                          ::mcp/outbound-mailbox
-                                          (when stream-mailbox
-                                            {:mailbox stream-mailbox :batch? true}))]
+                                          ::mcp/outbound-mailbox stream-mailbox
+                                          ::mcp/outbound-batch? (when stream-mailbox true))]
                      (cancel/run-cancellable
                       cancellation
                       #(rpc/handle-parsed parsed dispatch-table server-context req-meta)))))
@@ -417,11 +419,11 @@
           (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
 
           (legacy-request? req parsed)
-          (or (post-headers-error req serde)
-              (if-let [error (legacy-version-error req parsed session-map)]
-                (if (= :notification (:item-type parsed))
-                  (empty-resp 202)
-                  (json-resp 400 (rpc/make-response error (:id parsed)) serde))
+          (if-let [error (legacy-version-error req parsed session-map)]
+            (if (= :notification (:item-type parsed))
+              (empty-resp 202)
+              (json-resp 400 (rpc/make-response error (:id parsed)) serde))
+            (or (post-headers-error req serde)
                 (l.http/route-post req parsed sessions session-map sync?)))
 
           :else
@@ -438,7 +440,8 @@
   [req allowed-request? sessions session-map server-context sync?]
   (try
     (let [origin (header req "origin")
-          method (:request-method req)]
+          method (:request-method req)
+          legacy-enabled? (era/legacy-enabled? session-map)]
       (log/debug "HTTP request - method:" method "origin:" origin "sync?:" sync?)
       (cond
         (not (allowed-request? req))
@@ -446,7 +449,8 @@
 
         (= :post method) (route-post req sessions session-map server-context sync?)
 
-        (and (#{:get :delete} method) (modern-get-or-delete? req))
+        (and (#{:get :delete} method)
+             (or (not legacy-enabled?) (modern-get-or-delete? req)))
         (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST"})
 
         (#{:get :delete} method)
@@ -457,7 +461,7 @@
             (l.http/route-delete req sessions session-map)))
 
         :else
-        (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST, GET, DELETE"})))
+        (http-util/text-resp 405 "Method Not Allowed" {"Allow" (if legacy-enabled? "POST, GET, DELETE" "POST")})))
     (catch Exception e
       (log/error e "Error handling HTTP request")
       (throw e))))
@@ -482,20 +486,19 @@
       An empty collection rejects every present Origin.
     - :max-request-body-bytes - maximum body size for POST requests (default
       4 MiB, nil disables the limit). Larger bodies get HTTP 413.
-    - :client-req-timeout-ms - client request timeout in ms (default 120000),
-      legacy only
-    - :sse-queue-capacity - max number of messages buffered per legacy session
-      while no SSE stream is attached (default 1024). When full, the oldest
-      queued message is dropped to make room for the newest.
-    - :sse-replay-capacity - max number of successfully-written events
-      retained per legacy session for `Last-Event-ID` replay on reconnect
-      (default: same as :sse-queue-capacity). When full, the oldest
-      replay entry is dropped first.
-     - :prefer-sse? - prefer request-scoped SSE streams over JSON for modern
-       responses when the client accepts both (default false)
-     - :sse-keep-alive-ms - interval of SSE keep-alive comments on modern SSE
-      response streams (default 15000, 0 or negative disables). The periodic
-      write also detects client disconnects, which cancel the request.
+    - :client-req-timeout-ms - positive integer legacy client request timeout
+      in ms (default 120000)
+    - :sse-queue-capacity - positive integer limit on messages buffered per
+      legacy session while no SSE stream is attached (default 1024). When full,
+      the oldest queued message is dropped to make room for the newest.
+    - :sse-replay-capacity - positive integer limit on successfully written
+      events retained per legacy session for `Last-Event-ID` replay on reconnect
+      (default: same as :sse-queue-capacity). When full, the oldest entry is dropped.
+    - :prefer-sse? - prefer request-scoped SSE streams over JSON for modern
+      responses when the client accepts both (default false)
+    - :sse-keep-alive-ms - integer interval between modern SSE keep-alive
+      comments (default 15000, 0 or negative disables). The periodic write also
+      detects client disconnects, which cancel the request.
     - :sse-executor - optional `java.util.concurrent.Executor` used to drain
       modern SSE writes (notifications, keep-alives, and final responses)
       asynchronously through a bounded per-stream buffer. When nil (default),
@@ -536,13 +539,19 @@
   (when (and (some? sse-executor) (not (instance? Executor sse-executor)))
     (throw (ex-info ":sse-executor must be a java.util.concurrent.Executor or nil"
                     {:sse-executor sse-executor})))
+  (when-not (or (nil? prefer-sse?) (boolean? prefer-sse?))
+    (throw (ex-info ":prefer-sse? must be a boolean or nil" {:prefer-sse? prefer-sse?})))
+  (let [delegate (if (nil? register-cancel) (mcp/register-cancel @session-template) register-cancel)]
+    (when (and (some? delegate) (not (ifn? delegate)))
+      (throw (ex-info ":register-cancel must be callable or nil" {:register-cancel delegate}))))
   (let [allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
         body-limit (bounded/validate-limit :max-request-body-bytes max-request-body-bytes)
         buffer-size (or (bounded/validate-limit :sse-buffer-size sse-buffer-size)
                         mailbox/default-buffer-size)
-        timeout (or client-req-timeout-ms 120000)
-        capacity (or sse-queue-capacity 1024)
-        replay-cap (or sse-replay-capacity capacity)
+        timeout (or (http-util/validate-ms :client-req-timeout-ms client-req-timeout-ms 1) 120000)
+        capacity (or (bounded/validate-limit :sse-queue-capacity sse-queue-capacity) 1024)
+        replay-cap (or (bounded/validate-limit :sse-replay-capacity sse-replay-capacity) capacity)
+        keep-alive (http-util/validate-ms :sse-keep-alive-ms sse-keep-alive-ms Long/MIN_VALUE)
         session-map-of #(cond-> (assoc @session-template
                                        ::mcp/timeout-ms timeout
                                        ::mcp/prefer-sse? (boolean prefer-sse?)
@@ -550,19 +559,18 @@
                                        ::mcp/sse-queue-capacity capacity
                                        ::mcp/sse-replay-capacity replay-cap
                                        ::mcp/sse-buffer-size buffer-size)
-                          sse-keep-alive-ms (assoc ::mcp/sse-keep-alive-ms sse-keep-alive-ms)
+                          keep-alive (assoc ::mcp/sse-keep-alive-ms keep-alive)
                           sse-executor (assoc ::mcp/sse-executor sse-executor)
                           register-cancel (assoc mcp/register-cancel register-cancel))]
     (lazy/warm-up!)
     (fn
       ([req]
-       (l.rpc/cleanup-requests timeout)
+       (when sessions (l.rpc/cleanup-requests timeout))
        (let [resp (handle-common req allowed-request? sessions (session-map-of) session-template true)]
          (if (instance? CompletableFuture resp) @resp resp)))
       ([req respond raise]
-       (l.rpc/cleanup-requests timeout)
-       (try
-         (-> (handle-common req allowed-request? sessions (session-map-of) session-template false)
-             (papply respond)
-             (pcatch raise))
-         (catch Exception e (raise e)))))))
+       (http-util/respond-async
+        (fn []
+          (when sessions (l.rpc/cleanup-requests timeout))
+          (handle-common req allowed-request? sessions (session-map-of) session-template false))
+        respond raise)))))

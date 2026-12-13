@@ -8,7 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [ring.core.protocols :as ring])
   (:import (java.io ByteArrayOutputStream StringReader)
-           (java.util.concurrent CompletableFuture CompletionException)))
+           (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)))
 
 (deftest request-cancellation-protocol-test
   (testing "nil implements Cancellation as an uncancellable no-op"
@@ -69,9 +69,41 @@
                 :late-cancel late-cancel
                 :released-fut (cancel/cancelled-future c)
                 :fut-outcome (.getNow fut ::pending)
+                :events @events})))))
+
+  (testing "RequestCancellation isolates throwing on-cancel! hooks and still completes future"
+    (let [events (atom [])
+          c (cancel/make-cancellation 3 "Client disconnected")
+          fut (cancel/cancelled-future c)]
+      (.thenAccept fut #(swap! events conj [:fut %]))
+      (cancel/on-cancel! c #(do (swap! events conj :hook-1)
+                                (throw (ex-info "hook-1 boom" {}))))
+      (cancel/on-cancel! c #(swap! events conj :hook-2))
+      (let [cancelled? (cancel/cancel! c "abort")]
+        (cancel/on-cancel! c #(do (swap! events conj :late-hook)
+                                  (throw (ex-info "late-hook boom" {}))))
+        (is (= {:cancelled? true
+                :fut-outcome "abort"
+                :events [:hook-1 :hook-2 [:fut "abort"] :late-hook]}
+               {:cancelled? cancelled?
+                :fut-outcome (.getNow fut ::pending)
                 :events @events}))))))
 
 (deftest track-dispatch-lifecycle-and-arbitration-test
+  (testing "Tracked cleanup hooks run before the cancellation future completes"
+    (let [^ConcurrentHashMap tracker (cancel/make-tracker)
+          pending (CompletableFuture.)
+          events (atom [])
+          reply (cancel/track-dispatch
+                 tracker 1 (fn [^CompletableFuture fut]
+                             (cancel/on-cancel! (.get tracker 1)
+                                                #(swap! events conj [:hook (.isDone fut)]))
+                             (.thenAccept fut #(swap! events conj [:future %]))
+                             pending))]
+      (cancel/cancel-id! tracker 1 "stop")
+      (.complete pending :suppressed)
+      (is (= [[[:hook false] [:future "stop"]] nil] [@events @reply]))))
+
   (testing "sync completion cleans up tracker and late cancel is a no-op"
     (let [tracker (cancel/make-tracker)
           seen-fut (atom nil)
@@ -161,7 +193,60 @@
       (is (= {:r1 :a :r2 :b :seen [nil nil]}
              {:r1 (cancel/track-dispatch nil 1 #(do (swap! seen conj %) :a))
               :r2 (cancel/track-dispatch (cancel/make-tracker) nil #(do (swap! seen conj %) :b))
-              :seen @seen})))))
+              :seen @seen}))))
+
+  (testing "duplicate wire IDs stay independently tracked until each finishes or is cancelled"
+    (let [tracker (cancel/make-tracker)
+          p1 (CompletableFuture.)
+          p2 (CompletableFuture.)
+          p3 (CompletableFuture.)
+          futs (atom [])
+          r1 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p1))
+          r2 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p2))
+          r3 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p3))
+          [f1 f2 f3] @futs
+          during-all (cancel/in-flight tracker)]
+      ;; Middle request completes normally: only f2 is removed; f1 and f3 stay tracked.
+      (.complete p2 :ok2)
+      (let [after-p2 (cancel/in-flight tracker)]
+        ;; First request completes normally: only f1 is removed; f3 stays tracked as single entry.
+        (.complete p1 :ok1)
+        (let [after-p1 (cancel/in-flight tracker)
+              cancelled? (cancel/cancel-id! tracker 1 "stop remaining")]
+          (.complete p3 :suppressed)
+          (is (= {:during-all {1 [f1 f2 f3]}
+                  :after-p2 {1 [f1 f3]}
+                  :after-p1 {1 f3}
+                  :cancelled? true
+                  :in-flight {}
+                  :replies [:ok1 :ok2 nil]
+                  :outcomes [::pending ::pending "stop remaining"]}
+                 {:during-all during-all
+                  :after-p2 after-p2
+                  :after-p1 after-p1
+                  :cancelled? cancelled?
+                  :in-flight (cancel/in-flight tracker)
+                  :replies [@r1 @r2 @r3]
+                  :outcomes (mapv #(.getNow ^CompletableFuture % ::pending) [f1 f2 f3])}))))))
+
+  (testing "cancel-id! cancels every concurrent request sharing a duplicate wire ID"
+    (let [tracker (cancel/make-tracker)
+          p1 (CompletableFuture.)
+          p2 (CompletableFuture.)
+          futs (atom [])
+          r1 (cancel/track-dispatch tracker 9 (fn [fut] (swap! futs conj fut) p1))
+          r2 (cancel/track-dispatch tracker 9 (fn [fut] (swap! futs conj fut) p2))
+          cancelled? (cancel/cancel-id! tracker 9 "abort both")]
+      (.complete p1 :v1)
+      (.complete p2 :v2)
+      (is (= {:cancelled? true
+              :in-flight {}
+              :replies [nil nil]
+              :reasons ["abort both" "abort both"]}
+             {:cancelled? cancelled?
+              :in-flight (cancel/in-flight tracker)
+              :replies [@r1 @r2]
+              :reasons (mapv #(.getNow ^CompletableFuture % ::pending) @futs)})))))
 
 (deftest legacy-http-cancellation-and-delete-test
   (let [serde (charred/serde {})

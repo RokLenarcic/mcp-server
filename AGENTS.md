@@ -1,5 +1,7 @@
 # Formatting
 
+Try to use REPL if available.
+
 Run `bb cljfmt fix` after editing Clojure or EDN files, then use
 `bb cljfmt check` to verify formatting before finishing.
 

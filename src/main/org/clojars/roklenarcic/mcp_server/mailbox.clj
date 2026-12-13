@@ -52,6 +52,8 @@
 (defprotocol ^:private IMailbox
   (-open? [this]
     "Lock-free check for whether `state` is :open.")
+  (-draining? [this]
+    "Snapshot of whether the drain is scheduled, active, or paused.")
   (-offer-locked! [this item]
     "Locked step for `offer!`. Enqueues `item` (evicting any unpopped idle item)
      or transitions to :closed on overflow. Returns :ok, :drain (claiming
@@ -59,7 +61,8 @@
   (-abort-drain-locked! [this cause error item]
     "Locked abort called by the active drain owner on write/executor failure.
      Releases `draining?`, marks :closed, clears pending items, preserves the
-     first failure, and returns it for immediate `closed-fut` completion.")
+     first failure, and returns it for immediate `closed-fut` completion.
+     Executor rejection does not replace an already closed outcome.")
   (-next-step! [this yield?]
     "Locked drain step selection. Returns [:write item], [:yield],
      [:closed failure] (releasing `draining?`), or [:idle] (releasing
@@ -126,6 +129,9 @@
   (-open? [_]
     (= :open state))
 
+  (-draining? [_]
+    (with-lock lock draining?))
+
   (-offer-locked! [_ item]
     (with-lock lock
       (if (not= :open state)
@@ -143,11 +149,11 @@
 
   (-abort-drain-locked! [_ cause error item]
     (with-lock lock
+      (when (and (nil? failure) (or (not= cause :executor-rejected) (not= state :closed)))
+        (set! failure {:cause cause :error error :item item}))
       (set! draining? false)
       (set! state :closed)
       (.clear queue)
-      (when (and (or cause error) (nil? failure))
-        (set! failure {:cause cause :error error :item item}))
       failure))
 
   (-next-step! [_ yield?]
@@ -176,8 +182,10 @@
       (try
         (.execute ^Executor executor ^Runnable #(-drain! this))
         (catch Throwable t
-          (log/error t "Mailbox executor rejected write task")
-          (.complete closed-fut (-abort-drain-locked! this :executor-rejected t nil))))
+          (let [{:keys [cause error] :as failure} (-abort-drain-locked! this :executor-rejected t nil)]
+            (when (and (= cause :executor-rejected) (identical? error t))
+              (log/error t "Mailbox executor rejected write task"))
+            (.complete closed-fut failure))))
       (-drain! this)))
 
   (-invoke-async-write! [this item]
@@ -334,6 +342,11 @@
   "Returns true when the mailbox is in :open state."
   [mb]
   (-open? mb))
+
+(defn draining?
+  "Returns true if a drain is scheduled, active, or paused for async completion."
+  [mb]
+  (-draining? mb))
 
 (defn offer!
   "Enqueues non-nil `item` in FIFO order. Evicts any unpopped idle item from

@@ -10,7 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply pcompose]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn- subscription-resources
@@ -19,6 +19,9 @@
   (let [resources (h.resources/resources' rpc-session)]
     (when (and resources (res/supports-subscriptions? resources))
       resources)))
+
+(defn- subscription-result [result]
+  (if (instance? JSONRPCError result) result {}))
 
 (defn subscribe-request
   "Handles resources/subscribe requests from the client.
@@ -37,17 +40,16 @@
 
       :else
       (let [exchange (client/create-req-session rpc-session req-meta params)]
-        (papply (res/get-resource resources exchange uri)
-                (fn [res]
-                  (cond
-                    (instance? JSONRPCError res) res
-                    (some? res)
-                    (do (log/debug "Subscribing to resource:" uri)
-                        (res/subscribe resources exchange uri)
-                        {})
-                    :else
-                    (do (log/warn "Resource not found:" uri)
-                        (c/resource-not-found uri)))))))))
+        (pcompose (res/get-resource resources exchange uri)
+                  (fn [res]
+                    (cond
+                      (instance? JSONRPCError res) res
+                      (some? res)
+                      (do (log/debug "Subscribing to resource:" uri)
+                          (papply (res/subscribe resources exchange uri) subscription-result))
+                      :else
+                      (do (log/warn "Resource not found:" uri)
+                          (c/resource-not-found uri)))))))))
 
 (defn unsubscribe-request
   "Handles resources/unsubscribe requests from the client.
@@ -66,8 +68,8 @@
 
       :else
       (do (log/debug "Unsubscribing from resource:" uri)
-          (res/unsubscribe resources (client/create-req-session rpc-session req-meta params) uri)
-          {}))))
+          (papply (res/unsubscribe resources (client/create-req-session rpc-session req-meta params) uri)
+                  subscription-result)))))
 
 (defn notify-changed
   "Notifies the client that a resource has changed, if subscriptions are enabled

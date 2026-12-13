@@ -24,6 +24,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream OutputStream)
@@ -90,6 +91,13 @@
            (catch Exception e (recover item-type id e))))
        (catch Exception e (recover :pre-parse nil e))))))
 
+(defn- serialize-stdio-response [serde response]
+  (try
+    (http-util/serialize-response serde response)
+    (catch Exception e
+      (log/error (rpc/unwrap-exception e) "Failed to serialize stdio internal-error response")
+      nil)))
+
 (defn run
   "Runs the MCP server using the provided streams for reading and writing
    JSON-RPC messages.
@@ -154,10 +162,10 @@
           (do (l.rpc/cleanup-requests timeout-ms)
               (let [write-fut (papply (process session-atom msg tracker)
                                       (fn [response]
-                                        (when response
-                                          (let [json-response (rpc/json-serialize (mcp/serde @session-atom) response)]
-                                            (log/trace "Sending response of length:" (count json-response))
-                                            (write-string-fn json-response)))))]
+                                        (when-let [json-response (when response
+                                                                   (serialize-stdio-response (mcp/serde @session-atom) response))]
+                                          (log/trace "Sending response of length:" (count json-response))
+                                          (write-string-fn json-response))))]
                 (when (instance? CompletableFuture write-fut)
                   ;; Register before attaching the callback so the party count
                   ;; is incremented before the future can complete and decrement it.
@@ -177,6 +185,7 @@
       (catch InterruptedException _
         (log/info "Stream server interrupted, stopping..."))
       (catch ClosedByInterruptException _
+        (Thread/interrupted)
         (log/info "Stream server interrupted (channel closed), stopping..."))
       (finally
         (remove-watch session-atom ::watcher)
@@ -191,6 +200,14 @@
                               #(dissoc % ::mcp/timeout-ms)))
         ;; Release the sentinel party. If all write futures have already
         ;; completed this causes the phaser to terminate; otherwise
-        ;; awaitAdvance blocks until the last write future deregisters.
+        ;; awaitAdvanceInterruptibly blocks until the last write future
+        ;; deregisters or a further interrupt aborts the drain.
         (.arriveAndDeregister phaser)
-        (.awaitAdvance phaser 0)))))
+        (try
+          (.awaitAdvanceInterruptibly phaser 0)
+          (catch InterruptedException _
+            (log/info "Stream server drain interrupted, cancelling remaining in-flight requests")
+            (cancel/cancel-all! tracker "Stream server stopped")
+            (.interrupt (Thread/currentThread)))
+          (finally
+            (cancel/cancel-all! tracker "Stream server stopped")))))))

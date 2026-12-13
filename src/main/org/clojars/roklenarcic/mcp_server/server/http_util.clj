@@ -7,17 +7,58 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse])
   (:import (java.io Closeable InputStream Reader)
            (java.nio.charset StandardCharsets)
-           (java.util Locale)))
+           (java.util Collection Locale)
+           (java.util.concurrent CompletableFuture)
+           (java.util.function BiFunction)))
 
 (def sse-headers
   "Common Ring headers for an SSE response."
   {"Content-Type" "text/event-stream"
    "Cache-Control" "no-cache"})
 
+(defn respond-async
+  "Runs a Ring response producer returning a response or CompletableFuture.
+   Only producer failures go to raise; callback failures are left to the caller
+   or the dependent future."
+  [produce-response respond raise]
+  (let [[response error] (try
+                           [(produce-response) nil]
+                           (catch Throwable error
+                             [nil error]))]
+    (cond
+      error (raise (rpc/unwrap-exception error))
+      (instance? CompletableFuture response)
+      (.handle ^CompletableFuture response
+               (reify BiFunction
+                 (apply [_ response error]
+                   (if error
+                     (raise (rpc/unwrap-exception error))
+                     (respond response)))))
+      :else (respond response))))
+
 (defn header
   "Lowercase header lookup."
   [req name]
   (get-in req [:headers name]))
+
+(defn validate-ms
+  "Validates an optional millisecond setting and converts it to a long."
+  [option v minimum]
+  (when (some? v)
+    (when-not (and (integer? v) (<= minimum v Long/MAX_VALUE))
+      (throw (ex-info (str option " must be an integer from " minimum " to " Long/MAX_VALUE " or nil")
+                      {option v})))
+    (long v)))
+
+(defn validate-collection
+  "Validates an optional collection of option values."
+  [option values valid-item? description]
+  (when (some? values)
+    (when-not (and (or (sequential? values) (instance? Collection values))
+                   (every? valid-item? values))
+      (throw (ex-info (str option " must be a collection of " description " or nil")
+                      {option values})))
+    values))
 
 (defn- normalize-host [hostname]
   (when (and (string? hostname) (not (.isBlank ^String hostname)))
@@ -27,8 +68,9 @@
   "Builds a Ring request predicate from optional hostname and Origin allowlists.
    A configured host list requires a match; an absent Origin always passes."
   [allowed-hosts allowed-origins]
-  (let [hosts (when (some? allowed-hosts) (into #{} (keep normalize-host) allowed-hosts))
-        origins (when allowed-origins (set allowed-origins))]
+  (let [hosts (when-let [hosts (validate-collection :allowed-hosts allowed-hosts normalize-host "nonblank hostname strings")]
+                (into #{} (map normalize-host) hosts))
+        origins (some-> (validate-collection :allowed-origins allowed-origins string? "Origin strings") set)]
     (fn [req]
       (and (or (nil? hosts) (contains? hosts (normalize-host (:server-name req))))
            (let [origin (header req "origin")]
@@ -135,22 +177,28 @@
      (throw (ex-info "Input exceeds :max-request-body-bytes"
                      {::bounded/limit-exceeded :max-request-body-bytes :limit limit})))
    (let [msg (cond
-               (and limit (instance? InputStream body))
+               (nil? body) ""
+
+               (string? body)
+               (if limit (bounded/check-utf8-size! body :max-request-body-bytes limit) body)
+
+               (instance? InputStream body)
                (with-open [^InputStream in body]
                  (String. (bounded/read-bytes in :max-request-body-bytes limit) StandardCharsets/UTF_8))
 
-               (and limit (instance? Reader body))
-               (with-open [^Reader reader body]
-                 (bounded/read-utf8-reader reader :max-request-body-bytes limit))
+               (instance? Reader body)
+               (if limit
+                 (with-open [^Reader reader body]
+                   (bounded/read-utf8-reader reader :max-request-body-bytes limit))
+                 (slurp body))
 
-               (nil? limit) (slurp body :encoding "UTF-8")
-               :else (throw (ex-info "Expected a Ring request body stream or reader" {})))]
+               :else (throw (ex-info "Expected a Ring request body stream, reader, or string" {})))]
      (log/debug "Received message length:" (count msg))
      (rpc/parse-string msg serde))))
 
 (defn post-content-type-error [req serde]
   (when-not (json-content-type? req)
-    (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
+    (error-resp 415 parse/INVALID_REQUEST "Invalid Request"
                 "Content-Type must be application/json" serde)))
 
 (defn not-acceptable [serde media-types]

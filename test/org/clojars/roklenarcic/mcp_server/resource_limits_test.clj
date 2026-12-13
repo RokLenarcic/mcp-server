@@ -33,7 +33,9 @@
 
 (deftest http-body-limit-test
   (doseq [async? [false true]
-          [method params] [["initialize" {:protocolVersion "2025-11-25"}]
+          [method params] [["initialize" {:protocolVersion "2025-11-25"
+                                          :capabilities {}
+                                          :clientInfo {:name "c" :version "1"}}]
                            ["server/discover" {:_meta metadata}]]]
     (testing (str method " async=" async?)
       (let [text (rpc/json-serialize serde {:jsonrpc "2.0" :id "é" :method method :params params})
@@ -48,12 +50,13 @@
                  :headers (cond-> {"content-type" "application/json" "accept" "application/json, text/event-stream"}
                             (= method "server/discover")
                             (assoc "mcp-method" method "mcp-protocol-version" version))}]
-        (doseq [source [:stream :reader]]
+        (doseq [source [:stream :reader :string]]
           (let [reject (http/ring-handler ctx sessions {:max-request-body-bytes (dec size)})
                 accept (http/ring-handler ctx sessions {:max-request-body-bytes size})
                 make-body #(case source
                              :stream (ByteArrayInputStream. (utf8 text))
-                             :reader (StringReader. text))
+                             :reader (StringReader. text)
+                             :string text)
                 n @parsed]
             (is (= {:rejected 413 :accepted 200 :parsed 1}
                    {:rejected (:status (ring-call reject (assoc req :body (make-body)) async?))
@@ -183,14 +186,27 @@
         out (ByteArrayOutputStream.)]
     (ring.core.protocols/write-body-to-stream (:body resp) resp out)
     (let [line (first (filter #(.startsWith ^String % "data: ") (.split (.toString out "UTF-8") "\n")))
-          payload (when line (rpc/json-deserialize serde (subs line 6)))]
+          payload (when line (rpc/json-deserialize serde (subs line 6)))
+          discover-body (rpc/json-serialize serde {:jsonrpc "2.0" :id 2 :method "server/discover"
+                                                   :params {:_meta metadata}})
+          discover-resp (handler {:request-method :post
+                                  :headers {"content-type" "application/json"
+                                            "accept" "application/json"
+                                            "mcp-method" "server/discover"
+                                            "mcp-protocol-version" version}
+                                  :body (ByteArrayInputStream. (utf8 discover-body))})
+          discover-payload (rpc/json-deserialize serde (:body discover-resp))]
       (is (= {:status 200
               :on-sub-calls 0
               :payload {:jsonrpc "2.0" :id 1
-                        :error {:code -32000 :message "Subscription listener capacity reached" :data {:limit 0}}}}
+                        :error {:code -32000 :message "Subscription listener capacity reached" :data {:limit 0}}}
+              :discover-status 200
+              :discover-caps {:tools {}}}
              {:status (:status resp)
               :on-sub-calls @on-sub-calls
-              :payload payload})))))
+              :payload payload
+              :discover-status (:status discover-resp)
+              :discover-caps (get-in discover-payload [:result :capabilities])})))))
 
 (deftest limit-configuration-test
   (is (= {::mcp/max-subscription-listeners 1024 ::mcp/max-subscription-uris 1024 ::mcp/max-content-stream-bytes nil}

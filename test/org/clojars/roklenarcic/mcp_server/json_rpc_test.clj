@@ -11,7 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
-  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)))
+  (:import (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap ExecutionException Executor)))
 
 (def test-serde (charred/serde {}))
 
@@ -104,58 +104,55 @@
       (is (= :error (:item-type error))))))
 
 (deftest parse-request-validation-test
-  (testing "Valid request"
-    (let [request {:jsonrpc "2.0" :method "test" :params {} :id 1}
-          parsed (parse/parse-request request)]
-      (is (= :request (:item-type parsed)))
-      (is (= "test" (:method parsed)))
-      (is (= 1 (:id parsed)))))
+  (testing "Valid requests accept string and integer IDs and optional params"
+    (are [id params] (= (parse/->request "test" params id)
+                        (parse/parse-request {:jsonrpc "2.0" :method "test" :id id :params params}))
+      0 {}
+      1 nil
+      "request-1" []))
 
-  (testing "Invalid jsonrpc version"
-    (let [request {:jsonrpc "1.0" :method "test" :id 1}
-          parsed (parse/parse-request request)]
-      (is (= :error (:item-type parsed)))
-      (is (= parse/INVALID_REQUEST (:code (:error parsed))))))
+  (testing "Only an absent ID makes a valid method call a notification"
+    (is (= (parse/->notification "test")
+           (parse/parse-request {:jsonrpc "2.0" :method "test"}))))
 
-  (testing "Missing method"
-    (let [request {:jsonrpc "2.0" :id 1}
-          parsed (parse/parse-request request)]
-      (is (= :error (:item-type parsed)))
-      (is (= parse/INVALID_REQUEST (:code (:error parsed))))))
+  (testing "Invalid envelopes always return an error, with the ID only if valid"
+    (are [msg id data] (= (parse/invalid-request data id) (parse/parse-request msg))
+      {:jsonrpc "1.0" :method "test" :id 1} 1 "Wrong JSONRPC version"
+      {:jsonrpc "1.0" :method "test" :id []} nil "Wrong JSONRPC version"
+      {:jsonrpc "2.0"} nil "Method must be a string"
+      {:jsonrpc "2.0" :id 1} 1 "Method must be a string"
+      {:jsonrpc "2.0" :method 123} nil "Method must be a string"
+      {:jsonrpc "2.0" :method "test" :params false} nil "Params must be an object or array"
+      {:jsonrpc "2.0" :method "test" :id "req" :params (apply str (repeat 65536 "x"))}
+      "req" "Params must be an object or array"))
 
-  (testing "Invalid method type"
-    (let [request {:jsonrpc "2.0" :method 123 :id 1}
-          parsed (parse/parse-request request)]
-      (is (= :error (:item-type parsed)))
-      (is (= parse/INVALID_REQUEST (:code (:error parsed))))))
+  (testing "Invalid IDs are rejected in both method calls and client responses"
+    (are [id] (= (repeat 2 (parse/invalid-request "ID must be a string or integer" nil))
+                 (map #(parse/parse-request (assoc % :jsonrpc "2.0" :id id))
+                      [{:method "test"} {:result {}}]))
+      nil false [] {} 1.5 1.0))
 
-  (testing "Invalid ID type"
-    (let [request {:jsonrpc "2.0" :method "test" :id []}
-          parsed (parse/parse-request request)]
-      (is (= :error (:item-type parsed)))
-      (is (= parse/INVALID_REQUEST (:code (:error parsed))))))
+  (testing "Non-object JSON values return Invalid Request"
+    (are [json] (= (parse/invalid-request "Message must be a JSON object" nil)
+                   (rpc/parse-string json test-serde))
+      "42" "true" "\"hello\"" "null")))
 
-  (testing "Invalid params type"
-    (let [request {:jsonrpc "2.0" :method "test" :params "not-object-or-array" :id 1}
-          parsed (parse/parse-request request)]
-      (is (= :error (:item-type parsed)))
-      (is (= parse/INVALID_REQUEST (:code (:error parsed))))))
+(deftest parse-client-response-validation-test
+  (testing "Result and error are detected by field presence"
+    (are [payload] (= (parse/->notification :client-resp (assoc payload :id 123))
+                      (parse/parse-request (assoc payload :jsonrpc "2.0" :id 123)))
+      {:result {:success true}}
+      {:result false}
+      {:result nil}
+      {:error {:code -1 :message "oops"}}))
 
-  (testing "Client response detection"
-    (are [result-val] (let [response {:jsonrpc "2.0" :result result-val :id 123}
-                            parsed (parse/parse-request response)]
-                        (and (= :notification (:item-type parsed))
-                             (= :client-resp (:method parsed))
-                             (= result-val (get-in parsed [:params :result]))))
-      {:success true}   ; truthy map result
-      false             ; falsey boolean result — was misclassified before fix
-      nil))             ; explicit null result — was misclassified before fix
-
-  (testing "Client error response detection"
-    (let [response {:jsonrpc "2.0" :error {:code -1 :message "oops"} :id 123}
-          parsed (parse/parse-request response)]
-      (is (= :notification (:item-type parsed)))
-      (is (= :client-resp (:method parsed))))))
+  (testing "A response needs an ID and cannot mix method, result, and error fields"
+    (are [payload id] (= (parse/invalid-request "A response must have an ID and exactly one of result or error, with no method" id)
+                         (parse/parse-request (assoc payload :jsonrpc "2.0")))
+      {:result nil} nil
+      {:id 123 :method "test" :result {}} 123
+      {:id 123 :method nil :result {}} 123
+      {:id 123 :result nil :error {:code -1 :message "oops"}} 123)))
 
 (deftest json-serialization-test
   (testing "Object serialization"
@@ -297,7 +294,7 @@
                                           context {})]
           (is (= {:response nil :logged [[:error failure]]}
                  {:response response :logged (logged-exceptions)})))))
-    (testing "a request that fails after cancellation logs at :debug"
+    (testing "a request that fails after cancellation logs at :debug and suppresses response"
       (log-test/with-log
         (let [pending (CompletableFuture.)
               cancelled (CompletableFuture.)
@@ -306,8 +303,17 @@
                                        context {::mcp/cancelled-future cancelled})]
           (.complete cancelled "gone")
           (.completeExceptionally pending (CompletionException. failure))
-          @reply
-          (is (= [[:debug failure]] (logged-exceptions))))))))
+          (is (= {:response nil :logged [[:debug failure]]}
+                 {:response @reply :logged (logged-exceptions)}))))
+      (log-test/with-log
+        (let [cancelled (CompletableFuture.)
+              reply (rpc/handle-parsed (parse/->request "test" {} 2)
+                                       {"test" [(fn [& _]
+                                                  (.complete cancelled "gone")
+                                                  (throw failure)) :request]}
+                                       context {::mcp/cancelled-future cancelled})]
+          (is (= {:response nil :logged [[:debug failure]]}
+                 {:response reply :logged (logged-exceptions)})))))))
 
 (deftest cancelled-before-dispatch-test
   (let [cancelled (doto (CompletableFuture.) (.complete "disconnected"))
@@ -331,8 +337,52 @@
                                     context {::mcp/cancelled-future cancelled})]
     (.complete cancelled "disconnected")
     (.run ^Runnable @task)
-    @response
-    (is (false? @called))))
+    (is (= {:called? false :response nil}
+           {:called? @called :response @response}))))
+
+(deftest wrap-executor-already-cancelled-test
+  (let [submitted? (atom false)
+        called? (atom false)
+        executor (reify Executor (execute [_ _] (reset! submitted? true)))
+        cancelled (doto (CompletableFuture.) (.complete "disconnected"))
+        handler (rpc/wrap-executor (fn [& _] (reset! called? true)) executor)
+        fut (handler (atom {}) {::mcp/cancelled-future cancelled} {})]
+    (is (= {:future? true :done? true :result nil :submitted? false :called? false}
+           {:future? (instance? CompletableFuture fut)
+            :done? (.isDone ^CompletableFuture fut)
+            :result @fut
+            :submitted? @submitted?
+            :called? @called?}))))
+
+(deftest cancelled-in-flight-and-nil-result-test
+  (let [inline-exec (reify Executor (execute [_ r] (.run r)))
+        ctx (atom {})]
+    (testing "in-flight sync and async handlers suppress response when cancelled before finishing"
+      (let [sync-cancelled (CompletableFuture.)
+            sync-resp (rpc/handle-parsed (parse/->request "op" {} 1)
+                                         {"op" [(fn [& _]
+                                                  (.complete sync-cancelled "gone")
+                                                  {:ok true}) :request]}
+                                         ctx {::mcp/cancelled-future sync-cancelled})
+            async-cancelled (CompletableFuture.)
+            pending (CompletableFuture.)
+            async-resp (rpc/handle-parsed (parse/->request "op" {} 2)
+                                          {"op" [(constantly pending) :request]}
+                                          ctx {::mcp/cancelled-future async-cancelled})]
+        (.complete async-cancelled "gone")
+        (.complete pending {:ok true})
+        (is (= {:sync nil :async nil}
+               {:sync sync-resp :async @async-resp}))))
+    (testing "non-cancelled handlers legitimately returning nil still produce a JSON-RPC result"
+      (let [sync-resp (rpc/handle-parsed (parse/->request "op" {} 1)
+                                         {"op" [(constantly nil) :request]}
+                                         ctx {::mcp/cancelled-future (CompletableFuture.)})
+            async-resp (rpc/handle-parsed (parse/->request "op" {} 2)
+                                          {"op" [(rpc/wrap-executor (constantly nil) inline-exec) :request]}
+                                          ctx {::mcp/cancelled-future (CompletableFuture.)})]
+        (is (= {:sync {:jsonrpc "2.0" :result nil :id 1}
+                :async {:jsonrpc "2.0" :result nil :id 2}}
+               {:sync sync-resp :async @async-resp}))))))
 
 (deftest legacy-immediate-response-test
   (let [session (atom {::mcp/serde test-serde})
@@ -374,7 +424,31 @@
                            {:message (ex-message (.getCause e)) :data (ex-data (.getCause e))}))
                     {:pending? (.containsKey l.rpc/client-req-pending key)}))))))
 
+(deftest malformed-legacy-error-completes-the-pending-request-test
+  (doseq [payload [nil false "oops" 42 [] {:code -1 :message 42} {:code -1}]]
+    (let [sent (atom nil)
+          session (atom {::mcp/serde test-serde
+                         ::mcp/send-to-client #(reset! sent (rpc/json-deserialize test-serde %))})
+          result (l.rpc/send-request session "roots/list" nil nil)
+          id (:id @sent)
+          parsed (rpc/parse-string (rpc/json-serialize test-serde {:jsonrpc "2.0" :id id :error payload}) test-serde)]
+      (try
+        (l.rpc/handle-client-response session nil (:params parsed))
+        (let [failure (try (.getNow result ::pending)
+                           (catch CompletionException e (.getCause e)))]
+          (is (= {:message "Malformed client error response" :type :jsonrpc-client-error :pending? false}
+                 {:message (when (instance? Throwable failure) (ex-message failure))
+                  :type (:type (ex-data failure))
+                  :pending? (l.rpc/has-pending-requests? session)})))
+        (finally (l.rpc/fail-session-requests! session "Test finished"))))))
+
 (deftest client-request-management-test
+  (testing "Cleanup skips the throttle when there are no pending client requests"
+    (with-redefs [l.rpc/client-req-pending (ConcurrentHashMap.)
+                  l.rpc/last-cleanup (atom 0)]
+      (l.rpc/cleanup-requests)
+      (is (zero? @l.rpc/last-cleanup))))
+
   (testing "Client request cleanup expires composite-keyed pending futures"
     (.clear @#'l.rpc/client-req-pending)
     (let [session-key "test-session-cleanup"

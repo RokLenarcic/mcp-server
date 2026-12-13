@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server-test
   (:require [charred.api :as json]
+            [clojure.java.io :as io]
             [clojure.test :refer :all]
             [clojure.tools.logging.test :as log-test]
             [matcher-combinators.matchers :as m]
@@ -13,11 +14,13 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resource.lookup :as lookup]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
-            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException InputStream OutputStream PipedInputStream PipedOutputStream)
            (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch
-                                 ExecutionException ExecutorService TimeUnit TimeoutException)))
+                                 ExecutionException ExecutorService Executors TimeUnit TimeoutException)))
 
 ;; Helper function to read multiple responses
 (defn read-responses
@@ -88,27 +91,41 @@
                                    :capabilities {}
                                    :clientInfo {:name "Test Client" :version "1.0.0"}}))))
 
-  (testing "Initialize with invalid protocol version"
+  (testing "Initialize with unknown legacy protocol version negotiates server version"
     (is (match? {"jsonrpc" "2.0"
-                 "error" {"code" int?
-                          "message" string?}
+                 "result" {"protocolVersion" init/server-protocol-version
+                           "capabilities" map?
+                           "serverInfo" {"name" "Test MCP Server"
+                                         "version" "1.0.0"}}
                  "id" int?}
                 (request-and-read "initialize"
                                   {:protocolVersion "invalid-version"
                                    :capabilities {}
-                                   :clientInfo {:name "Test Client" :version "1.0.0"}})))))
+                                   :clientInfo {:name "Test Client" :version "1.0.0"}}))))
+
+  (testing "Initialize rejects invalid params"
+    (are [params] (match? {"jsonrpc" "2.0"
+                           "error" {"code" -32602 "message" "Invalid Params"}
+                           "id" int?}
+                          (request-and-read "initialize" params))
+      {:protocolVersion "" :capabilities {} :clientInfo {:name "Test" :version "1"}}
+      {:protocolVersion 123 :capabilities {} :clientInfo {:name "Test" :version "1"}}
+      {:protocolVersion init/server-protocol-version :capabilities [] :clientInfo {:name "Test" :version "1"}}
+      {:protocolVersion init/server-protocol-version :clientInfo {:name "Test" :version "1"}}
+      {:protocolVersion init/server-protocol-version :capabilities {} :clientInfo {:name "Test"}}
+      {:protocolVersion init/server-protocol-version :capabilities {} :clientInfo "Test"})))
 ;; Initialized notification test
 (deftest initialized-test
   (let [{:keys [stdin stdout server]} (test-in/create-server)]
-    ;; First initialize
+    ;; Invalid initialize does not mark session as initialized
     (test-in/print-req stdin "initialize"
-                       {:protocolVersion "2024-11-06"
-                        :capabilities {}
+                       {:protocolVersion init/server-protocol-version
+                        :capabilities "bad"
                         :clientInfo {:name "Test Client" :version "1.0.0"}})
     ;; Read initialize response
-    (is (match? {"error" {"code" -32600
-                          "data" #"Invalid protocol version 2024-11-06, supported version"
-                          "message" "Invalid Request"}
+    (is (match? {"error" {"code" -32602
+                          "data" "Param 'capabilities' must be an object"
+                          "message" "Invalid Params"}
                  "id" int?
                  "jsonrpc" "2.0"}
                 (json/read-json (first (line-seq stdout)))))
@@ -128,10 +145,11 @@
     (test-in/print-req stdin "ping" {})
     (.close stdin)
 
-    ;; Should get ping response (no response for notification)
+    ;; Should get initialize response and ping response (no response for notification)
     (let [responses (read-responses stdout)]
-      (is (match? {"jsonrpc" "2.0" "result" {} "id" int?}
-                  (first responses))))))
+      (is (match? [{"jsonrpc" "2.0" "result" {"protocolVersion" init/server-protocol-version} "id" int?}
+                   {"jsonrpc" "2.0" "result" {} "id" int?}]
+                  responses)))))
 
 ;; List resources test
 (deftest list-resources-test
@@ -141,7 +159,8 @@
       (test-in/print-req stdin "resources/list" {})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "error" {"data" "Resources are not supported"}
+                   "error" {"code" -32601
+                            "message" "Method 'resources/list' not found."}
                    "id" int?}
                   (json/read-json (first (line-seq stdout)))))))
   (testing "List resources when some are available"
@@ -162,15 +181,14 @@
       (test-in/print-req stdin "resources/read" {:uri "file:///nonexistent.txt"})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "error" {"code" int?
-                            "data" "Resources are not supported"
-                            "message" "Invalid Params"}
+                   "error" {"code" -32601
+                            "message" "Method 'resources/read' not found."}
                    "id" int?}
                   (json/read-json (first (line-seq stdout)))))))
   (testing "Read non-existent resource"
     (is (match? {"jsonrpc" "2.0"
-                 "error" {"code" int?
-                          "data" "file:///nonexistent.txt"
+                 "error" {"code" -32002
+                          "data" {"uri" "file:///nonexistent.txt"}
                           "message" "Resource Not Found"}
                  "id" int?}
                 (request-and-read "resources/read" {:uri "file:///nonexistent.txt"} true))))
@@ -369,13 +387,13 @@
                    "id" int?}
                   (json/read-json (first (line-seq stdout)))))))
 
-  (testing "List prompts with cursor"
+  (testing "List prompts with invalid cursor"
     (let [{:keys [stdin stdout] :as s} (test-in/create-server)]
       (test-in/initialize s)
       (test-in/print-req stdin "prompts/list" {:cursor "next-page"})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "result" {"prompts" vector?}
+                   "error" {"code" -32602 "message" "Invalid Params" "data" "Invalid cursor"}
                    "id" int?}
                   (json/read-json (first (line-seq stdout))))))))
 
@@ -453,12 +471,10 @@
                            (c/text-content "HI" 1.5 :user)
                            (c/image-content (byte-array [1]) "image/jpeg" 1.5 [:user :assistant])
                            (c/audio-content (byte-array [1]) "audio/mpeg")
-                           (byte-array [1])
-                           (ByteArrayInputStream. (byte-array [1]))
-                           (c/embedded-content (byte-array [1]))
-                           (c/resource (byte-array [1]) "application/octet-stream" nil)
-                           (c/embedded-content "Text as resource")
-                           (c/resource "Text as resource" "text/plain" nil)
+                           (c/embedded-content (c/resource (byte-array [1]) "application/octet-stream" "resource://example/bytes"))
+                           (c/resource (ByteArrayInputStream. (byte-array [1])) "application/octet-stream" "resource://example/stream")
+                           (c/embedded-content (c/resource "Text as resource" "text/plain" "resource://example/text"))
+                           (c/resource "Text as resource" "text/plain" "resource://example/text-direct")
                            (c/embedded-content (c/resource "{\"a\": 1}" "text/json" "https://localhost/x.json"
                                                            :_meta {"com.example/source" "resource"})
                                                {:_meta {"com.example/source" "block"}})])))
@@ -475,7 +491,6 @@
         schema (server/obj-schema nil {:ids (server/arr-schema nil (server/int-schema nil 0 nil nil nil nil) false 0 nil)}
                                   ["ids"] false nil)]
     (is (= {:name "ids"
-            :description nil
             :inputSchema {:type "object" :required ["ids"] :additionalProperties false
                           :properties {:ids {:type "array" :uniqueItems false :minItems 0
                                              :items {:type "integer" :minimum 0}}}}
@@ -510,13 +525,13 @@
                    "id" int?}
                   (json/read-json (first (line-seq stdout)))))))
 
-  (testing "List tools with cursor"
+  (testing "List tools with invalid cursor"
     (let [{:keys [stdin stdout] :as s} (test-in/create-server)]
       (test-in/initialize s)
       (test-in/print-req stdin "tools/list" {:cursor "page-2"})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "result" {"tools" vector?}
+                   "error" {"code" -32602 "message" "Invalid Params" "data" "Invalid cursor"}
                    "id" int?}
                   (json/read-json (first (line-seq stdout))))))))
 
@@ -584,12 +599,10 @@
                       {"annotations" {"priority" 1.5, "audience" ["user" "assistant"]},
                        "type" "image", "mimeType" "image/jpeg", "data" "AQ=="}
                       {"type" "audio", "mimeType" "audio/mpeg", "data" "AQ=="}
-                      {"resource" {"blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
-                      {"resource" {"blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
-                      {"resource" {"blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
-                      {"resource" {"blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
-                      {"resource" {"text" "Text as resource", "mimeType" "text/plain"}, "type" "resource"}
-                      {"resource" {"text" "Text as resource", "mimeType" "text/plain"}, "type" "resource"}
+                      {"resource" {"uri" "resource://example/bytes", "blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
+                      {"resource" {"uri" "resource://example/stream", "blob" "AQ==", "mimeType" "application/octet-stream"}, "type" "resource"}
+                      {"resource" {"uri" "resource://example/text", "text" "Text as resource", "mimeType" "text/plain"}, "type" "resource"}
+                      {"resource" {"uri" "resource://example/text-direct", "text" "Text as resource", "mimeType" "text/plain"}, "type" "resource"}
                       {"resource"
                        {"uri" "https://localhost/x.json",
                         "text" "{\"a\": 1}",
@@ -603,6 +616,19 @@
                     "result"
                     {"content" [{"text" "An error happened", "type" "text"}],
                      "isError" true}}]
+                  (mapv json/read-json (line-seq stdout))))))
+
+  (testing "Embedded resource without URI returns internal error without breaking stdio"
+    (let [{:keys [stdin stdout server] :as s} (test-in/create-server)]
+      (test-in/initialize s)
+      (server/add-tool server (server/tool "bad-embed" "Bad" (server/obj-schema nil {} [])
+                                           (fn [_ _] (c/embedded-content "missing-uri"))))
+      (test-in/print-req stdin "tools/call" {:name "bad-embed" :arguments {}})
+      (test-in/print-req stdin "ping" {})
+      (.close stdin)
+      (is (match? [{"jsonrpc" "2.0" "method" "notifications/tools/list_changed"}
+                   {"jsonrpc" "2.0" "id" int? "error" {"code" -32603 "message" "Internal server error"}}
+                   {"jsonrpc" "2.0" "id" int? "result" {}}]
                   (mapv json/read-json (line-seq stdout)))))))
 
 ;; Complete completion test
@@ -1058,6 +1084,38 @@
         (is (= {:jsonrpc "2.0" :id nil :error {:code -32603 :message "Internal server error"}}
                (streams/process session req-msg)))))))
 
+(deftest stream-response-serialization-failure-test
+  (doseq [async? [false true]
+          fallback-fails? [false true]]
+    (testing (str {:async? async? :fallback-fails? fallback-fails?})
+      (let [delegate (cheshire/serde {})
+            serde (reify rpc/JSONSerialization
+                    (json-serialize [_ response]
+                      (when (and (= "first" (:id response))
+                                 (or fallback-fails? (contains? response :result)))
+                        (throw (ex-info "Serialization failure detail" {})))
+                      (rpc/json-serialize delegate response))
+                    (json-deserialize [_ text] (rpc/json-deserialize delegate text)))
+            handler (fn [_ _ _]
+                      (if async? (CompletableFuture/completedFuture {}) {}))
+            dispatch (server/assoc-method (server/make-dispatch) "test/result" handler :legacy)
+            session (server/make-session (server/server-info "Serialize" "1" nil) serde
+                                         {::mcp/dispatch-table dispatch
+                                          ::mcp/initialized? true
+                                          ::mcp/expose-error-messages? true})
+            input (ByteArrayInputStream.
+                   (.getBytes (str "{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"method\":\"test/result\"}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n") "UTF-8"))
+            output (ByteArrayOutputStream.)
+            expected (cond-> []
+                       (not fallback-fails?)
+                       (conj {"jsonrpc" "2.0" "id" "first"
+                              "error" {"code" -32603 "message" "Internal server error"}})
+                       true (conj {"jsonrpc" "2.0" "id" 2 "result" {}}))]
+        (streams/run session input output {})
+        (with-open [reader (io/reader (ByteArrayInputStream. (.toByteArray output)) :encoding "UTF-8")]
+          (is (= expected (vec (read-responses reader)))))))))
+
 (deftest stream-async-write-failure-logged-test
   (let [failure (IOException. "Broken stdout")
         pending (CompletableFuture.)
@@ -1318,7 +1376,7 @@
       (let [response (json/read-json (first (line-seq stdout)))]
         (is (= init/server-protocol-version (get-in response ["result" "protocolVersion"]))))))
 
-  (testing "Server rejects unsupported protocol version"
+  (testing "Server negotiates latest legacy protocol version for unknown versions"
     (let [{:keys [stdin stdout]} (test-in/create-server)]
       (test-in/print-req stdin "initialize"
                          {:protocolVersion "1999-01-01"
@@ -1326,8 +1384,7 @@
                           :clientInfo {:name "Test Client" :version "1.0.0"}})
       (.close stdin)
       (is (match? {"jsonrpc" "2.0"
-                   "error" {"code" int?
-                            "data" #".*protocol.*version.*"}
+                   "result" {"protocolVersion" init/server-protocol-version}
                    "id" int?}
                   (json/read-json (first (line-seq stdout))))))))
 
@@ -1419,6 +1476,107 @@
             (is (not= caller @handled-on)))))
       (finally (when-let [^ExecutorService service @executor] (.shutdownNow service))))))
 
+(deftest bounded-async-dispatch-control-plane-test
+  (testing "1-thread bounded executor does not deadlock on :client-resp or notifications/cancelled"
+    (let [executor (Executors/newSingleThreadExecutor)
+          dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)
+          sent (promise)
+          cancel-started (CountDownLatch. 1)
+          cancel-seen (promise)
+          progress-thread (promise)
+          caller (Thread/currentThread)
+          tracker (cancel/make-tracker)
+          session (server/make-session
+                   (server/server-info "Bounded" "1" nil)
+                   (cheshire/serde {})
+                   {::mcp/dispatch-table dispatch
+                    ::mcp/initialized? true
+                    ::mcp/client-capabilities {:roots {}}
+                    ::mcp/send-to-client #(deliver sent (json/read-json % :key-fn keyword))})]
+      (server/add-tool session
+                       (server/tool "needs-roots" "Blocks waiting for list-roots"
+                                    (server/obj-schema nil {} [])
+                                    (fn [ex _]
+                                      (let [roots (.get ^CompletableFuture (c/list-roots ex) 5 TimeUnit/SECONDS)]
+                                        (str "roots=" (count roots))))))
+      (server/add-tool session
+                       (server/tool "waits-cancel" "Blocks waiting for cancellation"
+                                    (server/obj-schema nil {} [])
+                                    (fn [ex _]
+                                      (.countDown cancel-started)
+                                      (deliver cancel-seen
+                                               (.get ^CompletableFuture (c/req-cancelled-future ex) 5 TimeUnit/SECONDS))
+                                      "should-be-suppressed")))
+      (try
+        ;; 1. Saturate the single worker thread with a handler waiting on :client-resp.
+        (let [roots-reply (streams/process session
+                                           (json/write-json-str {:jsonrpc "2.0" :id 1 :method "tools/call"
+                                                                 :params {:name "needs-roots" :arguments {}}})
+                                           tracker)
+              client-req (deref sent 5000 nil)
+              resp-return (streams/process session
+                                           (json/write-json-str {:jsonrpc "2.0" :id (:id client-req)
+                                                                 :result {:roots [{:uri "file:///a" :name "a"}]}})
+                                           tracker)
+              roots-result (.get ^CompletableFuture roots-reply 5 TimeUnit/SECONDS)
+              ;; 2. Saturate the single worker thread with a handler waiting on notifications/cancelled.
+              cancel-reply (streams/process session
+                                            (json/write-json-str {:jsonrpc "2.0" :id 2 :method "tools/call"
+                                                                  :params {:name "waits-cancel" :arguments {}}})
+                                            tracker)
+              _ (.await cancel-started 5 TimeUnit/SECONDS)
+              cancel-return (streams/process session
+                                             (json/write-json-str {:jsonrpc "2.0" :method "notifications/cancelled"
+                                                                   :params {:requestId 2 :reason "stop"}})
+                                             tracker)
+              cancel-result (.get ^CompletableFuture cancel-reply 5 TimeUnit/SECONDS)
+              ;; 3. notifications/progress remains wrapped on executor (runs off caller thread).
+              _ (swap! session assoc-in [::mcp/client-progress "tok-1"]
+                       (fn [_] (deliver progress-thread (Thread/currentThread))))
+              progress-return (streams/process session
+                                               (json/write-json-str {:jsonrpc "2.0" :method "notifications/progress"
+                                                                     :params {:progressToken "tok-1" :progress 1}})
+                                               tracker)]
+          (.get ^CompletableFuture progress-return 5 TimeUnit/SECONDS)
+          (is (= {:client-req-method "roots/list"
+                  :resp-sync? true
+                  :roots-text "roots=1"
+                  :cancel-sync? true
+                  :cancel-reason "stop"
+                  :cancel-suppressed? true
+                  :progress-async? true
+                  :progress-off-caller? true}
+                 {:client-req-method (:method client-req)
+                  :resp-sync? (nil? resp-return)
+                  :roots-text (get-in roots-result [:result :content 0 :text])
+                  :cancel-sync? (nil? cancel-return)
+                  :cancel-reason (deref cancel-seen 5000 ::timeout)
+                  :cancel-suppressed? (nil? cancel-result)
+                  :progress-async? (instance? CompletableFuture progress-return)
+                  :progress-off-caller? (not= caller (deref progress-thread 5000 caller))})))
+        (finally (.shutdownNow executor)))))
+
+  (testing "JDK < 21 fallback pool uses daemon threads"
+    (let [executor (volatile! nil)
+          worker-thread (promise)
+          wrap-executor rpc/wrap-executor
+          dispatch (server/assoc-method (server/make-dispatch) "test/daemon"
+                                        (fn [_ _ _] (deliver worker-thread (Thread/currentThread)) {})
+                                        :legacy)]
+      (try
+        (with-redefs [util/runtime-vthreads? (constantly false)
+                      rpc/wrap-executor (fn [handler service]
+                                          (vreset! executor service)
+                                          (wrap-executor handler service))]
+          (let [session (server/make-session (server/server-info "Daemon" "1" nil)
+                                             (cheshire/serde {})
+                                             {::mcp/dispatch-table (server/add-async-to-dispatch dispatch)
+                                              ::mcp/initialized? true})
+                reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/daemon\"}")]
+            (.get ^CompletableFuture reply 5 TimeUnit/SECONDS)
+            (is (true? (.isDaemon ^Thread (deref worker-thread 5000 nil))))))
+        (finally (when-let [^ExecutorService service @executor] (.shutdownNow service)))))))
+
 (deftest stream-shutdown-drains-in-flight-response-test
   (doseq [interrupt? [false true]]
     (testing (if interrupt? "Interruption" "EOF")
@@ -1458,6 +1616,69 @@
           (let [written (deref stopped 5000 ::timeout)]
             (is (= {"jsonrpc" "2.0" "id" 1 "result" {}}
                    (if (string? written) (json/read-json written) written))))
+          (finally
+            (.countDown release-read)
+            (.complete result {})
+            (.join thread 5000)
+            (remove-watch session ::draining)))))))
+
+(deftest stream-shutdown-interrupt-during-drain-cancels-in-flight-test
+  (doseq [initial-interrupt? [false true]]
+    (testing (if initial-interrupt? "Second interrupt aborts drain" "Interrupt during EOF drain")
+      (let [read-blocked (CountDownLatch. 1)
+            release-read (CountDownLatch. 1)
+            stopped (promise)
+            draining (promise)
+            cancel-reason (promise)
+            result (CompletableFuture.)
+            msg (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/pending\"}\n" "UTF-8"))
+            input (proxy [InputStream] []
+                    (read
+                      ([buf off len]
+                       (let [n (.read msg buf off len)]
+                         (if (neg? n)
+                           (do (.countDown read-blocked) (.await release-read) -1)
+                           n)))))
+            output (ByteArrayOutputStream.)
+            dispatch (server/assoc-method (server/make-dispatch)
+                                          "test/pending"
+                                          (fn [_ req-meta _]
+                                            (when-let [^CompletableFuture cf (rpc/cancelled-future req-meta)]
+                                              (.thenAccept cf #(deliver cancel-reason %)))
+                                            result)
+                                          :legacy)
+            session (server/make-session (server/server-info "DrainAbort" "1" nil) (cheshire/serde {})
+                                         {::mcp/dispatch-table dispatch})
+            thread (Thread. (fn []
+                              (try (streams/run session input output {})
+                                   (deliver stopped {:interrupted? (.isInterrupted (Thread/currentThread))
+                                                     :output (.toString output "UTF-8")})
+                                   (catch Throwable e (deliver stopped e)))))]
+        (swap! session assoc ::mcp/initialized? true)
+        (add-watch session ::draining (fn [_ _ old new]
+                                        (when (and (::mcp/send-to-client old) (not (::mcp/send-to-client new)))
+                                          (deliver draining true))))
+        (.setDaemon thread true)
+        (.start thread)
+        (try
+          (is (.await read-blocked 5 TimeUnit/SECONDS))
+          (if initial-interrupt? (.interrupt thread) (.countDown release-read))
+          (is (= true (deref draining 5000 ::timeout)))
+          ;; Wait briefly so the server thread enters awaitAdvanceInterruptibly, then interrupt the drain.
+          (loop [n 0]
+            (when (and (< n 50) (not (#{Thread$State/WAITING Thread$State/TIMED_WAITING} (.getState thread))))
+              (Thread/sleep 10)
+              (recur (inc n))))
+          (.interrupt thread)
+          (let [outcome (deref stopped 5000 ::timeout)]
+            ;; Late completion after drain was aborted must be suppressed and not written to output.
+            (.complete result {:late true})
+            (is (= {:outcome {:interrupted? true :output ""}
+                    :cancel-reason "Stream server stopped"
+                    :output-after-late-complete ""}
+                   {:outcome outcome
+                    :cancel-reason (deref cancel-reason 5000 ::timeout)
+                    :output-after-late-complete (.toString output "UTF-8")})))
           (finally
             (.countDown release-read)
             (.complete result {})
@@ -1539,6 +1760,25 @@
                  "sizes" ["48x48"]}]
                (get-in response ["result" "serverInfo" "icons"])))
         (is (= "https://example.com" (get-in response ["result" "serverInfo" "websiteUrl"])))))))
+
+(deftest list-omits-nil-optional-fields-test
+  (let [{:keys [stdin stdout server] :as s} (test-in/create-server)
+        schema (server/obj-schema nil {:enabled (server/bool-schema nil)} [])
+        handler (constantly nil)]
+    (with-open [out stdout
+                in stdin]
+      (server/add-tool server (server/tool "tool" nil schema handler))
+      (server/add-prompt server (server/prompt "prompt" nil {} {} handler))
+      (server/add-resource-template server "file:///{path}" "files" nil nil)
+      (test-in/initialize s)
+      (are [method expected] (= expected (do (test-in/print-req in method {})
+                                             (get (first (read-responses out 1)) "result")))
+        "tools/list" {"tools" [{"name" "tool"
+                                "inputSchema" {"type" "object"
+                                               "properties" {"enabled" {"type" "boolean"}}
+                                               "required" []}}]}
+        "prompts/list" {"prompts" [{"name" "prompt" "arguments" []}]}
+        "resources/templates/list" {"resourceTemplates" [{"uriTemplate" "file:///{path}" "name" "files"}]}))))
 
 (deftest icons-on-tools-test
   (testing "Icons appear in tools/list response"

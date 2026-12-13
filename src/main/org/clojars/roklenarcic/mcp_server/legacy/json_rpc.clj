@@ -53,8 +53,10 @@
                   (dec (long v)))))))
 
 (defn- put-pending! [k entry]
-  (when (nil? (.put client-req-pending k entry))
-    (inc-session-pending! (second k))))
+  ;; Count before publishing so teardown cannot miss a visible entry.
+  (inc-session-pending! (second k))
+  (when (some? (.put client-req-pending k entry))
+    (dec-session-pending! (second k))))
 
 (defn- remove-pending!
   ([k]
@@ -126,33 +128,35 @@
    - expire-ms: fallback timeout in milliseconds for entries without an explicit deadline"
   ([] (cleanup-requests default-timeout-ms))
   ([expire-ms]
-   (let [t (System/currentTimeMillis)]
-     ;; throttle to once per 500ms
-     (when (= t (swap! last-cleanup #(if (= (quot % 500) (quot t 500)) % t)))
-       (log/trace "Cleaning up expired client requests")
-       (let [expired-count (volatile! 0)]
-         (doseq [^Map$Entry e (.entrySet client-req-pending)]
-           (let [k (.getKey e)
-                 v (.getValue e)]
-             (when (expired? v t expire-ms)
-               (when (remove-pending! k v)
-                 (vswap! expired-count inc)
-                 (log/debug "Timing out client request with key:" k)
-                 (.completeExceptionally (pending-future v) (TimeoutException. "Client Request Timed Out"))))))
-         (when (pos? @expired-count)
-           (log/info "Cleaned up" @expired-count "expired client requests")))))))
+   (when-not (.isEmpty client-req-pending)
+     (let [t (System/currentTimeMillis)]
+       ;; throttle to once per 500ms
+       (when (= t (swap! last-cleanup #(if (= (quot % 500) (quot t 500)) % t)))
+         (log/trace "Cleaning up expired client requests")
+         (let [expired-count (volatile! 0)]
+           (run! (fn [^Map$Entry e]
+                   (let [k (.getKey e)
+                         v (.getValue e)]
+                     (when (and (expired? v t expire-ms) (remove-pending! k v))
+                       (vswap! expired-count inc)
+                       (log/debug "Timing out client request with key:" k)
+                       (.completeExceptionally (pending-future v) (TimeoutException. "Client Request Timed Out")))))
+                 (.entrySet client-req-pending))
+           (when (pos? @expired-count)
+             (log/info "Cleaned up" @expired-count "expired client requests"))))))))
 
 (defn fail-session-requests!
   "Fails and removes all pending client requests belonging to `rpc-session`
    (e.g. when a legacy HTTP session is deleted or a stream server shuts down)."
   ([rpc-session] (fail-session-requests! rpc-session "Session closed"))
   ([rpc-session message]
-   (let [sk (session-key rpc-session)]
-     (doseq [^Map$Entry e (.entrySet client-req-pending)]
-       (let [k (.getKey e)
-             v (.getValue e)]
-         (when (= sk (second k))
-           (fail-request! k v (ex-info message {:type :session-closed}))))))))
+   (when (has-pending-requests? rpc-session)
+     (let [sk (session-key rpc-session)]
+       (run! (fn [^Map$Entry e]
+               (let [k (.getKey e)]
+                 (when (= sk (second k))
+                   (fail-request! k (.getValue e) (ex-info message {:type :session-closed})))))
+             (.entrySet client-req-pending))))))
 
 (defn handle-client-response
   "Handles responses from the client to our requests.
@@ -175,13 +179,14 @@
    (or (nil? params) (nil? id) (not (number? id)))
     (log/debug "Ignoring client response with missing id")
     (if-let [entry (remove-pending! (client-req-key context id))]
-      (let [^CompletableFuture cb (pending-future entry)]
-        (log/debug "Handling client response for id:" id "error:" (some? error))
-        (if-let [{:keys [code message data]} error]
-          (do (log/debug "Client responded with error - code:" code "message:" message)
-              (.completeExceptionally cb (ex-info message {:code code :type :jsonrpc-client-error :data data})))
-          (do (log/debug "Client responded with success result")
-              (.complete cb result)))
+      (let [^CompletableFuture cb (pending-future entry)
+            error-response? (contains? params :error)]
+        (log/debug "Handling client response for id:" id "error:" error-response?)
+        (if error-response?
+          (let [{:keys [code message data]} (when (map? error) error)
+                message (if (string? message) message "Malformed client error response")]
+            (.completeExceptionally cb (ex-info message {:code code :type :jsonrpc-client-error :data data})))
+          (.complete cb result))
         nil)
       (log/debug "Ignoring client response for unknown or wrong-session id:" id
                  "(no pending request for this session)"))))

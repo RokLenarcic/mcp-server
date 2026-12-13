@@ -6,11 +6,13 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
-            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc])
+            [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (java.util UUID)
            (java.util.concurrent CancellationException CompletableFuture)
            (java.util.function BiConsumer)))
@@ -115,12 +117,14 @@
 (defn list-roots
   "Lists the client's root directories, using caching when appropriate.
 
-   Returns a CompletableFuture containing a vector of root objects."
+   Returns a CompletableFuture containing a vector of root objects. Cancelling
+   the returned future for a cached request does not cancel the shared request."
   [rpc-session progress-callback]
-  (let [{::mcp/keys [client-capabilities]} @rpc-session]
-    (log/debug "Listing client roots - capabilities:" (keys client-capabilities))
-    (if (:roots client-capabilities)
-      (if (-> client-capabilities :roots :listChanged)
+  (let [{::mcp/keys [client-capabilities]} @rpc-session
+        roots (get-key client-capabilities :roots)]
+    (log/debug "Listing client roots - capabilities:" (when (map? client-capabilities) (keys client-capabilities)))
+    (if (map? roots)
+      (if (true? (get-key roots :listChanged))
         ;; Client supports list change notifications, use cached roots.
         ;; Use a delay to not start a request inside swap! (which can retry),
         ;; and evict the cached delay if the request fails, times out, or is cancelled.
@@ -143,7 +147,7 @@
               _ (reset! cached d)
               state (swap! rpc-session update ::mcp/roots #(or % d))]
           (log/trace "Using cached/delayed roots request")
-          @(::mcp/roots state))
+          (.copy ^CompletableFuture @(::mcp/roots state)))
         (do
           (log/trace "Client doesn't support list change notifications, requesting fresh roots")
           (list-roots-req rpc-session progress-callback)))
@@ -186,21 +190,28 @@
                  :elicitationId elicitation-id}
                 progress-callback))
 
+(defn- send-change-notification!
+  [rpc-session method]
+  (log/debug "List changed, notifying client:" method)
+  (try
+    (rpc/send-notification rpc-session method nil)
+    (catch Exception e
+      (log/warn e "Failed to send list change notification:" method))))
+
 (defn change-watcher
   "Watcher function that monitors session changes and sends notifications to client."
-  [k rpc-session o n]
-  (let [old-handlers (mcp/handlers o)
-        new-handlers (mcp/handlers n)
-        initialized? (::mcp/initialized? o)]
-    (when (and initialized? (not= (:tools old-handlers) (:tools new-handlers)))
-      (log/debug "Tools changed, notifying client")
-      (rpc/send-notification rpc-session "notifications/tools/list_changed" nil))
-    (when (and initialized? (not= (:prompts old-handlers) (:prompts new-handlers)))
-      (log/debug "Prompts changed, notifying client")
-      (rpc/send-notification rpc-session "notifications/prompts/list_changed" nil))
-    (when (and initialized? (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
-      (log/debug "Resource templates changed, notifying client")
-      (rpc/send-notification rpc-session "notifications/resources/list_changed" nil))))
+  [_ rpc-session o n]
+  (when (::mcp/initialized? o)
+    (let [old-handlers (mcp/handlers o)
+          new-handlers (mcp/handlers n)]
+      (when (not= (:tools old-handlers) (:tools new-handlers))
+        (send-change-notification! rpc-session "notifications/tools/list_changed"))
+      (when (not= (:prompts old-handlers) (:prompts new-handlers))
+        (send-change-notification! rpc-session "notifications/prompts/list_changed"))
+      (let [res (or (:resources new-handlers) (:resources old-handlers))]
+        (when (and (not= (:resource-templates old-handlers) (:resource-templates new-handlers))
+                   (or (nil? res) (resources/supports-list-changed? res)))
+          (send-change-notification! rpc-session "notifications/resources/list_changed"))))))
 
 (defn create-req-session
   "Creates a legacy RequestExchange object from a session atom.
@@ -233,16 +244,16 @@
         (when (-> @rpc-session ::mcp/client-capabilities :sampling)
           (do-sampling rpc-session req progress-callback)))
       (elicitation [this message json-schema]
-        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
+        (when (era/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
           (do-elicitation rpc-session message json-schema nil)))
       (elicitation [this message json-schema progress-callback]
-        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
+        (when (era/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :form])
           (do-elicitation rpc-session message json-schema progress-callback)))
       (elicitation-url [this message url elicitation-id]
-        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
+        (when (era/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
           (do-elicitation-url rpc-session message url elicitation-id nil)))
       (elicitation-url [this message url elicitation-id progress-callback]
-        (when (input-required/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
+        (when (era/has-capability? (::mcp/client-capabilities @rpc-session) [:elicitation :url])
           (do-elicitation-url rpc-session message url elicitation-id progress-callback)))
       (report-progress [this msg]
         (notify-progress rpc-session (get-in params [:_meta :progressToken]) msg))

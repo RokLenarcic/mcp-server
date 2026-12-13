@@ -11,13 +11,21 @@
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws-conn]
             [ring.websocket :as ws]
-            [ring.websocket.protocols :as wsp]))
+            [ring.websocket.protocols :as wsp])
+  (:import (java.nio ByteBuffer CharBuffer)
+           (java.nio.charset CodingErrorAction StandardCharsets)))
 
-(defn- negotiate-subprotocol
-  [req subprotocols]
-  (when (seq subprotocols)
-    (let [supported (set subprotocols)]
-      (some supported (ws/request-protocols req)))))
+(defn- subprotocol-token? [value]
+  (and (string? value) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" value)))
+
+(defn- close-reason [^String reason]
+  ;; A Close control frame has at most 125 payload bytes, two for its status code.
+  (let [output (ByteBuffer/allocate 123)
+        encoder (doto (.newEncoder StandardCharsets/UTF_8)
+                  (.onMalformedInput CodingErrorAction/REPLACE))]
+    ;; On overflow the encoder leaves the next code point out in its entirety.
+    (.encode encoder (CharBuffer/wrap (or reason "")) output true)
+    (String. (.array output) 0 (.position output) StandardCharsets/UTF_8)))
 
 (defn- make-listener
   [session-template req ws-opts]
@@ -28,7 +36,7 @@
         (let [async? (satisfies? wsp/AsyncSocket socket)
               transport (cond-> {:ping-fn #(ws/ping socket)
                                  :close-fn (fn [code reason]
-                                             (ws/close socket (int code) (or reason "")))
+                                             (ws/close socket (int code) (close-reason reason)))
                                  :transport-meta transport-meta}
                           async? (assoc :send-async-fn
                                         (fn [text succeed fail]
@@ -62,7 +70,8 @@
     (http-util/text-resp 426 "Upgrade Required" {"Upgrade" "websocket" "Connection" "Upgrade"})
 
     :else
-    (let [protocol (negotiate-subprotocol req subprotocols)]
+    (let [protocol (when (seq subprotocols)
+                     (some subprotocols (ws/request-protocols req)))]
       (if (and require-subprotocol? (nil? protocol))
         (http-util/text-resp 400 "Unsupported WebSocket subprotocol")
         (cond-> {::ws/listener (make-listener session-template req ws-opts)}
@@ -77,7 +86,7 @@
      - :allowed-hosts        collection of allowed Host hostnames (403 on mismatch; nil disables)
      - :allowed-origins      collection of allowed Origin header values (403 on mismatch; nil disables).
                              Recommended for browser-reachable WebSocket endpoints to prevent CSWSH.
-     - :subprotocols         optional collection of supported Sec-WebSocket-Protocol values
+     - :subprotocols         optional collection of supported Sec-WebSocket-Protocol tokens
      - :require-subprotocol? when true, reject upgrades that do not negotiate one of `:subprotocols` (400)
 
    Returns a Ring handler supporting both 1-arity and 3-arity Ring conventions.
@@ -86,14 +95,16 @@
   ([session-template] (ring-handler session-template {}))
   ([session-template {:keys [allowed-hosts allowed-origins subprotocols require-subprotocol?] :as opts}]
    (log/debug "Creating Ring WebSocket handler for MCP")
+   (when-not (or (nil? require-subprotocol?) (boolean? require-subprotocol?))
+     (throw (ex-info ":require-subprotocol? must be a boolean or nil" {:require-subprotocol? require-subprotocol?})))
    (let [ws-opts (ws-conn/validate-opts opts)
-         allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)]
+         allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
+         supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))]
      (lazy/warm-up!)
      (fn
        ([req]
-        (handle-upgrade req session-template allowed-request? subprotocols require-subprotocol? ws-opts))
+        (handle-upgrade req session-template allowed-request? supported require-subprotocol? ws-opts))
        ([req respond raise]
-        (try
-          (respond (handle-upgrade req session-template allowed-request? subprotocols require-subprotocol? ws-opts))
-          (catch Exception e
-            (raise e))))))))
+        (http-util/respond-async
+         #(handle-upgrade req session-template allowed-request? supported require-subprotocol? ws-opts)
+         respond raise))))))

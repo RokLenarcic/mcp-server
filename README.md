@@ -7,7 +7,7 @@ A lightweight Clojure library for building MCP (Model Context Protocol) servers.
 
 The library is currently in beta stage with features being added incrementally.
 
-Requires Clojure 1.12 or later. The library passes Clojure functions where Java functional interfaces are expected (for example, `CompletableFuture` callbacks), a conversion that Clojure 1.12 added.
+The JVM library requires Clojure 1.12+ and Java 15+. Clojure 1.12 supplies Java functional-interface conversion, and Java 15 supplies the Ed25519 provider used by `request-state/ed25519-provider`. Optional adapters may have higher minimums; the NetworkNT 3.x adapter and the full JVM test suite require Java 17+.
 
 [![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 
@@ -68,7 +68,6 @@ Existing MCP server implementations often force specific technology choices on y
 I initially tried wrapping the official Java MCP server from https://github.com/modelcontextprotocol/java-sdk, but encountered several issues:
 
 - **Heavy dependencies**: Jackson, Reactor, and other large libraries
-- **Java version requirements**: Uses Java records (Java 14 Preview/Java 16 standard)
 - **Integration problems**: Couldn't get Jackson working properly with records
 - **Forced logging**: Uses SLF4J with no alternative options
 - **Complex async patterns**: Uses Reactive streams, which are difficult to debug
@@ -270,11 +269,12 @@ returns HTTP `503`), `:idle-timeout-ms` (default 30 minutes; `nil` disables;
 in-flight POST-SSE requests stay alive while passive GET-SSE streams expire on
 inactivity), `:init-timeout-ms` (default 30 seconds for half-initialized
 sessions before `notifications/initialized`; `nil` disables), and
-`:cleanup-interval-ms` (default `1000`); call `http/cleanup-sessions!` to reclaim
-expired sessions on an idle store. Use an async Ring adapter if legacy clients
-need live server-to-client messages over a long-lived SSE stream. With a sync
-adapter, legacy clients need to reconnect to receive queued messages, and open
-modern SSE streams (such as `subscriptions/listen`) pin Ring worker threads—see
+`:cleanup-interval-ms` (default `1000`), which limits automatic sweeps even when
+the store is full. Call `http/cleanup-sessions!` to reclaim expired sessions on
+demand. Use an async Ring adapter if legacy clients need live server-to-client
+messages over a long-lived SSE stream. With a sync adapter, legacy clients need
+to reconnect to receive queued messages, and open modern SSE streams (such as
+`subscriptions/listen`) pin Ring worker threads—see
 [Denial of Service Mitigation](doc/dos-mitigation.md) before exposing a sync
 HTTP server to untrusted or unreliable clients.
 
@@ -513,8 +513,9 @@ On deserialization, JSON object keys that are simple ASCII identifiers
 argument names) are converted to keywords, while all other keys—including
 reverse-DNS `_meta` keys (`"io.modelcontextprotocol/..."`, `"com.example/trace-id"`),
 paths, URLs, keys with spaces, or `""`—stay strings so parsed maps remain valid EDN.
-Adapters that forward read options (`babashka`, `charred`, `clj-data`, `jsonista`)
-allow overriding this via `:key-fn` (or `:decode-key-fn` for Jsonista).
+Override decoding with `:key-fn` in `babashka`, `charred`, and `clj-data`, or
+`:decode-key-fn` in `jsonista`. Use `:encode-key-fn` to customize
+writing keys in `clj-data`, the Babashka data.json fallback, or `jsonista`.
 The JSON adapters return an exception value for empty or whitespace-only input.
 An encoded JSON `null` is valid and deserializes to Clojure `nil`.
 
@@ -731,7 +732,7 @@ anywhere a handler is accepted (tools, prompts, lookup resources, completions,
 roots callbacks, and custom dispatch methods).
 
 See the [Lazy Handlers Guide](doc/lazy-handlers.md) for warmup lifecycle,
-concurrency, error handling, and composing with wrappers like `mrtr/wrap-mrtr`.
+concurrency, error handling, and composing with adapters like `mrtr/handler`.
 
 ## Error Handling
 
@@ -873,21 +874,14 @@ embedded block implements `EmbeddedResourceContent` and returns its
 (core/image-content (byte-array [1]) "image/jpeg" 1.5 [:user :assistant])
 (core/audio-content (byte-array [1]) "audio/mpeg")
 
-;; Embedded resources (multiple equivalent forms)
-(byte-array [1])
-(ByteArrayInputStream. (byte-array [1]))
-(core/embedded-content (byte-array [1]))
-(core/resource (byte-array [1]) "application/octet-stream" nil)
-
-;; Text resources
-(core/embedded-content "Text as resource")
-(core/resource "Text as resource" "text/plain" nil)
-
-;; Resource with URI
+;; Embedded resources (must carry a non-empty URI via core/resource)
+(core/embedded-content (core/resource (byte-array [1]) "application/octet-stream" "resource://example/bytes"))
+(core/resource (ByteArrayInputStream. (byte-array [1])) "application/octet-stream" "resource://example/stream")
+(core/embedded-content (core/resource "Text as resource" "text/plain" "resource://example/note.txt"))
 (core/embedded-content (core/resource "{\"a\": 1}" "text/json" "https://localhost/x.json"))
 
 ;; Mixed content
-["ABC" (byte-array [1])]
+["ABC" (core/resource (byte-array [1]) "application/octet-stream" "resource://example/bytes")]
 ```
 
 Tool handlers can also return resource links — lightweight pointers to
@@ -1156,21 +1150,23 @@ The library can validate tool arguments against `:inputSchema` before invoking t
 
 The schema is the third argument to `server/tool` (see [Tool Schemas](#tool-schemas)). No special configuration is needed on the tool itself — the same schema that is advertised to clients via `tools/list` is also used for server-side validation.
 
-You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters use the session's `JSONSerialization` instance; no separate JSON configuration is required. Each validator caches up to 128 compiled schemas, keyed by the schema and its JSON serializer. Validation errors include the instance's JSON Pointer (`#` denotes the root), and malformed schemas fail validation rather than passing arguments to the handler.
+You bring your own JSON Schema validator. Three adapters are provided out of the box (one per supported Java library). All adapters use the session's `JSONSerialization` instance; no separate JSON configuration is required. Each validator caches up to 128 compiled schemas, keyed by the schema and its JSON serializer. Invalid argument errors include the instance's JSON Pointer (`#` denotes the root).
 
 ### Using networknt/json-schema-validator (recommended)
 
+NetworkNT 3.x uses Jackson 3 and requires Java 17 or later.
+
 ```clojure
 ;; deps.edn
-{com.networknt/json-schema-validator {:mvn/version "2.0.8"}}
+{com.networknt/json-schema-validator {:mvn/version "3.0.9"}}
 ```
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
 
 (-> (server/make-session ...)
-    (server/set-params-validator (nnt/validator)) ; Draft-07 by default
-    ;; Or use (nnt/validator {:draft :draft-2020-12}) above.
+    (server/set-params-validator (nnt/validator)) ; Draft 2020-12 by default
+    ;; Or use (nnt/validator {:draft :draft-07}) above.
     (server/add-tool my-tool))
 ```
 
@@ -1178,7 +1174,7 @@ You bring your own JSON Schema validator. Three adapters are provided out of the
 
 | Option | Default | Description |
 |---|---|---|
-| `:draft` | `:draft-07` | Schema draft when `$schema` is absent. Supported: `:draft-04` `:draft-06` `:draft-07` `:draft-2019-09` `:draft-2020-12`. |
+| `:draft` | `:draft-2020-12` | Schema draft when `$schema` is absent. Supported: `:draft-04` `:draft-06` `:draft-07` `:draft-2019-09` `:draft-2020-12`. An unsupported `$schema` dialect is rejected. |
 
 ### Using json-sKema
 
@@ -1187,7 +1183,7 @@ metaschemas only; it never fetches external schemas.
 
 ```clojure
 ;; deps.edn
-{com.github.erosb/json-sKema {:mvn/version "0.32.0"}}
+{com.github.erosb/json-sKema {:mvn/version "0.33.0"}}
 ```
 
 ```clojure
@@ -1200,11 +1196,12 @@ metaschemas only; it never fetches external schemas.
 
 ### Using harrel/json-schema
 
-Harrel defaults to Draft 2020-12 when `$schema` is absent.
+Harrel defaults to Draft 2020-12 when `$schema` is absent. The adapter uses Jackson 2.
 
 ```clojure
 ;; deps.edn
-{dev.harrel/json-schema {:mvn/version "1.9.1"}}
+{dev.harrel/json-schema {:mvn/version "1.9.1"}
+ com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.21.1"}}
 ```
 
 ```clojure
@@ -1222,7 +1219,8 @@ When a `tools/call` request arrives:
 1. If no validator is set, the tool handler is called immediately (no change in behaviour).
 2. If a validator is set and the tool has an `:inputSchema`, the arguments are validated against the schema.
 3. If validation **passes** (validator returns `nil`), the tool handler is invoked as normal.
-4. If validation **fails**, an `invalid-params` JSON-RPC error is returned to the client and the handler is **never called**. The error message lists all validation errors joined by `"; "`.
+4. If the **arguments are invalid**, the server returns `-32602` (Invalid Params) with the validation details and does not call the handler.
+5. If the **schema is invalid or the validator throws**, the server returns `-32603` (Internal Error) and does not call the handler. Details are only exposed to the client when `mcp/expose-error-messages?` is enabled.
 
 Tools that have no `:inputSchema` are never validated even when a validator is configured.
 
@@ -1598,27 +1596,32 @@ request fails with `-32021` MissingRequiredClientCapability.
 
 ### Continuation-style MRTR
 
-The `mrtr` namespace uses `org.clojure/tools.analyzer.jvm` 1.3.2 for compile-time
-analysis. It is included as a library dependency.
+`mrtr/defn` loads `org.clojure/tools.analyzer.jvm` on demand at compile time. The
+dependency is included by default so MRTR functions can be loaded from source.
+Applications that do not compile MRTR functions at runtime (including AOT-only
+deployments) can exclude `org.clojure/tools.analyzer.jvm` and its transitive
+dependencies from their runtime classpath. Keep it on the AOT build classpath.
 
-Define suspending functions with `mrtr/defn` and use `mrtr/=>` with automatic
-lexical capture. `(mrtr/wrap-mrtr handler)` supplies a process-local memory
-store and secure random handles, supporting arbitrary captured objects.
+Define suspending functions with `mrtr/defn` (taking only the domain arguments;
+call `(mrtr/current-request)` to access the active round's `modern/Request`) and
+use `mrtr/=>` with automatic lexical capture. `(mrtr/handler f)` adapts the
+function into a standard MCP handler and supplies a process-local memory store
+and secure random handles, supporting arbitrary captured objects.
 For serialization-backed storage, `mrtr/=*>` checks captures for plain data and
 leaves direct global references (including higher-order function arguments)
 late-bound on resume. `mrtr/=>` retains unrestricted value-capture semantics.
 See [Storage and portability](doc/mrtr.md#storage-and-portability).
 
 ```clojure
-(mrtr/defn confirm [_request {:keys [amount]}]
+(mrtr/defn confirm [{:keys [amount]}]
   (let [{:keys [answer]} (mrtr/=> {:answer (modern/elicitation-input "Proceed?" schema)})]
     (process-answer amount answer)))
 
-(def handler (mrtr/wrap-mrtr confirm))
+(def handler (mrtr/handler confirm))
 ```
 
 When serving authenticated callers, pass a shared `additional-binding` callback
-`(fn [request & _args] ...)` as the third argument to `mrtr/wrap-mrtr`, reading
+`(fn [request & _args] ...)` as the third argument to `mrtr/handler`, reading
 verified identity from `modern/transport-meta` (never `modern/request-meta`) and
 failing when required identity is missing. See
 [Binding Tokens to Callers](doc/mrtr.md#binding-tokens-to-callers) and the

@@ -20,7 +20,7 @@ The library follows a layered architecture:
 - **Handlers** (src/main/org/clojars/roklenarcic/mcp_server/handler/) - Built-in handlers for MCP operations
 - **JSON implementations** (src/main/org/clojars/roklenarcic/mcp_server/json/) - Pluggable adapters implementing both `json-rpc/JSONSerialization` (wire JSON and schema validation) and `serialization/Serialization` (generic state serialization) on the same object; EDN, fast-edn and Nippy implement only the generic protocol in `serialization/`
 - **Request state** (src/main/org/clojars/roklenarcic/mcp_server/request_state.clj) - MRTR requestState providers (HMAC, Ed25519, AES-GCM, KV store)
-- **MRTR continuations** (src/main/org/clojars/roklenarcic/mcp_server/mrtr.clj) - Public `defn`, map-in/map-out `=>`, data-only `=*>` (checked captures), and `wrap-mrtr`; the CPS transformation (shared join steps for branches, trampolined loops, form-level lifting of callbacks with analyzer-computed captures) lives in `mrtr/analysis.clj`. Uses the regular dependency `org.clojure/tools.analyzer.jvm` for compile-time analysis. Unsupported callback/try/thread-bound scopes and recur-to-function after a suspension fail compilation. State providers handle token storage/encoding and operation/application binding checks. Tests in `mrtr_test.clj` are black-box: drive flows through `wrap-mrtr` with several providers.
+- **MRTR continuations** (src/main/org/clojars/roklenarcic/mcp_server/mrtr.clj) - Public `defn`, map-in/map-out `=>`, data-only `=*>` (checked captures), `handler` (terminal adapter from `[& args]` to `[request & args]`), `current-request`, and `with-request`; the CPS transformation (shared join steps for branches, trampolined loops, form-level lifting of callbacks with analyzer-computed captures) lives in `mrtr/compiler.clj`, which loads on macro expansion and uses `org.clojure/tools.analyzer.jvm`. Compiled functions use `mrtr/analysis.clj` at runtime. Unsupported callback/try/thread-bound scopes and recur-to-function after a suspension fail compilation. State providers handle token storage/encoding and operation/application binding checks. Tests in `mrtr_test.clj` drive flows through `mrtr/handler` with several providers.
 - **Legacy era** (src/main/org/clojars/roklenarcic/mcp_server/legacy/) - Code only used by legacy (initialize handshake, 2025-11-25 and earlier) protocol versions: init, session logging, server-to-client requests, resource subscribe, session-based HTTP/SSE transport
 
 ## Protocol Eras
@@ -79,7 +79,8 @@ The build system uses tools.build:
 clojure -T:build test       # run the JVM test suite
 clojure -T:build jar        # build the JVM server JAR
 clojure -T:build apps-jar   # build the CLJS Apps source JAR
-clojure -T:build ci         # run JVM tests and build both JARs
+npm ci                      # install the Apps test dependencies
+clojure -T:build ci         # run JVM and Apps tests, then build both JARs
 ```
 
 The artifacts share a version. Use `install` / `apps-install` for local Maven

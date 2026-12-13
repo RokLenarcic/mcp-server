@@ -12,7 +12,9 @@ with a release version):
 {:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "VERSION"}}}
 ```
 
-Install the JavaScript SDK separately in the app project:
+The JAR declares the JavaScript SDK in `deps.cljs` for ClojureScript builds
+that install `:npm-deps`. With Shadow CLJS or an app that manages its own npm
+dependencies, install it in the app project:
 
 ```sh
 npm install @modelcontextprotocol/ext-apps@2.0.4

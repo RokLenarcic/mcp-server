@@ -6,6 +6,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.protocol :as p]
+            [org.clojars.roklenarcic.mcp-server.schema.common :as common]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]))
@@ -66,6 +67,10 @@
     (is (thrown? clojure.lang.ExceptionInfo
                  (nnt/validator {:draft :draft-99})))))
 
+(deftest networknt-unknown-dialect-test
+  (is (thrown-with-msg? Exception #"Unknown dialect"
+                        (validate (nnt/validator) {:$schema "urn:example:unknown-dialect"} {}))))
+
 ;;; ──────────────────────────────────────────────────────────────
 ;;; com.github.erosb/json-sKema
 ;;; ──────────────────────────────────────────────────────────────
@@ -121,17 +126,18 @@
 (deftest malformed-schema-test
   (doseq [[adapter v] (validators)]
     (testing (name adapter)
-      (are [schema] (let [errors (validate v schema {})]
-                      (and (seq errors) (every? #(str/starts-with? % "Invalid JSON Schema: ") errors)))
+      (are [schema] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
+                                      (validate v schema {}))
         nil [] {:type "strng"} {:required "name"} {:properties {:nested {:minLength -1}}})
       (is (= [nil nil true] [(validate v {} {}) (validate v true {}) (errors-are-strings? (validate v false {}))])))))
 
 (deftest schema-draft-defaults-test
   (let [schema {:prefixItems [{:type "string"}]}
         explicit-schema (assoc schema :$schema "https://json-schema.org/draft/2020-12/schema")]
-    (is (= [nil true true true]
-           [(validate (nnt/validator) schema [42])
-            (errors-are-strings? (validate (nnt/validator) explicit-schema [42]))
+    (is (= [nil true true true true]
+           [(validate (nnt/validator {:draft :draft-07}) schema [42])
+            (errors-are-strings? (validate (nnt/validator {:draft :draft-07}) explicit-schema [42]))
+            (errors-are-strings? (validate (nnt/validator) schema [42]))
             (errors-are-strings? (validate (harrel/validator) schema [42]))
             (errors-are-strings? (validate (skema/validator) schema [42]))]))))
 
@@ -145,7 +151,8 @@
         {:$schema "https://json-schema.org/draft/2020-12/schema#" :type "string"} "bundled"
         {:$ref "https://json-schema.org/draft/2020-12/meta/validation"} {:minLength 1}))
     (testing "no fallback to network or file access"
-      (are [schema] (str/includes? (first (validate v schema {})) "External JSON Schema URI is not allowed")
+      (are [schema] (thrown-with-msg? clojure.lang.ExceptionInfo #"External JSON Schema URI is not allowed"
+                                      (validate v schema {}))
         {:$ref "http://127.0.0.1:0/external.json"}
         {:$schema "https://127.0.0.1:0/meta.json"}
         {:$ref "file:///not-a-bundled-schema.json"}))))
@@ -178,3 +185,25 @@
     (run! check (subvec schemas 0 128))
     (run! check (map schemas [0 128 0 1]))
     (is (= (conj schemas (schemas 1)) @calls))))
+
+(deftest simultaneous-schema-compilation-test
+  (let [compiling (promise)
+        resume (promise)
+        calls (atom [])
+        v (common/validator (fn [schema-json]
+                              (swap! calls conj schema-json)
+                              (when (= "\"slow\"" schema-json)
+                                (deliver compiling true)
+                                @resume)
+                              schema-json)
+                            (constantly nil))
+        first-call (future (validate v "slow" {}))]
+    (try
+      (is (true? (deref compiling 5000 false)))
+      (let [same-schema (future (validate v "slow" {}))
+            other-schema (future (validate v "fast" {}))]
+        (is (nil? (deref other-schema 5000 ::timeout)))
+        (deliver resume true)
+        (is (= [nil nil ["\"slow\"" "\"fast\""]]
+               [(deref first-call 5000 ::timeout) (deref same-schema 5000 ::timeout) @calls])))
+      (finally (deliver resume true)))))

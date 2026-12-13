@@ -16,7 +16,8 @@
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.modern :as m]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]])
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn exchange
   "Creates the exchange for the request, appropriate for its protocol era:
@@ -34,11 +35,14 @@
 
 (defn paginated-list
   "Sorts `items` by `:name`, paginates using the session's configured page size,
-   and returns `{result-key page}` with `:nextCursor` when more pages remain."
+   and returns `{result-key page}` with `:nextCursor` when more pages remain,
+   or a JSON-RPC error when `cursor` is invalid."
   [rpc-session cursor result-key items]
   (let [page-size (mcp/page-size @rpc-session)
-        {:keys [items nextCursor]} (pagination/paginate (sort-by :name items) :name cursor page-size)]
-    (?assoc {result-key items} :nextCursor nextCursor)))
+        res (pagination/paginate (sort-by :name items) :name cursor page-size)]
+    (if (instance? JSONRPCError res)
+      res
+      (?assoc {result-key (:items res)} :nextCursor (:nextCursor res)))))
 
 (defn- reject-input-required [result]
   (if (m/input-required? result)

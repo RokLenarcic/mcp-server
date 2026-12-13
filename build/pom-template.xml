@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- tools.build template, not a standalone Maven build. The release version,
-     dependencies, and source path are set by build.clj and deps.edn. -->
+     dependencies, and primary source path are set by build.clj and deps.edn. -->
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.clojars.roklenarcic</groupId>
@@ -25,5 +25,10 @@
     </dependencies>
     <build>
         <sourceDirectory>src/main</sourceDirectory>
+        <resources>
+            <resource>
+                <directory>src/shared</directory>
+            </resource>
+        </resources>
     </build>
 </project>

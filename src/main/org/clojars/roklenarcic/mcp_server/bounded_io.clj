@@ -27,6 +27,16 @@
         (too-large! option limit))
       data)))
 
+(defn check-utf8-size!
+  "Returns the string if it fits within limit UTF-8 bytes; otherwise throws."
+  [^String s option limit]
+  (let [length (.length s)]
+    (when (or (> length limit)
+              (and (> (* 3 (long length)) limit)
+                   (> (alength (.getBytes s StandardCharsets/UTF_8)) limit)))
+      (too-large! option limit)))
+  s)
+
 (defn read-utf8-reader
   "For Ring integrations that provide decoded characters instead of a byte stream.
    Bounds the initial character buffer before checking the UTF-8 byte length."
@@ -40,10 +50,7 @@
           (when-not (= -1 n)
             (.append text buf 0 n)
             (recur (- remaining n))))))
-    (let [s (.toString text)]
-      (when (> (alength (.getBytes s StandardCharsets/UTF_8)) limit)
-        (too-large! option limit))
-      s)))
+    (check-utf8-size! (.toString text) option limit)))
 
 (defn utf8-line-reader
   "Returns a bounded UTF-8 readLine function. Recognizes LF, CRLF, and CR;

@@ -1,15 +1,17 @@
 (ns org.clojars.roklenarcic.mcp-server.request-state-test
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is are testing]]
+            [equibytes.core :as eb]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.jsonista :as jsonista]
             [org.clojars.roklenarcic.mcp-server.request-state :as rs]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
-            [org.clojars.roklenarcic.mcp-server.serialization.fast-edn :as fast-edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy])
   (:import (java.nio.charset StandardCharsets)
+           (java.security KeyPairGenerator)
            (java.util Base64)
-           (javax.crypto Mac SecretKey)))
+           (javax.crypto Mac SecretKey)
+           (javax.crypto.spec SecretKeySpec)))
 
 (def hmac-k (rs/hmac-key "0123456789abcdef0123456789abcdef"))
 (def ed-kp (rs/ed25519-key-pair))
@@ -83,6 +85,30 @@
                 :principal (reason #(rs/recall-state p (assoc binding* :principal "bob") t))
                 :tampered (reason #(rs/recall-state p binding* (flip-char t)))}))))))
 
+(deftest canonical-base64url-test
+  (let [alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"]
+    (doseq [[name p] (providers)]
+      (testing name
+        (let [[value token segment]
+              (first (for [value ["a" "ab" "abc"]
+                           :let [token (rs/emit-state p binding* value)
+                                 segment (last (str/split token #"\."))]
+                           :when (not (zero? (mod (count segment) 4)))]
+                       [value token segment]))
+              padded (str token (apply str (repeat (- 4 (mod (count segment) 4)) "=")))
+              ;; The last digit of a canonical partial group has zero unused bits.
+              alternate-digit (nth alphabet (inc (str/index-of alphabet (last segment))))
+              alternate (str (subs token 0 (dec (count token))) alternate-digit)]
+          (is (= [value :malformed :malformed]
+                 [(rs/recall-state p binding* token)
+                  (reason #(rs/recall-state p binding* padded))
+                  (reason #(rs/recall-state p binding* alternate))]))))))
+  (testing "the signed payload must also be canonical"
+    (let [p (rs/hmac-provider hmac-k {:serializer (edn/serde)})
+          parts (str/split (rs/emit-state p binding* :state) #"\." -1)
+          padded-payload (str/join "." (update parts 2 str "="))]
+      (is (= :malformed (reason #(rs/recall-state p binding* padded-payload)))))))
+
 (deftest expiry-test
   (doseq [[k p] (providers)]
     (testing k
@@ -132,6 +158,20 @@
             p (rs/kv-provider external nil)
             t (rs/emit-state p binding* :v)]
         (is (= :not-found (reason #(rs/recall-state p binding* t))))))))
+
+(deftest kv-malformed-expiry-test
+  (are [expiry-fields]
+       (let [store (reify rs/KVStore
+                     (store! [_ _ _ _] nil)
+                     (lookup [_ _] (merge {:binding binding* :value :v} expiry-fields))
+                     (delete! [_ _] nil))
+             p (rs/kv-provider store nil)
+             token (rs/emit-state p binding* :v)]
+         (= :malformed (reason #(rs/recall-state p binding* token))))
+    {}
+    {:expires-at nil}
+    {:expires-at "tomorrow"}
+    {:expires-at ##Inf}))
 
 (deftest wrong-key-test
   (let [o {:serializer (edn/serde)}
@@ -363,6 +403,31 @@
     #(rs/generate-aes-key 192)
     #(rs/generate-aes-key "256")))
 
+(deftest provider-key-validation-test
+  (let [opts {:serializer (edn/serde)}
+        hmac-short (SecretKeySpec. (byte-array 31) "HmacSHA256")
+        aes-192 (SecretKeySpec. (byte-array 24) "AES")
+        opaque-hmac (reify SecretKey
+                      (getAlgorithm [_] "HmacSHA256")
+                      (getEncoded [_] nil)
+                      (getFormat [_] nil))
+        other-ed25519 (rs/ed25519-key-pair)
+        ed448 (.generateKeyPair (KeyPairGenerator/getInstance "Ed448"))]
+    (are [construct] (thrown? clojure.lang.ExceptionInfo (construct))
+      #(rs/hmac-provider hmac-short opts)
+      #(rs/hmac-provider opaque-hmac opts)
+      #(rs/hmac-provider (rs/generate-aes-key 256) opts)
+      #(rs/hmac-provider {:kid "active" :keys {"active" hmac-k "old" hmac-short}} opts)
+      #(rs/aes-gcm-provider aes-192 opts)
+      #(rs/aes-gcm-provider {:kid "active" :keys {"active" aes-k "old" aes-192}} opts)
+      #(rs/ed25519-provider (.getPrivate ed448) nil opts)
+      #(rs/ed25519-provider nil (.getPublic ed448) opts)
+      #(rs/ed25519-provider {:public-keys {"active" (.getPublic ed-kp) "old" (.getPublic ed448)}} opts)
+      #(rs/ed25519-provider (.getPrivate ed-kp) (.getPublic other-ed25519) opts)
+      #(rs/ed25519-provider {:kid "active" :private-key (.getPrivate ed-kp)
+                             :public-keys {"active" (.getPublic other-ed25519) "old" (.getPublic ed-kp)}}
+                            opts))))
+
 (deftest constructor-validation-test
   (let [o {:serializer (edn/serde)}
         kid-65 (apply str (repeat 65 "a"))]
@@ -384,7 +449,6 @@
       #(rs/hmac-provider hmac-k (assoc o :ttl-ms ##Inf))
       #(rs/hmac-provider hmac-k (assoc o :ttl-ms ##NaN))
       #(rs/hmac-provider hmac-k (assoc o :ttl-ms "1000"))
-      #(rs/params-digest nil {:a 1})
       #(rs/hmac-provider hmac-k (assoc o :max-token-bytes 0))
       #(rs/hmac-provider hmac-k (assoc o :max-token-bytes -1))
       #(rs/hmac-provider hmac-k (assoc o :max-token-bytes 1.5))
@@ -693,6 +757,7 @@
         (str "k1." (subs valid-handle 0 42) "=") :malformed
         (str "k1." (subs valid-handle 0 42) "+") :malformed
         (str "k1." (subs valid-handle 0 42) "/") :malformed
+        (str "k1." (subs valid-handle 0 42) "B") :malformed
         (str "k1." valid-handle "A") :malformed
         (str "k1." valid-handle "\n") :malformed
         (str "k1." (apply str (repeat 10000 "A"))) :malformed))
@@ -809,13 +874,7 @@
 (defrecord DigestRecB [a b])
 
 (deftest params-digest-test
-  (let [serializers {:edn (edn/serde)
-                     :fast-edn (fast-edn/serde)
-                     :nippy (nippy/serde)
-                     :charred (charred/serde {})
-                     :charred-str (charred/serde {:key-fn identity})
-                     :jsonista-str (jsonista/serde {:decode-key-fn false})}
-        m-abc (array-map :a 1 :b 2 :c 3)
+  (let [m-abc (array-map :a 1 :b 2 :c 3)
         m-cba (array-map :c 3 :b 2 :a 1)
         m-sorted (sorted-map :a 1 :b 2 :c 3)
         m-hash (hash-map :a 1 :b 2 :c 3)
@@ -831,47 +890,74 @@
                                                   (array-map :tags (sorted-set-by #(compare %2 %1) "d" "c") :id 2)
                                                   (array-map :tags (sorted-set-by #(compare %2 %1) "b" "a") :id 1)))
         rec-1 (assoc (->DigestRecA 1 2) :x 10 :y 20)
-        rec-2 (assoc (->DigestRecA 1 2) :y 20 :x 10)]
+        rec-2 (assoc (->DigestRecA 1 2) :y 20 :x 10)
+        d rs/params-digest]
     (is (= {:map-orders-differ? true
             :set-orders-differ? true
             :rec-orders-differ? true}
            {:map-orders-differ? (not= (seq m-abc) (seq m-cba))
             :set-orders-differ? (not= (seq s-asc) (seq s-desc))
             :rec-orders-differ? (not= (seq rec-1) (seq rec-2))}))
-    (doseq [[sname serde] serializers]
-      (testing sname
-        (let [d #(rs/params-digest serde %)]
-          (is (= {:maps-equal? true
-                  :sets-equal? true
-                  :nested-equal? true
-                  :mixed-keys-order-independent? true
-                  :seq-types-equal? true
-                  :record-extra-keys-equal? true
-                  :seq-order-distinct? true
-                  :mixed-key-values-distinct? true
-                  :kw-vs-str-map-distinct? true
-                  :set-vs-vec-distinct? true
-                  :map-vs-entries-distinct? true
-                  :boundary-strings-distinct? true
-                  :boundary-nested-seqs-distinct? true
-                  :record-vs-map-distinct? true
-                  :record-classes-distinct? true
-                  :distinct-leaf-kinds-count 8}
-                 {:maps-equal? (apply = (map d [m-abc m-cba m-sorted m-hash]))
-                  :sets-equal? (apply = (map d [s-asc s-desc s-hash]))
-                  :nested-equal? (= (d nested-1) (d nested-2))
-                  :mixed-keys-order-independent? (= (d (array-map :a 1 "a" 2 1 :one))
-                                                    (d (array-map 1 :one "a" 2 :a 1)))
-                  :seq-types-equal? (apply = (map d [[1 2 3] '(1 2 3) (lazy-seq [1 2 3])]))
-                  :record-extra-keys-equal? (= (d rec-1) (d rec-2))
-                  :seq-order-distinct? (not= (d [1 2]) (d [2 1]))
-                  :mixed-key-values-distinct? (not= (d {:a 1 "a" 2}) (d {:a 2 "a" 1}))
-                  :kw-vs-str-map-distinct? (not= (d {:a 1}) (d {"a" 1}))
-                  :set-vs-vec-distinct? (not= (d #{1 2}) (d [1 2]))
-                  :map-vs-entries-distinct? (not= (d {:a 1}) (d [[:a 1]]))
-                  :boundary-strings-distinct? (not= (d ["ab" "c"]) (d ["a" "bc"]))
-                  :boundary-nested-seqs-distinct? (not= (d [[1] [2 3]]) (d [[1 2] [3]]))
-                  :record-vs-map-distinct? (not= (d (->DigestRecA 1 2)) (d {:a 1 :b 2}))
-                  :record-classes-distinct? (not= (d (->DigestRecA 1 2)) (d (->DigestRecB 1 2)))
-                  :distinct-leaf-kinds-count
-                  (count (set (map d [nil false true "true" :a "a" 'a 1])))})))))))
+    (is (= {:maps-equal? true
+            :sets-equal? true
+            :nested-equal? true
+            :mixed-keys-order-independent? true
+            :seq-types-equal? true
+            :record-extra-keys-equal? true
+            :seq-order-distinct? true
+            :mixed-key-values-distinct? true
+            :kw-vs-str-map-distinct? true
+            :set-vs-vec-distinct? true
+            :map-vs-entries-distinct? true
+            :boundary-strings-distinct? true
+            :boundary-nested-seqs-distinct? true
+            :record-vs-map-distinct? true
+            :record-classes-distinct? true
+            :distinct-leaf-kinds-count 8
+            :clojure-ints-equal? true
+            :clojure-decimals-equal? true
+            :clojure-signed-zero-equal? true
+            :clojure-numeric-categories-distinct? true
+            :nil-opts-uses-default? true
+            :nil-numbers-uses-default? true
+            :value-policy-equates-long-double? true
+            :compiled-value-policy-equates-long-double? true
+            :strict-policy-separates-int-long? true
+            :include-meta-preserves-clojure-numbers? true
+            :include-meta-distinguishes-meta? true}
+           {:maps-equal? (apply = (map d [m-abc m-cba m-sorted m-hash]))
+            :sets-equal? (apply = (map d [s-asc s-desc s-hash]))
+            :nested-equal? (= (d nested-1) (d nested-2))
+            :mixed-keys-order-independent? (= (d (array-map :a 1 "a" 2 1 :one))
+                                              (d (array-map 1 :one "a" 2 :a 1)))
+            :seq-types-equal? (apply = (map d [[1 2 3] '(1 2 3) (lazy-seq [1 2 3])]))
+            :record-extra-keys-equal? (= (d rec-1) (d rec-2))
+            :seq-order-distinct? (not= (d [1 2]) (d [2 1]))
+            :mixed-key-values-distinct? (not= (d {:a 1 "a" 2}) (d {:a 2 "a" 1}))
+            :kw-vs-str-map-distinct? (not= (d {:a 1}) (d {"a" 1}))
+            :set-vs-vec-distinct? (not= (d #{1 2}) (d [1 2]))
+            :map-vs-entries-distinct? (not= (d {:a 1}) (d [[:a 1]]))
+            :boundary-strings-distinct? (not= (d ["ab" "c"]) (d ["a" "bc"]))
+            :boundary-nested-seqs-distinct? (not= (d [[1] [2 3]]) (d [[1 2] [3]]))
+            :record-vs-map-distinct? (not= (d (->DigestRecA 1 2)) (d {:a 1 :b 2}))
+            :record-classes-distinct? (not= (d (->DigestRecA 1 2)) (d (->DigestRecB 1 2)))
+            :distinct-leaf-kinds-count (count (set (map d [nil false true "true" :a "a" 'a 1])))
+            :clojure-ints-equal? (apply = (map d [1 (int 1) 1N]))
+            :clojure-decimals-equal? (= (d 1.0M) (d 1.00M))
+            :clojure-signed-zero-equal? (= (d 0.0) (d -0.0))
+            :clojure-numeric-categories-distinct? (= 3 (count (set (map d [1 1.0 1M]))))
+            :nil-opts-uses-default? (= (d {:a 1}) (d {:a 1} nil))
+            :nil-numbers-uses-default? (not= (d 1 {:numbers nil}) (d 1.0 {:numbers nil}))
+            :value-policy-equates-long-double? (= (d 1 {:numbers :value}) (d 1.0 {:numbers :value}))
+            :compiled-value-policy-equates-long-double?
+            (let [opts (eb/options {:numbers :value})]
+              (= (d 1 opts) (d 1.0 opts)))
+            :strict-policy-separates-int-long? (not= (d 1 {:numbers :strict}) (d (int 1) {:numbers :strict}))
+            :include-meta-preserves-clojure-numbers? (not= (d 1 {:include-meta? true}) (d 1.0 {:include-meta? true}))
+            :include-meta-distinguishes-meta?
+            (not= (d (with-meta [1] {:a 1}) {:include-meta? true})
+                  (d (with-meta [1] {:a 2}) {:include-meta? true}))}))
+    (are [opts] (thrown? IllegalArgumentException (rs/params-digest {:a 1} opts))
+      :bad
+      {:unknown true}
+      {:numbers :unknown})))

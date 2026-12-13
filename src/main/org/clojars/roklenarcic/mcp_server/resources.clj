@@ -47,9 +47,12 @@
      - exchange: legacy RequestExchange or modern Request for accessing client context
      - cursor: optional pagination cursor (string or nil)
      
-     Returns a map containing:
-     - :nextCursor: string cursor for next page, or nil if no more pages
-     - :resources: vector of resource description maps
+      Returns a map, JSONRPCError, or CompletableFuture of either. A result
+      map contains:
+      - :nextCursor: string cursor for next page, or nil if no more pages
+      - :resources: vector of resource description maps
+      - :_meta: optional result metadata
+      - :ttlMs and :cacheScope: optional cache settings for modern clients
      
      Each resource description should be created using core/resource-desc
      and contain: :uri, :name, :description, :mimeType, and optional :annotations")
@@ -81,7 +84,8 @@
      This method should track the subscription internally and ensure that
      the client receives notifications when the specified resource changes.
 
-     Returns this")
+      Returns this on success or a JSONRPCError on failure, either directly
+      or in a CompletableFuture.")
 
   (unsubscribe [this exchange uri]
     "Removes a client's subscription to a resource.
@@ -94,7 +98,8 @@
      This method should remove the subscription tracking and stop sending
      notifications for the specified resource to this client.
 
-     Returns this")
+      Returns this on success or a JSONRPCError on failure, either directly
+      or in a CompletableFuture.")
 
   (subscribed? [this exchange uri]
     "Checks whether the client is currently subscribed to a resource.

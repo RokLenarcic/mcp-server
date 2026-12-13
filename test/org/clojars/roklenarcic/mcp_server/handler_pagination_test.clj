@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-pagination-test
   (:require [clojure.test :refer :all]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]))
 
 (def items-5
@@ -10,10 +11,10 @@
    {:name "elderberry"}])
 
 (deftest paginate-nil-page-size-test
-  (testing "nil page-size returns all items, nextCursor nil"
+  (testing "nil page-size returns all items when cursor is nil and rejects non-nil cursors"
     (is (= {:items items-5 :nextCursor nil}
            (pagination/paginate items-5 :name nil nil)))
-    (is (= {:items items-5 :nextCursor nil}
+    (is (= (c/invalid-params "Invalid cursor")
            (pagination/paginate items-5 :name "banana" nil)))))
 
 (deftest paginate-full-traversal-test
@@ -26,17 +27,25 @@
       (is (= {:items [{:name "elderberry"}]             :nextCursor nil}         p3)))))
 
 (deftest paginate-edge-cases-test
-  (testing "stale/unknown cursor returns first page"
-    (is (= {:items [{:name "apple"} {:name "banana"}] :nextCursor "banana"}
-           (pagination/paginate items-5 :name "zzz-unknown" 2))))
+  (testing "stale, unknown, and non-string cursors return Invalid Params (-32602)"
+    (are [items cursor page-size]
+         (= (c/invalid-params "Invalid cursor")
+            (pagination/paginate items :name cursor page-size))
+      items-5 "zzz-unknown" 2
+      items-5 "" 2
+      items-5 123 2
+      items-5 {} 2
+      items-5 false 2
+      items-5 123 nil
+      [] "x" 2
+      [] "x" nil))
 
-  (testing "empty collection"
-    (are [cursor page-size]
+  (testing "empty collection with nil cursor"
+    (are [page-size]
          (= {:items [] :nextCursor nil}
-            (pagination/paginate [] :name cursor page-size))
-      nil  2
-      nil  nil
-      "x"  2))
+            (pagination/paginate [] :name nil page-size))
+      2
+      nil))
 
   (testing "page-size larger than collection returns all items, no nextCursor"
     (is (= {:items items-5 :nextCursor nil}

@@ -35,23 +35,26 @@
    (tools, prompts, or resources). Used to avoid leaking file descriptors when
    converting a multi-item result fails partway through."
   [x]
-  (cond
-    (nil? x) nil
-    (instance? InputStream x)
-    (try (.close ^InputStream x)
-         (catch Throwable e
-           (log/debug e "Failed to close unconsumed content InputStream")))
-    (satisfies? p/ToolErrorResponse x) (close-streams! (p/-err-contents x))
-    (satisfies? p/ToolResult x) (close-streams! (p/-result-content x))
-    (satisfies? p/PromptResponse x) (close-streams! (p/-prompt-msgs x))
-    (satisfies? p/ResourceReadResult x) (close-streams! (p/-read-contents x))
-    (satisfies? p/Message x) (close-streams! (p/-msg-content x))
-    (satisfies? p/ImageContent x) (close-streams! (p/-con-data x))
-    (satisfies? p/AudioContent x) (close-streams! (p/-aud-data x))
-    (satisfies? p/EmbeddedResourceContent x) (close-streams! (p/-embedded-resource x))
-    (satisfies? p/ResourceContents x) (close-streams! (p/-res-body x))
-    (and (coll? x) (not (map? x))) (run! close-streams! x)
-    :else nil))
+  (try
+    (cond
+      (nil? x) nil
+      (instance? InputStream x) (.close ^InputStream x)
+      (satisfies? p/ToolErrorResponse x) (close-streams! (p/-err-contents x))
+      (satisfies? p/ToolResult x) (close-streams! (p/-result-content x))
+      (satisfies? p/PromptResponse x) (close-streams! (p/-prompt-msgs x))
+      (satisfies? p/ResourceReadResult x) (close-streams! (p/-read-contents x))
+      (satisfies? p/Message x) (close-streams! (p/-msg-content x))
+      (satisfies? p/ImageContent x) (close-streams! (p/-con-data x))
+      (satisfies? p/AudioContent x) (close-streams! (p/-aud-data x))
+      (satisfies? p/EmbeddedResourceContent x) (close-streams! (p/-embedded-resource x))
+      (satisfies? p/ResourceContents x)
+      (let [body (p/-res-body x)]
+        (when-not (identical? body x)
+          (close-streams! body)))
+      (and (coll? x) (not (map? x))) (run! close-streams! x)
+      :else nil)
+    (catch Throwable e
+      (log/debug e "Failed to clean up unconsumed content streams"))))
 
 (defn convert-result
   "Converts a handler result (possibly a future), closing any unconsumed binary
@@ -74,20 +77,26 @@
    - base-uri: base URI to use if resource doesn't specify one
    - o: resource object implementing ResourceContents protocol
    
-   Returns a map in MCP resource format."
+   Returns a map in MCP resource format. Throws ex-info if neither the resource
+   nor base-uri provides a non-empty string URI."
   ([base-uri o] (proto->resource base-uri o nil))
   ([base-uri o stream-limit]
+   (when-not (satisfies? p/ResourceContents o)
+     (throw (ex-info "Resource content must implement ResourceContents" {:type (type o)})))
    (let [body (p/-res-body o)
-         resource (?assoc {}
-                          :uri (or (p/-res-uri o) base-uri)
-                          :mimeType (p/-res-mime o)
-                          :_meta (p/-res-meta o))]
-     (cond
-       (string? body) (assoc resource :text body)
-       (or (bytes? body) (instance? InputStream body)) (assoc resource :blob (base64-encode body stream-limit))
-       :else (do
-               (log/error "Cannot convert resource body of type:" (class body))
-               (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {})))))))
+         uri (or (p/-res-uri o) base-uri)]
+     (when-not (and (string? uri) (seq uri))
+       (log/error "Embedded or read resource is missing required :uri")
+       (throw (ex-info "Resource contents must have a non-empty string :uri" {:uri uri})))
+     (let [resource (?assoc {:uri uri}
+                            :mimeType (p/-res-mime o)
+                            :_meta (p/-res-meta o))]
+       (cond
+         (string? body) (assoc resource :text body)
+         (or (bytes? body) (instance? InputStream body)) (assoc resource :blob (base64-encode body stream-limit))
+         :else (do
+                 (log/error "Cannot convert resource body of type:" (class body))
+                 (throw (ex-info (format "Cannot convert %s to a resource" (class body)) {}))))))))
 
 (defn- content-fields [o stream-limit]
   (cond
@@ -142,15 +151,16 @@
   "Converts a protocol message object to MCP wire format.
    
    Parameters:
-   - o: message object (Message or Content)
+   - o: message object (Message, Content, or ResourceContents)
    
-   Returns a map in MCP message format."
+   Returns a map in MCP message format with required :role (defaulting to
+   \"user\" when not specified) and :content."
   ([o] (proto->message o nil))
   ([o stream-limit]
    (let [role (when (satisfies? p/Message o) (p/-msg-role o))
          content (if (satisfies? p/Message o) (p/-msg-content o) o)]
-     (?assoc {:content (proto->content content stream-limit)}
-             :role (first (to-role-list role))))))
+     {:role (or (first (to-role-list role)) "user")
+      :content (proto->content content stream-limit)})))
 
 (defn sampling-params
   "Converts a sampling request to wire-shaped sampling/createMessage params."

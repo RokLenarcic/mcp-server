@@ -13,8 +13,9 @@
   - `send-mutex`        — serialises SSE writes
   - `sse-next-event-id` — monotonic event id counter (AtomicLong)
   - `replay-buffer`     — LinkedBlockingDeque for Last-Event-ID reconnects
-  - `os`                — atom holding the active GET-SSE OutputStream (or nil)
-  - `post-streams`      — atom holding the set of in-flight POST-response OSes
+   - `os`                — atom holding the active GET-SSE OutputStream (or nil)
+   - `post-streams`      — atom mapping open POST-response streams to close callbacks
+   - `closed?`          — boolean atom that also guards stream attachment
 
   The session atom retains the user-visible, persistable state:
   `::mcp/q` (pending outbound messages), `::mcp/id`, `::mcp/session-creation-time`,
@@ -94,9 +95,8 @@
     them (so we cannot tell whether the client received them) are appended
     to the replay buffer only: at-most-once, unless the client reconnects
     with `Last-Event-ID` and the events are still buffered.
-  - A POST-SSE fallback write that fails simply detaches the stream and
-    re-queues the event for the next attached stream; nothing is appended
-    to the replay buffer because POST streams are not eligible for replay.
+   - A failed POST-SSE write detaches and closes the stream and cancels its
+     request. Delivery falls through to the next stream or the outbound queue.
 
   Concurrency:
   - Event id assignment and the choice between live-write and queueing are
@@ -104,10 +104,12 @@
     or reorder events.
   - The same mutex is held while a GET attaches its stream and replays /
     drains, so live producers see a consistent stream state.
-  - POST stream registration, deregistration, and the POST response write
-    are also serialized under `send-mutex` so a server-initiated fallback
-    write cannot interleave with the response write that ends (and
-    deregisters) the stream.
+   - POST stream registration, deregistration, and the POST response write
+     are also serialized under `send-mutex` so a server-initiated fallback
+     write cannot interleave with the response write that ends (and
+     deregisters) the stream.
+   - Session teardown marks the session closed and detaches streams under
+     the `closed?` monitor, independently of any ongoing SSE write.
 
   Buffer eviction:
   - Enqueueing a new message at the tail drops the oldest entry (head)
@@ -129,7 +131,7 @@
 
 (def streaming-headers
   "Ring headers for an SSE response."
-  (assoc http-util/sse-headers "Transfer-Encoding" "chunked"))
+  (assoc http-util/sse-headers "X-Accel-Buffering" "no"))
 
 (def ^:dynamic *post-stream*
   "When bound to an OutputStream of an in-flight POST-SSE response, the
@@ -154,7 +156,8 @@
             sse-next-event-id  ;; AtomicLong — monotonic event id counter
             replay-buffer      ;; LinkedBlockingDeque — replay buffer for Last-Event-ID reconnects
             os                 ;; atom<OutputStream|nil> — the active GET-SSE stream
-            post-streams       ;; atom<#{OutputStream}> — in-flight POST-response streams
+            post-streams       ;; atom — maps in-flight POST streams to close callbacks
+            closed?            ;; boolean atom — monitor for stream attachment and teardown
             cancel-tracker])   ;; ConcurrentHashMap — in-flight request cancellation tracker
 
 (defn cleanup-buffer
@@ -186,56 +189,82 @@
     (.pollLast q)
     (.offerFirst q item)))
 
+(defn- close-stream-quietly!
+  [^OutputStream os msg]
+  (when os
+    (try (.close os)
+         (catch Throwable e
+           (log/debug e msg)))))
+
+(defn- stream-write-error?
+  [e]
+  (or (instance? IOException e)
+      (instance? IllegalStateException e)))
+
+(defn closed? [^StreamableSession ss]
+  @(:closed? ss))
+
+(defn detach-session-streams!
+  "Marks the session closed and detaches all streams. Returns a function to
+   close them outside the attachment lock, or nil if already closed."
+  [^StreamableSession ss]
+  (locking (:closed? ss)
+    (when (compare-and-set! (:closed? ss) false true)
+      (let [[get-os] (reset-vals! (:os ss) nil)
+            [post-streams] (reset-vals! (:post-streams ss) {})]
+        (fn []
+          (close-stream-quietly! get-os "Error closing session GET-SSE stream")
+          (run! (fn [close!] (close! nil)) (vals post-streams)))))))
+
 (defn set-os!
   "Registers `new-os` as the active GET-SSE stream on the StreamableSession,
-  closing the previous stream if one was attached and it differs from `new-os`.
+   closing the previous stream if one was attached and it differs from `new-os`.
 
-  Must be called under `send-mutex` so producers see a consistent stream state."
+   Must be called under `send-mutex` so producers see a consistent stream state.
+   Returns true on success; if the session is closed, the caller retains `new-os`."
   [^StreamableSession ss new-os]
-  (let [[old _] (reset-vals! (:os ss) new-os)]
+  (when-let [[old] (locking (:closed? ss)
+                     (when-not (closed? ss)
+                       (reset-vals! (:os ss) new-os)))]
     (when (and old (not (identical? old new-os)))
-      (try (.close ^OutputStream old)
-           (catch IOException e
-             (log/debug e "Error closing old GET-SSE stream"))))))
+      (close-stream-quietly! old "Error closing old GET-SSE stream"))
+    true))
 
 (defn close-os
   "Detaches `os` from the StreamableSession's GET stream slot if it is
-  still the registered stream. Does not attempt to close the OutputStream —
-  this is called after a write failure when the stream is already broken."
+   still the registered stream. Returns true if detached; does not close it."
   [^StreamableSession ss os]
-  (swap! (:os ss) #(if (identical? os %) nil %)))
+  (compare-and-set! (:os ss) os nil))
+
+(defn- detach-and-close-os!
+  "Detaches `os` from the StreamableSession's GET stream slot and closes it
+   quietly so async Ring adapters complete their underlying `AsyncContext`."
+  [^StreamableSession ss ^OutputStream os]
+  (when (or (close-os ss os) (not (closed? ss)))
+    (close-stream-quietly! os "Error closing failed GET-SSE stream")))
 
 (defn register-post-stream
-  "Adds `os` to the StreamableSession's set of in-flight POST-response SSE
-  streams.
-
-  Called from the POST-response streaming body before its handler is
-  dispatched so that server-initiated messages produced during dispatch
-  fall back to this stream when no GET-SSE stream is attached (see the
-  routing priority in the namespace docstring).
-
-  The set is mutated under `send-mutex` so the modification is visible
-  to a concurrent `send-to-client-fn` consistently with the GET stream
-  check it performs in the same critical section."
-  [^StreamableSession ss os]
-  (locking (:send-mutex ss)
-    (swap! (:post-streams ss) conj os)))
+  "Registers `os` and its close callback before dispatch. The callback
+   receives a cancellation reason after a failed write, or nil on session
+   teardown (which already cancels all requests). If registration fails
+   because the session is closed, the caller closes `os`."
+  ([ss os]
+   (register-post-stream ss os (fn [_] (close-stream-quietly! os "Error closing POST-SSE stream"))))
+  ([^StreamableSession ss os close!]
+   (when-not (closed? ss)
+     (locking (:send-mutex ss)
+       (locking (:closed? ss)
+         (when-not (closed? ss)
+           (swap! (:post-streams ss) assoc os close!)
+           true))))))
 
 (defn deregister-post-stream
-  "Removes `os` from the StreamableSession's set of in-flight POST-response
-  SSE streams.
-
-  This does NOT close the OutputStream — the Ring adapter owns the
-  lifecycle of the POST response body and closes it after
-  `write-body-to-stream` returns. Deregistration only stops
-  `send-to-client-fn` from routing further messages to this stream.
-
-  Idempotent: `disj` on a missing entry is a no-op, so it is safe to call
-  this from a `finally` clause after `write-post-response-and-deregister`
-  has already removed the stream as part of an atomic write+deregister."
+  "Removes `os` from the open POST streams and returns its close callback."
   [^StreamableSession ss os]
-  (locking (:send-mutex ss)
-    (swap! (:post-streams ss) disj os)))
+  (when-not (closed? ss)
+    (locking (:send-mutex ss)
+      (let [[streams] (swap-vals! (:post-streams ss) dissoc os)]
+        (get streams os)))))
 
 (defn- write-event
   "Writes a single SSE frame to `os` as UTF-8 bytes in a single
@@ -293,9 +322,11 @@
         ;; Success: append to the replay buffer so the events can be
         ;; resent on a reconnect that supplies Last-Event-ID.
         (run! #(offer-last-drop-oldest replay %) batch)
-        (catch IOException e
+        (catch Exception e
+          (when-not (stream-write-error? e)
+            (throw e))
           (log/debug e "SSE stream write or flush failed; closing")
-          (close-os ss os)
+          (detach-and-close-os! ss os)
           (let [n @attempted
                 size (.size batch)
                 ambiguous (.subList batch 0 n)
@@ -314,8 +345,9 @@
   "Writes events from the session's replay buffer with event-id strictly
   greater than `last-event-id` to `os`, in event-id order.
 
-  On IOException the stream is detached via `close-os`. The replay buffer
-  is left intact so subsequent reconnects can attempt the same replay."
+  On IOException (or IllegalStateException on a closed async context) the stream
+  is detached and closed. The replay buffer is left intact so subsequent
+  reconnects can attempt the same replay."
   [^StreamableSession ss ^OutputStream os last-event-id]
   (let [^LinkedBlockingDeque replay (:replay-buffer ss)]
     (when last-event-id
@@ -327,33 +359,27 @@
             (try
               (run! #(write-event os %) events)
               (.flush os)
-              (catch IOException e
+              (catch Exception e
+                (when-not (stream-write-error? e)
+                  (throw e))
                 (log/debug e "SSE replay write or flush failed; closing")
-                (close-os ss os)))))))
+                (detach-and-close-os! ss os)))))))
     nil))
 
 (defn- write-to-post-stream
-  "Writes a single SSE event to a registered POST-response stream and
-  flushes.
-
-  POST events skip the replay buffer because POST-SSE streams are
-  ephemeral and have no `Last-Event-ID` resumption semantics; the queue is
-  not drained either, so older queued messages keep waiting for the next
-  GET attach. Only the supplied `record` is written.
-
-  Returns true on success, false if the stream's write or flush threw
-  IOException — in which case the stream is removed from `post-streams`
-  so subsequent producers do not pick it again. Callers should treat a
-  false return as 'event not delivered' and queue the record for the
-  next attached stream."
-  [^StreamableSession ss ^OutputStream os record]
+  "Writes one event without touching the queue or replay buffer. On failure,
+   detaches the stream and records its close callback for after routing."
+  [^StreamableSession ss ^OutputStream os record failed-streams]
   (try
     (write-event os record)
     (.flush os)
     true
-    (catch IOException e
-      (log/debug e "POST-SSE fallback write or flush failed; deregistering")
-      (swap! (:post-streams ss) disj os)
+    (catch Exception e
+      (when-not (stream-write-error? e)
+        (throw e))
+      (log/debug e "POST-SSE write or flush failed; closing")
+      (when-let [close! (deregister-post-stream ss os)]
+        (vswap! failed-streams conj close!))
       false)))
 
 (defn write-post-response-and-deregister
@@ -380,77 +406,49 @@
   already past handler dispatch and there is no useful place to report a
   failed final write to."
   [^StreamableSession ss ^OutputStream os msg]
-  (locking (:send-mutex ss)
-    (when msg
-      (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-            record [event-id (System/currentTimeMillis) msg]]
-        (try
-          (write-event os record)
-          (.flush os)
-          (catch IOException e
-            (log/debug e "POST-SSE response write or flush failed")))))
-    (swap! (:post-streams ss) disj os)))
+  (when-not (closed? ss)
+    (locking (:send-mutex ss)
+      (when (and msg (contains? @(:post-streams ss) os) (not (closed? ss)))
+        (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
+              record [event-id (System/currentTimeMillis) msg]]
+          (try
+            (write-event os record)
+            (.flush os)
+            (catch Exception e
+              (when-not (stream-write-error? e)
+                (throw e))
+              (log/debug e "POST-SSE response write or flush failed")))))
+      (deregister-post-stream ss os))))
 
 (defn send-to-client-fn
-  "Returns a function that sends `msg` to the client.
-
-  Under `send-mutex` the function allocates a monotonically increasing
-  event id from `sse-next-event-id`, builds an event record, and routes
-  it according to the priority chain documented in the namespace
-  docstring:
-
-  1. `*post-stream*` (when bound) — the OutputStream of the in-flight
-     POST currently dispatching on this thread. Written ephemerally via
-     `write-to-post-stream`; on failure the stream self-deregisters and
-     routing falls through to the next tier.
-  2. The active GET-SSE stream — written live through `write-responses`,
-     which also drains the outbound queue and appends to the replay
-     buffer.
-  3. Other in-flight POST-response streams (excluding any already-
-     attempted `*post-stream*`) — iterated with `some` so a stream whose
-     write fails self-deregisters and the next one is tried. The outbound
-     queue is NOT drained because POST streams are request-scoped and
-     should not absorb older queued messages destined for the next GET.
-  4. `::mcp/q` (the bounded outbound queue) — used when no stream
-     successfully accepted the event; delivery happens on the next GET
-     attach.
-
-  Holding `send-mutex` guarantees that event ids and queue/stream order
-  remain consistent across concurrent producers, across a concurrent GET
-  that is attaching its stream, and across a concurrent POST stream
-  registering or deregistering."
+  "Returns a sender that tries the bound POST, GET, other POSTs, then the queue.
+   Failed POSTs are detached during routing and closed outside `send-mutex`."
   [^StreamableSession ss]
   (fn [msg]
-    (when msg
-      (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)]
+    (when (and msg (not (closed? ss)))
+      (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)
+            failed-streams (volatile! [])]
         (when timeout-ms
           (cleanup-buffer q timeout-ms)
           (cleanup-buffer (:replay-buffer ss) timeout-ms))
-        (locking (:send-mutex ss)
-          (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-                record [event-id (System/currentTimeMillis) msg]
-                os @(:os ss)
-                post-streams @(:post-streams ss)
-                bound *post-stream*
-                bound-ok? (when (and bound (contains? post-streams bound))
-                            (write-to-post-stream ss bound record))]
-            (cond
-              bound-ok?
-              (log/trace "Routed to bound POST-SSE stream (originating request)")
-
-              os
-              (do
-                (log/trace "Active GET-SSE stream; writing immediately")
-                (write-responses ss os q record))
-
-              :else
-              (let [other-posts (cond->> post-streams
-                                  bound (remove #(identical? bound %)))]
-                (if (some #(write-to-post-stream ss % record) other-posts)
-                  (log/trace "Routed to a fallback POST-SSE stream")
-                  (do
-                    (log/trace "No active SSE stream; queuing message")
-                    (offer-last-drop-oldest q record)))))))))))
+        (try
+          (locking (:send-mutex ss)
+            (when-not (closed? ss)
+              (let [event-id (.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
+                    record [event-id (System/currentTimeMillis) msg]
+                    bound *post-stream*]
+                (when-not (and (contains? @(:post-streams ss) bound)
+                               (write-to-post-stream ss bound record failed-streams))
+                  (when-not (closed? ss)
+                    (if-let [os @(:os ss)]
+                      (write-responses ss os q record)
+                      (when-not (some #(when-not (closed? ss)
+                                         (write-to-post-stream ss % record failed-streams))
+                                      (keys @(:post-streams ss)))
+                        (when-not (closed? ss)
+                          (offer-last-drop-oldest q record)))))))))
+          (finally
+            (run! (fn [close!] (close! "POST-SSE stream write failed")) @failed-streams)))))))
 
 (defn make-streamable-session
   "Wraps an already-populated session atom in a `StreamableSession` record,
@@ -468,7 +466,8 @@
             (AtomicLong. 0)
             (LinkedBlockingDeque. (int replay-cap))
             (atom nil)
-            (atom #{})
+            (atom {})
+            (atom false)
             (cancel/make-tracker))]
     (swap! session assoc ::mcp/send-to-client (send-to-client-fn ss))
     ss))
@@ -491,19 +490,37 @@
   [^StreamableSession ss sync? last-event-id]
   (reify ring/StreamableResponseBody
     (write-body-to-stream [_ _ os]
-      ;; Flush so the client sees the 200 + headers immediately.
-      (.flush ^OutputStream os)
-      (locking (:send-mutex ss)
-        (set-os! ss os)
-        (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)]
-          (when timeout-ms
-            (cleanup-buffer q timeout-ms)
-            (cleanup-buffer (:replay-buffer ss) timeout-ms))
-          (when last-event-id
-            (replay-events ss os last-event-id))
-          ;; Only drain the pending queue if the replay write didn't
-          ;; detach the stream.
-          (when (identical? os @(:os ss))
-            (write-responses ss os q nil)))
-        (when sync?
-          (close-os ss os))))))
+      (let [flushed? (try
+                       (if (closed? ss)
+                         (close-stream-quietly! os "Error closing late GET-SSE stream")
+                         (do
+                            ;; Flush so the client sees the 200 + headers immediately.
+                           (.flush ^OutputStream os)
+                           true))
+                       (catch Throwable t
+                         (close-stream-quietly! os "Error closing failed GET-SSE stream")
+                         (if (stream-write-error? t)
+                           (do (log/debug t "Initial GET-SSE flush failed; closing")
+                               false)
+                           (throw t))))]
+        (when flushed?
+          (try
+            (let [attached? (locking (:send-mutex ss)
+                              (when (set-os! ss os)
+                                (let [{::mcp/keys [^LinkedBlockingDeque q timeout-ms]} @(:session ss)]
+                                  (when timeout-ms
+                                    (cleanup-buffer q timeout-ms)
+                                    (cleanup-buffer (:replay-buffer ss) timeout-ms))
+                                  (when (and last-event-id (not (closed? ss)))
+                                    (replay-events ss os last-event-id))
+                                   ;; The replay or teardown may have detached this stream.
+                                  (when (identical? os @(:os ss))
+                                    (write-responses ss os q nil)))
+                                (when sync?
+                                  (close-os ss os))
+                                true))]
+              (when-not attached?
+                (close-stream-quietly! os "Error closing late GET-SSE stream")))
+            (catch Throwable t
+              (detach-and-close-os! ss os)
+              (throw t))))))))

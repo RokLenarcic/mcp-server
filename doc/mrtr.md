@@ -7,15 +7,16 @@ managing state tokens and branching by hand with `modern/input-required`, the
 
 ## Basic Usage
 
-Define a handler with `mrtr/defn`, pause for client input with `mrtr/=>`, and
-wrap the handler once with `mrtr/wrap-mrtr`:
+Define a function with `mrtr/defn` (taking only the domain arguments—not
+`request`), pause for client input with `mrtr/=>`, and adapt it once into an
+MCP handler with `mrtr/handler`:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
          '[org.clojars.roklenarcic.mcp-server.modern :as modern])
 
-(mrtr/defn book-flight [request {:keys [flight-id amount]}]
-  (let [principal (current-user request)
+(mrtr/defn book-flight [{:keys [flight-id amount]}]
+  (let [principal (current-user (mrtr/current-request))
         {:keys [seat confirmation]}
         (mrtr/=> {:seat (modern/elicitation-input "Seat?" seat-schema)
                   :confirmation (modern/elicitation-input "Book?" confirmation-schema)})]
@@ -24,20 +25,33 @@ wrap the handler once with `mrtr/wrap-mrtr`:
       (finish-booking principal flight-id amount (:content seat))
       "Booking declined.")))
 
-;; Construct once, then register as an ordinary tool/prompt/resource handler.
-(def booking-handler (mrtr/wrap-mrtr book-flight))
+;; Adapt once, then register as an ordinary tool/prompt/resource handler.
+;; Place standard [request & args] middleware outside mrtr/handler.
+(def booking-handler (mrtr/handler book-flight))
 ```
 
+- `mrtr/handler` is a terminal adapter: it turns `(fn [& args] result)` into a
+  standard MCP handler `(fn [request & args] result)`. Standard middleware
+  (auth, logging, rate limiting) goes outside `(mrtr/handler ...)`.
 - `mrtr/=>` takes a map of string or keyword keys to input request objects and
   pauses the handler. On retry, it evaluates to a map with the **same keys**,
   mapped to the client's raw result maps.
 - Code before a suspension runs once; code after it runs when the client
   retries. Local bindings and intermediate values are captured automatically.
-- Missing answers become `nil`, and unexpected response keys are ignored.
-  Decline and cancel responses are ordinary maps—inspect them and decide how to
-  proceed (or prompt again with another `=>`).
+- Use `(mrtr/current-request)` to read the **active round's** `modern/Request`
+  on either the initial call or a retry (throws `::mrtr/no-current-request`
+  when called outside an active invocation). Call it in the round where you
+  need it—do not capture the returned request or its per-round hooks
+  (`req-cancelled-future`, `notification-sender`, etc.) across `=>` or `=*>`.
+- `inputResponses` must be an object, `null`, or omitted. Missing answers become
+  `nil`, and unexpected response keys are ignored. Decline and cancel responses
+  are ordinary maps—inspect them and decide how to proceed (or prompt again
+  with another `=>`).
 - Multiple suspensions, branches, loops, and `CompletableFuture` return values
-  all work.
+  all work. When offloading work to another thread (e.g.
+  `CompletableFuture/supplyAsync` or `.thenApplyAsync`), use `bound-fn` or
+  `mrtr/with-request` if the async callback calls `(mrtr/current-request)` (or
+  read the current request before spawning the task within that same round).
 
 ## Control Flow & Boundaries
 
@@ -55,7 +69,7 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 - Those constructs work normally as long as no suspension occurs inside them:
 
 ```clojure
-(mrtr/defn handler [_ arguments]
+(mrtr/defn handler [arguments]
   (let [data (with-open [r (open-reader arguments)] (read-data r))
         answer (mrtr/=> {:confirmation (modern/elicitation-input "Proceed?" schema)})]
     (process data answer)))
@@ -71,7 +85,7 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 
 ### Single Server (Default)
 
-One-argument `(mrtr/wrap-mrtr handler)` stores captured state in a process-local
+One-argument `(mrtr/handler f)` stores captured state in a process-local
 in-memory store behind a random 256-bit token (15-minute TTL, ~10,000 entries).
 Arbitrary Clojure/JVM values and closures can be captured with `=>`.
 
@@ -88,7 +102,7 @@ reclaiming (or configure a custom `memory-store`):
 ;; Or configure capacity, cleanup throttle, and TTL explicitly:
 (def store (rs/memory-store {:max-entries 1000 :cleanup-interval-ms 1000}))
 (def booking-handler
-  (mrtr/wrap-mrtr book-flight (rs/kv-provider store {:ttl-ms 600000})))
+  (mrtr/handler book-flight (rs/kv-provider store {:ttl-ms 600000})))
 ```
 
 ### Serialized Tokens & Multiple Servers
@@ -109,7 +123,7 @@ For a single process where restarting may reset in-flight flows, start with
 (def states
   (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
 
-(def booking-handler (mrtr/wrap-mrtr book-flight states))
+(def booking-handler (mrtr/handler book-flight states))
 ```
 
 Use a **shared persistent key** when retries can land on a different server
@@ -138,7 +152,7 @@ Token-size, expiry, and replay behavior:
   512 KiB (pass `nil` to opt out). Oversized incoming tokens are rejected as
   `:malformed` before decoding or crypto; oversized emissions throw `ex-info`
   with `:type ::rs/token-too-large`. KV handles are fixed-size (`k1.` plus 43
-  Base64url characters).
+  Base64url characters). Token segments use canonical unpadded Base64url.
 - **Expiry & errors:** `:ttl-ms` is a positive integer in milliseconds (default
   15 minutes). On recall, the binding is checked before expiry so wrong bindings
   fail with `:binding-mismatch` rather than revealing whether a token expired.
@@ -191,7 +205,7 @@ be mixed in the same ring.
 For serialized storage, prefer **`mrtr/=*>`** over `mrtr/=>`:
 
 ```clojure
-(mrtr/defn describe-items [_ config]
+(mrtr/defn describe-items [config]
   (let [prefix (compute-prefix config)]
     (str prefix (mapv inc (:items (mrtr/=*> {:items (items-input)}))))))
 ```
@@ -223,7 +237,7 @@ tool/prompt name or resource URI), so a token cannot be replayed against a
 different operation.
 
 When your server authenticates users, define a reusable `additional-binding`
-callback and pass it as the third argument to `mrtr/wrap-mrtr` across your
+callback and pass it as the third argument to `mrtr/handler` across your
 tools, prompts, and resources. It receives `(request & args)` once per
 invocation and must return a value that stays equal across retries (mismatches
 fail with `:binding-mismatch`).
@@ -242,17 +256,17 @@ all unauthenticated callers to the same value):
     {:principal (:id principal)
      :tenant (:tenant principal)}))
 
-(defn wrap-bound-mrtr [handler]
-  (mrtr/wrap-mrtr handler states caller-binding))
+(defn bound-mrtr-handler [f]
+  (mrtr/handler f states caller-binding))
 
-(def booking-handler (wrap-bound-mrtr book-flight))
-(def cancel-handler (wrap-bound-mrtr cancel-flight))
+(def booking-handler (bound-mrtr-handler book-flight))
+(def cancel-handler (bound-mrtr-handler cancel-flight))
 ```
 
 Original tool arguments are not re-checked automatically; captured locals
 preserve the values from the initial call. If you also want to bind a token to
 salient request parameters without embedding them directly, include
-`(rs/params-digest serde args)` in the map returned by `additional-binding`.
+`(rs/params-digest args)` in the map returned by `additional-binding`.
 
 ---
 
@@ -263,9 +277,10 @@ testing notes.
 
 ### Compilation & Resumption
 
-- The compiler lives in `mrtr.analysis` and uses
+- The compiler lives in `mrtr.compiler` and uses
   `org.clojure/tools.analyzer.jvm` (1.3.2) to CPS-transform `mrtr/defn` bodies
-  and compute minimal lexical captures.
+  and compute minimal lexical captures. The generated functions use the
+  runtime in `mrtr.analysis`, which does not load the compiler.
 - Code after branches (`if`/`case`) becomes a single shared join step, so
   generated code grows linearly with the number of branches. Loops run through a
   trampoline in constant stack space.
@@ -305,11 +320,13 @@ testing notes.
   `memory-store` entries are evicted lazily on lookup and during throttled
   sweeps on `store!` (`:cleanup-interval-ms`, default 1000 ms); call
   `request-state/cleanup!` explicitly if an idle store needs reclaiming.
-- `wrap-mrtr` owns incoming `requestState` dispatch; use the low-level
+- `mrtr/handler` owns incoming `requestState` dispatch; use the low-level
   `modern/input-required` API directly if you need a custom state protocol.
 - **Testing directly:** `mrtr/defn` functions can be called directly in unit
   tests (non-suspending paths return their value; suspending paths return an
-  unencoded `input-required` value). When calling a `wrap-mrtr`-wrapped handler
-  directly outside HTTP/stdio dispatch, include `mcp/operation` (e.g.
-  `{:method "tools/call" :name "my-tool"}`) in `modern/transport-meta`; missing
-  operation metadata fails with `::mrtr/missing-operation`.
+  unencoded `input-required` value); wrap direct calls in
+  `(mrtr/with-request req ...)` if the function calls `(mrtr/current-request)`.
+  When calling an `mrtr/handler` directly outside HTTP/stdio dispatch, include
+  `mcp/operation` (e.g. `{:method "tools/call" :name "my-tool"}`) in
+  `modern/transport-meta`; missing operation metadata fails with
+  `::mrtr/missing-operation`.

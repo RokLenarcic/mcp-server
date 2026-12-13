@@ -146,6 +146,49 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"boom"
                             (h-bad nil {}))))))
 
+(deftest warm-up-drains-transitive-registrations-test
+  (let [builds (atom [])
+        register! (fn register! [step next-steps]
+                    (server/warm-handler
+                     (fn []
+                       (swap! builds conj [step (Thread/currentThread)])
+                       (when-let [[next-step & more] (seq next-steps)]
+                         (register! next-step more))
+                       (constantly step))))]
+    (register! :parent [:child :grandchild])
+    (register! :sibling nil)
+    (.get ^CompletableFuture (server/warm-up!) 5 TimeUnit/SECONDS)
+    (let [[[_ worker]] @builds]
+      (is (= {:builds [[:parent worker] [:sibling worker] [:child worker] [:grandchild worker]]
+              :remaining nil}
+             {:builds @builds
+              :remaining (server/warm-up!)})))))
+
+(deftest concurrent-warm-up-waits-for-the-active-drain-test
+  (let [registered (CountDownLatch. 1)
+        release (CountDownLatch. 1)
+        builds (atom [])]
+    (server/warm-handler
+     (fn []
+       (swap! builds conj (Thread/currentThread))
+       (server/warm-handler (fn []
+                              (swap! builds conj (Thread/currentThread))
+                              (constantly :child)))
+       (.countDown registered)
+       (.await release 5 TimeUnit/SECONDS)
+       (constantly :parent)))
+    (let [^CompletableFuture first-run (server/warm-up!)]
+      (try
+        (is (.await registered 5 TimeUnit/SECONDS))
+        (let [^CompletableFuture concurrent-run (server/warm-up!)
+              worker (first @builds)]
+          (.cancel first-run false)
+          (.countDown release)
+          (is (= [nil [worker worker]]
+                 [(.get concurrent-run 5 TimeUnit/SECONDS) @builds])))
+        (finally
+          (.countDown release))))))
+
 (deftest warm-handler-concurrent-call-resolves-once-test
   (let [started (CountDownLatch. 1)
         release (CountDownLatch. 1)

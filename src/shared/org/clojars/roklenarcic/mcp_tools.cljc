@@ -29,9 +29,9 @@
                :multipleOf multiple-of :type "integer"})))
 
 (defn bool-schema
-  "Creates a boolean JSON Schema."
+  "Creates a boolean JSON Schema with an optional description."
   [description]
-  {:type "boolean" :description description})
+  (omit-nils {:type "boolean" :description description}))
 
 (defn arr-schema
   "Creates an array JSON Schema with an item schema and optional uniqueness and size constraints."
@@ -63,8 +63,8 @@
               :idempotentHint idempotent-hint :openWorldHint open-world-hint}))
 
 (defn tool
-  "Creates a tool specification from a string name, description, object JSON
-   Schema, and a local (fn [request arguments] ...) handler. The request and
+  "Creates a tool specification from a string name, optional description, object
+   JSON Schema, and a local (fn [request arguments] ...) handler. The request and
    result contracts depend on where the tool is registered (server or app).
 
    Optional keyword arguments:
@@ -74,6 +74,6 @@
    - :_meta - arbitrary tool metadata (wire keys are preserved)
    - :icons - vector of icon maps (supported by the JVM server)"
   [name description input-schema handler & {:keys [title annotations output-schema _meta icons]}]
-  (merge {:name name :description description :inputSchema input-schema :handler handler}
-         (omit-nils {:title title :annotations annotations :outputSchema output-schema
+  (merge {:name name :inputSchema input-schema :handler handler}
+         (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema
                      :_meta _meta :icons icons})))

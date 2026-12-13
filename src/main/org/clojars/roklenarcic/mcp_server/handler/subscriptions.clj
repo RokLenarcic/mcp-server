@@ -65,22 +65,22 @@
         ^HashMap by-uri (:by-uri reg)
         flt (:filter listener)]
     (.put entries key listener)
-    (doseq [[kind [filter-key _]] list-changed]
-      (when (get flt filter-key)
-        (add-to-index! by-list kind key)))
-    (doseq [uri (get flt "resourceSubscriptions")]
-      (add-to-index! by-uri uri key))))
+    (run! (fn [[kind [filter-key _]]]
+            (when (get flt filter-key)
+              (add-to-index! by-list kind key)))
+          list-changed)
+    (run! #(add-to-index! by-uri % key) (get flt "resourceSubscriptions"))))
 
 (defn- index-remove-locked! [^Registry reg key]
   (when-let [listener (.remove ^HashMap (:entries reg) key)]
     (let [^HashMap by-list (:by-list-kind reg)
           ^HashMap by-uri (:by-uri reg)
           flt (:filter listener)]
-      (doseq [[kind [filter-key _]] list-changed]
-        (when (get flt filter-key)
-          (remove-from-index! by-list kind key)))
-      (doseq [uri (get flt "resourceSubscriptions")]
-        (remove-from-index! by-uri uri key)))
+      (run! (fn [[kind [filter-key _]]]
+              (when (get flt filter-key)
+                (remove-from-index! by-list kind key)))
+            list-changed)
+      (run! #(remove-from-index! by-uri % key) (get flt "resourceSubscriptions")))
     listener))
 
 (defn- remove-listener! [reg key]
@@ -282,7 +282,12 @@
 
 (defn- eval-eligibility [can-receive? listener event]
   (if can-receive?
-    (let [decision (can-receive? (listener-view listener) event)]
+    (let [decision (try
+                     (can-receive? (listener-view listener) event)
+                     (catch Exception e
+                       (log/warn e "Skipping notification after eligibility check failed for subscription"
+                                 (:subscription-id listener))
+                       :skip))]
       (case decision
         (:allow :skip :unsubscribe :close) decision
         (if decision :allow :skip)))
@@ -292,24 +297,25 @@
   [reg matched conflation-key method params event {:keys [can-receive-event? fanout-executor]}]
   (let [run-fanout
         (fn []
-          (doseq [{:keys [id serde subscription-id ^CompletableFuture done mailbox] :as listener} matched]
-            (when (and (not (.isDone done)) (mailbox/open? mailbox))
-              (case (eval-eligibility can-receive-event? listener event)
-                :allow
-                (enqueue-event! reg listener conflation-key
-                                #(serialize-notification serde subscription-id method params))
+          (run! (fn [{:keys [id serde subscription-id ^CompletableFuture done mailbox] :as listener}]
+                  (when (and (not (.isDone done)) (mailbox/open? mailbox))
+                    (case (eval-eligibility can-receive-event? listener event)
+                      :allow
+                      (enqueue-event! reg listener conflation-key
+                                      #(serialize-notification serde subscription-id method params))
 
-                :skip nil
+                      :skip nil
 
-                :unsubscribe
-                (do (case (:type event)
-                      :resource-updated (remove-listener-uri! reg id (:uri event))
-                      :list-changed (remove-listener-list-kind! reg id (:kind event))
-                      nil)
-                    (evict-pending! listener conflation-key))
+                      :unsubscribe
+                      (do (case (:type event)
+                            :resource-updated (remove-listener-uri! reg id (:uri event))
+                            :list-changed (remove-listener-list-kind! reg id (:kind event))
+                            nil)
+                          (evict-pending! listener conflation-key))
 
-                :close
-                (close-listener! reg listener {:drop-pending? true})))))]
+                      :close
+                      (close-listener! reg listener {:drop-pending? true}))))
+                matched))]
     (if fanout-executor
       (.execute ^Executor fanout-executor ^Runnable run-fanout)
       (run-fanout))
@@ -365,19 +371,21 @@
   ([reg pred] (close-where reg pred nil))
   ([reg pred opts]
    (when reg
-     (doseq [listener (listeners reg)
-             :when (pred (listener-view listener))]
-       (close-listener! reg listener opts)))))
+     (run! (fn [listener]
+             (when (pred (listener-view listener))
+               (close-listener! reg listener opts)))
+           (listeners reg)))))
 
 (defn unsubscribe-uri
   "Removes `uri` from matching listeners' subscription index without closing
    their streams, and drops any queued pending notification for `uri`."
   [reg pred uri]
   (when reg
-    (doseq [listener (matching-uri-listeners reg uri)
-            :when (pred (listener-view listener))]
-      (remove-listener-uri! reg (:id listener) uri)
-      (evict-pending! listener [:resource uri]))))
+    (run! (fn [listener]
+            (when (pred (listener-view listener))
+              (remove-listener-uri! reg (:id listener) uri)
+              (evict-pending! listener [:resource uri])))
+          (matching-uri-listeners reg uri))))
 
 (defn close-all
   "Gracefully ends all subscriptions in the registry (e.g. on shutdown).
@@ -391,8 +399,7 @@
                       (fn [^Registry r]
                         (when before-snapshot-fn (before-snapshot-fn))
                         (vec (.values ^HashMap (:entries r)))))]
-       (doseq [listener snapshot]
-         (close-listener! reg listener {:drop-pending? true}))))))
+       (run! #(close-listener! reg % {:drop-pending? true}) snapshot)))))
 
 (defn- accepted-filter
   "The subset of the requested filter the server honors: a notification type
@@ -413,14 +420,6 @@
   (mailbox/create {:write-fn (fn [item]
                                (when-some [text (if (fn? item) (item) item)]
                                  (send text)))}))
-
-(defn- resolve-outbound-mailbox
-  [req-meta]
-  (let [out (::mcp/outbound-mailbox req-meta)]
-    (cond
-      (and (map? out) (:mailbox out)) [(:mailbox out) (boolean (:batch? out))]
-      out [out false]
-      :else [nil false])))
 
 (defn- register-listener
   [rpc-session reg req-meta key listener limit shared-mb cancelled]
@@ -473,7 +472,8 @@
 (defn- open-listener
   [rpc-session reg req-meta request accepted serde limit]
   (let [cancelled (rpc/cancelled-future req-meta)
-        [shared-mb batch?] (resolve-outbound-mailbox req-meta)]
+        shared-mb (::mcp/outbound-mailbox req-meta)
+        batch? (boolean (::mcp/outbound-batch? req-meta))]
     (if (or (rpc/cancelled? cancelled)
             (and shared-mb (not (mailbox/open? shared-mb))))
       (CompletableFuture/completedFuture nil)
@@ -534,12 +534,18 @@
       (not (or (nil? notifications) (map? notifications)))
       (c/invalid-params nil "Subscription notifications must be an object")
 
+      (and (some? uris) (not (sequential? uris)))
+      (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")
+
       (and max-subscription-uris (sequential? uris)
            (> (bounded-count (inc max-subscription-uris) uris) max-subscription-uris))
       (c/invalid-params {:limit max-subscription-uris} "Too many resource URIs in subscription")
 
+      (and (sequential? uris) (not (every? string? uris)))
+      (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")
+
       :else
-      (let [caps (discover/->capabilities server-info handlers true)
+      (let [caps (discover/->capabilities server-info handlers true (discover/subscriptions-enabled? session-map))
             base-accepted (accepted-filter notifications caps)
             request (when-let [ex-fn (::mcp/exchange-fn req-meta)]
                       (ex-fn rpc-session req-meta params))

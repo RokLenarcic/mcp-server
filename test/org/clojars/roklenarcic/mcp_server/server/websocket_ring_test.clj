@@ -11,7 +11,8 @@
             [org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.adapter.jetty :as jetty]
-            [ring.websocket :as rws])
+            [ring.websocket :as rws]
+            [ring.websocket.protocols :as wsp])
   (:import (java.net URI)
            (java.net.http HttpClient WebSocket WebSocket$Listener)
            (java.util.concurrent CompletableFuture Executors LinkedBlockingQueue TimeUnit)))
@@ -82,6 +83,64 @@
           (is (= {:ws? true :protocol "mcp"}
                  {:ws? (rws/websocket-response? r) :protocol (::rws/protocol r)})))))))
 
+(deftest ring-handler-validates-options-at-creation-test
+  (let [ctx (make-template)]
+    (are [opts] (= opts (try (ws-ring/ring-handler ctx opts)
+                             (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      {:allowed-hosts [""]}
+      {:allowed-origins "http://localhost"}
+      {:subprotocols "mcp"}
+      {:subprotocols [:mcp]}
+      {:subprotocols ["mcp,other"]}
+      {:require-subprotocol? "true"})))
+
+(deftest ring-websocket-close-reason-utf8-limit-test
+  (let [ctx (make-template)
+        ascii-limit (apply str (repeat 123 "a"))
+        emoji-fits (str (subs ascii-limit 0 119) "🙂")
+        emoji-does-not-fit (subs ascii-limit 0 120)]
+    (are [reason expected] (= [ws/close-going-away expected]
+                              (let [conns (ws/connections)
+                                    handler (ws-ring/ring-handler ctx {:connections conns :ping-interval-ms nil})
+                                    listener (::rws/listener (handler (upgrade-req)))
+                                    sent (promise)]
+                                (with-redefs [rws/close (fn [_ code text] (deliver sent [code text]))]
+                                  (wsp/on-open listener (Object.))
+                                  @(ws/close-all! conns ws/close-going-away reason))
+                                (deref sent 2000 ::timeout)))
+      nil ""
+      "Server shutting down" "Server shutting down"
+      (str ascii-limit "b") ascii-limit
+      (str emoji-fits "b") emoji-fits
+      (str emoji-does-not-fit "🙂b") emoji-does-not-fit)))
+
+(deftest async-ring-callback-contract-test
+  (let [handler (ws-ring/ring-handler (make-template))
+        req (upgrade-req)
+        callback-error (ex-info "Callback failed" {})]
+    (testing "a throwing respond does not call raise"
+      (let [calls (atom [])
+            thrown (try
+                     (handler req
+                              (fn [response]
+                                (swap! calls conj [:respond (rws/websocket-response? response)])
+                                (throw callback-error))
+                              #(swap! calls conj [:raise %]))
+                     (catch Exception e e))]
+        (is (= [callback-error [[:respond true]]] [thrown @calls]))))
+    (testing "an upgrade error reaches raise, whose own error propagates"
+      (let [calls (atom [])
+            error (AssertionError. "Upgrade validation failed")
+            thrown (with-redefs [rws/upgrade-request? (fn [_] (throw error))]
+                     (try
+                       (handler req
+                                #(swap! calls conj [:respond %])
+                                (fn [failure]
+                                  (swap! calls conj [:raise failure])
+                                  (throw callback-error)))
+                       (catch Exception e e)))]
+        (is (= [callback-error [[:raise error]]] [thrown @calls]))))))
+
 (defn- ws-client-connect
   [uri headers]
   (let [inbox (LinkedBlockingQueue.)
@@ -103,8 +162,7 @@
                    (onError [_ _ err]
                      (deliver closed [:error err])))
         builder (.newWebSocketBuilder (HttpClient/newHttpClient))]
-    (doseq [[k v] headers]
-      (.header builder k v))
+    (run! (fn [[k v]] (.header builder k v)) headers)
     (let [^WebSocket ws @(.buildAsync builder (URI/create uri) listener)]
       {:ws ws
        :send! (fn [m] @(.sendText ws (rpc/json-serialize serde m) true))

@@ -6,7 +6,8 @@
   an InputRequiredResult (resultType \"input_required\"). Legacy handlers
   returning it get an internal error."
   (:require [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
+            [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.util :refer [defalias ?assoc]]))
 
 (defn required-capability
   "Returns the client capability path required by an input request."
@@ -18,14 +19,7 @@
     (throw (ex-info (str "Unknown input request method " method)
                     {:type ::unsupported-input-request-method :method method}))))
 
-(defn has-capability?
-  "Whether the client capabilities declare the capability at path. A capability
-   must be an object. Elicitation modes must be declared explicitly, except an
-   empty elicitation capability object also implies form support for backward
-   compatibility."
-  [capabilities path]
-  (or (map? (get-in capabilities path))
-      (and (= path [:elicitation :form]) (= {} (:elicitation capabilities)))))
+(defalias has-capability? era/has-capability?)
 
 (defn missing-capabilities
   "Returns a map of client capabilities required by the input requests but not

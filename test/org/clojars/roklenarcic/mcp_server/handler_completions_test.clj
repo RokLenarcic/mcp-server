@@ -1,9 +1,10 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-completions-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as completions]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
+            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.modern :as modern])
   (:import (java.util.concurrent CompletableFuture)))
 
@@ -58,3 +59,29 @@
              (completions/do-completion context nil
                                         {:ref {:type "ref/resource" :uri "file:///a"}
                                          :argument {:name "path" :value "f"}}))))))
+
+(deftest completion-errors-and-validation-test
+  (testing "returns method not found (-32601) when no completion handlers are configured"
+    (are [handlers] (= (c/->JSONRPCError parse/METHOD_NOT_FOUND "Method 'completion/complete' not found." nil)
+                       (completions/do-completion (atom {::mcp/handlers handlers}) nil
+                                                  {:ref {:type "ref/prompt" :name "p"}
+                                                   :argument {:name "a" :value ""}}))
+      {}
+      {:completions {}}))
+
+  (testing "rejects non-map ref, argument, or context with Invalid Params (-32602)"
+    (let [context (atom {::mcp/handlers {:def-completion (fn [_ _ _ _ _ _] (c/completion-resp []))}})]
+      (are [params expected] (= (c/invalid-params expected)
+                                (completions/do-completion context nil params))
+        {:ref "bad" :argument {:name "a" :value ""}} "Param 'ref' must be an object"
+        {:ref nil :argument {:name "a" :value ""}} "Param 'ref' must be an object"
+        {:ref {:type "ref/prompt" :name "p"} :argument "bad"} "Param 'argument' must be an object"
+        {:ref {:type "ref/prompt" :name "p"} :argument nil} "Param 'argument' must be an object"
+        {:ref {:type "ref/prompt" :name "p"} :argument {:name "a" :value ""} :context []} "Param 'context' must be an object")))
+
+  (testing "returns Invalid Params (-32602) for unknown target when completions are supported"
+    (let [context (atom {::mcp/handlers {:completions {["ref/prompt" "known"] (fn [_ _ _ _] (c/completion-resp []))}}})]
+      (is (= (c/invalid-params "Completion ref/prompt/unknown not found")
+             (completions/do-completion context nil
+                                        {:ref {:type "ref/prompt" :name "unknown"}
+                                         :argument {:name "a" :value ""}}))))))

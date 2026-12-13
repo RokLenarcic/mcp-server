@@ -10,16 +10,22 @@
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server :as server])
   (:import (clojure.lang ExceptionInfo)
-           (java.util.concurrent CompletableFuture TimeUnit)))
+           (java.util HashMap)
+           (java.util.concurrent CompletableFuture ExecutionException TimeUnit)))
 
 (deftest resources-list-test
   (testing "List resources when handler not set"
     (let [session (atom {::mcp/handlers {}})
           result (resources/resources-list session {} {})]
-      (is (match? {:code -32602
-                   :message "Invalid Params"
-                   :data "Resources are not supported"}
-                  result))))
+      (is (= {:code -32601
+              :message "Method 'resources/list' not found."
+              :data nil}
+             (into {} result)))))
+
+  (testing "List resources with templates only returns empty resources list"
+    (let [session (atom {::mcp/handlers {:resource-templates [{:uriTemplate "file:///{name}" :name "files"}]}})]
+      (is (= {:resources []}
+             (resources/resources-list session {} {})))))
 
   (testing "List resources with some resources"
     (let [resource-map (lookup/lookup-map false)
@@ -34,10 +40,7 @@
                            :name "Test File"
                            :uri "file:///test.txt"}]}
              (resources/resources-list session {} {})))
-      (is (= {:resources [{:description "A test"
-                           :mimeType "text/plain"
-                           :name "Test File"
-                           :uri "file:///test.txt"}]}
+      (is (= (c/invalid-params "Invalid cursor")
              (resources/resources-list session {} {:cursor "page-2"}))))))
 
 (deftest resources-list-pagination-test
@@ -57,13 +60,13 @@
         (is (= "file:///c.txt" (-> p3 :resources first :uri)))
         (is (nil? (:nextCursor p3))))))
 
-  (testing "stale cursor returns first page"
+  (testing "stale cursor returns Invalid Params (-32602)"
     (let [resource-map (lookup/lookup-map false)
           session (atom {::mcp/page-size 1 ::mcp/handlers {:resources resource-map}})]
       (lookup/add-resource session (c/resource-desc "file:///a.txt" "A" "A" "text/plain" nil) (constantly nil))
       (lookup/add-resource session (c/resource-desc "file:///b.txt" "B" "B" "text/plain" nil) (constantly nil))
-      (let [result (resources/resources-list session {} {:cursor "file:///zzz-unknown.txt"})]
-        (is (= "file:///a.txt" (-> result :resources first :uri)))))))
+      (is (= (c/invalid-params "Invalid cursor")
+             (resources/resources-list session {} {:cursor "file:///zzz-unknown.txt"}))))))
 
 (deftest resources-read-test
   (testing "Read resource with valid resource object"
@@ -134,13 +137,13 @@
         (is (= "Gamma" (-> p3 :resourceTemplates first :name)))
         (is (nil? (:nextCursor p3))))))
 
-  (testing "stale cursor returns first page"
+  (testing "stale cursor returns Invalid Params (-32602)"
     (let [t1 {:uriTemplate "file:///{name}.txt" :name "Alpha"}
           t2 {:uriTemplate "file:///{name}.txt" :name "Beta"}
           session (atom {::mcp/page-size 1
                          ::mcp/handlers {:resource-templates [t1 t2]}})]
-      (let [result (resources/templates-list session {} {:cursor "Zzz-unknown"})]
-        (is (= "Alpha" (-> result :resourceTemplates first :name)))))))
+      (is (= (c/invalid-params "Invalid cursor")
+             (resources/templates-list session {} {:cursor "Zzz-unknown"}))))))
 
 (deftest wrap-resource-test
   (testing "Wrap resource with valid parameters"
@@ -160,10 +163,16 @@
           wrapped-handler (resources/wrap-resource handler)
           session (atom {::mcp/handlers {}})
           result (wrapped-handler session {} {:uri "file:///test.txt"})]
-      (is (match? {:code -32602
-                   :message "Invalid Params"
-                   :data "Resources are not supported"}
-                  result))))
+      (is (= {:code -32601
+              :message "Method 'resources/read' not found."
+              :data nil}
+             (into {} result)))))
+
+  (testing "Wrap resource with templates only returns resource-not-found"
+    (let [wrapped-handler (resources/wrap-resource (fn [_ _] {:success true}))
+          session (atom {::mcp/handlers {:resource-templates [{:uriTemplate "file:///{name}" :name "files"}]}})]
+      (is (= (c/resource-not-found "file:///test.txt")
+             (wrapped-handler session {} {:uri "file:///test.txt"})))))
 
   (testing "Wrap resource with invalid URI"
     (let [handler (fn [exchange res] {:success true})
@@ -180,10 +189,10 @@
           wrapped-handler (resources/wrap-resource handler)
           session (atom {::mcp/handlers {:resources (lookup/lookup-map false)}})
           result (wrapped-handler session {} {:uri "file:///nonexistent.txt"})]
-      (is (match? {:code -32002
-                   :message "Resource Not Found"
-                   :data "file:///nonexistent.txt"}
-                  result)))))
+      (is (= {:code -32002
+              :message "Resource Not Found"
+              :data {:uri "file:///nonexistent.txt"}}
+             (into {} result))))))
 
 (deftest notification-test
   (testing "Resource changed notification when subscribed"
@@ -256,6 +265,15 @@
                                :text "Content 2"
                                :mimeType "text/plain"}]}
                   result))))
+
+  (testing "Plain maps are not resource read contents"
+    (are [response] (thrown-with-msg? ExceptionInfo #"must (be|implement) ResourceContents"
+                                      (resources/get-resource-result response "file:///test.txt"))
+      {}
+      {:text "body"}
+      (HashMap.)
+      (c/resource-read-result {})
+      [{:text "body"}]))
 
   (testing "ResourceReadResult wrapper attaches :_meta verbatim (single ResourceContents item)"
     (let [wrapped (c/resource-read-result
@@ -472,3 +490,35 @@
                 :err (.get ^CompletableFuture r-err 1 TimeUnit/SECONDS)
                 :subscribed @subscribed}))))))
 
+(deftest legacy-subscription-operation-result-test
+  (let [uri "file:///resource"
+        denied (c/invalid-params "Denied")
+        failure (ex-info "Provider failed" {})]
+    (doseq [subscribe? [true false]]
+      (testing (if subscribe? "subscribe" "unsubscribe")
+        (let [lookup (CompletableFuture.)
+              request (if subscribe? l.resources/subscribe-request l.resources/unsubscribe-request)
+              invoke (fn [operation-result]
+                       (let [provider (reify res/Resources
+                                        (supports-subscriptions? [_] true)
+                                        (get-resource [_ _ _]
+                                          (if subscribe? lookup (throw (ex-info "Unexpected lookup" {}))))
+                                        (subscribe [_ _ _] operation-result)
+                                        (unsubscribe [_ _ _] operation-result))]
+                         (request (atom {::mcp/handlers {:resources provider}}) {} {:uri uri})))
+              operation (CompletableFuture.)
+              ^CompletableFuture pending (invoke operation)]
+          (is (not (.isDone pending)))
+          (.complete lookup {:uri uri})
+          (is (not (.isDone pending)))
+          (.complete operation nil)
+          (is (= {} (.get pending 1 TimeUnit/SECONDS)))
+          (are [result] (= denied (let [reply (invoke result)]
+                                    (if (instance? CompletableFuture reply)
+                                      (.get ^CompletableFuture reply 1 TimeUnit/SECONDS)
+                                      reply)))
+            denied
+            (CompletableFuture/completedFuture denied))
+          (is (thrown-with-msg? ExecutionException #"Provider failed"
+                                (.get ^CompletableFuture (invoke (CompletableFuture/failedFuture failure))
+                                      1 TimeUnit/SECONDS))))))))

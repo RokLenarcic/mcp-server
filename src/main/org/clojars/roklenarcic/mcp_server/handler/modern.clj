@@ -29,10 +29,12 @@
 (defn create-exchange
   "Creates a modern/Request."
   [rpc-session req-meta params]
-  (let [{:keys [_meta inputResponses requestState]} params
-        sender (get req-meta ::mcp/send-to-client (::mcp/send-to-client @rpc-session))
-        serde (mcp/serde @rpc-session)
-        threshold (h.logging/parse-level (era/meta-get _meta era/meta-log-level))
+  (let [session-map @rpc-session
+        {:keys [_meta inputResponses requestState]} params
+        sender (get req-meta ::mcp/send-to-client (::mcp/send-to-client session-map))
+        serde (mcp/serde session-map)
+        server-level (:logging (mcp/server-info session-map))
+        client-level (h.logging/parse-level (era/meta-get _meta era/meta-log-level))
         cancelled (when-let [fut (rpc/cancelled-future req-meta)]
                     (.copy fut))
         send (fn [method params]
@@ -40,7 +42,7 @@
                  (sender (rpc/json-serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params)))
                  true))
         transport-meta (dissoc req-meta ::mcp/exchange-fn
-                               ::mcp/send-to-client ::mcp/outbound-mailbox
+                               ::mcp/send-to-client ::mcp/outbound-mailbox ::mcp/outbound-batch?
                                ::mcp/cancelled-future ::mcp/cancel-request)]
     (reify m/Request
       (context [_] rpc-session)
@@ -52,7 +54,8 @@
       (log-msg [_ level logger msg data]
         (m/log-deprecation-warning)
         (h.logging/log-locally level logger msg data)
-        (when (and threshold (h.logging/loggable? threshold level))
+        (when (and (h.logging/loggable? server-level level)
+                   (h.logging/loggable? client-level level))
           (send "notifications/message" (h.logging/message-params level logger msg data))))
       (report-progress [_ msg]
         (boolean

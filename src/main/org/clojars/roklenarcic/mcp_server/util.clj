@@ -3,8 +3,8 @@
    implementation. It includes helper functions for functional programming,
    map manipulation, and async operations."
   (:require [clojure.walk :refer [walk]])
-  (:import (java.util.concurrent CompletableFuture)
-           (java.util.concurrent.atomic AtomicReference)
+  (:import (java.util.concurrent CompletableFuture ExecutorService Executors ThreadFactory)
+           (java.util.concurrent.atomic AtomicLong AtomicReference)
            (java.util.function Function)))
 
 (defn- ->sym
@@ -85,14 +85,12 @@
         v))))
 
 (defn to-role-list
-  "Converts a role or sequence of roles to a vector of wire strings, or nil."
+  "Converts a role, sequential collection, or set of roles to a vector of
+   wire strings, or nil. Keywords are converted to their unqualified names."
   [roles]
   (when roles
-    (mapv #(case %
-             :user "user"
-             :assistant "assistant"
-             (str %))
-          (if (sequential? roles) roles [roles]))))
+    (mapv #(if (keyword? %) (name %) (str %))
+          (if (or (sequential? roles) (set? roles)) roles [roles]))))
 
 (defn annotations->wire
   "Normalizes :audience to wire role strings, preserving the rest of the annotations."
@@ -129,12 +127,26 @@
     (.exceptionally ^CompletableFuture p #(apply f % args))
     p))
 
-(def runtime-vthreads?
-  (memoize
-   (fn []
-     (and (not clojure.core/*compile-files*)
-          (try
-            (Class/forName "java.lang.Thread$Builder$OfVirtual")
-            true
-            (catch ClassNotFoundException _
-              false))))))
+(def ^:private virtual-threads-available?
+  (delay
+    (try
+      (Class/forName "java.lang.Thread$Builder$OfVirtual")
+      true
+      (catch ClassNotFoundException _
+        false))))
+
+(defn runtime-vthreads? []
+  (and (not *compile-files*) @virtual-threads-available?))
+
+(defn ^:no-doc new-daemon-task-executor
+  "Creates a virtual-thread executor, or a daemon cached pool on older JDKs."
+  ^ExecutorService [^String fallback-thread-prefix]
+  (if (runtime-vthreads?)
+    (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+        (.invoke nil (make-array Class 0)))
+    (let [n (AtomicLong. 0)]
+      (Executors/newCachedThreadPool
+       (reify ThreadFactory
+         (newThread [_ task]
+           (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
+             (.setDaemon true))))))))

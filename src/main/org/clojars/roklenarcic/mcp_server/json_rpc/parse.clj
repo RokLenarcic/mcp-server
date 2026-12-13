@@ -49,7 +49,7 @@
    Parameters:
    - method: method name string
    - params: method parameters (optional, defaults to nil)
-   - id: request ID (string or number)
+   - id: request ID (string or integer)
    
    Returns a Parsed record representing a request."
   ([method id] (->request method nil id))
@@ -110,49 +110,37 @@
 
 (defn parse-request
   "Parses and validates a JSON-RPC message object.
-   
-   Parameters:
-   - msg: parsed JSON object representing a potential JSON-RPC message
-   
-   Returns a Parsed record or nil if the message is invalid."
-  [{:keys [jsonrpc method id params result error] :as msg}]
-  (log/trace "Parsing JSON-RPC message - method:" method "id:" id "has-result:" (some? result) "has-error:" (some? error))
 
-  (cond
-    (not= "2.0" jsonrpc)
-    (do
-      (log/debug "Invalid JSON-RPC version:" jsonrpc)
-      (invalid-request "Wrong JSONRPC version" id))
+   Returns a Parsed record, with item-type :error if the message is invalid."
+  [msg]
+  (if-not (map? msg)
+    (invalid-request "Message must be a JSON object" nil)
+    (let [{:keys [jsonrpc method id params]} msg
+          has-id? (contains? msg :id)
+          has-result? (contains? msg :result)
+          has-error? (contains? msg :error)
+          response-id (when (or (string? id) (integer? id)) id)]
+      (cond
+        (not= "2.0" jsonrpc)
+        (invalid-request "Wrong JSONRPC version" response-id)
 
-    ;; Check if this is a client response (has result or error with id).
-    ;; Use contains? so falsey values like false/null are still recognised.
-    (and id (or (contains? msg :result) (contains? msg :error)))
-    (do
-      (log/trace "Detected client response message")
-      (->notification :client-resp {:error error :result result :id id}))
+        (and has-id? (nil? response-id))
+        (invalid-request "ID must be a string or integer" nil)
 
-    ;; Validate request ID if present
-    (not (or (string? id)
-             (number? id)
-             (nil? id)))
-    (do
-      (log/trace "Invalid request ID type:" (type id))
-      (invalid-request (str "Invalid ID: " (pr-str id)) id))
+        (or has-result? has-error?)
+        (if (and has-id? (not (contains? msg :method)) (not (and has-result? has-error?)))
+          (->notification :client-resp (select-keys msg [:id :result :error]))
+          (invalid-request "A response must have an ID and exactly one of result or error, with no method" response-id))
 
-    ;; Validate method name
-    (not (string? method))
-    (do
-      (log/trace "Invalid method name:" method)
-      (when id (invalid-request (str "Invalid Method: " (pr-str method)) id)))
+        (not (string? method))
+        (invalid-request "Method must be a string" response-id)
 
-    ;; Validate parameters if present
-    (and (some? params) (not (or (vector? params) (map? params))))
-    (do
-      (log/trace "Invalid params type:" (type params))
-      (when id (invalid-request (str "Invalid params: " (pr-str params)) id)))
+        ;; Treat explicit null params like omitted params for compatibility.
+        (and (some? params) (not (or (vector? params) (map? params))))
+        (invalid-request "Params must be an object or array" response-id)
 
-    :else
-    (if id (->request method params id) (->notification method params))))
+        has-id? (->request method params id)
+        :else (->notification method params)))))
 
 (defn object->requests
   "Creates a Parsed JSON-RPC message from a parsed JSON payload.
@@ -161,7 +149,7 @@
    array payload is rejected with an Invalid Request error.
 
    Parameters:
-   - parsed-json: either a parsed JSON object or an Exception from parsing
+   - parsed-json: a parsed JSON value or an Exception from parsing
 
    Returns a Parsed record."
   [parsed-json]

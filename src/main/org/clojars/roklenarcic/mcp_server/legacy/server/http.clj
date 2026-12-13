@@ -27,19 +27,21 @@
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header accepts? json-resp empty-resp error-resp]]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
             [ring.core.protocols :as ring])
-  (:import (java.io IOException OutputStream)
+  (:import (java.io Closeable IOException OutputStream)
            (java.security SecureRandom)
            (java.util ArrayList Base64 Iterator Map$Entry)
            (java.util.concurrent CompletableFuture ConcurrentHashMap LinkedBlockingDeque)
-           (java.util.concurrent.atomic AtomicLong)
+           (java.util.concurrent.atomic AtomicBoolean AtomicLong)
            (java.util.concurrent.locks ReentrantLock)
            (org.clojars.roklenarcic.mcp_server.legacy.server.sse StreamableSession)))
 
 ;; --- session id generation -------------------------------------------------
 
+(def ^:private ^SecureRandom session-id-random (SecureRandom.))
+
 (defn- new-session-id []
   (let [buffer (byte-array 32)]
-    (.nextBytes (SecureRandom.) buffer)
+    (.nextBytes session-id-random buffer)
     (.encodeToString (Base64/getUrlEncoder) buffer)))
 
 ;; --- Sessions protocol & in-memory implementation --------------------------
@@ -80,14 +82,17 @@
 
 (defn- teardown-session!
   [ss reason]
-  (when-let [session (:session ss)]
-    (remove-watch session ::watcher)
-    (when-let [mutex (:send-mutex ss)]
-      (locking mutex
-        (sse/set-os! ss nil)))
-    (when-let [tracker (:cancel-tracker ss)]
-      (cancel/cancel-all! tracker reason))
-    (l.rpc/fail-session-requests! session reason)))
+  (when-let [close-streams! (sse/detach-session-streams! ss)]
+    (let [session (:session ss)]
+      (remove-watch session ::watcher)
+      (try
+        (swap! session dissoc ::mcp/send-to-client)
+        (finally
+          (try
+            (cancel/cancel-all! (:cancel-tracker ss) reason)
+            (l.rpc/fail-session-requests! session reason)
+            (finally
+              (close-streams!))))))))
 
 (defn- active-post-stream?
   [ss]
@@ -136,6 +141,9 @@
 (defn- ms->ns ^long [ms]
   (long (min (* (bigint ms) 1000000N) Long/MAX_VALUE)))
 
+(defn- mono-ns ^long []
+  (System/nanoTime))
+
 (defn- validate-ms! [option v min-val]
   (when (some? v)
     (when-not (and (integer? v) (<= min-val v Long/MAX_VALUE))
@@ -154,7 +162,7 @@
   Sessions
   (get-session [_ session-id]
     (when-let [^SessionEntry entry (.get storage session-id)]
-      (let [now-ns (System/nanoTime)]
+      (let [now-ns (mono-ns)]
         (if (and (or idle-timeout-ns init-timeout-ns)
                  (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns))
           (do (when (.remove storage session-id entry)
@@ -168,34 +176,25 @@
   (add-session [_ ss]
     (let [session-id (::mcp/id @(:session ss))]
       (assert session-id "session must have ::mcp/id set before being added")
-      (let [now-ns (System/nanoTime)
-            entry (SessionEntry. ss (AtomicLong. now-ns))
-            evicted (ArrayList.)
-            expiry? (boolean (or idle-timeout-ns init-timeout-ns))
-            full? (do (.lock insert-lock)
-                      (try
-                        (if (.containsKey storage session-id)
-                          (do (.put storage session-id entry) false)
-                          (let [swept? (if (and expiry?
-                                                (>= (unchecked-subtract now-ns (.get last-cleanup-ns))
-                                                    cleanup-interval-ns))
-                                         (do (.set last-cleanup-ns now-ns)
-                                             (.addAll evicted (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
-                                             true)
-                                         false)]
-                            (when (and max-sessions
-                                       (>= (.size storage) (long max-sessions))
-                                       expiry?
-                                       (not swept?))
-                              (.set last-cleanup-ns now-ns)
-                              (.addAll evicted (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns)))
-                            (if (and max-sessions (>= (.size storage) (long max-sessions)))
-                              true
-                              (do (.put storage session-id entry)
-                                  false))))
-                        (finally
-                          (.unlock insert-lock))))]
-        (when-not (.isEmpty evicted)
+      (let [[evicted full?]
+            (do (.lock insert-lock)
+                (try
+                  (let [now-ns (mono-ns)
+                        replacing? (.containsKey storage session-id)
+                        evicted (when (and (not replacing?)
+                                           (or idle-timeout-ns init-timeout-ns)
+                                           (>= (unchecked-subtract now-ns (.get last-cleanup-ns))
+                                               cleanup-interval-ns))
+                                  (.set last-cleanup-ns now-ns)
+                                  (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
+                        full? (and (not replacing?) max-sessions
+                                   (>= (.size storage) (long max-sessions)))]
+                    (when-not full?
+                      (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns)))))
+                    [evicted full?])
+                  (finally
+                    (.unlock insert-lock))))]
+        (when evicted
           (teardown-evicted! evicted))
         (when full?
           (throw (ex-info "Legacy session store is full"
@@ -204,7 +203,7 @@
         ss)))
   (all-sessions [_]
     (if (or idle-timeout-ns init-timeout-ns)
-      (let [now-ns (System/nanoTime)
+      (let [now-ns (mono-ns)
             live (ArrayList.)
             evicted (ArrayList.)
             ^Iterator it (.iterator (.entrySet storage))]
@@ -222,9 +221,14 @@
   CleanableSessions
   (cleanup-sessions! [_]
     (if (or idle-timeout-ns init-timeout-ns)
-      (let [now-ns (System/nanoTime)]
-        (.set last-cleanup-ns now-ns)
-        (teardown-evicted! (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns)))
+      (let [evicted (do (.lock insert-lock)
+                        (try
+                          (let [now-ns (mono-ns)]
+                            (.set last-cleanup-ns now-ns)
+                            (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
+                          (finally
+                            (.unlock insert-lock))))]
+        (teardown-evicted! evicted))
       0)))
 
 (defn memory-sessions-store
@@ -239,8 +243,8 @@
 
    Options:
    - :max-sessions        - maximum number of concurrent sessions (default 50000;
-                            nil disables the cap). When full after evicting
-                            expired sessions, `add-session` throws ex-info with
+                            nil disables the cap). When full after any due
+                            expiry sweep, `add-session` throws ex-info with
                             `:type ::session-store-full` and `initialize`
                             returns HTTP 503.
    - :idle-timeout-ms     - milliseconds of inactivity before an idle session
@@ -250,8 +254,8 @@
                             expires (default 30000 = 30 seconds; nil disables
                             and falls back to `:idle-timeout-ms`)
    - :cleanup-interval-ms - minimum milliseconds between automatic expiry sweeps
-                            on `add-session` (default 1000; 0 disables throttle).
-                            Bypassed when at `:max-sessions` capacity."
+                            on `add-session`, including at capacity (default
+                            1000; 0 disables throttle)."
   ([] (memory-sessions-store nil))
   ([opts]
    (let [max-sessions (bounded/validate-limit :max-sessions (get opts :max-sessions default-max-sessions))
@@ -265,7 +269,7 @@
                            (when idle-timeout-ms (ms->ns idle-timeout-ms))
                            (when init-timeout-ms (ms->ns init-timeout-ms))
                            (ms->ns cleanup-interval-ms)
-                           (AtomicLong. (System/nanoTime))))))
+                           (AtomicLong. (mono-ns))))))
 
 (defn protocol-version-ok?
   "Accept the request when MCP-Protocol-Version is absent or matches a
@@ -342,11 +346,9 @@
      stream and binds it to `sse/*post-stream*` for the duration of the
      dispatch so that server-initiated messages produced by synchronous
      handler code route deterministically to this exact stream first.
-  3. Invokes the supplied `dispatch` thunk (a zero-arg closure over
-     `rpc/handle-parsed`). Three outcomes:
+   3. Invokes `dispatch` with the tracked request's cancellation future.
      - Non-future result: write + deregister + close inline.
-      - CompletableFuture in sync Ring mode: wait for the completion
-        callback to write + deregister + close, then return.
+       - CompletableFuture in sync Ring mode: wait until the stream closes.
       - CompletableFuture in async Ring mode: attach a `.handle`
        callback that writes + deregisters + closes the OutputStream,
        and return immediately.
@@ -361,34 +363,54 @@
   [^StreamableSession ss dispatch serde sync? id]
   (reify ring/StreamableResponseBody
     (write-body-to-stream [_ _ os]
-      (let [close-stream (fn []
-                           (try (.close ^OutputStream os)
-                                (catch Throwable e
-                                  (log/debug e "POST-SSE OS close failed"))))
+      (let [closed? (AtomicBoolean.)
+            stream-closed (when sync? (CompletableFuture.))
+            close-stream (fn []
+                           (when (.compareAndSet closed? false true)
+                             (try (.close ^OutputStream os)
+                                  (catch Throwable e
+                                    (log/debug e "POST-SSE OS close failed"))
+                                  (finally
+                                    (when stream-closed (.complete stream-closed nil))))))
             complete (fn [resp error]
                        (try
-                         (let [resp (if error (http-util/internal-error-response id error) resp)]
-                           (sse/write-post-response-and-deregister
-                            ss os (when resp (http-util/serialize-response serde resp id))))
+                         (when (and (not (.get closed?)) (not (sse/closed? ss)))
+                           (let [resp (if error (http-util/internal-error-response id error) resp)]
+                             (sse/write-post-response-and-deregister
+                              ss os (when resp (http-util/serialize-response serde resp id)))))
                          (catch Throwable e
                            (log/error e "POST-SSE write failed"))
                          (finally
                            (sse/deregister-post-stream ss os)
                            (close-stream))))]
-        (try
-          (.flush ^OutputStream os)
-          (sse/register-post-stream ss os)
-          (let [result (binding [sse/*post-stream* os] (dispatch))]
-            (if (instance? CompletableFuture result)
-              (let [completion (.handle ^CompletableFuture result
-                                        (reify java.util.function.BiFunction
-                                          (apply [_ resp error] (complete resp error))))]
-                (when sync? @completion))
-              (complete result nil)))
-          (catch Throwable e
-            (if (instance? IOException e)
-              (complete nil nil)
-              (complete nil e))))))))
+        (if (sse/closed? ss)
+          (close-stream)
+          (try
+            (.flush ^OutputStream os)
+            (let [tracker (:cancel-tracker ss)
+                  result (cancel/track-dispatch
+                          tracker id
+                          (fn [cancelled]
+                            (let [close-post (fn [reason]
+                                               (try
+                                                 (when reason
+                                                   (cancel/cancel-request! tracker id cancelled reason))
+                                                 (finally
+                                                   (close-stream))))]
+                              (when (and (sse/register-post-stream ss os close-post)
+                                         (not (sse/closed? ss))
+                                         (not (rpc/cancelled? cancelled)))
+                                (binding [sse/*post-stream* os]
+                                  (dispatch cancelled))))))]
+              (if (instance? CompletableFuture result)
+                (do
+                  (.whenComplete ^CompletableFuture result complete)
+                  (when sync? @stream-closed))
+                (complete result nil)))
+            (catch Throwable e
+              (if (instance? IOException e)
+                (complete nil nil)
+                (complete nil e)))))))))
 
 (defn handle-init-post
   "Handles a POST that arrived without an Mcp-Session-Id header; the only
@@ -433,6 +455,9 @@
       (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
                   "Mcp-Session-Id header required" (:id parsed) serde))))
 
+(defn- session-not-found [serde]
+  (error-resp 404 parse/INVALID_REQUEST "Not Found" "Session not found" serde))
+
 (defn- handle-session-post
   "Handles a POST routed to an existing session: parse, dispatch, respond.
 
@@ -452,18 +477,18 @@
         table (rpc/dispatch-for dispatch-table false)
         item-type (:item-type parsed)]
     (if (= :request item-type)
-      (let [dispatch #(cancel/track-dispatch
-                       tracker (:id parsed)
-                       (fn [cancelled]
-                         (rpc/handle-parsed parsed table session
-                                            (assoc req ::mcp/cancelled-future cancelled))))]
+      (let [dispatch (fn [cancelled]
+                       (rpc/handle-parsed parsed table session
+                                          (assoc req ::mcp/cancelled-future cancelled)))]
         {:status 200
          :headers sse/streaming-headers
          :body (post-sse-resp ss dispatch serde sync? (:id parsed))})
       (let [req-meta (if (and (= :notification item-type) (= "notifications/cancelled" (:method parsed)))
                        (assoc req ::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2))
                        req)]
-        (papply (rpc/handle-parsed parsed table session req-meta) post-response item-type serde)))))
+        (if (sse/closed? ss)
+          (session-not-found serde)
+          (papply (rpc/handle-parsed parsed table session req-meta) post-response item-type serde))))))
 
 (defn- parse-event-id
   "Parses a `Last-Event-ID` header value into a Long; returns nil if blank,
@@ -476,8 +501,9 @@
   carries server-originated requests and notifications. Honors a
   `Last-Event-ID` header by replaying buffered events with a higher
   event-id before live delivery resumes."
-  [req ^StreamableSession ss sync?]
-  (.close ^java.io.Closeable (:body req))
+  [{:keys [body] :as req} ^StreamableSession ss sync?]
+  (when (instance? Closeable body)
+    (.close ^Closeable body))
   (let [last-event-id (parse-event-id (header req "last-event-id"))]
     {:status 200
      :headers sse/streaming-headers
@@ -485,35 +511,38 @@
 
 ;; --- routing ---------------------------------------------------------------
 
+(defn- open-session [sessions session-id]
+  (when-let [ss (get-session sessions session-id)]
+    (when-not (sse/closed? ss)
+      ss)))
+
 (defn route-post
   "Routes a legacy POST. `parsed` is the parsed body; header validation
   (Content-Type, Accept) has already been done."
   [req parsed sessions {::mcp/keys [serde] :as session-map} sync?]
   (if-let [session-id (header req "mcp-session-id")]
-    (if-let [ss (get-session sessions session-id)]
+    (if-let [ss (open-session sessions session-id)]
       (if (protocol-version-ok? req)
         (handle-session-post req parsed ss sync?)
         (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
                     (str "Unsupported MCP-Protocol-Version: "
                          (header req "mcp-protocol-version"))
                     serde))
-      (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                  "Session not found" serde))
+      (session-not-found serde))
     (handle-init-post req parsed sessions session-map)))
 
 (defn route-get
   [req sessions {::mcp/keys [serde]} sync?]
   (if (accepts? (header req "accept") "text/event-stream")
     (if-let [session-id (header req "mcp-session-id")]
-      (if-let [ss (get-session sessions session-id)]
+      (if-let [ss (open-session sessions session-id)]
         (if (protocol-version-ok? req)
           (handle-get req ss sync?)
           (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
                       (str "Unsupported MCP-Protocol-Version: "
                            (header req "mcp-protocol-version"))
                       serde))
-        (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                    "Session not found" serde))
+        (session-not-found serde))
       (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
                   "Mcp-Session-Id header required" serde))
     (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
@@ -525,7 +554,6 @@
     (if-let [^StreamableSession ss (delete-session sessions session-id)]
       (do (teardown-session! ss "Session deleted")
           (empty-resp 200))
-      (error-resp 404 parse/INVALID_REQUEST "Not Found"
-                  "Session not found" serde))
+      (session-not-found serde))
     (error-resp 400 parse/INVALID_REQUEST "Invalid Request"
                 "Mcp-Session-Id header required" serde)))

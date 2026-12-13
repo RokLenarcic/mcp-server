@@ -203,6 +203,6 @@ modern_post 5 tools/call "$final_params" -H 'Mcp-Name: plan_outing' | jq '.resul
 ```
 
 The final `complete` result says `Planned a picnic in Oslo (demo only).`
-The tokens use `wrap-mrtr`'s default in-memory store, so retries must reach
+The tokens use `mrtr/handler`'s default in-memory store, so retries must reach
 the same running server. See the [MRTR guide](../doc/mrtr.md) for expiry,
 replay, and shared storage options.

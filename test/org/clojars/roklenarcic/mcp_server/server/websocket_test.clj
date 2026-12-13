@@ -11,7 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws])
-  (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException Executors TimeUnit TimeoutException)))
+  (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException Executors ScheduledThreadPoolExecutor TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -224,15 +224,34 @@
   (let [in-exec (Executors/newSingleThreadExecutor)
         entered (CountDownLatch. 1)
         cancelled-reason (promise)
-        ctx (server/make-session (server/server-info "WS" "1" nil) serde {})]
+        callback-thread (promise)
+        middleware-thread (promise)
+        custom-handler (promise)
+        caller (Thread/currentThread)
+        dispatch (-> (server/make-dispatch)
+                     (assoc-in [:modern "notifications/cancelled"]
+                               [(fn [_ req-meta {:keys [requestId reason]}]
+                                  (deliver custom-handler reason)
+                                  ((::mcp/cancel-request req-meta) requestId reason))
+                                :notification])
+                     (rpc/with-middleware
+                       [(fn [handler]
+                          (fn [ctx req-meta params]
+                            (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
+                              (deliver middleware-thread (Thread/currentThread)))
+                            (handler ctx req-meta params)))]))
+        ctx (server/make-session (server/server-info "WS" "1" nil) serde {} dispatch)]
     (try
       (server/add-tool ctx (server/tool "slow" "Slow"
                                         (server/obj-schema nil {} [])
                                         (fn [ex _]
-                                          (.countDown entered)
-                                          (deliver cancelled-reason
-                                                   (deref (mo/req-cancelled-future ex) 3000 ::timeout))
-                                          "done")))
+                                          (let [fut (mo/req-cancelled-future ex)]
+                                            (.thenAccept fut (fn [reason]
+                                                               (deliver callback-thread (Thread/currentThread))
+                                                               (deliver cancelled-reason reason)))
+                                            (.countDown entered)
+                                            (deref cancelled-reason 3000 ::timeout)
+                                            "done"))))
       (let [{:keys [conn decoded send!]} (harness ctx {} {:inbound-executor in-exec})]
         (send! {:jsonrpc "2.0" :id 99 :method "tools/call"
                 :params {:name "slow" :arguments {} :_meta (modern-meta)}})
@@ -240,7 +259,12 @@
         ;; Inbound single-flight mailbox is blocked inside `slow`; cancel must bypass it!
         (send! {:jsonrpc "2.0" :method "notifications/cancelled"
                 :params {:requestId 99 :reason "user stopped"}})
-        (is (= "user stopped" (deref cancelled-reason 2000 ::timeout)))
+        (let [worker (deref middleware-thread 2000 nil)]
+          (is (= {:reason "user stopped" :custom "user stopped" :off-caller? true :same-worker? true}
+                 {:reason (deref cancelled-reason 2000 ::timeout)
+                  :custom (deref custom-handler 2000 ::timeout)
+                  :off-caller? (and (some? worker) (not (identical? caller worker)))
+                  :same-worker? (identical? worker (deref callback-thread 2000 ::timeout))})))
         @((:close! conn))
         ;; Cancelled request response is suppressed.
         (is (= [] (decoded))))
@@ -590,12 +614,19 @@
 (deftest fast-path-io-thread-isolation-test
   (let [in-exec (Executors/newSingleThreadExecutor)
         parse-threads (atom [])
+        reply-dispatch-thread (promise)
         tracking-serde (reify rpc/JSONSerialization
                          (json-serialize [_ v] (encode v))
                          (json-deserialize [_ s]
                            (swap! parse-threads conj (Thread/currentThread))
                            (decode s)))
-        ctx (server/make-session (server/server-info "WS" "1" nil) tracking-serde {})
+        dispatch (server/make-dispatch
+                  [(fn [handler]
+                     (fn [ctx req-meta params]
+                       (when (= :client-resp (get-in req-meta [mcp/operation :method]))
+                         (deliver reply-dispatch-thread (Thread/currentThread)))
+                       (handler ctx req-meta params)))])
+        ctx (server/make-session (server/server-info "WS" "1" nil) tracking-serde {} dispatch)
         caller-thread (Thread/currentThread)]
     (try
       (let [stuck-entered (CountDownLatch. 1)
@@ -652,13 +683,107 @@
                            :params {:name "echo" :arguments {:text "from-b"}}})
               (is (true? (deref echo-done 2000 ::timeout)))
               @((:close! (:conn b)))
-              (let [b-parsed-on-caller? (boolean (some #(identical? caller-thread %) @parse-threads))]
-                ;; Reply to A with a >64 KiB client response while A's inbound mailbox is paused at max-in-flight 1.
-                ((:send! a) {:jsonrpc "2.0" :id (:id roots-req)
-                             :result {:roots [{:uri "file:///repo" :name (apply str (repeat 70000 "r"))}]}})
-                (is (= {:b-parsed-on-caller? false
-                        :a-roots-count 1}
-                       {:b-parsed-on-caller? b-parsed-on-caller?
-                        :a-roots-count (count (deref @roots-fut 2000 []))}))))
+              (let [callback-thread (promise)
+                    large-text (apply str (repeat 70000 "r"))]
+               ;; Unrelated Unicode escapes don't make a large frame a reply candidate.
+                ((:on-text (:conn a)) (str "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"params\":{\"text\":\""
+                                           large-text "\\u0061\"}}"))
+                (let [parsed-on-caller? (boolean (some #(identical? caller-thread %) @parse-threads))]
+                  (.thenAccept ^CompletableFuture @roots-fut (fn [_] (deliver callback-thread (Thread/currentThread))))
+                 ;; Large replies with escaped keys still unblock the paused inbound mailbox.
+                  ((:on-text (:conn a)) (str "{\"jsonrpc\":\"2.0\",\"id\":" (:id roots-req) ",\"\\u0072esult\":"
+                                             (encode {:roots [{:uri "file:///repo" :name large-text}]}) "}"))
+                  (let [worker (deref reply-dispatch-thread 2000 nil)
+                        callback-worker (deref callback-thread 2000 ::timeout)]
+                    (is (= {:ordinary-frames-parsed-on-caller? false :roots-count 1
+                            :off-caller? true :same-worker? true}
+                           {:ordinary-frames-parsed-on-caller? parsed-on-caller?
+                            :roots-count (count (deref @roots-fut 2000 []))
+                            :off-caller? (and (some? worker) (not (identical? caller-thread worker)))
+                            :same-worker? (identical? worker callback-worker)}))))))
             @((:close! (:conn a))))))
       (finally (.shutdownNow in-exec)))))
+
+(deftest idle-inbound-mailbox-only-fast-paths-small-replies-test
+  (doseq [large? [false true]]
+    (testing (if large? "large reply queues" "small reply bypasses a busy shared executor")
+      (let [in-exec (Executors/newSingleThreadExecutor)
+            worker-occupied (promise)
+            release-worker (promise)
+            roots-sent (promise)
+            roots-fut (atom nil)
+            parse-thread (promise)
+            caller (Thread/currentThread)
+            tracking-serde (reify rpc/JSONSerialization
+                             (json-serialize [_ v] (encode v))
+                             (json-deserialize [_ s]
+                               (let [message (decode s)]
+                                 (when (contains? (:result message) :roots)
+                                   (deliver parse-thread (Thread/currentThread)))
+                                 message)))
+            ctx (server/make-session (server/server-info "WS" "1" nil) tracking-serde {})
+            {:keys [conn send!]} (harness ctx {:send-fn (fn [s]
+                                                          (let [message (decode s)]
+                                                            (when (= "roots/list" (:method message))
+                                                              (deliver roots-sent message))))}
+                                          {:inbound-executor in-exec})]
+        (try
+          (add-roots-tool! ctx roots-fut)
+          (initialize-legacy! send!)
+          (send! {:jsonrpc "2.0" :id 2 :method "tools/call" :params {:name "ask-roots" :arguments {}}})
+          (let [request (deref roots-sent 2000 nil)]
+            ;; The mailbox is idle once unrelated work can start on its executor.
+            (.execute in-exec (fn [] (deliver worker-occupied true) (deref release-worker 5000 nil)))
+            (is (true? (deref worker-occupied 2000 nil)))
+            (send! {:jsonrpc "2.0" :id (:id request)
+                    :result {:roots [{:uri "file:///repo" :name (if large? (apply str (repeat 70000 "r")) "repo")}]}})
+            (when large? (deliver release-worker true))
+            (is (= {:roots-count 1 :parsed-on-caller? (not large?)}
+                   {:roots-count (count (deref @roots-fut 2000 []))
+                    :parsed-on-caller? (identical? caller (deref parse-thread 2000 nil))})))
+          (finally
+            (deliver release-worker true)
+            (deref ((:close! conn)) 2000 ::timeout)
+            (.shutdownNow in-exec)))))))
+
+(deftest duplicate-wire-id-does-not-leak-subscription-on-disconnect-test
+  (let [ctx (make-template)
+        slow-started (CountDownLatch. 1)
+        slow-gate (CompletableFuture.)
+        _ (server/add-tool ctx (server/tool "slow" "Slow" (server/obj-schema nil {} [])
+                                            (fn [_ _]
+                                              (.countDown slow-started)
+                                              slow-gate)))
+        {:keys [conn send! decoded]} (harness ctx)]
+    ;; Start an async request with wire id 1, then a subscriptions/listen with the same wire id 1.
+    (send! {:jsonrpc "2.0" :id 1 :method "tools/call"
+            :params {:_meta (modern-meta) :name "slow" :arguments {}}})
+    (is (true? (.await slow-started 2 TimeUnit/SECONDS)))
+    (send! {:jsonrpc "2.0" :id 1 :method "subscriptions/listen"
+            :params {:_meta (modern-meta) :notifications {:toolsListChanged true}}})
+    (let [listeners-while-open (count (server/subscription-listeners ctx))]
+      ;; Finish the first request (id 1); the subscription (also id 1) must stay tracked.
+      (.complete slow-gate "slow-done")
+      ((:on-close conn) 1000 "done")
+      @(:closed conn)
+      (is (= {:listeners-while-open 1
+              :listeners-after-close 0
+              :slow-reply-text "slow-done"}
+             {:listeners-while-open listeners-while-open
+              :listeners-after-close (count (server/subscription-listeners ctx))
+              :slow-reply-text (->> (decoded)
+                                    (filter #(and (= 1 (:id %)) (:result %)))
+                                    first
+                                    :result :content first :text)})))))
+
+(deftest keep-alive-scheduler-removes-cancelled-tasks-test
+  (let [^ScheduledThreadPoolExecutor exec @@#'ws/scheduler
+        before (.size (.getQueue exec))
+        ctx (make-template)]
+    (dotimes [_ 5]
+      (let [{:keys [conn]} (harness ctx {} {:ping-interval-ms 60000 :ping-timeout-ms 120000})]
+        @((:close! conn))))
+    (is (= {:remove-on-cancel? true
+            :queue-delta 0}
+           {:remove-on-cancel? (.getRemoveOnCancelPolicy exec)
+            :queue-delta (- (.size (.getQueue exec)) before)}))))

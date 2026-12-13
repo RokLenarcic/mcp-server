@@ -18,15 +18,18 @@
     (or (instance? Collection v) (and (some? v) (.isArray (class v)))) (map write-value v)
     :else v))
 
-(defn serde [options]
+(defn serde
+  "Creates a data.json serializer. :key-fn decodes keys; :encode-key-fn encodes them."
+  [options]
   (let [value-fn (get options :value-fn (:value-fn json/default-write-options))
-        write-options (-> (merge {:key-fn write-key} options)
-                          (assoc :value-fn (fn preserve-namespaces [k v]
+        write-options (-> (dissoc options :encode-key-fn)
+                          (assoc :key-fn (get options :encode-key-fn write-key)
+                                 :value-fn (fn preserve-namespaces [k v]
                                              (let [value (value-fn k v)]
                                                (if (= value-fn value)
                                                  preserve-namespaces
                                                  (write-value value))))))
-        read-options (merge {:key-fn (common/safe-key-fn)} options)]
+        read-options (merge {:key-fn (common/safe-key-fn)} (dissoc options :encode-key-fn))]
     (reify ser/Serialization
       (serialize [this o] (rpc/json-serialize this o))
       (deserialize [this s] (rpc/json-deserialize this s))

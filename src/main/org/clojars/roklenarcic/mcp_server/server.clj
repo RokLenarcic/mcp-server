@@ -22,8 +22,7 @@
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias map-of ?assoc]]
-            [org.clojars.roklenarcic.mcp-tools :as tools])
-  (:import (java.util.concurrent Executors)))
+            [org.clojars.roklenarcic.mcp-tools :as tools]))
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
@@ -55,8 +54,8 @@
    Returns the session atom."
   [session tool-spec]
   (log/info "Adding tool:" (:name tool-spec))
-  (mcp-headers/validate-tool! tool-spec)
-  (swap! session update-in [mcp/handlers :tools] assoc (:name tool-spec) tool-spec)
+  (let [tool (mcp-headers/validate-tool! tool-spec)]
+    (swap! session update-in [mcp/handlers :tools] assoc (:name tool) tool))
   session)
 
 (defn remove-tool
@@ -121,8 +120,8 @@
    - session: the session atom
    - uri-template: URI template string with placeholders
    - name: programmatic name for the template
-   - description: description of what the template provides
-   - mime-type: MIME type of resources created from this template
+   - description: description of what the template provides, or nil to omit
+   - mime-type: MIME type of resources created from this template, or nil to omit
    - annotations: (optional) MCP Annotations map (:audience, :priority, :lastModified).
    A template with the same name as an existing one replaces it.
 
@@ -141,8 +140,9 @@
    (add-resource-template session uri-template name description mime-type nil))
   ([session uri-template name description mime-type annotations & {:keys [title _meta icons]}]
    (log/info "Adding resource template:" name "for URI template:" uri-template)
-   (let [spec (-> {:uriTemplate uri-template :name name :description description :mimeType mime-type}
-                  (?assoc :annotations annotations :title title :_meta _meta :icons icons))]
+   (let [spec (?assoc {:uriTemplate uri-template :name name}
+                      :description description :mimeType mime-type
+                      :annotations annotations :title title :_meta _meta :icons icons)]
      (swap! session update-in
             [mcp/handlers :resource-templates]
             (fn [templates]
@@ -170,8 +170,8 @@
 
    Parameters:
    - session: the session atom
-   - ref-type: type of reference (e.g., \"resource\", \"prompt\", \"tool\")
-   - ref-name: name of the specific reference
+   - ref-type: \"ref/resource\" or \"ref/prompt\"
+   - ref-name: resource URI or prompt name
    - handler: completion handler function
               (fn [exchange name value context] core/completion-resp).
               context is the optional :context map sent by the client
@@ -282,8 +282,30 @@
        :legacy (assoc-in dispatch [:legacy method] [(l.client/wrap-check-init handler) :request])
        :modern (assoc-in dispatch [:modern method] [(h.modern/wrap-modern-request handler) :request])))))
 
+(def ^:private async-exempt-methods
+  "Control-plane methods kept synchronous by `add-async-to-dispatch` so incoming
+   client responses and cancellation notifications can unblock a saturated
+   bounded executor."
+  #{:client-resp "notifications/cancelled"})
+
+(defn- wrap-table-async
+  [table executor]
+  (into {}
+        (map (fn [[method entry]]
+               [method (if (async-exempt-methods method)
+                         entry
+                         (update entry 0 rpc/wrap-executor executor))]))
+        table))
+
 (defn add-async-to-dispatch
-  "Makes every function in the dispatch table run asynchronously with the provided executor.
+  "Makes handlers in the dispatch table run asynchronously with the provided executor.
+
+   Control-plane methods (`:client-resp` and `\"notifications/cancelled\"`) are left
+   synchronous so incoming client responses and cancellations can always unblock a
+   saturated bounded executor (matching per-handler `CompletableFuture` mode). Keep
+   cancellation callbacks lightweight and use `*Async` with your executor if
+   chaining blocking or heavy work onto `sampling`, `elicitation`, or `list-roots`
+   futures. `\"notifications/progress\"` remains wrapped on `executor`.
 
    WARNING: Prefer staying synchronous until your deployment actually needs async
    dispatch (see doc/async.md and doc/dos-mitigation.md). The 1-arity default
@@ -291,8 +313,9 @@
    - On JDK 21+, it uses `Executors/newVirtualThreadPerTaskExecutor`, which places
      no cap on concurrent handler executions (risking heap, CPU, or downstream
      connection-pool exhaustion under bursts).
-   - On JDK < 21, it falls back to `Executors/newCachedThreadPool`, which spawns
-     unbounded OS threads and can crash the JVM under concurrent load.
+   - On JDK < 21, it falls back to `Executors/newCachedThreadPool` (with daemon
+     threads), which spawns unbounded OS threads and can crash the JVM under
+     concurrent load.
 
    When combined with an async Ring adapter (3-arity) or stdio streams, there is
    no transport-level in-flight request cap. For any untrusted or remote endpoint,
@@ -303,24 +326,20 @@
    - dispatch: the dispatch table to modify
    - executor: (optional) ExecutorService to use; strongly recommended for
      remote or multi-client servers. Defaults to an unbounded virtual-thread
-     executor (JDK 21+) or unbounded cached thread pool (JDK < 21).
-
-   Effectively wraps the dispatch table with wrap-executor middleware.
+     executor (JDK 21+) or unbounded daemon cached thread pool (JDK < 21).
 
    Returns the modified dispatch table."
   ([dispatch]
    (if (util/runtime-vthreads?)
-     (do
-       (log/warn "add-async-to-dispatch 1-arity uses an unbounded virtual-thread executor; pass a bounded executor or enforce concurrency limits for untrusted or remote endpoints")
-       (add-async-to-dispatch
-        dispatch
-        (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-            (.invoke nil (make-array Class 0)))))
-     (do
-       (log/warn "add-async-to-dispatch 1-arity uses an unbounded cached thread pool (Executors/newCachedThreadPool); pass a bounded ExecutorService for untrusted or remote endpoints")
-       (add-async-to-dispatch dispatch (Executors/newCachedThreadPool)))))
+     (log/warn "add-async-to-dispatch 1-arity uses an unbounded virtual-thread executor; pass a bounded executor or enforce concurrency limits for untrusted or remote endpoints")
+     (log/warn "add-async-to-dispatch 1-arity uses an unbounded cached thread pool (Executors/newCachedThreadPool); pass a bounded ExecutorService for untrusted or remote endpoints"))
+   (add-async-to-dispatch dispatch (util/new-daemon-task-executor "mcp-async-")))
   ([dispatch executor]
-   (rpc/with-middleware dispatch [[rpc/wrap-executor executor]])))
+   (if (rpc/dispatch? dispatch)
+     (-> dispatch
+         (update :legacy wrap-table-async executor)
+         (update :modern wrap-table-async executor))
+     (wrap-table-async dispatch executor))))
 
 (defn- normalize-dispatch
   "A plain map dispatch (pre 2026-07-28 API) is used as the legacy table; the
@@ -613,7 +632,7 @@
 (defn prompt
   "Creates a Prompt spec. Required args and optional args are maps of arg_name -> arg_description.
 
-   Handler is (fn [exchange arguments] ... )
+   Pass nil for description to omit it. Handler is (fn [exchange arguments] ... )
 
    Optional keyword arguments (MCP 2025-06-18):
    - :title - human-readable display name; clients SHOULD prefer it over name
@@ -625,8 +644,8 @@
    - :icons - vector of icon maps for display in user interfaces. Each map
      has :src (required), and optionally :mimeType, :sizes, :theme (see server/icon)."
   [name description required-args optional-args handler & {:keys [title _meta icons]}]
-  (-> (map-of name description required-args optional-args handler)
-      (?assoc :title title :_meta _meta :icons icons)))
+  (?assoc (map-of name required-args optional-args handler)
+          :description description :title title :_meta _meta :icons icons))
 
 (defalias str-schema tools/str-schema)
 (defalias num-schema tools/num-schema)

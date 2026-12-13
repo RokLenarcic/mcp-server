@@ -10,9 +10,8 @@
   (:import (java.util.concurrent CompletableFuture)))
 
 (def ^:private warm-queue
-  "Queue of {:target ... :resolve! ...} entries registered by `warm-handler`
-   waiting to be warmed up on the next server start or `warm-up!` call."
-  (atom []))
+  "Pending {:target ... :resolve! ...} entries and the active warmup future."
+  (atom {:entries []}))
 
 (defn- validate-target!
   [target]
@@ -90,37 +89,72 @@
    on demand without duplicate work."
   [target]
   (let [resolve! (make-resolver target)]
-    (swap! warm-queue conj {:target target :resolve! resolve!})
+    (swap! warm-queue update :entries conj {:target target :resolve! resolve!})
     (wrap-resolver resolve!)))
 
-(defn warm-up!
-  "Atomically drains all handlers currently registered via `warm-handler` and
-   resolves them sequentially on a single background daemon thread.
-
-   Returns nil when the queue is empty, or a `CompletableFuture` that completes
-   with nil once all drained handlers have finished warming up. Exceptions from
-   individual handlers are logged and do not stop remaining handlers from
-   warming up."
+(defn- take-warm-batch!
   []
-  (when (seq @warm-queue)
-    (let [[entries _] (swap-vals! warm-queue (constantly []))]
+  ;; Release ownership in the same swap that observes an empty queue.
+  (let [[{:keys [entries]}] (swap-vals! warm-queue
+                                        (fn [{:keys [entries] :as state}]
+                                          (if (seq entries)
+                                            (assoc state :entries [])
+                                            {:entries []})))]
+    entries))
+
+(defn- drain-warm-queue!
+  [entries ^CompletableFuture fut]
+  (try
+    (let [start-ns (System/nanoTime)]
+      (log/debug "Warming up" (count entries) "queued handler(s)")
+      (loop [batch entries
+             warmed 0]
+        (if (seq batch)
+          (do
+            (doseq [{:keys [target resolve!]} batch]
+              (try
+                (resolve!)
+                (catch Throwable t
+                  (log/error t "Failed to warm up handler:" target))))
+            (recur (take-warm-batch!) (+ warmed (count batch))))
+          (let [elapsed-ms (/ (- (System/nanoTime) start-ns) 1e6)]
+            (log/debugf "Finished warming up %d handler(s) in %.1f ms" warmed elapsed-ms)))))
+    (finally
+      (swap! warm-queue (fn [state]
+                          (if (identical? (:future state) fut)
+                            (dissoc state :future)
+                            state)))
+      (.complete fut nil))))
+
+(defn warm-up!
+  "Resolves queued `warm-handler`s sequentially on a single background daemon
+   thread. The thread drains new registrations until the queue is empty,
+   including handlers registered while loading a target namespace.
+
+   Returns nil when no handlers are queued, or a `CompletableFuture` that
+   completes with nil once the warmup finishes. If there is already a warmup
+   thread and more handlers are queued, the future waits for that run. Exceptions
+   from individual handlers are logged and do not stop warmup."
+  []
+  (when (seq (:entries @warm-queue))
+    (let [fut (CompletableFuture.)
+          [{:keys [entries future]}] (swap-vals! warm-queue
+                                                 (fn [{:keys [entries future] :as state}]
+                                                   (if (and (seq entries) (nil? future))
+                                                     {:entries [] :future fut}
+                                                     state)))]
       (when (seq entries)
-        (let [fut (CompletableFuture.)
-              n (count entries)
-              runner (bound-fn []
-                       (let [start-ns (System/nanoTime)]
-                         (log/debug "Warming up" n "handler(s)")
-                         (try
-                           (doseq [{:keys [target resolve!]} entries]
-                             (try
-                               (resolve!)
-                               (catch Throwable t
-                                 (log/error t "Failed to warm up handler:" target))))
-                           (let [elapsed-ms (/ (- (System/nanoTime) start-ns) 1e6)]
-                             (log/debugf "Finished warming up %d handler(s) in %.1f ms" n elapsed-ms))
-                           (finally
-                             (.complete fut nil)))))]
-          (doto (Thread. ^Runnable runner "mcp-server-warmup")
-            (.setDaemon true)
-            (.start))
-          fut)))))
+        (if future
+          (.copy ^CompletableFuture future)
+          (do
+            (try
+              (let [runner (bound-fn [] (drain-warm-queue! entries fut))]
+                (doto (Thread. ^Runnable runner "mcp-server-warmup")
+                  (.setDaemon true)
+                  (.start)))
+              (catch Throwable t
+                (swap! warm-queue (fn [state]
+                                    {:entries (into entries (:entries state))}))
+                (.completeExceptionally fut t)
+                (throw t)))
+            (.copy fut)))))))

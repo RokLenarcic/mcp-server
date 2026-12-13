@@ -1,5 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-subscriptions-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
@@ -33,8 +33,8 @@
 
 (defn- stale-registry [snapshot]
   (let [reg (subscriptions/registry)]
-    (doseq [[i listener] (map-indexed vector snapshot)]
-      (#'subscriptions/index-add-locked! reg i listener))
+    (run! (fn [[i listener]] (#'subscriptions/index-add-locked! reg i listener))
+          (map-indexed vector snapshot))
     reg))
 
 (deftest failed-delivery-test
@@ -108,6 +108,17 @@
              {:admitted? (instance? CompletableFuture done)
               :uris (get-in (rpc/json-deserialize (::mcp/serde @ctx) (first @sent))
                             [:params :notifications :resourceSubscriptions])})))
+    (testing "non-sequential or non-string resourceSubscriptions is rejected with -32602"
+      (let [before (count @sent)]
+        (are [bad-uris] (= (c/invalid-params nil "Subscription resourceSubscriptions must be an array of strings")
+                           (invoke {:resourceSubscriptions bad-uris}))
+          "file:///a"
+          123
+          {:uri "file:///a"}
+          false
+          ["file:///a" 123]
+          [nil])
+        (is (= before (count @sent)))))
     (server/stop-subscriptions ctx)))
 
 (deftest opening-shutdown-race-test
@@ -250,7 +261,7 @@
           sent (atom [])
           mb (mailbox/create {:write-fn #(swap! sent conj %)})]
       (mailbox/abort! mb nil)
-      (let [done (subscriptions/listen ctx {::mcp/request-id 7 ::mcp/outbound-mailbox {:mailbox mb :batch? true}}
+      (let [done (subscriptions/listen ctx {::mcp/request-id 7 ::mcp/outbound-mailbox mb ::mcp/outbound-batch? true}
                                        {:notifications {:toolsListChanged true}})]
         (is (= {:result nil :listeners [] :sent []}
                {:result (deref done 1000 ::timeout)
@@ -422,6 +433,41 @@
               :remaining-before-stop remaining
               :counts (update-vals sent #(count @%))})))))
 
+(deftest throwing-eligibility-skips-only-one-delivery-test
+  (doseq [trigger [:explicit :watch]]
+    (testing (name trigger)
+      (let [failed-id (atom nil)
+            received (atom [])
+            watched-tools (atom nil)
+            ctx (context {mcp/can-receive-event?
+                          (fn [{:keys [subscription-id]} _]
+                            ;; Fail the first check regardless of registry iteration order.
+                            (when (compare-and-set! failed-id nil subscription-id)
+                              (throw (ex-info "Eligibility check unavailable" {})))
+                            :allow)})]
+        (try
+          (run! (fn [id]
+                  (modern-listen ctx {::mcp/request-id id ::mcp/send-to-client (fn [_] (swap! received conj id))}
+                                 {:toolsListChanged true}))
+                [1 2])
+          (reset! received []) ; Drop the acknowledgement frames.
+          (add-watch ctx ::observe-tools (fn [_ _ _ new]
+                                           (reset! watched-tools (set (keys (get-in new [::mcp/handlers :tools]))))))
+          (case trigger
+            :explicit (server/notify-tools-list-changed ctx)
+            :watch (server/add-tool ctx (server/tool "new" "d" (server/obj-schema nil {} []) (fn [_ _] "ok"))))
+          (let [first-event (first (reset-vals! received []))]
+            (server/notify-tools-list-changed ctx)
+            (is (= {:first-event [(if (= @failed-id 1) 2 1)]
+                    :next-event [1 2]
+                    :watched-tools (when (= trigger :watch) #{"t" "new"})}
+                   {:first-event first-event
+                    :next-event (sort @received)
+                    :watched-tools @watched-tools})))
+          (finally
+            (remove-watch ctx ::observe-tools)
+            (server/stop-subscriptions ctx)))))))
+
 (deftest proactive-revocation-and-bus-ingress-test
   (let [ctx (context {mcp/auto-notify-list-changes? false
                       ::mcp/handlers {:tools {"t" {}} :prompts {"p" {}}}})
@@ -509,12 +555,12 @@
         cancel-1 (CompletableFuture.)
         cancel-2 (CompletableFuture.)
         done-1 (subscriptions/listen ctx {::mcp/request-id "sub-1"
-                                          ::mcp/outbound-mailbox {:mailbox mb :batch? false}
+                                          ::mcp/outbound-mailbox mb
                                           ::mcp/cancelled-future cancel-1}
                                      {:notifications {:toolsListChanged true
                                                       :resourceSubscriptions ["file:///shared"]}})
         done-2 (subscriptions/listen ctx {::mcp/request-id "sub-2"
-                                          ::mcp/outbound-mailbox {:mailbox mb :batch? false}
+                                          ::mcp/outbound-mailbox mb
                                           ::mcp/cancelled-future cancel-2}
                                      {:notifications {:toolsListChanged true
                                                       :resourceSubscriptions ["file:///shared"]}})]
@@ -579,7 +625,8 @@
                                  (let [cb (first (reset-vals! in-flight-cb nil))]
                                    (cb))))
                   done (subscriptions/listen ctx {::mcp/request-id sub-id
-                                                  ::mcp/outbound-mailbox {:mailbox mb :batch? true}}
+                                                  ::mcp/outbound-mailbox mb
+                                                  ::mcp/outbound-batch? true}
                                              {:notifications {:toolsListChanged true
                                                               :resourceSubscriptions ["file:///a" "file:///b"]}})]
               {:ctx ctx :reg reg :batches batches :drain-all! drain-all! :done done}))]
@@ -625,10 +672,12 @@
                                                   (swap! healthy-sent into payload)))
                                     :rethrow-sync-errors? true})
         broken-done (subscriptions/listen ctx {::mcp/request-id "broken"
-                                               ::mcp/outbound-mailbox {:mailbox broken-mb :batch? true}}
+                                               ::mcp/outbound-mailbox broken-mb
+                                               ::mcp/outbound-batch? true}
                                           {:notifications {:toolsListChanged true}})
         healthy-done (subscriptions/listen ctx {::mcp/request-id "healthy"
-                                                ::mcp/outbound-mailbox {:mailbox healthy-mb :batch? true}}
+                                                ::mcp/outbound-mailbox healthy-mb
+                                                ::mcp/outbound-batch? true}
                                            {:notifications {:toolsListChanged true}})]
     (server/notify-tools-list-changed ctx)
     (server/add-tool ctx (server/tool "t2" "d" (server/obj-schema nil {} []) (fn [_ _] "ok")))
@@ -738,7 +787,7 @@
                        (let [cb (first (reset-vals! in-flight-cb nil))]
                          (cb))))
         done (subscriptions/listen ctx {::mcp/request-id "evict"
-                                        ::mcp/outbound-mailbox {:mailbox mb :batch? false}}
+                                        ::mcp/outbound-mailbox mb}
                                    {:notifications {:toolsListChanged true
                                                     :resourceSubscriptions ["file:///secret" "file:///public"]}})]
     ;; Ack is held in flight; queue events then revoke before they are pulled.
@@ -778,7 +827,8 @@
                                                   (succeed))))
                             :buffer-size 8})
         done (subscriptions/listen ctx {::mcp/request-id "ser-fail"
-                                        ::mcp/outbound-mailbox {:mailbox mb :batch? true}}
+                                        ::mcp/outbound-mailbox mb
+                                        ::mcp/outbound-batch? true}
                                    {:notifications {:toolsListChanged true}})]
     ;; Ack is held in flight; enqueue one notification and begin draining close.
     (subscriptions/notify-list-changed reg :tools)
