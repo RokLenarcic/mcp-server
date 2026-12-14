@@ -5,10 +5,10 @@
     "build": "shadow-cljs release melody && node inline.mjs"
   },
   "dependencies": {
-    "@cfworker/json-schema": "4.1.6",
+    "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/ext-apps": "2.0.4"
   },
   "devDependencies": {
-    "shadow-cljs": "3.5.14"
+    "shadow-cljs": "3.6.0"
   }
 }

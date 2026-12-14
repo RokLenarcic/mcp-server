@@ -54,7 +54,7 @@ First, choose a JSON serializer and add it to your dependencies. This example us
 
 ```clojure
 ;; Add to deps.edn
-com.cnuernber/charred {:mvn/version "1.037"}
+com.cnuernber/charred {:mvn/version "1.044"}
 ```
 
 Here's a complete weather service over STDIO:

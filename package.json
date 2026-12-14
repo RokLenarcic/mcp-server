@@ -8,6 +8,6 @@
     "@modelcontextprotocol/ext-apps": "2.0.4"
   },
   "devDependencies": {
-    "shadow-cljs": "3.5.14"
+    "shadow-cljs": "3.6.0"
   }
 }

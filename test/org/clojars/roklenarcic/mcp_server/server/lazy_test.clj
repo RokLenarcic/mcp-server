@@ -316,6 +316,13 @@
         (.close stdin)
         (deref server-fut 5000 nil)))))
 
+(defn- assert-warm-queue-drained [session ^CountDownLatch ran]
+  (is (.await ran 5 TimeUnit/SECONDS) "the transport triggered warmup")
+  ;; The handler signals before the worker finishes draining the queue.
+  (when-let [^CompletableFuture warmup (lazy/start-warmup! session)]
+    (.get warmup 5 TimeUnit/SECONDS))
+  (is (nil? (lazy/start-warmup! session))))
+
 (deftest other-transports-drain-warm-queue-test
   (testing "invalid http/ring-handler does not drain warm queue"
     (let [ran (CountDownLatch. 1)
@@ -325,16 +332,14 @@
                    (http/ring-handler session {:legacy-sessions nil})))
       (is (= 1 (.getCount ran)))
       (http/ring-handler session)
-      (is (.await ran 5 TimeUnit/SECONDS))
-      (is (nil? (lazy/start-warmup! session)))))
+      (assert-warm-queue-drained session ran)))
 
   (testing "websocket.ring/ring-handler drains warm queue"
     (let [ran (CountDownLatch. 1)
           session (make-test-server {:tools [(tool-spec "t" (server/lazy-handler
                                                              (fn [] (.countDown ran) (fn [_ _] :ok))))]})]
       (ws-ring/ring-handler session {})
-      (is (.await ran 5 TimeUnit/SECONDS))
-      (is (nil? (lazy/start-warmup! session)))))
+      (assert-warm-queue-drained session ran)))
 
   (testing "standalone websocket/connect drains warm queue"
     (let [ran (CountDownLatch. 1)
@@ -342,7 +347,6 @@
                                                              (fn [] (.countDown ran) (fn [_ _] :ok))))]})
           conn (ws/connect session {:send-fn (fn [_])} {})]
       (try
-        (is (.await ran 5 TimeUnit/SECONDS))
-        (is (nil? (lazy/start-warmup! session)))
+        (assert-warm-queue-drained session ran)
         (finally
           ((:close! conn)))))))
