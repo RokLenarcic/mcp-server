@@ -8,9 +8,10 @@
    cheshire.core/generate-string only: parse-string-strict takes no options, so
    simple identifier keys are parsed as keywords and other keys remain strings."
   [options]
-  (let [key-fn (common/safe-key-fn)]
+  (let [key-fn (common/safe-key-fn)
+        parse-fn #(json/parse-string-strict % key-fn)]
     (reify ser/Serializer
       (serialize [_ o]
         (json/generate-string o options))
       (deserialize [_ s]
-        (common/read-json #(json/parse-string-strict % key-fn) s)))))
+        (common/read-json parse-fn s)))))

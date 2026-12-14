@@ -8,12 +8,12 @@
   (if (= 'org.clojure/data.json (json/get-provider))
     ((requiring-resolve 'org.clojars.roklenarcic.mcp-server.json.clj-data/serde) opts)
     (let [read-opts (merge {:key-fn (common/safe-key-fn)} opts)
-          write-opts (dissoc opts :key-fn)]
+          write-opts (dissoc opts :key-fn)
+          parse-fn (fn [text]
+                     (let [value (json/read-str text read-opts)]
+                       ;; The Cheshire provider lazily parses top-level arrays.
+                       (if (seq? value) (vec value) value)))]
       (reify ser/Serializer
         (serialize [_ o] (json/write-str o write-opts))
         (deserialize [_ s]
-          (common/read-json (fn [text]
-                              (let [value (json/read-str text read-opts)]
-                                ;; The Cheshire provider lazily parses top-level arrays.
-                                (if (seq? value) (vec value) value)))
-                            s))))))
+          (common/read-json parse-fn s))))))

@@ -101,8 +101,7 @@
                        (.schemaRegistryConfig ^SchemaRegistry$Builder builder pointer-config)))]
      (common/validator
       (fn [schema]
-        ;; Keep NetworkNT's reference caches scoped to the compiled schema so
-        ;; they go away when that schema is evicted from the bounded cache.
+        ;; Keep NetworkNT's reference caches scoped to the prepared schema.
         (let [registry (SchemaRegistry/withDialects dialects configure)
               schema-node (clj->json-node schema)
               dialect-node (.get schema-node "$schema")

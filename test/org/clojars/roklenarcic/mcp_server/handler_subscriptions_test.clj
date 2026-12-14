@@ -13,7 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
-           (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)))
+           (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch Executor Executors TimeUnit)))
 
 (defn- context
   ([] (context {}))
@@ -873,3 +873,162 @@
              {:done? (.isDone ^CompletableFuture done)
               :failure-cause (:cause failure)
               :listeners (subscriptions/listeners reg)})))))
+
+(deftest adaptive-bucket-promotion-and-cleanup-test
+  (let [ctx (context)
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
+        reg (::mcp/subscriptions @ctx)
+        sent (atom {})
+        open (fn [id]
+               (subscriptions/listen ctx {::mcp/request-id id
+                                          ::mcp/send-to-client #(swap! sent update id (fnil conj []) %)}
+                                     {:notifications {:toolsListChanged true
+                                                      :resourceSubscriptions ["file:///doc"]}}))
+        done-1 (open 1)
+        l1 (first (subscriptions/listeners reg))
+        single-list-bucket (.get ^ConcurrentHashMap (:by-list-kind reg) :tools)
+        single-uri-bucket (.get ^ConcurrentHashMap (:by-uri reg) "file:///doc")
+        done-2 (open 2)
+        l2 (first (remove #(identical? l1 %) (subscriptions/listeners reg)))
+        multi-list-bucket (.get ^ConcurrentHashMap (:by-list-kind reg) :tools)
+        multi-uri-bucket (.get ^ConcurrentHashMap (:by-uri reg) "file:///doc")
+        promoted-sizes [(.size ^ConcurrentHashMap multi-list-bucket)
+                        (.size ^ConcurrentHashMap multi-uri-bucket)]]
+    (subscriptions/notify-list-changed reg :tools)
+    (subscriptions/notify-resource-updated reg "file:///doc")
+    (subscriptions/close-listener! reg l1)
+    (let [after-l1-list-size (.size ^ConcurrentHashMap (.get ^ConcurrentHashMap (:by-list-kind reg) :tools))
+          after-l1-uri-size (.size ^ConcurrentHashMap (.get ^ConcurrentHashMap (:by-uri reg) "file:///doc"))]
+      (subscriptions/notify-resource-updated reg "file:///doc")
+      (subscriptions/close-listener! reg l2)
+      (let [empty-counts {:entries (.size ^ConcurrentHashMap (:entries reg))
+                          :by-list-kind (.size ^ConcurrentHashMap (:by-list-kind reg))
+                          :by-uri (.size ^ConcurrentHashMap (:by-uri reg))}
+            done-3 (open 3)
+            reopened-single? (not (instance? ConcurrentHashMap
+                                             (.get ^ConcurrentHashMap (:by-uri reg) "file:///doc")))]
+        (subscriptions/close-all reg)
+        (is (= {:single-is-listener? [true true]
+                :promoted-to-chm? [true true]
+                :promoted-sizes [2 2]
+                :after-l1-sizes [1 1]
+                :empty-counts {:entries 0 :by-list-kind 0 :by-uri 0}
+                :reopened-single? true
+                :after-close-all-counts {:entries 0 :by-list-kind 0 :by-uri 0}
+                :done-ids [1 2 3]
+                :counts {1 3 2 4 3 1}}
+               {:single-is-listener? [(identical? l1 single-list-bucket)
+                                      (identical? l1 single-uri-bucket)]
+                :promoted-to-chm? [(instance? ConcurrentHashMap multi-list-bucket)
+                                   (instance? ConcurrentHashMap multi-uri-bucket)]
+                :promoted-sizes promoted-sizes
+                :after-l1-sizes [after-l1-list-size after-l1-uri-size]
+                :empty-counts empty-counts
+                :reopened-single? reopened-single?
+                :after-close-all-counts {:entries (.size ^ConcurrentHashMap (:entries reg))
+                                         :by-list-kind (.size ^ConcurrentHashMap (:by-list-kind reg))
+                                         :by-uri (.size ^ConcurrentHashMap (:by-uri reg))}
+                :done-ids (mapv #(get-in (deref % 1000 ::timeout) [:_meta era/meta-subscription-id])
+                                [done-1 done-2 done-3])
+                :counts (update-vals @sent count)}))))))
+
+(deftest multi-listener-bucket-mutation-during-traversal-test
+  (let [ctx (context)
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
+        serde (:serde @ctx)
+        reg (::mcp/subscriptions @ctx)
+        received (atom [])
+        ids (range 60)
+        futs (into {}
+                   (map (fn [id]
+                          [id (subscriptions/listen
+                               ctx
+                               {::mcp/request-id id
+                                ::mcp/send-to-client (fn [msg]
+                                                       (when (= "notifications/resources/updated"
+                                                                (:method (ser/deserialize serde msg)))
+                                                         (swap! received conj id)))}
+                               {:notifications {:resourceSubscriptions ["file:///shared"]}})]))
+                   ids)]
+    ;; Mutate the ConcurrentHashMap bucket while iterating via unsubscribe-uri.
+    (subscriptions/unsubscribe-uri reg #(even? (:subscription-id %)) "file:///shared")
+    (subscriptions/notify-resource-updated reg "file:///shared")
+    (let [after-unsub (set @received)
+          _ (reset! received [])]
+      ;; Mutate the ConcurrentHashMap bucket during fan-out via :unsubscribe and :close.
+      (subscriptions/notify-resource-updated
+       reg "file:///shared"
+       {:can-receive-event? (fn [{:keys [subscription-id]} _]
+                              (cond
+                                (zero? (mod subscription-id 5)) :close
+                                (zero? (mod subscription-id 3)) :unsubscribe
+                                :else :allow))})
+      (let [after-filter (set @received)
+            _ (reset! received [])]
+        (subscriptions/notify-resource-updated reg "file:///shared")
+        (let [after-second (set @received)
+              closed-ids (set (keep (fn [[id ^CompletableFuture fut]]
+                                      (when (.isDone fut) id))
+                                    futs))
+              expected-odd (set (filter odd? ids))
+              expected-closed (set (filter #(zero? (mod % 5)) expected-odd))
+              expected-remaining (set (remove #(or (zero? (mod % 5)) (zero? (mod % 3))) expected-odd))]
+          (subscriptions/close-all reg)
+          (is (= {:after-unsub expected-odd
+                  :after-filter expected-remaining
+                  :after-second expected-remaining
+                  :closed-ids expected-closed
+                  :remaining-after-close-all {:entries 0 :by-uri 0}}
+                 {:after-unsub after-unsub
+                  :after-filter after-filter
+                  :after-second after-second
+                  :closed-ids closed-ids
+                  :remaining-after-close-all {:entries (.size ^ConcurrentHashMap (:entries reg))
+                                              :by-uri (.size ^ConcurrentHashMap (:by-uri reg))}})))))))
+
+(deftest pull-fn-reused-across-notifications-and-reschedules-test
+  (let [ctx (context)
+        _ (server/add-resource ctx (server/resource-spec "file:///r" "r" (constantly "x")))
+        reg (::mcp/subscriptions @ctx)
+        offered (atom [])
+        written (atom [])
+        in-flight-cb (atom nil)
+        mb (mailbox/create {:write-async-fn (fn [item succeed _]
+                                              (swap! offered conj item)
+                                              (let [payload (if (fn? item) (item) item)]
+                                                (if (some? payload)
+                                                  (do (swap! written conj payload)
+                                                      (reset! in-flight-cb succeed))
+                                                  (succeed))))
+                            :buffer-size 16})
+        drain-all! (fn []
+                     (while @in-flight-cb
+                       (let [cb (first (reset-vals! in-flight-cb nil))]
+                         (cb))))
+        done (subscriptions/listen ctx {::mcp/request-id "reuse"
+                                        ::mcp/outbound-mailbox mb}
+                                   {:notifications {:toolsListChanged true
+                                                    :resourceSubscriptions ["file:///a" "file:///b"]}})
+        listener (first (subscriptions/listeners reg))
+        pull-fn (:pull-fn listener)]
+    ;; Queue multiple distinct events while ack is in flight so :batch? false self-reschedules.
+    (subscriptions/notify-resource-updated reg "file:///a")
+    (subscriptions/notify-resource-updated reg "file:///b")
+    (subscriptions/notify-list-changed reg :tools)
+    (drain-all!)
+    ;; Trigger another notification after going idle.
+    (subscriptions/notify-resource-updated reg "file:///a")
+    (drain-all!)
+    (subscriptions/close-all reg)
+    (is (= {:done {:_meta {era/meta-subscription-id "reuse"}}
+            :ticket-count 5
+            :all-identical-pull-fn? true
+            :methods ["notifications/subscriptions/acknowledged"
+                      "notifications/resources/updated"
+                      "notifications/resources/updated"
+                      "notifications/tools/list_changed"
+                      "notifications/resources/updated"]}
+           {:done (deref done 1000 ::timeout)
+            :ticket-count (count @offered)
+            :all-identical-pull-fn? (every? #(identical? pull-fn %) @offered)
+            :methods (mapv :method (decode-methods ctx @written))}))))

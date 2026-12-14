@@ -30,8 +30,8 @@
   (:import (java.io Closeable IOException OutputStream)
            (java.security SecureRandom)
            (java.util ArrayList Base64 Iterator Map$Entry)
-           (java.util.concurrent CompletableFuture ConcurrentHashMap LinkedBlockingDeque)
-           (java.util.concurrent.atomic AtomicBoolean AtomicLong)
+           (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch LinkedBlockingDeque)
+           (java.util.concurrent.atomic AtomicBoolean AtomicLong AtomicReference)
            (java.util.concurrent.locks ReentrantLock)
            (java.util.function BiConsumer)
            (org.clojars.roklenarcic.mcp_server.legacy.server.sse StreamableSession)))
@@ -156,13 +156,84 @@
                         {option v}))))
     (long v)))
 
+(defn- run-sweep-with-latch!
+  [^ConcurrentHashMap storage ^AtomicReference cleanup-state ^CountDownLatch latch
+   now-ns idle-timeout-ns init-timeout-ns]
+  (try
+    (evict-expired-entries! storage (long now-ns) idle-timeout-ns init-timeout-ns)
+    (finally
+      (try
+        (.set cleanup-state (mono-ns))
+        (finally
+          (.countDown latch))))))
+
+(defn- maybe-cleanup!
+  [^ConcurrentHashMap storage ^AtomicReference cleanup-state cleanup-interval-ns
+   idle-timeout-ns init-timeout-ns]
+  (when (or idle-timeout-ns init-timeout-ns)
+    (let [interval-ns (long cleanup-interval-ns)]
+      (loop []
+        (let [s (.get cleanup-state)]
+          (if (instance? CountDownLatch s)
+            s
+            (let [now-ns (mono-ns)]
+              (when (>= (unchecked-subtract now-ns (long s)) interval-ns)
+                (let [latch (CountDownLatch. 1)]
+                  (if (.compareAndSet cleanup-state s latch)
+                    (run-sweep-with-latch! storage cleanup-state latch now-ns idle-timeout-ns init-timeout-ns)
+                    (recur)))))))))))
+
+(defn- run-explicit-cleanup!
+  [^ConcurrentHashMap storage ^AtomicReference cleanup-state idle-timeout-ns init-timeout-ns]
+  (loop []
+    (let [s (.get cleanup-state)]
+      (if (instance? CountDownLatch s)
+        (evict-expired-entries! storage (mono-ns) idle-timeout-ns init-timeout-ns)
+        (let [latch (CountDownLatch. 1)]
+          (if (.compareAndSet cleanup-state s latch)
+            (run-sweep-with-latch! storage cleanup-state latch (mono-ns) idle-timeout-ns init-timeout-ns)
+            (recur)))))))
+
+(defn- replace-existing-session!
+  [^ConcurrentHashMap storage session-id ss]
+  (and (.containsKey storage session-id)
+       (some? (.replace storage session-id (SessionEntry. ss (AtomicLong. (mono-ns)))))))
+
+(defn- try-insert-session!
+  [^ConcurrentHashMap storage ^ReentrantLock insert-lock max-sessions session-id ss]
+  (if-not max-sessions
+    (do (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns))))
+        true)
+    (do (.lock insert-lock)
+        (try
+          (let [replacing? (.containsKey storage session-id)
+                full? (and (not replacing?) (>= (.size storage) (long max-sessions)))]
+            (if full?
+              false
+              (do (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns))))
+                  true)))
+          (finally
+            (.unlock insert-lock))))))
+
+(defn- insert-session!
+  [^ConcurrentHashMap storage ^ReentrantLock insert-lock ^AtomicReference cleanup-state
+   max-sessions session-id ss ^CountDownLatch in-flight]
+  (or (try-insert-session! storage insert-lock max-sessions session-id ss)
+      (let [latch (or in-flight
+                      (let [s (.get cleanup-state)]
+                        (when (instance? CountDownLatch s) s)))]
+        (if latch
+          (do (.await ^CountDownLatch latch)
+              (try-insert-session! storage insert-lock max-sessions session-id ss))
+          false))))
+
 (defrecord MemorySessionStore [^ConcurrentHashMap storage
                                ^ReentrantLock insert-lock
                                max-sessions
                                idle-timeout-ns
                                init-timeout-ns
                                ^long cleanup-interval-ns
-                               ^AtomicLong last-cleanup-ns]
+                               ^AtomicReference cleanup-state]
   Sessions
   (get-session [_ session-id]
     (when-let [^SessionEntry entry (.get storage session-id)]
@@ -180,31 +251,22 @@
   (add-session [_ ss]
     (let [session-id (::mcp/id @(:session ss))]
       (assert session-id "session must have ::mcp/id set before being added")
-      (let [[evicted full?]
-            (do (.lock insert-lock)
-                (try
-                  (let [now-ns (mono-ns)
-                        replacing? (.containsKey storage session-id)
-                        evicted (when (and (not replacing?)
-                                           (or idle-timeout-ns init-timeout-ns)
-                                           (>= (unchecked-subtract now-ns (.get last-cleanup-ns))
-                                               cleanup-interval-ns))
-                                  (.set last-cleanup-ns now-ns)
-                                  (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
-                        full? (and (not replacing?) max-sessions
-                                   (>= (.size storage) (long max-sessions)))]
-                    (when-not full?
-                      (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns)))))
-                    [evicted full?])
-                  (finally
-                    (.unlock insert-lock))))]
-        (when evicted
-          (teardown-evicted! evicted))
-        (when full?
-          (throw (ex-info "Legacy session store is full"
-                          {:type ::session-store-full :limit max-sessions})))
-        (log/debug "Session registered:" session-id)
-        ss)))
+      (when-not (replace-existing-session! storage session-id ss)
+        (let [sweep-res (maybe-cleanup! storage cleanup-state cleanup-interval-ns
+                                        idle-timeout-ns init-timeout-ns)
+              evicted (when (instance? ArrayList sweep-res) sweep-res)
+              in-flight (when (instance? CountDownLatch sweep-res) sweep-res)
+              inserted? (try
+                          (insert-session! storage insert-lock cleanup-state max-sessions
+                                           session-id ss in-flight)
+                          (finally
+                            (when evicted
+                              (teardown-evicted! evicted))))]
+          (when-not inserted?
+            (throw (ex-info "Legacy session store is full"
+                            {:type ::session-store-full :limit max-sessions})))))
+      (log/debug "Session registered:" session-id)
+      ss))
   (all-sessions [_]
     (if (or idle-timeout-ns init-timeout-ns)
       (let [now-ns (mono-ns)
@@ -225,14 +287,8 @@
   CleanableSessions
   (cleanup-sessions! [_]
     (if (or idle-timeout-ns init-timeout-ns)
-      (let [evicted (do (.lock insert-lock)
-                        (try
-                          (let [now-ns (mono-ns)]
-                            (.set last-cleanup-ns now-ns)
-                            (evict-expired-entries! storage now-ns idle-timeout-ns init-timeout-ns))
-                          (finally
-                            (.unlock insert-lock))))]
-        (teardown-evicted! evicted))
+      (teardown-evicted!
+       (run-explicit-cleanup! storage cleanup-state idle-timeout-ns init-timeout-ns))
       0)))
 
 (defn memory-sessions-store
@@ -272,7 +328,7 @@
                            (when idle-timeout-ms (ms->ns idle-timeout-ms))
                            (when init-timeout-ms (ms->ns init-timeout-ms))
                            (if cleanup-interval-ms (ms->ns cleanup-interval-ms) 0)
-                           (AtomicLong. (mono-ns))))))
+                           (AtomicReference. (mono-ns))))))
 
 (defn protocol-version-ok?
   "Accept the request when MCP-Protocol-Version is absent or matches a
@@ -316,6 +372,7 @@
                                   ::mcp/prefer-sse? ::mcp/max-request-body-bytes
                                   ::mcp/sse-keep-alive-ms ::mcp/sse-buffer-size ::mcp/sse-executor
                                   ::mcp/register-cancel
+                                  ::mcp/wire-server-info
                                   ::mcp/subscriptions ::mcp/warmup
                                   :subscriptions? :max-subscription-listeners :max-subscription-uris
                                   :on-subscribe :can-receive-event? :auto-notify-list-changes?)))]

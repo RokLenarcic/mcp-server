@@ -149,7 +149,8 @@ implementation of its `SchemaValidator` protocol as `:params-validator`:
 
 (def greet-validator
   (reify schema/SchemaValidator
-    (-validate [_ _input-schema {:keys [name]}]
+    (-prepare [_ input-schema] input-schema)
+    (-validate [_ _prepared-schema {:keys [name]}]
       (when-not (string? name)
         ["name must be a string"]))))
 
@@ -157,7 +158,8 @@ implementation of its `SchemaValidator` protocol as `:params-validator`:
                {:tools [greet-tool] :params-validator greet-validator})
 ```
 
-`-validate` takes the tool's input schema and arguments as CLJS maps. Return
+`-prepare` takes the tool's input schema as a CLJS map and returns a value to
+reuse for that tool. `-validate` takes that value and the arguments map. Return
 `nil` on success or a sequence of error strings to reject the request before
 the handler runs. The validator doesn't change the arguments, and output
 schemas are advertised but not checked. Melody demonstrates a general adapter

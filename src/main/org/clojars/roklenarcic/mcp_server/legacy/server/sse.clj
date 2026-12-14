@@ -266,6 +266,10 @@
       (let [[streams] (swap-vals! (:post-streams ss) dissoc os)]
         (get streams os)))))
 
+(def ^:private ^"[B" sse-id-prefix-bytes (.getBytes "id: " StandardCharsets/UTF_8))
+(def ^:private ^"[B" sse-data-sep-bytes (.getBytes "\ndata: " StandardCharsets/UTF_8))
+(def ^:private ^"[B" sse-frame-suffix-bytes (.getBytes "\n\n" StandardCharsets/UTF_8))
+
 (defn- write-event
   "Writes a single SSE frame to `os` as UTF-8 bytes in a single
   `OutputStream.write(byte[])` call.
@@ -275,8 +279,25 @@
   IOException surfaces immediately and the partition between attempted
   and not-yet-attempted events in `write-responses` is exact."
   [^OutputStream os [event-id _ msg]]
-  (.write os (.getBytes (str "id: " event-id "\ndata: " msg "\n\n")
-                        StandardCharsets/UTF_8)))
+  (let [^String id-str (str event-id)
+        ^String msg-str (if (string? msg) msg (str msg))
+        ^bytes id-bytes (.getBytes id-str StandardCharsets/UTF_8)
+        ^bytes msg-bytes (.getBytes msg-str StandardCharsets/UTF_8)
+        prefix-len (alength sse-id-prefix-bytes)
+        id-len (alength id-bytes)
+        sep-len (alength sse-data-sep-bytes)
+        msg-len (alength msg-bytes)
+        suffix-len (alength sse-frame-suffix-bytes)
+        o2 (+ prefix-len id-len)
+        o3 (+ o2 sep-len)
+        o4 (+ o3 msg-len)
+        ^bytes frame (byte-array (+ o4 suffix-len))]
+    (System/arraycopy sse-id-prefix-bytes 0 frame 0 prefix-len)
+    (System/arraycopy id-bytes 0 frame prefix-len id-len)
+    (System/arraycopy sse-data-sep-bytes 0 frame o2 sep-len)
+    (System/arraycopy msg-bytes 0 frame o3 msg-len)
+    (System/arraycopy sse-frame-suffix-bytes 0 frame o4 suffix-len)
+    (.write os frame)))
 
 (defn- recover-failed-batch!
   [^StreamableSession ss ^LinkedBlockingDeque q ^ArrayList batch ^long n]

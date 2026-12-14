@@ -11,19 +11,20 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-(defn- paginate-static-resources [context-val cursor static-resources]
-  (let [page-size (mcp/page-size context-val)
-        descriptors (sort-by :uri (mapv #(dissoc % :handler) (vals static-resources)))
-        result (pagination/paginate descriptors :uri cursor page-size)]
-    (if (instance? JSONRPCError result)
-      result
-      (?assoc {:resources (:items result)} :nextCursor (:nextCursor result)))))
+(defn- provider-list-result [result]
+  (cond
+    (instance? JSONRPCError result) result
+    (c/input-required? result) (c/internal-error "resources/list does not support input-required")
+    :else (?assoc {:resources (:resources result)}
+                  :nextCursor (:nextCursor result)
+                  :_meta (:_meta result)
+                  :ttlMs (:ttlMs result)
+                  :cacheScope (:cacheScope result))))
 
 (defn resources-list
   "Handles resources/list requests from the client.
@@ -46,19 +47,11 @@
           (papply (res/list-resources resources-provider
                                       (common/exchange server-context req-meta params)
                                       cursor)
-                  (fn [result]
-                    (cond
-                      (instance? JSONRPCError result) result
-                      (c/input-required? result) (c/internal-error "resources/list does not support input-required")
-                      :else (?assoc {:resources (:resources result)}
-                                    :nextCursor (:nextCursor result)
-                                    :_meta (:_meta result)
-                                    :ttlMs (:ttlMs result)
-                                    :cacheScope (:cacheScope result))))))
+                  provider-list-result))
         (common/paginated-list server-context cursor :resources []))
 
       (seq resources)
-      (paginate-static-resources ctx cursor resources)
+      (common/paginated-handler-list ctx :resources cursor :resources)
 
       (seq resource-templates)
       (common/paginated-list server-context cursor :resources [])
@@ -151,8 +144,7 @@
 
 (defn templates-list [server-context _req-meta {:keys [cursor]}]
   (log/trace "Templates list called")
-  (common/paginated-list server-context cursor :resourceTemplates
-                         (vals (get-in @server-context [:handlers :resource-templates]))))
+  (common/paginated-handler-list @server-context :resource-templates cursor :resourceTemplates))
 
 (defn ->resource-template
   "Validates and normalizes a resource template spec to wire format. :annotations,

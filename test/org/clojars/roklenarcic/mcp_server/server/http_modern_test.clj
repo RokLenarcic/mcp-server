@@ -9,6 +9,8 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
@@ -703,3 +705,51 @@
             (is (match? {:id 11 :result {:resultType "complete"}} (next-event)))
             (finally (.close rdr)))))
       (finally (.shutdownNow executor)))))
+
+(deftest modern-http-validates-meta-and-resolves-method-once-test
+  (let [serde (charred/serde {})
+        srv (server/create-server {:server-info (server/server-info "Once" "1.0")
+                                   :serde serde
+                                   :supported-versions #{version}})
+        handler (http/ring-handler srv)
+        req {:request-method :post
+             :headers {"content-type" "application/json"
+                       "accept" "application/json"
+                       "mcp-protocol-version" version
+                       "mcp-method" "tools/list"}
+             :body (json/write-json-str {:jsonrpc "2.0" :id 1 :method "tools/list"
+                                         :params {:_meta (meta*)}})}
+        validate-calls (atom 0)
+        resolve-calls (atom 0)
+        orig-validate h.modern/validate-meta
+        orig-resolve rpc/resolve-method]
+    (with-redefs [h.modern/validate-meta (fn [& args]
+                                           (swap! validate-calls inc)
+                                           (apply orig-validate args))
+                  rpc/resolve-method (fn [& args]
+                                       (swap! resolve-calls inc)
+                                       (apply orig-resolve args))]
+      (let [resp (handler req)]
+        (is (= {:status 200 :validate-calls 1 :resolve-calls 1}
+               {:status (:status resp)
+                :validate-calls @validate-calls
+                :resolve-calls @resolve-calls})))))
+  (testing "middleware replacing params :_meta triggers re-validation"
+    (let [replace-meta-mw (fn [h]
+                            (fn [context req-meta params]
+                              (h context req-meta (assoc params :_meta {}))))
+          srv (server/create-server {:server-info (server/server-info "MW" "1.0")
+                                     :serde (charred/serde {})
+                                     :dispatch (server/make-dispatch [replace-meta-mw])
+                                     :supported-versions #{version}})
+          handler (http/ring-handler srv)
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"
+                                   "accept" "application/json"
+                                   "mcp-protocol-version" version
+                                   "mcp-method" "tools/list"}
+                         :body (json/write-json-str {:jsonrpc "2.0" :id 2 :method "tools/list"
+                                                     :params {:_meta (meta*)}})})]
+      (is (= {:status 400 :code -32602}
+             {:status (:status resp)
+              :code (get-in (json/read-json (:body resp) :key-fn keyword) [:error :code])})))))

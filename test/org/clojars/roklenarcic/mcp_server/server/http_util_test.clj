@@ -16,6 +16,9 @@
 (deftest json-content-type-test
   (are [content-type expected] (= expected (http-util/json-content-type? {:headers {"content-type" content-type}}))
     "application/json" true
+    "application/json;charset=utf-8" true
+    "\tapplication/json ; charset=utf-8" true
+    "APPLICATION/JSON" true
     " APPLICATION/JSON ; charset=UTF-8" true
     "application/jsonp" false
     "application/json-patch+json" false
@@ -49,3 +52,19 @@
     "application/*" false
     "" false
     nil false))
+
+(deftest accept-flags-test
+  (are [accept expected] (= expected (http-util/accept-flags accept))
+    nil 0
+    "" 0
+    "application/json" 1
+    "text/event-stream" 2
+    "application/json, text/event-stream" 3
+    "text/event-stream, application/json" 3
+    "application/json,text/event-stream" 3
+    "text/event-stream,application/json" 3
+    "*/*" 3
+    "APPLICATION/JSON;q=0.5, TEXT/EVENT-STREAM;q=0" 1
+    "application/*, text/plain" 1
+    "text/plain;note=\"application/json, text/event-stream\", text/event-stream" 2
+    "application/json;q=0, text/event-stream;q=0, */*" 0))

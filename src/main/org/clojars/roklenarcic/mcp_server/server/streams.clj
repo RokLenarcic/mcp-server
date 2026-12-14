@@ -16,7 +16,6 @@
   (:require [clojure.java.io :as io]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
-            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
@@ -42,7 +41,7 @@
   [session-map parsed]
   (era/modern-connection-message? (some? (::mcp/initialized? session-map)) parsed))
 
-(defn- recover-process-error [item-type id e]
+(defn- recover-process-error [e item-type id]
   (log/error (rpc/unwrap-exception e) "Error during message processing")
   (when (or (= :request item-type) (= :pre-parse item-type))
     (rpc/internal-error-response id)))
@@ -66,7 +65,7 @@
   (let [{:keys [item-type method id]} parsed
         dispatch (fn [req-meta]
                    (pcatch (rpc/handle-parsed parsed table session req-meta)
-                           #(recover-process-error item-type id %)))]
+                           recover-process-error item-type id))]
     (cond
       (and (= :request item-type) (not= "initialize" method) tracker)
       (cancel/track-dispatch tracker id #(dispatch {::mcp/cancelled-future %}))
@@ -103,8 +102,8 @@
        (log/trace "Processing message of length:" (count str-msg))
        (try
          (process-parsed session session-map parsed tracker)
-         (catch Exception e (recover-process-error item-type id e))))
-     (catch Exception e (recover-process-error :pre-parse nil e)))))
+         (catch Exception e (recover-process-error e item-type id))))
+     (catch Exception e (recover-process-error e :pre-parse nil)))))
 
 (defn- serialize-stdio-response [serde response]
   (try
@@ -125,13 +124,11 @@
           (.flush))
         nil))))
 
-(defn- make-line-reader [^InputStream is line-limit]
-  (if line-limit
-    (bounded/utf8-line-reader is line-limit)
-    (let [^BufferedReader reader (io/reader is :encoding "UTF-8")]
-      #(.readLine reader))))
+(defn- make-line-reader [^InputStream is]
+  (let [^BufferedReader reader (io/reader is :encoding "UTF-8")]
+    #(.readLine reader)))
 
-(defn- write-response! [session-atom write-string-fn response]
+(defn- write-response! [response session-atom write-string-fn]
   (when-let [json-response (when response
                              (serialize-stdio-response (mcp/serde @session-atom) response))]
     (log/trace "Sending response of length:" (count json-response))
@@ -155,7 +152,7 @@
       (do (l.rpc/cleanup-requests timeout-ms)
           (track-async-write! phaser
                               (papply (process session-atom msg tracker)
-                                      #(write-response! session-atom write-string-fn %)))
+                                      write-response! session-atom write-string-fn))
           (recur))
       (log/info "EOF reached, stopping server"))))
 
@@ -192,7 +189,6 @@
 
 (defn- make-run-context [session-atom ^InputStream is ^OutputStream os opts]
   (let [opts (or opts {})
-        line-limit (bounded/validate-limit :max-line-bytes (:max-line-bytes opts))
         timeout-ms (http-util/validate-ms :client-req-timeout-ms (get opts :client-req-timeout-ms 120000) 1)
         session-map @session-atom]
     ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
@@ -203,8 +199,7 @@
     ;; arrived, which means the sentinel party prevents premature completion
     ;; even if all in-flight write futures finish before the loop exits.
     {:session-atom session-atom
-     :line-limit line-limit
-     :read-line! (make-line-reader is line-limit)
+     :read-line! (make-line-reader is)
      :write-string-fn (make-line-writer os)
      :timeout-ms timeout-ms
      :had-timeout? (contains? session-map ::mcp/timeout-ms)
@@ -212,14 +207,10 @@
      :phaser (Phaser. 1)
      :tracker (cancel/make-tracker)}))
 
-(defn- handle-stream-loop-error! [e line-limit]
-  (if (= :max-line-bytes (::bounded/limit-exceeded (ex-data e)))
-    (log/warn "Stdio input line exceeded" line-limit "bytes; stopping server")
-    (throw e)))
-
 (defn run
   "Runs the MCP server using the provided streams for reading and writing
-   JSON-RPC messages.
+   JSON-RPC messages. Intended for trusted local stdio pipes; use HTTP or
+   WebSocket transports for remote or untrusted peers (lines are unbounded).
 
    Mutates `session-atom` by assoc-ing `::mcp/send-to-client` and
    installing a change-watcher. Both are removed when `run` returns.
@@ -230,8 +221,6 @@
    - os: OutputStream to write JSON-RPC responses to
    - opts: (optional) options map containing:
       - :client-req-timeout-ms: timeout in milliseconds for client requests (default 120000; nil disables)
-      - :max-line-bytes: maximum UTF-8 bytes per input line, excluding its
-        terminator (default nil, unlimited). A larger line stops the server.
 
    The server will continue running until:
    - The input stream is closed (EOF reached)
@@ -246,7 +235,7 @@
   ([session-atom ^InputStream is ^OutputStream os]
    (run session-atom is os {}))
   ([session-atom ^InputStream is ^OutputStream os opts]
-   (let [{:keys [line-limit write-string-fn timeout-ms] :as ctx}
+   (let [{:keys [write-string-fn timeout-ms] :as ctx}
          (make-run-context session-atom is os opts)]
      (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
      (add-watch session-atom ::watcher l.client/change-watcher)
@@ -254,8 +243,6 @@
      (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
      (try
        (read-loop! ctx)
-       (catch clojure.lang.ExceptionInfo e
-         (handle-stream-loop-error! e line-limit))
        (catch InterruptedException _
          (log/info "Stream server interrupted, stopping..."))
        (catch ClosedByInterruptException _

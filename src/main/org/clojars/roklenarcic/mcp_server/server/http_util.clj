@@ -72,26 +72,28 @@
   (let [hosts (when-let [hosts (validate-collection :allowed-hosts allowed-hosts normalize-host "nonblank hostname strings")]
                 (into #{} (map normalize-host) hosts))
         origins (some-> (validate-collection :allowed-origins allowed-origins string? "Origin strings") set)]
-    (fn [req]
-      (and (or (nil? hosts) (contains? hosts (normalize-host (:server-name req))))
-           (let [origin (header req "origin")]
-             (or (nil? origins) (nil? origin) (contains? origins origin)))))))
+    (if (and (nil? hosts) (nil? origins))
+      (constantly true)
+      (fn [req]
+        (and (or (nil? hosts) (contains? hosts (normalize-host (:server-name req))))
+             (let [origin (header req "origin")]
+               (or (nil? origins) (nil? origin) (contains? origins origin))))))))
 
-(defn- normalize-media-type [media]
+(defn- normalize-media-type [^String media]
   (.toLowerCase ^String (str/trim media) Locale/ROOT))
 
 (defn- split-header
   "Split an HTTP list or parameter list without splitting quoted values."
-  [^String value separator]
+  [^String value ^long sep]
   (let [length (.length value)]
     (loop [i 0 start 0 quoted? false parts []]
       (if (>= i length)
         (conj parts (.substring value start))
-        (let [c (.charAt value i)]
+        (let [c (int (.charAt value i))]
           (cond
-            (and quoted? (= c \\)) (recur (+ i 2) start quoted? parts)
-            (= c \") (recur (inc i) start (not quoted?) parts)
-            (and (not quoted?) (= c (char separator)))
+            (and quoted? (== c (int \\))) (recur (+ i 2) start quoted? parts)
+            (== c (int \")) (recur (inc i) start (not quoted?) parts)
+            (and (not quoted?) (== c sep))
             (recur (inc i) (inc i) false (conj parts (.substring value start i)))
             :else (recur (inc i) start quoted? parts)))))))
 
@@ -102,24 +104,83 @@
       0.0)
     1.0))
 
+(defn- parse-accept [^String accept-header]
+  (when (and accept-header (not (.isEmpty accept-header)))
+    (reduce (fn [weights ^String part]
+              (if (neg? (.indexOf part (int \;)))
+                (update weights (normalize-media-type part) (fnil max 0.0) 1.0)
+                (let [[media & params] (split-header part (int \;))]
+                  (update weights (normalize-media-type media) (fnil max 0.0) (quality params)))))
+            {}
+            (split-header accept-header (int \,)))))
+
+(defn- weight-positive? [weights mime-type type-range]
+  (pos? (double (or (get weights mime-type) (get weights type-range) (get weights "*/*") 0.0))))
+
+(defn accept-flags
+  "Returns a bitmask for an Accept header: bit 0 (1) = application/json,
+   bit 1 (2) = text/event-stream."
+  ^long [^String accept-header]
+  (if (or (nil? accept-header) (.isEmpty accept-header))
+    0
+    (case accept-header
+      "application/json" 1
+      "text/event-stream" 2
+      ("application/json, text/event-stream"
+       "text/event-stream, application/json"
+       "application/json,text/event-stream"
+       "text/event-stream,application/json"
+       "*/*") 3
+      (let [weights (parse-accept accept-header)]
+        (bit-or (if (weight-positive? weights "application/json" "application/*") 1 0)
+                (if (weight-positive? weights "text/event-stream" "text/*") 2 0))))))
+
 (defn accepts?
   "True when the most specific matching media range has a nonzero quality.
    An absent Accept header does not advertise support."
-  [accept-header mime-type]
-  (let [mime-type (normalize-media-type mime-type)
-        type-range (str (first (str/split mime-type #"/" 2)) "/*")
-        weights (reduce (fn [weights part]
-                          (let [[media & params] (split-header part \;)]
-                            (update weights (normalize-media-type media) (fnil max 0.0) (quality params))))
-                        {} (when accept-header (split-header accept-header \,)))]
-    (pos? (or (weights mime-type) (weights type-range) (weights "*/*") 0))))
+  [^String accept-header ^String mime-type]
+  (cond
+    (or (nil? accept-header) (.isEmpty accept-header)) false
+    (.equals "application/json" mime-type) (not (zero? (bit-and (accept-flags accept-header) 1)))
+    (.equals "text/event-stream" mime-type) (not (zero? (bit-and (accept-flags accept-header) 2)))
+    (.equals "*/*" accept-header) true
+    :else
+    (let [mime-type (normalize-media-type mime-type)
+          slash (.indexOf ^String mime-type (int \/))
+          type-range (str (if (neg? slash) mime-type (.substring ^String mime-type 0 slash)) "/*")]
+      (weight-positive? (parse-accept accept-header) mime-type type-range))))
+
+(defn- trimmed-ascii-ci=? [^String s ^long end ^String lower-target]
+  (let [start (loop [i 0]
+                (if (and (< i end) (Character/isWhitespace (.charAt s i)))
+                  (recur (unchecked-inc i))
+                  i))
+        stop (loop [i end]
+               (if (and (> i start) (Character/isWhitespace (.charAt s (unchecked-dec i))))
+                 (recur (unchecked-dec i))
+                 i))
+        tlen (.length lower-target)]
+    (when (== (unchecked-subtract stop start) tlen)
+      (loop [i 0]
+        (if (== i tlen)
+          true
+          (let [c (int (.charAt s (unchecked-add start i)))
+                lc (if (and (>= c (int \A)) (<= c (int \Z)))
+                     (unchecked-add c 32)
+                     c)]
+            (if (== lc (int (.charAt lower-target i)))
+              (recur (unchecked-inc i))
+              false)))))))
 
 (defn json-content-type?
   "True when the request declares Content-Type: application/json."
   [req]
   (boolean
-   (when-let [ct (header req "content-type")]
-     (= "application/json" (normalize-media-type (first (str/split ct #";" 2)))))))
+   (when-let [^String ct (header req "content-type")]
+     (or (.equals "application/json" ct)
+         (let [semi (.indexOf ct (int \;))
+               end (if (neg? semi) (.length ct) semi)]
+           (trimmed-ascii-ci=? ct end "application/json"))))))
 
 (defn json-resp
   "Builds a Ring response with `body` serialized as JSON."
@@ -206,11 +267,14 @@
   (error-resp 406 parse/INVALID_REQUEST "Not Acceptable"
               (str "Accept must include " media-types) serde))
 
+(defn post-accept-error
+  "Validates legacy POST Accept header; returns a Ring error response or nil."
+  [req serde]
+  (when-not (== 3 (accept-flags (header req "accept")))
+    (not-acceptable serde "application/json and text/event-stream")))
+
 (defn post-headers-error
   "Validates legacy POST headers; returns a Ring error response or nil."
   [req serde]
   (or (post-content-type-error req serde)
-      (let [accept (header req "accept")]
-        (when-not (and (accepts? accept "application/json")
-                       (accepts? accept "text/event-stream"))
-          (not-acceptable serde "application/json and text/event-stream")))))
+      (post-accept-error req serde)))

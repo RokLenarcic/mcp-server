@@ -5,9 +5,12 @@
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as tools]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as legacy-client]
+            [org.clojars.roklenarcic.mcp-server.schema.common :as schema-common]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
@@ -189,6 +192,7 @@
 (defn- mock-validator
   [errors & {:keys [schema-atom data-atom]}]
   (reify schema/SchemaValidator
+    (-prepare [_ schema-map] schema-map)
     (-validate [_ schema-map data]
       (when schema-atom (reset! schema-atom schema-map))
       (when data-atom (reset! data-atom data))
@@ -249,6 +253,112 @@
       (server/configure! ctx {:params-validator nil})
       (is (match? {:isError false} (tools/tools-call ctx {} {:name "t" :arguments {:x 1}}))))))
 
+(deftest tool-runtime-keys-stay-out-of-list-results-and-notices-test
+  (let [ctx (atom {::mcp/initialized? true :params-validator (mock-validator nil)})
+        notices (atom [])
+        runtime-key :org.clojars.roklenarcic.mcp-server.custom/runtime
+        tool (assoc sample-tool
+                    runtime-key (Object.)
+                    :example/extension true
+                    :org.clojars.roklenarcic.mcp-server-extra/extension true
+                    :_meta {runtime-key "nested metadata"})]
+    (add-watch ctx :modern subscriptions/template-watcher)
+    (add-watch ctx :legacy legacy-client/change-watcher)
+    (with-redefs [subscriptions/notify-list-changed (fn [_ kind _] (swap! notices conj [:modern kind]))
+                  rpc/send-notification (fn [_ method _] (swap! notices conj [:legacy method]))]
+      (server/add-tool ctx tool)
+      (server/configure! ctx {:params-validator (mock-validator nil)})
+      (is (= {:listed {:tools [(dissoc tool :handler runtime-key)]}
+              :notices #{[:modern :tools] [:legacy "notifications/tools/list_changed"]}
+              :notice-count 2}
+             {:listed (tools/tools-list ctx {} {})
+              :notices (set @notices)
+              :notice-count (count @notices)})))))
+
+(deftest prepared-schema-follows-tool-and-validator-test
+  (let [calls (atom [])
+        validator (fn [id]
+                    (schema-common/validator
+                     (fn [input-schema]
+                       (swap! calls conj [id (:title input-schema)])
+                       id)
+                     (fn [prepared _]
+                       (when (not= id prepared) ["Wrong validator"]))))
+        first-validator (validator :first)
+        ctx (atom {:params-validator first-validator})
+        spec #(server/tool "tool" {:type "object" :title %} (fn [_ _] "ok"))
+        call #(tools/tools-call ctx {} {:name "tool"})
+        success? #(false? (:isError (call)))]
+    (server/add-tool ctx (spec "original"))
+    (is (empty? @calls))
+    (is (success?))
+    (server/configure! ctx {:params-validator first-validator})
+    (is (success?))
+    (server/add-tool ctx (spec "replacement"))
+    (is (success?))
+    (server/configure! ctx {:params-validator (validator :second)})
+    (is (success?))
+    (server/remove-tool ctx "tool")
+    (server/add-tool ctx (spec "replacement"))
+    (is (success?))
+    (is (= [[:first "original"] [:first "replacement"] [:second "replacement"] [:second "replacement"]]
+           @calls))))
+
+(deftest each-active-tool-keeps-its-prepared-schema-test
+  (let [calls (atom [])
+        validator (schema-common/validator (fn [s] (swap! calls conj (:title s)) s) (constantly nil))
+        ctx (atom {:params-validator validator})
+        names (mapv str (range 129))]
+    (doseq [name names]
+      (server/add-tool ctx (server/tool name {:type "object" :title name} (fn [_ _] "ok"))))
+    (dotimes [_ 2]
+      (doseq [name names]
+        (tools/tools-call ctx {} {:name name})))
+    (is (= names @calls))))
+
+(deftest simultaneous-tool-schema-preparation-test
+  (let [preparing (promise)
+        resume (promise)
+        calls (atom [])
+        validator (schema-common/validator
+                   (fn [{:keys [title] :as s}]
+                     (swap! calls conj title)
+                     (when (= "slow" title)
+                       (deliver preparing true)
+                       @resume)
+                     s)
+                   (constantly nil))
+        ctx (atom {:params-validator validator})
+        call #(tools/tools-call ctx {} {:name %})]
+    (doseq [name ["slow" "fast"]]
+      (server/add-tool ctx (server/tool name {:type "object" :title name} (fn [_ _] "ok"))))
+    (let [first-call (future (call "slow"))]
+      (try
+        (is (true? (deref preparing 5000 false)))
+        (let [same-tool (future (call "slow"))
+              other-tool (future (call "fast"))]
+          (is (false? (:isError (deref other-tool 5000 ::timeout))))
+          (deliver resume true)
+          (is (= [false false ["slow" "fast"]]
+                 [(:isError (deref first-call 5000 ::timeout))
+                  (:isError (deref same-tool 5000 ::timeout))
+                  @calls])))
+        (finally (deliver resume true))))))
+
+(deftest failed-tool-schema-preparation-can-be-retried-test
+  (let [attempts (atom 0)
+        validator (schema-common/validator
+                   (fn [s]
+                     (when (= 1 (swap! attempts inc))
+                       (throw (ex-info "Preparation failed" {})))
+                     s)
+                   (constantly nil))
+        ctx (atom {:params-validator validator})
+        call #(tools/tools-call ctx {} {:name "calculator" :arguments {:operation "add" :a 1 :b 2}})]
+    (server/add-tool ctx sample-tool)
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Preparation failed" (call)))
+    (is (= [false false 2] [(:isError (call)) (:isError (call)) @attempts]))))
+
 (deftest tools-call-schema-validation-exception-test
   (let [called? (atom false)
         serde (charred/serde {})
@@ -263,6 +373,7 @@
                                              :params {:name "t" :arguments {}}}
                                             dispatch ctx {})))
         exploding (reify schema/SchemaValidator
+                    (-prepare [_ schema-map] schema-map)
                     (-validate [_ _ _]
                       (throw (ex-info "boom" {:reason :test}))))]
     (server/add-tool ctx (server/tool "t" {:type "object" :required "invalid"}
@@ -291,6 +402,7 @@
 
     (testing "an empty error list from the validator is not a failure"
       (server/configure! ctx {:params-validator (reify schema/SchemaValidator
+                                                  (-prepare [_ schema-map] schema-map)
                                                   (-validate [_ _ _] []))})
       (tools/tools-call ctx {} {:name "t" :arguments {:x 1}})
       (is (= [{} {:x 1}] @seen)))))

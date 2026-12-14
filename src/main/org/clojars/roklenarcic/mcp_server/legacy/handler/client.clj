@@ -9,6 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (java.util UUID)
            (java.util.concurrent CancellationException CompletableFuture)
@@ -209,7 +210,7 @@
   (when (::mcp/initialized? o)
     (let [old-handlers (:handlers o)
           new-handlers (:handlers n)]
-      (when (not= (:tools old-handlers) (:tools new-handlers))
+      (when (tool-registry/tools-changed? (:tools old-handlers) (:tools new-handlers))
         (send-change-notification! rpc-session "notifications/tools/list_changed"))
       (when (not= (:prompts old-handlers) (:prompts new-handlers))
         (send-change-notification! rpc-session "notifications/prompts/list_changed"))

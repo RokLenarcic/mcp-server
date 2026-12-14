@@ -1,5 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-logging-test
   (:require [clojure.test :refer :all]
+            [clojure.tools.logging :as log]
+            [clojure.tools.logging.impl :as log-impl]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
@@ -123,13 +125,34 @@
       :mcp/debug
       "mcp/debug"
       "LOUD"
+      {:a 1}
       nil
       123))
 
-  (testing "string and keyword levels are parsed"
+  (testing "all string and keyword levels are parsed"
     (are [level expected] (= expected (logging/parse-level level))
-      "warning" :warning
-      :error :error)))
+      "debug"     :debug
+      :debug      :debug
+      "info"      :info
+      :info       :info
+      "notice"    :notice
+      :notice     :notice
+      "warning"   :warning
+      :warning    :warning
+      "error"     :error
+      :error      :error
+      "critical"  :critical
+      :critical   :critical
+      "alert"     :alert
+      :alert      :alert
+      "emergency" :emergency
+      :emergency  :emergency))
+
+  (testing "unknown strings are not interned as keywords"
+    (let [unseen (str "unseen-mcp-log-level-" (java.util.UUID/randomUUID))]
+      (is (= {:parsed nil :interned nil}
+             {:parsed (logging/parse-level unseen)
+              :interned (find-keyword unseen)})))))
 
 (deftest unknown-level-not-loggable-test
   (testing "unknown message levels are never forwarded, even at the lowest threshold"
@@ -141,6 +164,26 @@
     (is (= :ok (try (logging/log-locally nil "logger" "msg" nil)
                     :ok
                     (catch Throwable _ :threw))))))
+
+(deftest log-locally-level-gating-test
+  (let [writes (atom [])
+        pr-calls (atom 0)
+        enabled-levels (atom #{:error})
+        logger (reify log-impl/Logger
+                 (enabled? [_ level] (contains? @enabled-levels level))
+                 (write! [_ level throwable msg]
+                   (swap! writes conj {:level level :throwable throwable :msg msg})))
+        factory (reify log-impl/LoggerFactory
+                  (name [_] "test")
+                  (get-logger [_ _] logger))]
+    (binding [log/*logger-factory* factory]
+      (with-redefs [pr-str (fn [x] (swap! pr-calls inc) (str "PR:" x))]
+        (logging/log-locally :debug "app" "ignored" {:heavy true})
+        (logging/log-locally :critical "app" "boom" {:k 1})
+        (is (= {:pr-calls 1
+                :writes [{:level :error :throwable nil :msg "app boom PR:{:k 1}"}]}
+               {:pr-calls @pr-calls
+                :writes @writes}))))))
 
 (deftest server-info-logging-test
   (testing "server-info stores a valid logging level and rejects unknown ones"

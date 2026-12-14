@@ -10,7 +10,7 @@ This is a Clojure library for building MCP (Model Context Protocol) servers. It 
 
 The library follows a layered architecture:
 
-- **Shared schema protocol** (src/shared/org/clojars/roklenarcic/mcp_schema.cljc) - Portable 3-arg `SchemaValidator` protocol (`-validate [validator schema data]`) shared by JVM and CLJS
+- **Shared schema protocol** (src/shared/org/clojars/roklenarcic/mcp_schema.cljc) - Portable `SchemaValidator` protocol (`-prepare [validator schema]`, `-validate [validator prepared-schema data]`) shared by JVM and CLJS
 - **Shared content & result builders** (src/shared/org/clojars/roklenarcic/mcp_content.cljc) - Plain wire-map constructors for MCP content blocks, resources, messages, and results shared by JVM and CLJS
 - **Main API** (src/main/org/clojars/roklenarcic/mcp_server/core.clj) - Primary public API with unified `Request` protocol, MRTR (`input-required`), error helpers, and content/result helpers (aliasing `mcp-content`)
 - **Legacy API** (src/main/org/clojars/roklenarcic/mcp_server/legacy.clj) - Legacy (2025-11-25 and earlier) `LegacyExchange` server-to-client RPC (`sampling`, `elicitation`, `elicitation-url`, `list-roots`), `legacy-exchange?`, `exchange`, `notify-elicitation-complete`, `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers

@@ -11,14 +11,16 @@
   (str "=?base64?" (.encodeToString (Base64/getEncoder) bs) "?="))
 
 (deftest decode-value-test
-  (testing "printable ASCII is returned as is"
-    (is (= "Paris" (mcp-headers/decode-value "Paris"))))
-
-  (testing "base64 UTF-8 is decoded"
-    (is (= "Zürich" (mcp-headers/decode-value (b64-header (.getBytes "Zürich" "UTF-8"))))))
-
-  (testing "malformed UTF-8 is rejected instead of replaced with U+FFFD"
-    (is (= ::mcp-headers/invalid (mcp-headers/decode-value (b64-header (byte-array [-1])))))))
+  (testing "raw header value boundaries and base64 decoding"
+    (are [input expected] (= expected (mcp-headers/decode-value input))
+      "" ""
+      "Paris" "Paris"
+      "a\tb ~" "a\tb ~"
+      (str (char 0x1F)) ::mcp-headers/invalid
+      (str (char 0x7F)) ::mcp-headers/invalid
+      "Zürich" ::mcp-headers/invalid
+      (b64-header (.getBytes "Zürich" "UTF-8")) "Zürich"
+      (b64-header (byte-array [-1])) ::mcp-headers/invalid)))
 
 (deftest annotation-errors-test
   (testing "property names are not annotations"

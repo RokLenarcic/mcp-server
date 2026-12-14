@@ -3,9 +3,10 @@
 
    Listeners are indexed by notification kind (:tools, :prompts, :resources)
    and subscribed resource URI so fan-out touches only matching listeners.
-   Registry mutations serialize on a single ReentrantLock and publish immutable
-   array bucket snapshots into ConcurrentHashMaps so read-heavy fan-out runs
-   lock-free without blocking concurrent publishers or registry churn.
+   Registry mutations serialize on a single ReentrantLock; each index bucket
+   stores a single listener directly and promotes to a ConcurrentHashMap on
+   multiple listeners so writes stay O(1) and fan-out reads run lock-free
+   without blocking concurrent publishers or registry churn.
 
    Each listener owns a per-listener conflated pending map (`LinkedHashMap`)
    keyed by logical event ([:list-changed kind] or [:resource uri]) and guarded
@@ -27,6 +28,7 @@
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (java.util LinkedHashMap Map$Entry)
            (java.util.concurrent CompletableFuture ConcurrentHashMap Executor)
@@ -134,18 +136,18 @@
     [items false nil]))
 
 (defn- pop-batch-locked! [{:keys [^LinkedHashMap pending] :as listener}]
-  (let [fns (vec (.values pending))]
+  (let [items (vec (.values pending))]
     (.clear pending)
-    (finish-drained-locked! listener fns)))
+    (finish-drained-locked! listener items)))
 
 (defn- pop-one-locked! [{:keys [^LinkedHashMap pending] :as listener}]
   (let [it (.iterator (.entrySet pending))
         ^Map$Entry entry (.next it)
-        item-fn (.getValue entry)]
+        item (.getValue entry)]
     (.remove it)
     (if (.isEmpty pending)
-      (finish-drained-locked! listener item-fn)
-      [item-fn true nil])))
+      (finish-drained-locked! listener item)
+      [item true nil])))
 
 (defn- pop-pending-locked! [{:keys [^LinkedHashMap pending scheduled? state batch?] :as listener}]
   (with-listener-lock listener
@@ -157,29 +159,32 @@
       batch? (pop-batch-locked! listener)
       :else (pop-one-locked! listener))))
 
-(defn- render-pulled-payload [items batch?]
+(defn- render-pulled-payload [{:keys [serde subscription-id batch?]} items]
   (if batch?
-    (mapv #(%) items)
-    (items)))
+    (mapv (fn [[method params]]
+            (serialize-notification serde subscription-id method params))
+          items)
+    (let [[method params] items]
+      (serialize-notification serde subscription-id method params))))
 
 (defn- pull-from-listener!
   "Invoked by the transport mailbox right before writing. Pops either all
    pending items (:batch? true, for single-flush SSE) or one item (:batch? false,
    for frame-oriented WebSocket / stdio, re-scheduling one ticket when more
    remain). Returns nil when cancelled/empty so the transport skips writing."
-  [r {:keys [batch? mailbox] :as listener}]
+  [r {:keys [mailbox] :as listener}]
   (let [[items resched? complete-res] (pop-pending-locked! listener)
         resched-ok? (if resched? (= :ok (offer-ticket! r listener)) true)
         payload (when (and items resched-ok?)
-                  (render-pulled-payload items batch?))]
+                  (render-pulled-payload listener items))]
     (when (some? complete-res)
       (complete-done-after! listener #(mailbox/close! mailbox) complete-res))
     payload))
 
 (defn- offer-ticket!
-  [r {:keys [mailbox own-mailbox?] :as listener}]
+  [r {:keys [mailbox own-mailbox? pull-fn] :as listener}]
   (try
-    (let [res (mailbox/offer! mailbox #(pull-from-listener! r listener))]
+    (let [res (mailbox/offer! mailbox pull-fn)]
       (case res
         :overflow (fail-listener! r listener
                                   (c/internal-error "Failed to deliver subscription notification"))
@@ -195,11 +200,11 @@
 
 (defn- enqueue-event!
   [r {:keys [^LinkedHashMap pending scheduled? state] :as listener}
-   conflation-key item-fn]
+   conflation-key item]
   (let [action (with-listener-lock listener
                  (if (not= :open @state)
                    :closed
-                   (do (.put pending conflation-key item-fn)
+                   (do (.put pending conflation-key item)
                        (if @scheduled?
                          :ok
                          (do (vreset! scheduled? true) :schedule)))))]
@@ -225,19 +230,23 @@
     :schedule (offer-ticket! r listener)
     nil))
 
+(defn- finish-close-listener!
+  [r {:keys [subscription-id mailbox] :as listener}
+   {:keys [error drop-pending?] :or {drop-pending? true}}]
+  (let [result (or error {:_meta {era/meta-subscription-id subscription-id}})]
+    (if drop-pending?
+      (do (clear-listener-closed! listener)
+          (complete-done-after! listener #(mailbox/abort! mailbox) result))
+      (close-draining! r listener result))))
+
 (defn close-listener!
   "Gracefully ends a single subscription listener. Drops pending queued
    notifications by default (:drop-pending? true) so revoked or closing clients
    do not receive stale events."
   ([r listener] (close-listener! r listener nil))
-  ([r {:keys [id subscription-id mailbox] :as listener}
-    {:keys [error drop-pending?] :or {drop-pending? true}}]
+  ([r {:keys [id] :as listener} opts]
    (when (reg/remove-listener! r id)
-     (let [result (or error {:_meta {era/meta-subscription-id subscription-id}})]
-       (if drop-pending?
-         (do (clear-listener-closed! listener)
-             (complete-done-after! listener #(mailbox/abort! mailbox) result))
-         (close-draining! r listener result))))
+     (finish-close-listener! r listener opts))
    nil))
 
 (defn- invoke-eligibility [can-receive? listener event]
@@ -263,25 +272,29 @@
     nil)
   (evict-pending! listener conflation-key))
 
+(def ^:private list-changed-items
+  (into {}
+        (map (fn [[kind [_ method]]]
+               [kind {:conflation-key [:list-changed kind]
+                      :item [method nil]}]))
+        reg/list-changed))
+
 (defn- deliver-one!
-  [r {:keys [serde subscription-id ^CompletableFuture done mailbox] :as listener}
-   {:keys [conflation-key method params event]} can-receive-event?]
+  [r {:keys [^CompletableFuture done mailbox] :as listener}
+   {:keys [conflation-key item event]} can-receive-event?]
   (when (and (not (.isDone done)) (mailbox/open? mailbox))
     (case (eval-eligibility can-receive-event? listener event)
-      :allow (enqueue-event! r listener conflation-key
-                             #(serialize-notification serde subscription-id method params))
+      :allow (enqueue-event! r listener conflation-key item)
       :skip nil
       :unsubscribe (unsubscribe-event! r listener event conflation-key)
       :close (close-listener! r listener {:drop-pending? true}))))
 
 (defn- deliver-to-listeners!
-  [r ^objects matched delivery {:keys [can-receive-event? fanout-executor]}]
-  (let [run-fanout (fn []
-                     (dotimes [i (alength matched)]
-                       (deliver-one! r (aget matched i) delivery can-receive-event?)))]
+  [r matched delivery {:keys [can-receive-event? fanout-executor]}]
+  (let [deliver #(deliver-one! r % delivery can-receive-event?)]
     (if fanout-executor
-      (.execute ^Executor fanout-executor ^Runnable run-fanout)
-      (run-fanout))
+      (.execute ^Executor fanout-executor ^Runnable #(reg/for-each-listener! matched deliver))
+      (reg/for-each-listener! matched deliver))
     nil))
 
 (defn notify-list-changed
@@ -295,13 +308,10 @@
   ([r kind opts]
    (when r
      (when-let [matched (reg/matching-listeners r :by-list-kind kind)]
-       (let [[_ method] (reg/list-changed kind)]
-         (deliver-to-listeners! r matched
-                                {:conflation-key [:list-changed kind]
-                                 :method method
-                                 :params nil
-                                 :event {:type :list-changed :kind kind :meta (:meta opts)}}
-                                opts))))))
+       (deliver-to-listeners! r matched
+                              (assoc (list-changed-items kind)
+                                     :event {:type :list-changed :kind kind :meta (:meta opts)})
+                              opts)))))
 
 (defn notify-resource-updated
   "Notifies listeners subscribed to `uri`.
@@ -313,8 +323,7 @@
      (when-let [matched (reg/matching-listeners r :by-uri uri)]
        (deliver-to-listeners! r matched
                               {:conflation-key [:resource uri]
-                               :method "notifications/resources/updated"
-                               :params {:uri uri}
+                               :item ["notifications/resources/updated" {:uri uri}]
                                :event {:type :resource-updated :uri uri :meta (:meta opts)}}
                               opts)))))
 
@@ -333,7 +342,7 @@
         nh (:handlers n)
         opts (when-let [pred (mcp/can-receive-event? n)]
                {:can-receive-event? pred})]
-    (when (not= (:tools oh) (:tools nh)) (notify-list-changed r :tools opts))
+    (when (tool-registry/tools-changed? (:tools oh) (:tools nh)) (notify-list-changed r :tools opts))
     (when (not= (:prompts oh) (:prompts nh)) (notify-list-changed r :prompts opts))
     (when (resources-list-changed? oh nh) (notify-list-changed r :resources opts))))
 
@@ -357,20 +366,19 @@
   "Removes `uri` from matching listeners' accepted subscriptions without closing
    their streams, and drops any queued pending notification for `uri`."
   [r pred uri]
-  (when-let [^objects matched (and r (reg/matching-listeners r :by-uri uri))]
-    (dotimes [i (alength matched)]
-      (unsubscribe-listener-uri! r pred (aget matched i) uri))))
+  (when-let [matched (and r (reg/matching-listeners r :by-uri uri))]
+    (reg/for-each-listener! matched #(unsubscribe-listener-uri! r pred % uri))))
 
 (defn close-all
   "Gracefully ends all subscriptions in the registry (e.g. on shutdown).
    When `before-snapshot-fn` is supplied, it runs under the registry's lock
-   before snapshotting active listeners; `before-snapshot-fn` must not
-   trigger listener delivery."
+   before snapshotting and clearing active listeners; `before-snapshot-fn` must
+   not trigger listener delivery."
   ([r] (close-all r nil))
   ([r before-snapshot-fn]
    (when r
-     (run! #(close-listener! r % {:drop-pending? true})
-           (reg/snapshot-locked! r before-snapshot-fn)))))
+     (run! #(finish-close-listener! r % {:drop-pending? true})
+           (reg/drain-all-locked! r before-snapshot-fn)))))
 
 (defn- accepted-filter
   "The subset of the requested filter the server honors: a notification type
@@ -417,6 +425,13 @@
                      (fail-listener! r listener
                                      (c/internal-error "Failed to deliver subscription notification"))))))
 
+(defn- attach-mailbox [r listener mb]
+  (let [listener-ref (volatile! nil)
+        pull-fn #(pull-from-listener! r @listener-ref)
+        listener (assoc listener :mailbox mb :pull-fn pull-fn)]
+    (vreset! listener-ref listener)
+    listener))
+
 (defn- register-listener
   [r {:keys [rpc-session req-meta key listener shared-mb] :as opts}]
   ;; Only mutate the registry under its own lock. Resolve the stdio sender under
@@ -427,7 +442,7 @@
                    (get req-meta ::mcp/send-to-client (::mcp/send-to-client @rpc-session)))]
         (or (registration-rejection locked-reg send opts)
             (let [mb (or shared-mb (make-own-mailbox send))
-                  listener (assoc listener :mailbox mb)]
+                  listener (attach-mailbox locked-reg listener mb)]
               (when (nil? shared-mb)
                 (watch-own-mailbox-failure! locked-reg listener mb))
               (index-add-locked! locked-reg key listener)
@@ -446,10 +461,8 @@
 
 (defn- make-listener [req-meta shared-mb {:keys [request accepted serde]}]
   (let [sub-id (mcp/request-id req-meta)
-        ack-fn #(serialize-notification serde sub-id
-                                        "notifications/subscriptions/acknowledged"
-                                        {:notifications accepted})
-        pending (doto (LinkedHashMap.) (.put ::ack ack-fn))]
+        pending (doto (LinkedHashMap.)
+                  (.put ::ack ["notifications/subscriptions/acknowledged" {:notifications accepted}]))]
     {:id (Object.)
      :filter (volatile! (update accepted "resourceSubscriptions" set))
      :accepted (volatile! accepted)

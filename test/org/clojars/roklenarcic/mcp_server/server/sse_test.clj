@@ -649,3 +649,15 @@ streaming body returns normally; the stream is still deregistered."
         (sse/set-os! ss timed-out-os)
         (sse/set-os! ss fresh-os)
         (is (identical? fresh-os @(:os ss)))))))
+
+(deftest write-event-single-write-utf8-test
+  (let [writes (atom 0)
+        os (proxy [ByteArrayOutputStream] []
+             (write [^bytes bs]
+               (swap! writes inc)
+               (proxy-super write bs)))]
+    (#'sse/write-event os (record 42 "{\"text\":\"čšž 日本語 🚀\"}"))
+    (is (= {:writes 1
+            :body "id: 42\ndata: {\"text\":\"čšž 日本語 🚀\"}\n\n"}
+           {:writes @writes
+            :body (.toString os "UTF-8")}))))

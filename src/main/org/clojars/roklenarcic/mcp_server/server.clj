@@ -11,6 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.common :as handler]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as h.completions]
+            [org.clojars.roklenarcic.mcp-server.handler.discover :as h.discover]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
@@ -26,6 +27,7 @@
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [defalias ?assoc]]
             [org.clojars.roklenarcic.mcp-tools :as tools])
   (:import (clojure.lang IAtom)
@@ -69,7 +71,11 @@
   [server tool-spec]
   (log/info "Adding tool:" (:name tool-spec))
   (let [tool (mcp-headers/validate-tool! tool-spec)]
-    (swap! server update-in [:handlers :tools] assoc (:name tool) tool)
+    (swap! server (fn [s]
+                    (-> s
+                        (assoc-in [:handlers :tools (:name tool)]
+                                  (tool-registry/with-preparation (mcp/params-validator s) tool))
+                        (handler/cache-wire-list :tools))))
     (lazy/register! server (:handler tool)))
   server)
 
@@ -78,7 +84,9 @@
   (swap! server
          (fn [s]
            (if (contains? (get-in s [:handlers kind]) item-name)
-             (update-in s [:handlers kind] dissoc item-name)
+             (-> s
+                 (update-in [:handlers kind] dissoc item-name)
+                 (handler/cache-wire-list kind))
              s)))
   server)
 
@@ -103,7 +111,10 @@
    Returns the server context atom."
   [server prompt-spec]
   (log/info "Adding prompt:" (:name prompt-spec))
-  (swap! server update-in [:handlers :prompts] assoc (:name prompt-spec) prompt-spec)
+  (swap! server (fn [s]
+                  (-> s
+                      (update-in [:handlers :prompts] assoc (:name prompt-spec) prompt-spec)
+                      (handler/cache-wire-list :prompts))))
   (lazy/register! server (:handler prompt-spec))
   server)
 
@@ -142,7 +153,9 @@
            (when (get-in s [:handlers :resources-provider])
              (throw (ex-info "Cannot add static resources while a custom resources provider is configured"
                              {:uri uri})))
-           (assoc-in s [:handlers :resources uri] spec)))
+           (-> s
+               (assoc-in [:handlers :resources uri] spec)
+               (handler/cache-wire-list :resources))))
   (lazy/register! server handler)
   server)
 
@@ -172,7 +185,10 @@
     (throw (ex-info "Resource template must have a non-empty string :name" {:template template-spec})))
   (let [spec (h.resources/->resource-template template-spec)]
     (log/info "Adding resource template:" (:name spec) "for URI template:" (:uriTemplate spec))
-    (swap! server update-in [:handlers :resource-templates] assoc (:name spec) spec))
+    (swap! server (fn [s]
+                    (-> s
+                        (update-in [:handlers :resource-templates] assoc (:name spec) spec)
+                        (handler/cache-wire-list :resource-templates)))))
   server)
 
 (defn remove-resource-template
@@ -563,6 +579,7 @@
         server (atom (merge (rpc/base-session server-info serde dispatch)
                             validated
                             {:state state-atom
+                             ::mcp/wire-server-info [server-info (h.discover/->server-info server-info)]
                              ::mcp/shared-state? shared-state?
                              ::mcp/subscriptions (h.subscriptions/registry)
                              ::mcp/warmup (lazy/make-warmup)}))]
@@ -602,9 +619,16 @@
     (when (seq validated)
       (swap! server
              (fn [s]
-               (cond-> (merge s validated)
-                 (contains? validated :server-info)
-                 (assoc ::mcp/logging-level (:logging (:server-info validated))))))
+               (let [updated (merge s validated)
+                     info (:server-info validated)]
+                 (cond-> updated
+                   (not (identical? (mcp/params-validator s) (mcp/params-validator updated)))
+                   (-> (tool-registry/refresh-preparations)
+                       (handler/cache-wire-list :tools))
+
+                   (contains? validated :server-info)
+                   (assoc ::mcp/logging-level (:logging info)
+                          ::mcp/wire-server-info [info (h.discover/->server-info info)])))))
       (when-let [d (:dispatch validated)]
         (lazy/register-entries! server (:warm-handlers d)))
       (when (contains? validated :auto-notify-list-changes?)
@@ -615,6 +639,8 @@
 
 (defn start-server-on-streams
   "Starts the MCP server using the provided input and output streams.
+   Intended for trusted local stdio pipes; use HTTP or WebSocket transports
+   for remote or untrusted peers (lines are unbounded).
 
    Parameters:
    - server: the server context atom from `create-server`
@@ -623,11 +649,8 @@
    - opts: (optional) options map with optional keys:
      - :client-req-timeout-ms: timeout in milliseconds for client request
        roundtrips (default 120000; nil disables)
-     - :max-line-bytes: maximum UTF-8 bytes per incoming JSON-RPC line, excluding
-       its terminator (default nil, unlimited)
 
-   The server will run until input ends, a line exceeds the configured limit,
-   or the thread is interrupted.
+   The server will run until input ends or the thread is interrupted.
    Interrupting the thread will cause the server to stop gracefully."
   ([server input-stream output-stream]
    (start-server-on-streams server input-stream output-stream {}))

@@ -34,14 +34,15 @@
    :alert     6
    :emergency 7})
 
+(def ^:private level-lookup
+  (reduce-kv (fn [m k _] (assoc m k k (name k) k)) {} level-severity))
+
 (defn parse-level
   "Parses a client supplied level string/keyword, returns level keyword or nil if invalid.
    Namespaced keywords are not MCP levels and are rejected."
   [level]
   (when (or (string? level) (keyword? level))
-    (let [k (if (keyword? level) level (keyword level))]
-      (when (and (nil? (namespace k)) (contains? level-severity k))
-        k))))
+    (level-lookup level)))
 
 (defn loggable?
   "Returns true when msg-level meets or exceeds threshold-level. Unknown levels
@@ -54,7 +55,8 @@
 (defn log-locally
   "Logs locally. A level without a tools.logging equivalent logs at :info."
   [level logger msg data]
-  (log/logp (get clj-logging-level level :info) logger msg (pr-str data)))
+  (let [lvl (get clj-logging-level level :info)]
+    (log/log lvl nil (print-str logger msg (pr-str data)))))
 
 (defn message-params
   "Builds params for a notifications/message notification."

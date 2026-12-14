@@ -682,4 +682,44 @@
               :same-server? (every? #(identical? session %) @servers)
               :same-state? (every? #(identical? (server/state session) %) @states)
               :request-data (select-keys @session [::mcp/client-info ::mcp/client-capabilities
-                                                   ::mcp/protocol-version ::mcp/log-level ::mcp/transport])})))))
+                                                   ::mcp/protocol-version ::mcp/log-level ::mcp/transport])}))))
+
+  (deftest request-lazy-caching-and-validated-meta-stripping-test
+    (let [session (server/create-server {:server-info (server/server-info "S" "1")
+                                         :serde (charred/serde {})})
+          req-meta {:ring :req ::mcp/request-id 7 ::mcp/validated-meta {:checked true}}
+          params {:_meta {:progressToken "tok"}}
+          modern-req (h.modern/create-exchange session req-meta params)
+          legacy-req (legacy/create-req-session session req-meta params)]
+      (is (= {:modern-tm {:ring :req ::mcp/request-id 7}
+              :modern-tm-cached? true
+              :modern-rm {"progressToken" "tok"}
+              :modern-rm-cached? true
+              :legacy-tm {:ring :req ::mcp/request-id 7}
+              :legacy-tm-cached? true
+              :legacy-rm {"progressToken" "tok"}
+              :legacy-rm-cached? true}
+             {:modern-tm (c/transport-meta modern-req)
+              :modern-tm-cached? (identical? (c/transport-meta modern-req) (c/transport-meta modern-req))
+              :modern-rm (c/request-meta modern-req)
+              :modern-rm-cached? (identical? (c/request-meta modern-req) (c/request-meta modern-req))
+              :legacy-tm (c/transport-meta legacy-req)
+              :legacy-tm-cached? (identical? (c/transport-meta legacy-req) (c/transport-meta legacy-req))
+              :legacy-rm (c/request-meta legacy-req)
+              :legacy-rm-cached? (identical? (c/request-meta legacy-req) (c/request-meta legacy-req))}))))
+
+  (deftest wire-server-info-cache-invalidation-test
+    (let [{:keys [session] :as s} (make-session)
+          call-list #(get-in (call s {:id % :method "tools/list" :params {:_meta (meta*)}})
+                             [:result :_meta "io.modelcontextprotocol/serverInfo"])]
+      (let [initial (call-list 1)]
+        (server/configure! session {:server-info (server/server-info "Updated" "2.0" :title "T2")})
+        (let [configured (call-list 2)]
+          (swap! session assoc :server-info {:name "Swapped" :version "3.0"})
+          (let [swapped (call-list 3)]
+            (is (= {:initial {:name "ModernTest" :version "1.0"}
+                    :configured {:name "Updated" :version "2.0" :title "T2"}
+                    :swapped {:name "Swapped" :version "3.0"}}
+                   {:initial initial
+                    :configured configured
+                    :swapped swapped}))))))))

@@ -41,16 +41,18 @@
                    (when raw (raw params)))))]))
         events))
 
-(defn- standard-schema [json-schema validator]
-  (let [wire-schema (->js json-schema)]
+(defn- standard-schema [json-schema validator convert?]
+  (let [wire-schema (->js json-schema)
+        prepared (delay (schema/-prepare validator json-schema))]
     #js {"~standard"
          #js {:version 1
               :vendor "clojure-mcp-apps"
               :jsonSchema #js {:input (constantly wire-schema) :output (constantly wire-schema)}
               :validate (fn [value]
-                          (if-let [errors (and validator (seq (schema/-validate validator json-schema (->clj value))))]
-                            #js {:issues (into-array (map (fn [message] #js {:message message}) errors))}
-                            #js {:value value}))}}))
+                          (let [v (if convert? (->clj value) value)]
+                            (if-let [errors (and validator (seq (schema/-validate validator @prepared v)))]
+                              #js {:issues (into-array (map (fn [message] #js {:message message}) errors))}
+                              #js {:value v})))}}))
 
 (defn- register-app-tool! [^js app validator {:keys [name inputSchema outputSchema handler] :as spec}]
   (when-not (and (string? name) (seq name) (ifn? handler))
@@ -58,13 +60,13 @@
   (let [config (->js (select-keys spec [:title :description :annotations :_meta]))]
     ;; Always supply an input schema so the SDK passes arguments (including {})
     ;; to the handler. Output schemas are advertised but not validated here.
-    (aset config "inputSchema" (standard-schema (or inputSchema {:type "object" :properties {}}) validator))
+    (aset config "inputSchema" (standard-schema (or inputSchema {:type "object" :properties {}}) validator true))
     (when outputSchema
-      (aset config "outputSchema" (standard-schema outputSchema nil)))
+      (aset config "outputSchema" (standard-schema outputSchema nil false)))
     (.registerTool app name config
                    (fn [args request]
                      (let [context {:app app :signal (aget request "mcpReq" "signal") :sdk-context request}]
-                       (.then (js/Promise.resolve (handler context (->clj args))) ->js))))))
+                       (.then (js/Promise.resolve (handler context args)) ->js))))))
 
 (defn- make-app [info {:keys [capabilities sdk-options tools params-validator on-teardown]}]
   ;; Set up resizing ourselves so disconnect! can stop the observer.

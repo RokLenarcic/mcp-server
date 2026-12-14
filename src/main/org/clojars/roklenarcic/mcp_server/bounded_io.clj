@@ -1,6 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.bounded-io
   "Bounds for inputs that are buffered before parsing or encoding."
-  (:import (java.io BufferedInputStream ByteArrayOutputStream InputStream Reader)
+  (:import (java.io InputStream Reader)
            (java.nio.charset StandardCharsets)))
 
 (defn- valid-limit? [limit min-val]
@@ -44,8 +44,8 @@
   s)
 
 (defn read-utf8-reader
-  "For Ring integrations that provide decoded characters instead of a byte stream.
-   Bounds the initial character buffer before checking the UTF-8 byte length."
+  "Reads at most limit UTF-16 code units from a decoded Reader, probing one
+   extra unit to distinguish exact fit from overflow. The caller owns the reader."
   [^Reader reader option limit]
   (let [buf (char-array (min limit 8192))
         text (StringBuilder.)]
@@ -57,23 +57,4 @@
           (= -1 n) nil
           :else (do (.append text buf 0 (int n))
                     (recur (- remaining (long n)))))))
-    (check-utf8-size! (.toString text) option limit)))
-
-(defn utf8-line-reader
-  "Returns a bounded UTF-8 readLine function. Recognizes LF, CRLF, and CR;
-   terminators don't count toward limit. Does not close the stream."
-  [^InputStream in limit]
-  (let [in (BufferedInputStream. in)
-        skip-lf? (volatile! false)]
-    (fn []
-      (let [out (ByteArrayOutputStream. (int (min limit 256)))
-            first-byte (.read in)
-            first-byte (if (and @skip-lf? (= first-byte 10)) (.read in) first-byte)]
-        (vreset! skip-lf? false)
-        (loop [b first-byte n 0]
-          (cond
-            (= b -1) (when (pos? n) (.toString out StandardCharsets/UTF_8))
-            (= b 10) (.toString out StandardCharsets/UTF_8)
-            (= b 13) (do (vreset! skip-lf? true) (.toString out StandardCharsets/UTF_8))
-            (= n limit) (too-large! :max-line-bytes limit)
-            :else (do (.write out (int b)) (recur (.read in) (inc n)))))))))
+    (.toString text)))

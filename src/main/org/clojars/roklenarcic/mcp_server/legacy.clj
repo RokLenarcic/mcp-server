@@ -119,20 +119,22 @@
    - req-meta: request metadata, including `mcp/request-id` if available
    - params: the parsed request params; :_meta is exposed through `core/request-meta`."
   [rpc-session req-meta params]
-  (let [cancelled (some-> (rpc/cancelled-future req-meta) .copy)
-        transport-meta (rpc/sanitize-transport-meta req-meta)
-        _meta (stringify-meta-keys (:_meta params))]
+  (let [raw-meta (:_meta params)
+        transport-meta (delay (rpc/sanitize-transport-meta req-meta))
+        req-meta-map (when (map? raw-meta) (delay (stringify-meta-keys raw-meta)))
+        cancelled (when-let [^CompletableFuture fut (rpc/cancelled-future req-meta)]
+                    (delay (.copy fut)))]
     (reify
       c/Request
       (server [_] rpc-session)
       (state [_] (:state @rpc-session))
-      (transport-meta [_] transport-meta)
+      (transport-meta [_] @transport-meta)
       (notification-sender [_]
         (when (::mcp/send-to-client @rpc-session)
           (fn [method notif-params]
             (rpc/send-notification rpc-session method notif-params)
             true)))
-      (request-meta [_] _meta)
+      (request-meta [_] (if req-meta-map @req-meta-map raw-meta))
       (client-spec [_]
         (let [{::mcp/keys [client-info client-capabilities protocol-version]} @rpc-session]
           {:clientInfo client-info
@@ -143,9 +145,9 @@
       (log-msg [_ level logger msg data]
         (l.logging/do-log rpc-session level logger msg data))
       (report-progress [_ msg]
-        (l.client/notify-progress rpc-session (era/meta-get (:_meta params) "progressToken") msg))
+        (l.client/notify-progress rpc-session (era/meta-get raw-meta :progressToken) msg))
       (cancelled-future [_]
-        cancelled)
+        (when cancelled @cancelled))
 
       LegacyExchange
       (list-roots [_] (l.client/list-roots rpc-session nil))

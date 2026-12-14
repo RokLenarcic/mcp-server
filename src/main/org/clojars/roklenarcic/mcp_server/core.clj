@@ -21,9 +21,10 @@
 (defn warn-deprecated
   "Logs a deprecation warning for feature (a keyword) the first time it is used."
   [feature message]
-  (let [[old _] (swap-vals! warned conj feature)]
-    (when-not (contains? old feature)
-      (log/warn message))))
+  (when-not (contains? @warned feature)
+    (let [[old _] (swap-vals! warned conj feature)]
+      (when-not (contains? old feature)
+        (log/warn message)))))
 
 (def ^:private sep-2577
   "deprecated in MCP 2026-07-28 by SEP-2577, eligible for removal in the first revision on or after 2027-07-28")

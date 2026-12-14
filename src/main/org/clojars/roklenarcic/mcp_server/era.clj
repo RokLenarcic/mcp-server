@@ -60,11 +60,31 @@
 (def meta-server-info "io.modelcontextprotocol/serverInfo")
 (def meta-subscription-id "io.modelcontextprotocol/subscriptionId")
 
+(defn- alt-meta-key [k]
+  (case k
+    "io.modelcontextprotocol/protocolVersion" :io.modelcontextprotocol/protocolVersion
+    :io.modelcontextprotocol/protocolVersion "io.modelcontextprotocol/protocolVersion"
+    "io.modelcontextprotocol/clientInfo" :io.modelcontextprotocol/clientInfo
+    :io.modelcontextprotocol/clientInfo "io.modelcontextprotocol/clientInfo"
+    "io.modelcontextprotocol/clientCapabilities" :io.modelcontextprotocol/clientCapabilities
+    :io.modelcontextprotocol/clientCapabilities "io.modelcontextprotocol/clientCapabilities"
+    "io.modelcontextprotocol/logLevel" :io.modelcontextprotocol/logLevel
+    :io.modelcontextprotocol/logLevel "io.modelcontextprotocol/logLevel"
+    "io.modelcontextprotocol/serverInfo" :io.modelcontextprotocol/serverInfo
+    :io.modelcontextprotocol/serverInfo "io.modelcontextprotocol/serverInfo"
+    "io.modelcontextprotocol/subscriptionId" :io.modelcontextprotocol/subscriptionId
+    :io.modelcontextprotocol/subscriptionId "io.modelcontextprotocol/subscriptionId"
+    "progressToken" :progressToken
+    :progressToken "progressToken"
+    nil))
+
 (defn meta-get
   "Reads a reserved `_meta` key. JSON parsers may produce string or keyword
   keys, so both are tried (see util/get-key)."
   [m k]
-  (get-key m k))
+  (if-some [alt (alt-meta-key k)]
+    (get-key m k alt)
+    (get-key m k)))
 
 (defn modern-meta?
   "True when a `_meta` map carries a modern protocol version declaration."

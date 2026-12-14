@@ -4,7 +4,6 @@
             [clojure.test :refer :all]
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.schema.common :as common]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]
@@ -21,13 +20,13 @@
    :required ["name"]})
 
 (defn- validate [v schema-map data]
-  (schema/-validate v schema-map data))
+  (schema/-validate v (schema/-prepare v schema-map) data))
 
 (defn- errors-are-strings? [errs]
   (and (seq errs) (every? string? errs)))
 
 (deftest nil-validator-test
-  (are [schema-map data] (nil? (schema/-validate nil schema-map data))
+  (are [schema-map data] (nil? (validate nil schema-map data))
     string-schema 42
     obj-schema {}
     nil nil))
@@ -54,10 +53,11 @@
 
 (deftest networknt-draft-option-test
   (testing "explicit draft selection still validates correctly"
-    (let [v (nnt/validator {:draft :draft-2020-12})]
+    (let [v (nnt/validator {:draft :draft-2020-12})
+          prepared (schema/-prepare v string-schema)]
       (is (= [nil true]
-             [(validate v string-schema "ok")
-              (boolean (seq (validate v string-schema 0)))]))))
+             [(schema/-validate v prepared "ok")
+              (boolean (seq (schema/-validate v prepared 0)))]))))
   (testing "unknown draft throws"
     (is (thrown? clojure.lang.ExceptionInfo
                  (nnt/validator {:draft :draft-99})))))
@@ -169,45 +169,3 @@
         {:$ref "http://127.0.0.1:0/external.json"}
         {:$schema "https://127.0.0.1:0/meta.json"}
         {:$ref "file:///not-a-bundled-schema.json"}))))
-
-(deftest compiled-schema-cache-test
-  (let [calls (atom [])
-        v (common/validator (fn [s] (swap! calls conj s) s)
-                            (fn [_ data] (when-not (string? data) ["not a string"])))]
-    (is (= [nil nil true [string-schema]]
-           [(validate v string-schema "ok")
-            (validate v string-schema "also ok")
-            (errors-are-strings? (validate v string-schema 42))
-            @calls]))))
-
-(deftest compiled-schema-cache-eviction-test
-  (let [calls (atom [])
-        v (common/validator (fn [s] (swap! calls conj s) s)
-                            (constantly nil))
-        schemas (mapv #(assoc string-schema :title (str %)) (range 129))
-        check #(validate v % "ok")]
-    (run! check (subvec schemas 0 128))
-    (run! check (map schemas [0 128 0 1]))
-    (is (= (conj schemas (schemas 1)) @calls))))
-
-(deftest simultaneous-schema-compilation-test
-  (let [compiling (promise)
-        resume (promise)
-        calls (atom [])
-        v (common/validator (fn [s]
-                              (swap! calls conj s)
-                              (when (= "slow" s)
-                                (deliver compiling true)
-                                @resume)
-                              s)
-                            (constantly nil))
-        first-call (future (validate v "slow" {}))]
-    (try
-      (is (true? (deref compiling 5000 false)))
-      (let [same-schema (future (validate v "slow" {}))
-            other-schema (future (validate v "fast" {}))]
-        (is (nil? (deref other-schema 5000 ::timeout)))
-        (deliver resume true)
-        (is (= [nil nil ["slow" "fast"]]
-               [(deref first-call 5000 ::timeout) (deref same-schema 5000 ::timeout) @calls])))
-      (finally (deliver resume true)))))

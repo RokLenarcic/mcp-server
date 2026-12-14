@@ -323,7 +323,19 @@
                {:written-a @written-a
                 :closed-a (deref closed-a 2000 ::timeout)
                 :done-before-fail? done-before-fail?
-                :abort-outcome (deref abort-fut 2000 ::timeout)}))))))
+                :abort-outcome (deref abort-fut 2000 ::timeout)})))))
+
+  (testing "synchronous throw arbitration with and without prior callback"
+    (let [sync-err (RuntimeException. "sync throw")
+          fail-err (RuntimeException. "callback fail")]
+      (are [writer expected-err]
+           (let [mb (mailbox/create {:write-async-fn writer})]
+             (mailbox/offer! mb :item)
+             (= {:cause :write-error :error expected-err :item :item}
+                (deref (:closed-fut mb) 2000 ::timeout)))
+        (fn [_ _ _] (throw sync-err)) sync-err
+        (fn [_ _ fail] (fail fail-err) (throw sync-err)) fail-err
+        (fn [_ succeed _] (succeed) (throw sync-err)) sync-err))))
 
 (deftest create-validation-and-unbounded-buffer-test
   (are [opts] (thrown? clojure.lang.ExceptionInfo (mailbox/create opts))

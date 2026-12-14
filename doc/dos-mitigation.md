@@ -53,7 +53,7 @@ With `:sse-executor nil`:
 
 - **Head-of-line blocking:** `streams/run` reads one line at a time on a single loop. While a synchronous handler runs, `notifications/cancelled` cannot be read.
 - **Self-deadlock on legacy client requests:** Never deref `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or `@(legacy/list-roots ...)` inside a synchronous stdio handler—the read loop is the only thread reading the client's reply, so it will deadlock until `:client-req-timeout-ms` (120 s). Compose on the returned `CompletableFuture` with `.thenApply` instead.
-- **Socket-backed streams:** `:max-line-bytes` defaults to `nil` (unlimited). Always set `:max-line-bytes` if feeding `streams/run` from an untrusted socket or pipe.
+- **Trusted local peer only (intentionally no line-size limit):** `streams/run` is designed for local stdio pipes owned by a trusted parent process and intentionally does not enforce an input line-size limit (lines are read directly via `BufferedReader/readLine`). Do not expose `streams/run` directly to untrusted network sockets or pipes: a line-size cap alone would not mitigate missing authentication, missing read/idle timeouts, missing in-flight caps, or head-of-line blocking. Use HTTP (`:max-request-body-bytes`) or WebSocket (`:max-message-bytes`) for remote or untrusted peers instead.
 
 ### 5. Legacy HTTP SSE (`legacy/server/sse`)
 
@@ -85,6 +85,7 @@ Apply these regardless of whether you run sync or async:
    - If you must serve legacy HTTP clients, configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout-ms`, default 30 minutes; `:init-timeout-ms`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
 2. **Tighten payload and output size limits.**
    - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).
+   - Configure the HTTP server to enforce request size in wire bytes. When Ring supplies an already-decoded `Reader`, the library bounds the read by UTF-16 code units without re-encoding the body.
    - Set `:max-content-stream-bytes` if tools, prompts, or resources return `InputStream`s (defaults to `nil`, unbounded, and base64 encoding expands raw bytes by ~33%).
    - Enable cursor pagination with `:page-size` in `server/create-server` (or `server/configure!`) when exposing large tool, prompt, or resource catalogs to prevent response amplification.
 3. **Guard global caps against single-tenant exhaustion.**
@@ -139,7 +140,7 @@ universal rule:
 
 | Option | Where | Default | Behavior when exceeded |
 |---|---|---|---|
-| `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Fast-rejects declared `Content-Length` and enforces while streaming; returns HTTP `413` without dispatch. |
+| `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Checks declared `Content-Length`, bytes from an `InputStream`, and UTF-8 size of a `String`. For a `Reader`, the read limit is in UTF-16 code units. Returns HTTP `413` without dispatch on overflow. |
 | `:sse-buffer-size` | `http/ring-handler` (with `:sse-executor`) | `256` events | Cancels and closes the stalled modern SSE stream. |
 | `:max-message-bytes` | `ws/connect` / `ws-ring/ring-handler` | `4 MiB` | Closes connection with WebSocket `1009` (binary frames close with `1003`). |
 | `:max-in-flight` | `ws/connect` / `ws-ring/ring-handler` | `8` | Pauses inbound draining (no thread blocked); extra frames queue in `:inbound-buffer-size`. |
@@ -148,6 +149,5 @@ universal rule:
 | `:subscriptions?` | `server/create-server` / `ws/connect` | `true` | Boolean; `false` disables modern `subscriptions/listen` (`-32000`). |
 | `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP & WS; excess gets JSON-RPC `-32000`. |
 | `:max-subscription-uris` | `server/create-server` | `1024` | Max URI entries per listen request (including duplicates); excess gets `-32602`. Also bounds coalesced pending updates per listener. |
-| `:max-line-bytes` | `server/start-server-on-streams` | `nil` (opt-in) | Bounds incoming stdio line in UTF-8 bytes (excluding terminator); stops the read loop without dispatching or closing caller-owned streams. |
 | `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Bounds raw bytes read from each binary `InputStream` returned as tool/prompt/resource content before base64 encoding; closes oversized stream and returns `-32603`. |
 | `:page-size` | `server/create-server` | `nil` (opt-in) | Enables cursor pagination on built-in `*/list` responses. |

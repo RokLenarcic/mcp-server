@@ -4,7 +4,8 @@
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.request-state :as state])
-  (:import (java.util.concurrent CompletableFuture)
+  (:import (java.util Iterator)
+           (java.util.concurrent CompletableFuture)
            (java.util.function Function)
            (org.clojars.roklenarcic.mcp_server.core InputRequest)))
 
@@ -81,13 +82,81 @@
     (c/input-required (not-empty requests)
                       (->Continuation id captures input-keys))))
 
+(def ^:private portable-number-classes
+  #{Byte Short Integer Long Float Double java.math.BigInteger
+    java.math.BigDecimal clojure.lang.BigInt clojure.lang.Ratio})
+
+(def ^:private portable-seq-classes
+  #{clojure.lang.Cons
+    clojure.lang.ArraySeq
+    clojure.lang.PersistentVector$ChunkedSeq})
+
+(declare portable-value?)
+
+(defn- portable-kv? [_ k v]
+  (if (and (portable-value? k) (portable-value? v))
+    true
+    (reduced false)))
+
+(defn- portable-elem? [_ v]
+  (if (portable-value? v)
+    true
+    (reduced false)))
+
+(defn- portable-iterable? [^Iterable coll]
+  (let [^Iterator it (.iterator coll)]
+    (loop []
+      (if (.hasNext it)
+        (if (portable-value? (.next it))
+          (recur)
+          false)
+        true))))
+
+(defn- portable-value? [value]
+  (cond
+    (or (nil? value)
+        (string? value)
+        (keyword? value)
+        (boolean? value)
+        (instance? Long value)
+        (instance? Double value)
+        (char? value)
+        (symbol? value)
+        (contains? portable-number-classes (class value)))
+    true
+
+    (record? value)
+    false
+
+    (map? value)
+    (reduce-kv portable-kv? true value)
+
+    (vector? value)
+    (let [n (count value)]
+      (loop [i 0]
+        (if (< i n)
+          (if (portable-value? (nth value i))
+            (recur (unchecked-inc i))
+            false)
+          true)))
+
+    (set? value)
+    (if (instance? Iterable value)
+      (portable-iterable? value)
+      (every? portable-value? value))
+
+    (or (and (list? value) (seq? value))
+        (contains? portable-seq-classes (class value)))
+    (reduce portable-elem? true value)
+
+    :else false))
+
 (defn- portable-value! [capture path value]
   (let [visit #(portable-value! capture %1 %2)]
     (cond
       (or (nil? value) (boolean? value) (string? value) (char? value)
           (keyword? value) (symbol? value)
-          (contains? #{Byte Short Integer Long Float Double java.math.BigInteger
-                       java.math.BigDecimal clojure.lang.BigInt clojure.lang.Ratio} (class value))) nil
+          (contains? portable-number-classes (class value))) nil
       (record? value) (throw (ex-info "Records are not portable MRTR captures"
                                       {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
                                        :capture capture :path path :class (class value)}))
@@ -102,10 +171,7 @@
       (or (vector? value)
           (set? value)
           (and (list? value) (seq? value))
-          (contains? #{clojure.lang.Cons
-                       clojure.lang.ArraySeq
-                       clojure.lang.PersistentVector$ChunkedSeq}
-                     (class value)))
+          (contains? portable-seq-classes (class value)))
       (run! (fn [[i v]] (visit (conj path i) v)) (map-indexed vector value))
       :else (throw (ex-info (str "Non-portable MRTR capture " capture " at " (pr-str path)
                                  "; construct it after suspension, use process-local storage, or set :check-portable? false")
@@ -113,10 +179,17 @@
                              :capture capture :path path :class (class value)})))))
 
 (defn- check-portable-captures! [id captures]
-  (let [names (or (get-in @registry [:captures id])
-                  (map #(symbol (str "capture-" %)) (range (count captures))))]
-    (run! (fn [[capture value]] (portable-value! capture [] value))
-          (map vector names captures))))
+  (let [n (count captures)]
+    (loop [i 0]
+      (when (< i n)
+        (let [v (nth captures i)]
+          (when-not (portable-value? v)
+            (let [names (get-in @registry [:captures id])
+                  capture (if (and names (< i (count names)))
+                            (nth names i)
+                            (symbol (str "capture-" i)))]
+              (portable-value! capture [] v))))
+        (recur (unchecked-inc i))))))
 
 (defn- string-map [m]
   (into {} (map (fn [[k v]] [(wire-key k) v])) m))
@@ -205,7 +278,18 @@
         [id captures input-keys] (extract-continuation! descriptor)]
     (invoke-entry id captures (decode-answers responses input-keys))))
 
-(defn- run-mrtr-request [{:keys [f provider additional-binding check-portable?]} request args responses]
+(defn- run-mrtr-1 [f provider additional-binding check-portable? request arg responses]
+  (let [operation (require-operation! request)
+        token (c/request-state request)]
+    (binding [*current-request* request]
+      (let [state-binding {:operation operation
+                           :additional (when additional-binding (additional-binding request arg))}
+            result (if (nil? token)
+                     (f arg)
+                     (resume-continuation provider state-binding token responses))]
+        (finish request provider state-binding check-portable? result)))))
+
+(defn- run-mrtr-n [f provider additional-binding check-portable? request args responses]
   (let [operation (require-operation! request)
         token (c/request-state request)]
     (binding [*current-request* request]
@@ -217,9 +301,19 @@
         (finish request provider state-binding check-portable? result)))))
 
 (defn make-handler [f provider additional-binding check-portable?]
-  (let [ctx {:f f :provider provider :additional-binding additional-binding :check-portable? check-portable?}]
-    (fn [request & args]
-      (let [responses (c/input-responses request)]
-        (if (or (nil? responses) (map? responses))
-          (run-mrtr-request ctx request args responses)
-          (c/invalid-params "inputResponses must be an object or null"))))))
+  (fn
+    ([request]
+     (let [responses (c/input-responses request)]
+       (if (or (nil? responses) (map? responses))
+         (run-mrtr-n f provider additional-binding check-portable? request nil responses)
+         (c/invalid-params "inputResponses must be an object or null"))))
+    ([request arg]
+     (let [responses (c/input-responses request)]
+       (if (or (nil? responses) (map? responses))
+         (run-mrtr-1 f provider additional-binding check-portable? request arg responses)
+         (c/invalid-params "inputResponses must be an object or null"))))
+    ([request arg1 arg2 & more]
+     (let [responses (c/input-responses request)]
+       (if (or (nil? responses) (map? responses))
+         (run-mrtr-n f provider additional-binding check-portable? request (list* arg1 arg2 more) responses)
+         (c/invalid-params "inputResponses must be an object or null"))))))

@@ -40,7 +40,7 @@
 
    Example: (map-of id name) => {:id id :name name}"
   [& syms]
-  `(zipmap ~(vec (map (comp keyword ->sym) syms)) ~(vec syms)))
+  (zipmap (map (comp keyword ->sym) syms) syms))
 
 (defn once-fn
   "Wraps `f` so it runs at most once across threads; subsequent calls return nil.
@@ -73,16 +73,23 @@
 
 (defn get-key
   "Reads key k from map m, trying the exact key first, then its string or
-   keyword equivalent. The equivalent retains any namespace. A present
-   false or nil value is returned as is. Returns nil when m is not a map."
-  [m k]
-  (when (map? m)
-    (let [v (get m k ::none)]
-      (if (= ::none v)
-        (cond
-          (string? k) (get m (keyword k))
-          (keyword? k) (get m (subs (str k) 1)))
-        v))))
+   keyword equivalent (or the precomputed `alt-k` in the 3-arity form).
+   The equivalent retains any namespace. A present false or nil value is
+   returned as is. Returns nil when m is not a map."
+  ([m k]
+   (when (map? m)
+     (let [v (get m k ::none)]
+       (if (identical? ::none v)
+         (cond
+           (string? k) (get m (keyword k))
+           (keyword? k) (get m (subs (str k) 1)))
+         v))))
+  ([m k alt-k]
+   (when (map? m)
+     (let [v (get m k ::none)]
+       (if (identical? ::none v)
+         (get m alt-k)
+         v)))))
 
 (defn stringify-meta-keys
   "Normalizes top-level keys of a `_meta` map to strings (preserving keyword
@@ -115,31 +122,79 @@
 
 (defn papply
   "Apply f to CompletableFuture or a non-future value"
-  [p f & args]
-  (if (instance? CompletableFuture p)
-    (.thenApply ^CompletableFuture p #(apply f % args))
-    (apply f p args)))
+  ([p f]
+   (if (instance? CompletableFuture p)
+     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v))))
+     (f p)))
+  ([p f a]
+   (if (instance? CompletableFuture p)
+     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a))))
+     (f p a)))
+  ([p f a b]
+   (if (instance? CompletableFuture p)
+     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a b))))
+     (f p a b)))
+  ([p f a b c]
+   (if (instance? CompletableFuture p)
+     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a b c))))
+     (f p a b c)))
+  ([p f a b c & args]
+   (if (instance? CompletableFuture p)
+     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (apply f v a b c args))))
+     (apply f p a b c args))))
+
+(defn- compose-result [res]
+  (if (instance? CompletableFuture res)
+    res
+    (CompletableFuture/completedFuture res)))
 
 (defn pcompose
   "Apply f to CompletableFuture or a non-future value, flattening when f
    returns a CompletableFuture."
-  [p f & args]
-  (if (instance? CompletableFuture p)
-    (.thenCompose ^CompletableFuture p
-                  (reify Function
-                    (apply [_ v]
-                      (let [res (apply f v args)]
-                        (if (instance? CompletableFuture res)
-                          res
-                          (CompletableFuture/completedFuture res))))))
-    (apply f p args)))
+  ([p f]
+   (if (instance? CompletableFuture p)
+     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v)))))
+     (f p)))
+  ([p f a]
+   (if (instance? CompletableFuture p)
+     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a)))))
+     (f p a)))
+  ([p f a b]
+   (if (instance? CompletableFuture p)
+     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a b)))))
+     (f p a b)))
+  ([p f a b c]
+   (if (instance? CompletableFuture p)
+     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a b c)))))
+     (f p a b c)))
+  ([p f a b c & args]
+   (if (instance? CompletableFuture p)
+     (.thenCompose ^CompletableFuture p
+                   (reify Function (apply [_ v] (compose-result (apply f v a b c args)))))
+     (apply f p a b c args))))
 
 (defn pcatch
   "Adds catch handler to CompletableFuture, non-future value is left alone."
-  [p f & args]
-  (if (instance? CompletableFuture p)
-    (.exceptionally ^CompletableFuture p #(apply f % args))
-    p))
+  ([p f]
+   (if (instance? CompletableFuture p)
+     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex))))
+     p))
+  ([p f a]
+   (if (instance? CompletableFuture p)
+     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a))))
+     p))
+  ([p f a b]
+   (if (instance? CompletableFuture p)
+     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a b))))
+     p))
+  ([p f a b c]
+   (if (instance? CompletableFuture p)
+     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a b c))))
+     p))
+  ([p f a b c & args]
+   (if (instance? CompletableFuture p)
+     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (apply f ex a b c args))))
+     p)))
 
 (def ^:private virtual-threads-available?
   (delay

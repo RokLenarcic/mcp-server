@@ -5,6 +5,19 @@
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException)))
 
+(deftest map-of-test
+  (let [id 42
+        name "weather"
+        m {:x 10}]
+    (is (= {:empty {}
+            :plain {:id 42 :name "weather"}
+            :exprs {:id 43 :x 10}
+            :literal-expansion '{:id id :name name}}
+           {:empty (util/map-of)
+            :plain (util/map-of id name)
+            :exprs (util/map-of (inc id) (:x m))
+            :literal-expansion (macroexpand-1 '(org.clojars.roklenarcic.mcp-server.util/map-of id name))}))))
+
 (deftest get-key-test
   (testing "the exact key is tried first, then the alternate form"
     (are [m k expected] (= expected (util/get-key m k))
@@ -206,6 +219,60 @@
     (let [result (util/pcatch "immediate" (fn [ex] "error"))]
       (is (= "immediate" result))
       (is (not (instance? CompletableFuture result))))))
+
+(deftest papply-pcompose-pcatch-arities-test
+  (let [collect (fn [& xs] (vec xs))
+        collect-async (fn [& xs] (CompletableFuture/completedFuture (vec xs)))
+        catch-collect (fn [^Throwable ex & xs]
+                        (into [(.getMessage ex)] xs))]
+    (testing "papply fixed and variadic arities"
+      (are [extra expected]
+           (let [sync-res (apply util/papply :v collect extra)
+                 async-res (apply util/papply (CompletableFuture/completedFuture :v) collect extra)]
+             (= {:sync expected :async-fut? true :async expected}
+                {:sync sync-res :async-fut? (instance? CompletableFuture async-res) :async @async-res}))
+        []            [:v]
+        [1]           [:v 1]
+        [1 2]         [:v 1 2]
+        [1 2 3]       [:v 1 2 3]
+        [1 2 3 4]     [:v 1 2 3 4]
+        [1 2 3 4 5]   [:v 1 2 3 4 5]))
+
+    (testing "pcompose fixed and variadic arities"
+      (are [extra expected]
+           (let [sync-res (apply util/pcompose :v collect extra)
+                 plain-fut (apply util/pcompose (CompletableFuture/completedFuture :v) collect extra)
+                 nested-fut (apply util/pcompose (CompletableFuture/completedFuture :v) collect-async extra)]
+             (= {:sync expected :plain-fut? true :plain expected :nested-fut? true :nested expected}
+                {:sync sync-res
+                 :plain-fut? (instance? CompletableFuture plain-fut)
+                 :plain @plain-fut
+                 :nested-fut? (instance? CompletableFuture nested-fut)
+                 :nested @nested-fut}))
+        []            [:v]
+        [1]           [:v 1]
+        [1 2]         [:v 1 2]
+        [1 2 3]       [:v 1 2 3]
+        [1 2 3 4]     [:v 1 2 3 4]
+        [1 2 3 4 5]   [:v 1 2 3 4 5]))
+
+    (testing "pcatch fixed and variadic arities"
+      (are [extra expected]
+           (let [failed (doto (CompletableFuture.) (.completeExceptionally (RuntimeException. "boom")))
+                 sync-res (apply util/pcatch :ok catch-collect extra)
+                 ok-fut (apply util/pcatch (CompletableFuture/completedFuture :ok) catch-collect extra)
+                 err-fut (apply util/pcatch failed catch-collect extra)]
+             (= {:sync :ok :ok-fut :ok :err-fut? true :err expected}
+                {:sync sync-res
+                 :ok-fut @ok-fut
+                 :err-fut? (instance? CompletableFuture err-fut)
+                 :err @err-fut}))
+        []            ["boom"]
+        [1]           ["boom" 1]
+        [1 2]         ["boom" 1 2]
+        [1 2 3]       ["boom" 1 2 3]
+        [1 2 3 4]     ["boom" 1 2 3 4]
+        [1 2 3 4 5]   ["boom" 1 2 3 4 5]))))
 
 (deftest once-fn-and-fn-once-test
   (testing "runs at most once across arities and returns nil thereafter"

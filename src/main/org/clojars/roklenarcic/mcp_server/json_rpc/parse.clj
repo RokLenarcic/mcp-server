@@ -1,6 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.json-rpc.parse
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server.util :refer [map-of ?assoc]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (def ^:const PARSE_ERROR
   "JSON-RPC 2.0 error code for parse errors."
@@ -54,8 +54,7 @@
    Returns a Parsed record representing a request."
   ([method id] (->request method nil id))
   ([method params id]
-   (let [item-type :request]
-     (map->Parsed (map-of id method params item-type)))))
+   (->Parsed id nil nil method params :request)))
 
 (defn ->notification
   "Creates a parsed notification message.
@@ -67,8 +66,7 @@
    Returns a Parsed record representing a notification."
   ([method] (->notification method nil))
   ([method params]
-   (let [item-type :notification]
-     (map->Parsed (map-of method params item-type)))))
+   (->Parsed nil nil nil method params :notification)))
 
 (defn ->error
   "Creates a parsed error message.
@@ -82,9 +80,7 @@
    Returns a Parsed record representing an error."
   ([error-code message id] (->error error-code message nil id))
   ([error-code message data id]
-   (let [item-type :error
-         error (?assoc {:code error-code :message message} :data data)]
-     (map->Parsed (map-of error id item-type)))))
+   (->Parsed id nil (?assoc {:code error-code :message message} :data data) nil nil :error)))
 
 (defn parse-error
   "Creates a parse error message from an exception.

@@ -49,19 +49,40 @@
     (catch Throwable e
       (log/debug e "Failed to clean up unconsumed content streams"))))
 
+(defn- handle-convert-error [response t]
+  (close-streams! response)
+  (if (and (instance? clojure.lang.ExceptionInfo t)
+           (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data t))))
+    (c/internal-error "Binary content stream exceeds the configured size limit")
+    (throw t)))
+
+(defn- convert-response
+  ([response convert]
+   (try (convert response)
+        (catch Throwable t (handle-convert-error response t))))
+  ([response convert a]
+   (try (convert response a)
+        (catch Throwable t (handle-convert-error response t))))
+  ([response convert a b]
+   (try (convert response a b)
+        (catch Throwable t (handle-convert-error response t)))))
+
+(defn- convert-response-apply [response convert a b args]
+  (try (apply convert response a b args)
+       (catch Throwable t (handle-convert-error response t))))
+
 (defn convert-result
   "Converts a handler result (possibly a future), closing any unconsumed binary
    streams on failure and turning an over-limit binary stream into a JSON-RPC
    error without swallowing other conversion errors."
-  [result convert & args]
-  (papply result (fn [response]
-                   (try (apply convert response args)
-                        (catch Throwable t
-                          (close-streams! response)
-                          (if (and (instance? clojure.lang.ExceptionInfo t)
-                                   (= mcp/max-content-stream-bytes (::bounded/limit-exceeded (ex-data t))))
-                            (c/internal-error "Binary content stream exceeds the configured size limit")
-                            (throw t)))))))
+  ([result convert]
+   (papply result convert-response convert))
+  ([result convert a]
+   (papply result convert-response convert a))
+  ([result convert a b]
+   (papply result convert-response convert a b))
+  ([result convert a b & args]
+   (papply result convert-response-apply convert a b args)))
 
 (defn- require-resource-uri! [base-uri item-uri]
   (let [uri (or item-uri base-uri)]

@@ -1,12 +1,13 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-server.handler.subscriptions.registry
-  "Indexed subscription listener registry with lock-free read snapshots.
+  "Indexed subscription listener registry with lock-free reads.
 
-   Writes serialize on a single ReentrantLock and publish immutable `Object[]`
-   bucket snapshots into ConcurrentHashMaps so fan-out reads are lock-free,
-   allocation-free, and never block concurrent publishers or churn."
-  (:import (java.util Arrays)
-           (java.util.concurrent ConcurrentHashMap)
-           (java.util.concurrent.locks ReentrantLock)))
+   Writes serialize on a single ReentrantLock. Each index bucket stores a single
+   listener directly and promotes to a ConcurrentHashMap keyed by listener `:id`
+   when a second listener joins, so joins/leaves are O(1), 1-listener URI keys
+   incur no bucket allocation, and fan-out reads run lock-free."
+  (:import (java.util.concurrent ConcurrentHashMap)
+           (java.util.concurrent.locks ReentrantLock)
+           (java.util.function Consumer)))
 
 (def list-changed
   {:tools ["toolsListChanged" "notifications/tools/list_changed"]
@@ -24,51 +25,34 @@
     (try (f reg)
          (finally (.unlock lock)))))
 
-(defn- append-listener
-  ^objects [^objects arr listener]
-  (if (nil? arr)
-    (let [next-arr (object-array 1)]
-      (aset next-arr 0 listener)
-      next-arr)
-    (let [len (alength arr)
-          next-arr (Arrays/copyOf arr (inc len))]
-      (aset next-arr len listener)
-      next-arr)))
-
-(defn- index-of-listener
-  ^long [^objects arr listener]
-  (let [len (alength arr)]
-    (loop [i 0]
-      (cond
-        (>= i len) -1
-        (identical? listener (aget arr i)) i
-        :else (recur (inc i))))))
-
-(defn- remove-from-array
-  [^objects arr listener]
-  (let [idx (index-of-listener arr listener)]
-    (if (neg? idx)
-      arr
-      (let [len (alength arr)]
-        (when (> len 1)
-          (let [next-arr (object-array (dec len))]
-            (when (pos? idx)
-              (System/arraycopy arr 0 next-arr 0 idx))
-            (let [tail (- len idx 1)]
-              (when (pos? tail)
-                (System/arraycopy arr (inc idx) next-arr idx tail)))
-            next-arr))))))
-
 (defn- add-to-index! [^ConcurrentHashMap index index-key listener]
-  (.put index index-key (append-listener (.get index index-key) listener)))
+  (let [existing (.get index index-key)]
+    (cond
+      (nil? existing)
+      (.put index index-key listener)
+
+      (instance? ConcurrentHashMap existing)
+      (.put ^ConcurrentHashMap existing (:id listener) listener)
+
+      (identical? existing listener)
+      nil
+
+      :else
+      (let [bucket (ConcurrentHashMap. 4)]
+        (.put bucket (:id existing) existing)
+        (.put bucket (:id listener) listener)
+        (.put index index-key bucket)))))
 
 (defn- remove-from-index! [^ConcurrentHashMap index index-key listener]
-  (when-let [^objects arr (.get index index-key)]
-    (let [next-arr (remove-from-array arr listener)]
-      (when-not (identical? arr next-arr)
-        (if next-arr
-          (.put index index-key next-arr)
-          (.remove index index-key))
+  (when-let [existing (.get index index-key)]
+    (if (instance? ConcurrentHashMap existing)
+      (let [^ConcurrentHashMap bucket existing]
+        (when (some? (.remove bucket (:id listener)))
+          (when (.isEmpty bucket)
+            (.remove index index-key))
+          true))
+      (when (identical? existing listener)
+        (.remove index index-key)
         true))))
 
 (defn- listener-filter [listener]
@@ -128,15 +112,33 @@
   (vec (.values ^ConcurrentHashMap (:entries reg))))
 
 (defn matching-listeners
-  "Returns an immutable `Object[]` snapshot of matching listeners, or nil."
-  ^objects [^Registry reg index-name index-key]
+  "Returns the matching bucket (a single listener or ConcurrentHashMap) for
+   `index-name` / `index-key`, or nil."
+  [^Registry reg index-name index-key]
   (.get ^ConcurrentHashMap (get reg index-name) index-key))
 
-(defn snapshot-locked!
-  "Runs optional `before-snapshot-fn` under the registry lock, then returns
-   a vector snapshot of all active listeners."
-  [^Registry reg before-snapshot-fn]
+(defn for-each-listener!
+  "Invokes `(f listener)` for each listener in a bucket returned by
+   `matching-listeners`. Lock-free and safe under concurrent registry churn."
+  [bucket f]
+  (when bucket
+    (if (instance? ConcurrentHashMap bucket)
+      (.forEachValue ^ConcurrentHashMap bucket Long/MAX_VALUE
+                     (reify Consumer (accept [_ listener] (f listener))))
+      (f bucket))))
+
+(defn drain-all-locked!
+  "Runs optional `before-drain-fn` under the registry lock, snapshots all active
+   listeners, and clears the registry maps in bulk before releasing the lock."
+  [^Registry reg before-drain-fn]
   (with-registry-lock reg
     (fn [^Registry r]
-      (when before-snapshot-fn (before-snapshot-fn))
-      (vec (.values ^ConcurrentHashMap (:entries r))))))
+      (when before-drain-fn (before-drain-fn))
+      (let [^ConcurrentHashMap entries (:entries r)]
+        (if (.isEmpty entries)
+          []
+          (let [snapshot (vec (.values entries))]
+            (.clear entries)
+            (.clear ^ConcurrentHashMap (:by-list-kind r))
+            (.clear ^ConcurrentHashMap (:by-uri r))
+            snapshot))))))

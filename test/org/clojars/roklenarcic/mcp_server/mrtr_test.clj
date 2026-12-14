@@ -162,14 +162,22 @@
       (is (= [:before :after {}]
              (with-redefs [portable-global :after] (wrapped (request token {}) nil)))))))
 
+(defrecord NonPortableRec [x])
+
 (deftest portable-capture-validation-test
   (testing "plain data captures round-trip through EDN"
-    (let [value {:data [nil true false "text" \a :kw 'sym 1 1N 1/2 1.5 1M
-                        '() '(1 2) #{:a :b} {:nested []}]}]
+    (let [value {:data [nil true false "text" \a :kw 'sym
+                        (byte 1) (short 2) (int 3) 4 (float 1.5) 2.5
+                        (biginteger 5) 1N 1/2 1M
+                        '() '(1 2) #{:a :b} {:nested []}
+                        (cons 1 '(2))
+                        (clojure.lang.ArraySeq/create (object-array [1 2]))
+                        (seq [3 4])]}]
       (check {:edn edn-provider} portable-capture value [{}]
              {:rounds [#{:x}] :result [value {:x nil}]})))
   (testing "capture errors identify nested values with serialized providers and when :check-portable? is enabled"
-    (let [q (conj clojure.lang.PersistentQueue/EMPTY 1)]
+    (let [q (conj clojure.lang.PersistentQueue/EMPTY 1)
+          rec (->NonPortableRec 1)]
       (doseq [opts [{:provider (edn-provider)} {:check-portable? true}]]
         (are [v path]
              (= {:type ::mrtr/non-portable-capture :capture 'value :path path}
@@ -179,7 +187,15 @@
           inc []
           #'inc []
           (Object.) []
+          rec []
           {:nested [inc]} [:nested 0]
+          {inc :v} [[:key inc]]
+          {:nested #{inc}} [:nested 0]
+          {:nested (list 1 inc)} [:nested 1]
+          {:nested (cons 1 (list inc))} [:nested 1]
+          {:nested (clojure.lang.ArraySeq/create (object-array [1 inc]))} [:nested 1]
+          {:nested (seq [1 inc])} [:nested 1]
+          {:nested rec} [:nested]
           (map identity [1 2]) []
           (input) []
           clojure.lang.PersistentQueue/EMPTY []
@@ -855,7 +871,29 @@
         (is (= [[1 :a] [5 :b]]
                [(wrapped (request (:request-state r1) {:x :a})) (wrapped (request (:request-state r2) {:x :b}))])))))
   (is (= {:custom true :doc "Docstring"} (select-keys (meta #'arities) [:custom :doc])))
-  (check primitive-params 5 [{:x 2}] {:rounds [#{:x}] :result 7}))
+  (check primitive-params 5 [{:x 2}] {:rounds [#{:x}] :result 7})
+  (testing "handler fixed and variadic arities pass arguments to additional-binding and validate responses"
+    (let [seen (atom [])
+          wrapped (mrtr/handler variadic
+                                {:provider (edn-provider)
+                                 :additional-binding (fn [_ & args]
+                                                       (swap! seen conj (vec args))
+                                                       (count args))})
+          r0 (wrapped (request))
+          r1 (wrapped (request) :a)
+          r2 (wrapped (request) :a :b)
+          r3 (wrapped (request) :a :b :c)]
+      (is (= {:results [[:x0] [:x1 :a] [:x2 :a :b] [:x3 :a :b :c]]
+              :invalid [-32602 -32602 -32602]
+              :seen [[] [:a] [:a :b] [:a :b :c] [] [:retry] [:r1 :r2] [:r1 :r2 :r3]]}
+             {:results [(wrapped (request (:request-state r0) {:x :x0}))
+                        (wrapped (request (:request-state r1) {:x :x1}) :retry)
+                        (wrapped (request (:request-state r2) {:x :x2}) :r1 :r2)
+                        (wrapped (request (:request-state r3) {:x :x3}) :r1 :r2 :r3)]
+              :invalid [(:code (wrapped (request nil [])))
+                        (:code (wrapped (request nil []) :a))
+                        (:code (wrapped (request nil []) :a :b))]
+              :seen @seen})))))
 
 ;; --- macros, statements and mixed control flow -------------------------------------------
 

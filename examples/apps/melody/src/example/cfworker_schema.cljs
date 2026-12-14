@@ -9,11 +9,10 @@
 (defn validator
   "Validates tool arguments against the app's draft 2020-12 JSON Schemas."
   []
-  (let [for-schema (memoize (fn [spec] (Validator. (->js spec) "2020-12")))]
-    (reify schema/SchemaValidator
-      (-validate [_ spec arguments]
-        (let [^js validator (for-schema spec)
-              result (.validate validator (->js arguments))]
-          (when-not (aget result "valid")
-            (mapv (fn [issue] (str (aget issue "instanceLocation") ": " (aget issue "error")))
-                  (array-seq (aget result "errors")))))))))
+  (reify schema/SchemaValidator
+    (-prepare [_ spec] (Validator. (->js spec) "2020-12"))
+    (-validate [_ prepared arguments]
+      (let [result (.validate ^js prepared (->js arguments))]
+        (when-not (aget result "valid")
+          (mapv (fn [issue] (str (aget issue "instanceLocation") ": " (aget issue "error")))
+                (array-seq (aget result "errors"))))))))

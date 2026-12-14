@@ -500,3 +500,118 @@
               :cancelled1 (deref cancelled1 1000 ::timeout)
               :pending1-err (err-type pending1)
               :pending2-err (err-type pending2)})))))
+
+(deftest memory-sessions-store-concurrent-sweep-test
+  (let [orig-evict @#'legacy/evict-expired-entries!
+        ms->ns #(.toNanos TimeUnit/MILLISECONDS %)
+        make-ss #(legacy/create-session {:serde serde ::mcp/initialized? true})
+        sid #(::mcp/id @(:session %))
+        err-type (fn [^CompletableFuture fut]
+                   (try (.get fut 1 TimeUnit/SECONDS)
+                        (catch ExecutionException e
+                          (:type (ex-data (.getCause e))))))]
+    (testing "add-session below capacity does not block on an in-flight sweep while at capacity awaits it"
+      (let [mono (atom 0)
+            scan-started (promise)
+            release-scan (promise)
+            cleanups (atom 0)]
+        (with-redefs [legacy/mono-ns (fn ^long [] @mono)
+                      legacy/evict-expired-entries! (fn [storage ^long now-ns idle-ns init-ns]
+                                                      (swap! cleanups inc)
+                                                      (deliver scan-started true)
+                                                      (deref release-scan 2000 nil)
+                                                      (orig-evict storage now-ns idle-ns init-ns))]
+          (let [sessions (legacy/memory-sessions-store {:max-sessions 4 :idle-timeout-ms 50 :cleanup-interval-ms 1000})
+                [e1 e2 live a b c] (repeatedly 6 make-ss)
+                pending1 (l.rpc/send-request (:session e1) "roots/list" nil nil)]
+            (legacy/add-session sessions e1)
+            (legacy/add-session sessions e2)
+            (reset! mono (ms->ns 980))
+            (legacy/add-session sessions live)
+            (reset! mono (ms->ns 1000))
+            (let [writer-a (future (legacy/add-session sessions a))
+                  _ (is (true? (deref scan-started 2000 ::timeout)))
+                  writer-b (future (legacy/add-session sessions b))
+                  b-res (deref writer-b 1000 ::blocked)
+                  b-visible-during-scan? (some? (legacy/get-session sessions (sid b)))
+                  writer-c-thread (promise)
+                  writer-c (future
+                             (deliver writer-c-thread (Thread/currentThread))
+                             (legacy/add-session sessions c))
+                  ^Thread t (deref writer-c-thread 2000 nil)
+                  start (System/nanoTime)
+                  timeout-ns (ms->ns 2000)]
+              (while (and t
+                          (not= Thread$State/WAITING (.getState t))
+                          (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
+                (Thread/yield))
+              (let [c-waited? (= Thread$State/WAITING (.getState t))]
+                (deliver release-scan true)
+                (let [a-res (deref writer-a 2000 ::timeout)
+                      c-res (deref writer-c 2000 ::timeout)]
+                  (is (= {:b-completed-during-scan? true
+                          :b-visible-during-scan? true
+                          :c-waited? true
+                          :a-ok? true
+                          :c-ok? true
+                          :cleanups 1
+                          :e1-evicted? true
+                          :e1-torn-down? :session-closed
+                          :e2-evicted? true
+                          :live-present? true
+                          :a-present? true
+                          :b-present? true
+                          :c-present? true}
+                         {:b-completed-during-scan? (identical? b b-res)
+                          :b-visible-during-scan? b-visible-during-scan?
+                          :c-waited? c-waited?
+                          :a-ok? (identical? a a-res)
+                          :c-ok? (identical? c c-res)
+                          :cleanups @cleanups
+                          :e1-evicted? (nil? (legacy/get-session sessions (sid e1)))
+                          :e1-torn-down? (err-type pending1)
+                          :e2-evicted? (nil? (legacy/get-session sessions (sid e2)))
+                          :live-present? (some? (legacy/get-session sessions (sid live)))
+                          :a-present? (some? (legacy/get-session sessions (sid a)))
+                          :b-present? (some? (legacy/get-session sessions (sid b)))
+                          :c-present? (some? (legacy/get-session sessions (sid c)))})))))))))
+
+    (testing "cleanup-sessions! runs outside insert-lock so concurrent add-session below capacity proceeds"
+      (let [mono (atom 0)
+            scan-started (promise)
+            release-scan (promise)
+            cleanups (atom 0)]
+        (with-redefs [legacy/mono-ns (fn ^long [] @mono)
+                      legacy/evict-expired-entries! (fn [storage ^long now-ns idle-ns init-ns]
+                                                      (swap! cleanups inc)
+                                                      (deliver scan-started true)
+                                                      (deref release-scan 2000 nil)
+                                                      (orig-evict storage now-ns idle-ns init-ns))]
+          (let [sessions (legacy/memory-sessions-store {:max-sessions 4 :idle-timeout-ms 50 :cleanup-interval-ms 1000})
+                [e1 live b c] (repeatedly 4 make-ss)]
+            (legacy/add-session sessions e1)
+            (reset! mono (ms->ns 980))
+            (legacy/add-session sessions live)
+            (reset! mono (ms->ns 1000))
+            (let [cleaner (future (legacy/cleanup-sessions! sessions))
+                  _ (is (true? (deref scan-started 2000 ::timeout)))
+                  writer-b (future (legacy/add-session sessions b))
+                  b-res (deref writer-b 1000 ::blocked)]
+              (deliver release-scan true)
+              (let [evicted-count (deref cleaner 2000 ::timeout)]
+                ;; Explicit cleanup updated cleanup-state, so adding c at the same timestamp skips auto-sweep.
+                (legacy/add-session sessions c)
+                (is (= {:b-completed-during-scan? true
+                        :evicted-count 1
+                        :cleanups 1
+                        :e1-evicted? true
+                        :live-present? true
+                        :b-present? true
+                        :c-present? true}
+                       {:b-completed-during-scan? (identical? b b-res)
+                        :evicted-count evicted-count
+                        :cleanups @cleanups
+                        :e1-evicted? (nil? (legacy/get-session sessions (sid e1)))
+                        :live-present? (some? (legacy/get-session sessions (sid live)))
+                        :b-present? (some? (legacy/get-session sessions (sid b)))
+                        :c-present? (some? (legacy/get-session sessions (sid c)))}))))))))))

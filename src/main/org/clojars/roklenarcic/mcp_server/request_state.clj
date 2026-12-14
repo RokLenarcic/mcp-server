@@ -53,7 +53,7 @@
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
   (:import (java.nio.charset StandardCharsets)
            (java.security InvalidKeyException KeyPair KeyPairGenerator MessageDigest PrivateKey PublicKey SecureRandom Signature SignatureException)
-           (java.util Arrays Base64 Iterator Map$Entry)
+           (java.util Arrays Base64 Base64$Decoder Base64$Encoder Iterator Map$Entry)
            (java.util.concurrent ConcurrentHashMap CountDownLatch)
            (javax.crypto Cipher Mac SecretKey)
            (javax.crypto.spec GCMParameterSpec SecretKeySpec)))
@@ -94,7 +94,22 @@
 
 (def ^:private ^SecureRandom random (SecureRandom.))
 
-(defn- b64 ^String [^bytes b] (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) b))
+(def ^:private ^Base64$Encoder url-encoder (.withoutPadding (Base64/getUrlEncoder)))
+(def ^:private ^Base64$Decoder url-decoder (Base64/getUrlDecoder))
+
+(def ^:private ^bytes b64url-values
+  (let [table (byte-array 128 (byte -1))
+        alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"]
+    (dotimes [i (.length alphabet)]
+      (aset table (int (.charAt alphabet i)) (byte i)))
+    table))
+
+(defn- b64url-val ^long [^long ch]
+  (if (and (>= ch 0) (< ch 128))
+    (long (aget ^bytes b64url-values (int ch)))
+    -1))
+
+(defn- b64 ^String [^bytes b] (.encodeToString url-encoder b))
 
 (defn- utf8 ^bytes [^String s] (.getBytes s StandardCharsets/UTF_8))
 
@@ -152,10 +167,10 @@
 (def ^:private missing (Object.))
 
 (defn- envelope-field [m kw str-k]
-  (cond
-    (contains? m kw) (get m kw)
-    (contains? m str-k) (get m str-k)
-    :else missing))
+  (let [v (get m kw missing)]
+    (if (identical? v missing)
+      (get m str-k missing)
+      v)))
 
 (defn- open-envelope
   "Deserializes and checks a verified envelope string, returns the value."
@@ -173,16 +188,26 @@
                      (not (identical? b missing))
                      (not (identical? d missing)))
         (invalid :malformed))
-      (when-not (= b (normalize serializer binding))
+      (when-not (or (= b binding)
+                    (= b (normalize serializer binding)))
         (invalid :binding-mismatch))
       (when-not (< (now) e)
         (invalid :expired))
       d)))
 
-(def ^:private kid-pattern #"[A-Za-z0-9_-]{1,64}")
+(defn- valid-kid-range? [^String s ^long start ^long end]
+  (let [len (- end start)]
+    (and (>= len 1)
+         (<= len 64)
+         (loop [i start]
+           (if (< i end)
+             (if (>= (b64url-val (int (.charAt s (int i)))) 0)
+               (recur (unchecked-inc i))
+               false)
+             true)))))
 
 (defn- valid-kid? [k]
-  (and (string? k) (boolean (re-matches kid-pattern k))))
+  (and (string? k) (valid-kid-range? k 0 (.length ^String k))))
 
 (defn- check-kid [k what]
   (when-not (valid-kid? k)
@@ -219,48 +244,77 @@
        (when-let [encoded (.getEncoded ^SecretKey key)]
          (valid-size? (alength encoded)))))
 
-(defn- valid-token-parts? [parts prefix n]
-  (and (= n (count parts))
-       (= prefix (nth parts 0))
-       (valid-kid? (nth parts 1))
-       (every? seq (subvec parts 2))))
+(defn- canonical-b64url-tail? [^String s ^long start ^long end]
+  (let [len (- end start)]
+    (if (zero? len)
+      true
+      (let [rem (bit-and len 3)]
+        (if (== rem 1)
+          false
+          (let [v (b64url-val (int (.charAt s (int (unchecked-dec end)))))]
+            (cond
+              (neg? v) false
+              (== rem 2) (zero? (bit-and v 0x0F))
+              (== rem 3) (zero? (bit-and v 0x03))
+              :else true)))))))
 
-(defn- split-token
-  "Splits token into its parts if it is within max-token-bytes, starts with
-   prefix, has n parts, has a valid key ID in part 1, and has non-empty
-   remaining parts."
-  [token ^String prefix n max-token-bytes]
+(defn- canonical-b64url-range? [^String s ^long start ^long end]
+  (and (canonical-b64url-tail? s start end)
+       (loop [i start]
+         (if (< i end)
+           (if (>= (b64url-val (int (.charAt s (int i)))) 0)
+             (recur (unchecked-inc i))
+             false)
+           true))))
+
+(defn- check-token-prefix ^long [token ^String prefix-dot max-token-bytes]
   (when-not (string? token) (invalid :missing))
-  (when (and max-token-bytes (> (.length ^String token) (long max-token-bytes)))
-    (invalid :malformed))
-  (let [parts (vec (.split ^String token "\\." -1))]
-    (when-not (valid-token-parts? parts prefix n)
+  (let [^String token token
+        len (.length token)]
+    (when (or (and max-token-bytes (> len (long max-token-bytes)))
+              (not (.startsWith token prefix-dot)))
       (invalid :malformed))
-    parts))
+    (let [kid-start (.length prefix-dot)
+          d2 (.indexOf token (int \.) kid-start)]
+      (when-not (valid-kid-range? token kid-start d2)
+        (invalid :malformed))
+      d2)))
 
 (defn- decode ^bytes [^String s]
-  (let [decoded (try (.decode (Base64/getUrlDecoder) s)
-                     (catch IllegalArgumentException _ (invalid :malformed)))]
-    ;; The decoder also accepts padding and nonzero unused bits in the last digit.
-    (when-not (= s (b64 decoded))
-      (invalid :malformed))
-    decoded))
+  (when-not (canonical-b64url-tail? s 0 (.length s))
+    (invalid :malformed))
+  (try (.decode url-decoder s)
+       (catch IllegalArgumentException _ (invalid :malformed))))
 
 (defn- signed-provider
   "Provider for tokens of the form prefix.kid.payload.signature, where
    signature covers \"prefix.kid.payload\"."
   [{:keys [^String prefix active-kid sign verify serializer ttl-ms max-token-bytes]}]
-  (reify StateProvider
-    (emit-state [_ binding value]
-      (let [signed (str prefix "." active-kid "." (b64 (utf8 (envelope serializer ttl-ms binding value))))]
-        (check-emitted-token (str signed "." (b64 (sign (utf8 signed)))) max-token-bytes)))
-    (recall-state [_ binding token]
-      (let [[_ kid payload sig] (split-token token prefix 4 max-token-bytes)
-            payload-bytes (decode payload)]
-        (when-not (verify kid (utf8 (str prefix "." kid "." payload)) (decode sig))
-          (invalid :verification-failed))
-        (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))
-    (serialized? [_] true)))
+  (let [prefix-dot (str prefix ".")
+        kid-start (.length prefix-dot)
+        emit-prefix (str prefix-dot active-kid ".")]
+    (reify StateProvider
+      (emit-state [_ binding value]
+        (let [signed (str emit-prefix (b64 (utf8 (envelope serializer ttl-ms binding value))))]
+          (check-emitted-token (str signed "." (b64 (sign (utf8 signed)))) max-token-bytes)))
+      (recall-state [_ binding token]
+        (let [d2 (check-token-prefix token prefix-dot max-token-bytes)
+              ^String token token
+              len (.length token)
+              payload-start (unchecked-inc d2)
+              d3 (.indexOf token (int \.) (int payload-start))]
+          (when (or (<= d3 payload-start)
+                    (>= d3 (unchecked-dec len))
+                    (not (== -1 (.indexOf token (int \.) (int (unchecked-inc d3)))))
+                    (not (canonical-b64url-tail? token payload-start d3)))
+            (invalid :malformed))
+          (let [kid (.substring token kid-start (int d2))
+                sig-bytes (decode (.substring token (int (unchecked-inc d3))))]
+            (when-not (verify kid token d3 sig-bytes)
+              (invalid :verification-failed))
+            (let [payload-bytes (decode (.substring token (int payload-start) (int d3)))]
+              (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))))
+      (serialized? [_] true))))
 
 ;; --- HMAC-SHA256 -----------------------------------------------------------------
 
@@ -322,9 +376,9 @@
       (signed-provider {:prefix "h1"
                         :active-kid kid
                         :sign #(hmac active-key %)
-                        :verify (fn [token-kid ^bytes data ^bytes sig]
+                        :verify (fn [token-kid ^String token signed-end ^bytes sig]
                                   (if-let [^SecretKey k (get keys token-kid)]
-                                    (MessageDigest/isEqual (hmac k data) sig)
+                                    (MessageDigest/isEqual (hmac k (utf8 (.substring token 0 (int signed-end)))) sig)
                                     false))
                         :serializer serializer
                         :ttl-ms ttl-ms
@@ -379,9 +433,9 @@
          (catch SignatureException _ false))))
 
 (defn- ed25519-verify-fn [public-keys]
-  (fn [token-kid ^bytes data ^bytes sig]
+  (fn [token-kid ^String token signed-end ^bytes sig]
     (if-let [public-key (get public-keys token-kid)]
-      (verify-ed25519-sig public-key data sig)
+      (verify-ed25519-sig public-key (utf8 (.substring token 0 (int signed-end))) sig)
       false)))
 
 (defn- ed25519-provider*
@@ -463,14 +517,18 @@
      (aes-key (random-bytes n))
      (throw (ex-info "AES key size must be 128 or 256 bits" {:bits bits})))))
 
-(def ^:private aes-prefix "e1")
+(def ^:private aes-prefix-dot "e1.")
+(def ^:private ^:const aes-kid-start 3)
+(def ^:private ^:const min-aes-body-b64-len 38)
+
+(deftype AesKeyEntry [^SecretKey key ^bytes aad])
 
 (defn- aes-aad ^bytes [^String kid]
-  (utf8 (str aes-prefix "." kid)))
+  (utf8 (str aes-prefix-dot kid)))
 
 (defn- aes-cipher ^Cipher [^SecretKey key mode ^bytes aad ^bytes nonce]
   (doto (Cipher/getInstance "AES/GCM/NoPadding")
-    (.init (int mode) key (GCMParameterSpec. 128 nonce))
+    (.init (int mode) key (GCMParameterSpec. 128 nonce 0 12))
     (.updateAAD aad)))
 
 (defn aes-gcm-provider
@@ -505,27 +563,38 @@
     (check-required serializer ":serializer option")
     (check-ttl ttl-ms)
     (let [max-token-bytes (resolve-max-token-bytes opts)
-          ^SecretKey active-key (get keys kid)
-          emit-aad (aes-aad kid)]
+          key-entries (reduce-kv (fn [m k v] (assoc m k (AesKeyEntry. v (aes-aad k)))) {} keys)
+          ^AesKeyEntry active-entry (get key-entries kid)
+          ^SecretKey active-key (.-key active-entry)
+          ^bytes emit-aad (.-aad active-entry)
+          emit-prefix (str aes-prefix-dot kid ".")]
       (reify StateProvider
         (emit-state [_ binding value]
-          (let [nonce (random-bytes 12)
-                ct (.doFinal (aes-cipher active-key Cipher/ENCRYPT_MODE emit-aad nonce)
-                             (utf8 (envelope serializer ttl-ms binding value)))
-                out (byte-array (+ 12 (alength ct)))]
-            (System/arraycopy nonce 0 out 0 12)
-            (System/arraycopy ct 0 out 12 (alength ct))
-            (check-emitted-token (str aes-prefix "." kid "." (b64 out)) max-token-bytes)))
+          (let [pt (utf8 (envelope serializer ttl-ms binding value))
+                nonce (random-bytes 12)
+                cipher (aes-cipher active-key Cipher/ENCRYPT_MODE emit-aad nonce)
+                out-len (+ 12 (.getOutputSize cipher (alength pt)))
+                out (byte-array out-len)
+                _ (System/arraycopy nonce 0 out 0 12)
+                written (.doFinal cipher pt 0 (alength pt) out 12)
+                final-len (+ 12 written)
+                out (if (== final-len out-len) out (Arrays/copyOf out (int final-len)))]
+            (check-emitted-token (str emit-prefix (b64 out)) max-token-bytes)))
         (recall-state [_ binding token]
-          (let [[_ token-kid body] (split-token token aes-prefix 3 max-token-bytes)
-                b (decode body)]
-            (when (< (alength b) (+ 12 16)) (invalid :malformed))
-            (if-let [^SecretKey k (get keys token-kid)]
-              (let [pt (try (.doFinal (aes-cipher k Cipher/DECRYPT_MODE (aes-aad token-kid) (Arrays/copyOfRange b 0 12))
-                                      b 12 (- (alength b) 12))
-                            (catch javax.crypto.AEADBadTagException _ (invalid :verification-failed)))]
-                (open-envelope serializer binding (String. ^bytes pt StandardCharsets/UTF_8)))
-              (invalid :verification-failed))))
+          (let [d2 (check-token-prefix token aes-prefix-dot max-token-bytes)
+                ^String token token
+                body-start (unchecked-inc d2)
+                body-len (- (.length token) body-start)]
+            (when (< body-len min-aes-body-b64-len)
+              (invalid :malformed))
+            (let [b (decode (.substring token (int body-start)))
+                  token-kid (.substring token (int aes-kid-start) (int d2))]
+              (if-let [^AesKeyEntry entry (get key-entries token-kid)]
+                (let [pt (try (.doFinal (aes-cipher (.-key entry) Cipher/DECRYPT_MODE (.-aad entry) b)
+                                        b 12 (- (alength b) 12))
+                              (catch javax.crypto.AEADBadTagException _ (invalid :verification-failed)))]
+                  (open-envelope serializer binding (String. ^bytes pt StandardCharsets/UTF_8)))
+                (invalid :verification-failed)))))
         (serialized? [_] true)))))
 
 ;; --- KV store --------------------------------------------------------------------
@@ -534,11 +603,12 @@
 
 (defn- kv-handle [token]
   (when-not (string? token) (invalid :missing))
-  (when-not (and (= 46 (.length ^String token)) (.startsWith ^String token kv-prefix))
-    (invalid :malformed))
-  (let [handle (subs token (count kv-prefix))]
-    (decode handle)
-    handle))
+  (let [^String token token]
+    (when-not (and (== 46 (.length token))
+                   (.startsWith token kv-prefix)
+                   (canonical-b64url-range? token 3 46))
+      (invalid :malformed))
+    (.substring token 3)))
 
 (defn kv-provider
   "State provider that stores the state in a KVStore under a random 256-bit
@@ -577,20 +647,26 @@
 (defprotocol Cleanable
   (cleanup! [store] "Removes expired entries, returns the number removed."))
 
-(deftype StoreEntry [entry expires-at])
+(deftype StoreEntry [entry ^long expires-at])
 
 (defn- expired-entry? [^StoreEntry e]
-  (<= (.-expires-at e) (now)))
+  (<= (.-expires-at e) (long (now))))
 
 (defn- sweep! [^ConcurrentHashMap m]
-  (let [n (volatile! 0)
-        ^Iterator it (.iterator (.entrySet m))]
-    (while (.hasNext it)
-      (let [^Map$Entry e (.next it)
-            ^StoreEntry v (.getValue e)]
-        (when (and (expired-entry? v) (.remove m (.getKey e) v))
-          (vswap! n inc))))
-    @n))
+  (let [^Iterator it (.iterator (.entrySet m))]
+    (if (.hasNext it)
+      (loop [n 0
+             ^Map$Entry e (.next it)
+             t Long/MIN_VALUE]
+        (let [^StoreEntry v (.getValue e)
+              now-ms (if (== t Long/MIN_VALUE) (long (now)) t)
+              n (if (and (<= (.-expires-at v) now-ms) (.remove m (.getKey e) v))
+                  (unchecked-inc n)
+                  n)]
+          (if (.hasNext it)
+            (recur n (.next it) now-ms)
+            n)))
+      0)))
 
 (defn- run-sweep-with-latch! [^ConcurrentHashMap m cleanup-state ^CountDownLatch latch]
   (try
@@ -603,12 +679,15 @@
   (>= (unchecked-subtract (long (mono-ns)) last-ns) interval-ns))
 
 (defn- maybe-cleanup!
-  [^ConcurrentHashMap m cleanup-state ^long interval-ns]
+  [^ConcurrentHashMap m cleanup-state ^long interval-ns max-entries]
   (loop []
     (let [s @cleanup-state]
       (cond
         (instance? CountDownLatch s)
-        (.await ^CountDownLatch s)
+        ;; Only block concurrent writers when the store is at capacity and
+        ;; needs the in-flight sweep to reclaim space before inserting.
+        (when (and max-entries (>= (.size m) (int max-entries)))
+          (.await ^CountDownLatch s))
 
         (not (cleanup-due? (long s) interval-ns))
         nil
@@ -629,12 +708,17 @@
             (str ":cleanup-interval-ms must be a positive integer up to " Long/MAX_VALUE " or nil")
             {:cleanup-interval-ms cleanup-interval-ms})))
 
-(defn- put-memory-entry! [^ConcurrentHashMap m max-entries key ^StoreEntry v]
+(defn- put-memory-entry! [^ConcurrentHashMap m cleanup-state max-entries key ^StoreEntry v]
   (when (nil? (.replace m key v))
     ;; Capacity is best-effort: concurrent inserts can pass the size check
     ;; before either is visible. Avoid locking writes just to enforce an exact cap.
     (when max-entries
-      (check! (< (.size m) max-entries) "Request state store is full" {:type ::store-full}))
+      (let [limit (int max-entries)]
+        (when (>= (.size m) limit)
+          (let [s @cleanup-state]
+            (when (instance? CountDownLatch s)
+              (.await ^CountDownLatch s)))
+          (check! (< (.size m) limit) "Request state store is full" {:type ::store-full}))))
     (.put m key v)))
 
 (defn- lookup-memory-entry! [^ConcurrentHashMap m key]
@@ -670,8 +754,8 @@
        (reify
          KVStore
          (store! [_ key entry expires-at]
-           (maybe-cleanup! m cleanup-state interval-ns)
-           (put-memory-entry! m max-entries key (StoreEntry. entry expires-at))
+           (maybe-cleanup! m cleanup-state interval-ns max-entries)
+           (put-memory-entry! m cleanup-state max-entries key (StoreEntry. entry (long expires-at)))
            nil)
          (lookup [_ key] (lookup-memory-entry! m key))
          (delete! [_ key] (.remove m key) nil)

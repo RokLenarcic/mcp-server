@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.serialization-test
   (:require [babashka.json :as bb-json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is are testing]]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.babashka :as babashka]
@@ -78,7 +79,29 @@
     (testing "identifier keys longer than 256 characters stay strings"
       (let [max-key (apply str (repeat 256 "k"))
             long-key (str max-key "k")]
-        (is (= [(keyword max-key) long-key] (mapv key-fn [max-key long-key])))))))
+        (is (= [(keyword max-key) long-key] (mapv key-fn [max-key long-key])))))
+    (testing "cache bounds across 0, 1-way, 2-way, 4-way, and non-power-of-2 sizes"
+      (let [inputs ["method" "params" "id" "arguments" "result" "method" "io.modelcontextprotocol/ui" :kw 42]
+            expected [:method :params :id :arguments :result :method "io.modelcontextprotocol/ui" :kw 42]]
+        (are [max-entries] (= expected (mapv (json-common/safe-key-fn max-entries) inputs))
+          -1
+          0
+          1
+          2
+          3
+          4
+          10)))
+    (testing "concurrent lookups under cache overflow stay consistent"
+      (let [concurrent-fn (json-common/safe-key-fn 16)
+            hot ["jsonrpc" "method" "params" "id" "arguments" "_meta" "progressToken"]
+            invalid ["io.modelcontextprotocol/protocolVersion" "a b" "123"]
+            inputs (into (into hot invalid) (map #(str "dyn_" %) (range 64)))
+            expected (mapv #(if (some #{%} invalid) % (keyword %)) inputs)
+            futs (mapv (fn [_]
+                         (future
+                           (every? (fn [_] (= expected (mapv concurrent-fn inputs))) (range 50))))
+                       (range 8))]
+        (is (= (vec (repeat 8 true)) (mapv deref futs)))))))
 
 (deftest json-safe-key-fn-adapters-test
   (let [raw-json (str "{"
@@ -160,6 +183,77 @@
       (are [input] (thrown? Exception (ser/deserialize serde input))
         nil "" " \n\r\t" "[1," "{\"k\":")
       (is (= [nil "" []] (mapv #(ser/deserialize serde %) [" null " "\"\"" "[]"]))))))
+
+(deftest charred-options-and-concurrency-test
+  (let [max-key (apply str (repeat 256 "k"))
+        long-key (str max-key "k")
+        default-serde (charred/serde nil)
+        escaped-json (str "{\"\\u0061b\":1,\"a\\nb\":2,\"\":3,\"" max-key "\":4,\"" long-key "\":5}")
+        elide-serde (charred/serde {:value-fn (fn [k v] (if (= k :drop) :charred.api/elided v))})
+        mutable-serde (charred/serde {:profile :mutable})
+        bigdec-serde (charred/serde {:bigdec true})
+        write-serde (charred/serde {:escape-slash false :escape-unicode false})
+        nil-key-serde (charred/serde {:key-fn nil})
+        mutable-val (ser/deserialize mutable-serde "{\"method\":\"ping\",\"io.modelcontextprotocol/v\":\"1\"}")]
+    (is (= {:escaped {:ab 1 "a\nb" 2 "" 3 (keyword max-key) 4 long-key 5}
+            :elided {:keep 1 "io.modelcontextprotocol/ui" 2}
+            :mutable-map? true
+            :mutable-entries {:method "ping" "io.modelcontextprotocol/v" "1"}
+            :bigdec 1.25M
+            :write "{\"path\":\"a/b\",\"city\":\"Malmö\"}"
+            :nil-key {"city" "Paris"}}
+           {:escaped (ser/deserialize default-serde escaped-json)
+            :elided (ser/deserialize elide-serde "{\"keep\":1,\"drop\":9,\"io.modelcontextprotocol/ui\":2}")
+            :mutable-map? (instance? java.util.HashMap mutable-val)
+            :mutable-entries (into {} mutable-val)
+            :bigdec (:n (ser/deserialize bigdec-serde "{\"n\":1.25}"))
+            :write (ser/serialize write-serde {:path "a/b" :city "Malmö"})
+            :nil-key (ser/deserialize nil-key-serde "{\"city\":\"Paris\"}")})))
+
+  (testing "concurrent parsing across many distinct keys stays consistent and thread-safe"
+    (let [serde (charred/serde {})
+          payloads (mapv (fn [t]
+                           (let [pairs (for [i (range 128)]
+                                         (if (zero? (mod i 8))
+                                           [(str "ns.example/k_" t "_" i) i]
+                                           [(str "key_" t "_" i) i]))
+                                 json (str "{"
+                                           (str/join
+                                            ","
+                                            (map (fn [[k v]] (str "\"" k "\":" v)) pairs))
+                                           "}")
+                                 expected (into {} (map (fn [[k v]]
+                                                          [(if (.contains ^String k "/") k (keyword k)) v])
+                                                        pairs))]
+                             [json expected]))
+                         (range 8))
+          futs (mapv (fn [[json expected]]
+                       (future
+                         (every? (fn [_] (= expected (ser/deserialize serde json))) (range 25))))
+                     payloads)]
+      (is (= (vec (repeat 8 true)) (mapv deref futs))))))
+
+(deftest clj-data-write-value-fast-path-test
+  (let [serde (clj-data/serde {})
+        write-value @(var clj-data/write-value)
+        plain-vec [1 "a" [2 3] {:example/k :example/v}]
+        plain-set #{:a :b}
+        prim-arr (int-array [1 2 3])
+        qual-input {:nested [[1 2] [:example/kw {:example/inner 'example/sym}]]
+                    :lazy (map identity [:example/first :plain])
+                    :prim prim-arr
+                    :obj-arr (object-array ['example/a :plain])}]
+    (is (= {:plain-vec-identical? true
+            :plain-set-identical? true
+            :prim-arr-identical? true
+            :decoded {:nested [[1 2] ["example/kw" {"example/inner" "example/sym"}]]
+                      :lazy ["example/first" "plain"]
+                      :prim [1 2 3]
+                      :obj-arr ["example/a" "plain"]}}
+           {:plain-vec-identical? (identical? plain-vec (write-value plain-vec))
+            :plain-set-identical? (identical? plain-set (write-value plain-set))
+            :prim-arr-identical? (identical? prim-arr (write-value prim-arr))
+            :decoded (ser/deserialize serde (ser/serialize serde qual-input))}))))
 
 (deftest charred-propagates-key-conversion-exceptions-and-parse-string-handles-them-test
   (let [failure (IllegalArgumentException. "bad key")

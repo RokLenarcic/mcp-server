@@ -85,11 +85,9 @@
 
    Returns a map with :prompts key containing the (possibly paginated) list of
    available prompts. :nextCursor is included only when more pages remain."
-  [rpc-session req-meta {:keys [cursor]}]
+  [rpc-session _req-meta {:keys [cursor]}]
   (log/trace "Client requested prompt list")
-  (let [res (common/paginated-list rpc-session cursor :prompts
-                                   (map #(dissoc % :handler)
-                                        (-> @rpc-session :handlers :prompts vals)))]
+  (let [res (common/paginated-handler-list @rpc-session :prompts cursor :prompts)]
     (log/debug "Returning" (count (:prompts res)) "prompts")
     res))
 

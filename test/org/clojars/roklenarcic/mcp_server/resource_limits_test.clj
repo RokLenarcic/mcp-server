@@ -43,7 +43,7 @@
                            ["server/discover" {:_meta metadata}]]]
     (testing (str method " async=" async?)
       (let [text (ser/serialize serde {:jsonrpc "2.0" :id "é" :method method :params params})
-            size (alength (utf8 text))
+            byte-size (alength (utf8 text))
             parsed (atom 0)
             serializer (reify ser/Serializer
                          (serialize [_ value] (ser/serialize serde value))
@@ -55,7 +55,8 @@
                             (= method "server/discover")
                             (assoc "mcp-method" method "mcp-protocol-version" version))}]
         (doseq [source [:stream :reader :string]]
-          (let [reject (http/ring-handler ctx {:legacy-sessions sessions :max-request-body-bytes (dec size)})
+          (let [size (if (= source :reader) (count text) byte-size)
+                reject (http/ring-handler ctx {:legacy-sessions sessions :max-request-body-bytes (dec size)})
                 accept (http/ring-handler ctx {:legacy-sessions sessions :max-request-body-bytes size})
                 make-body #(case source
                              :stream (ByteArrayInputStream. (utf8 text))
@@ -100,22 +101,6 @@
            {:http-status (:status http-resp)
             :http-code (get-in (ser/deserialize serde (:body http-resp)) [:error :code])
             :stdio-code (get-in stdio-resp [:error :code])}))))
-
-(deftest stdio-line-limit-test
-  (are [limit expected] (= expected
-                           (let [seen (atom [])
-                                 closed (atom [])
-                                 in (proxy [ByteArrayInputStream] [(utf8 "é\r\nx\ry\nabc\nz")]
-                                      (close [] (swap! closed conj :input)))
-                                 out (proxy [ByteArrayOutputStream] []
-                                       (close [] (swap! closed conj :output)))]
-                             (with-redefs [streams/process (fn [_ msg & _] (swap! seen conj msg) nil)]
-                               (server/start-server-on-streams (context {}) in out {:max-line-bytes limit}))
-                             {:seen @seen :closed @closed}))
-    1 {:seen [] :closed []}
-    2 {:seen ["é" "x" "y"] :closed []}
-    3 {:seen ["é" "x" "y" "abc" "z"] :closed []}
-    nil {:seen ["é" "x" "y" "abc" "z"] :closed []}))
 
 (deftest content-stream-limit-test
   (doseq [method ["tools/call" "prompts/get" "resources/read"]
@@ -229,7 +214,5 @@
     {:subscriptions? "no"})
   (is (thrown? clojure.lang.ExceptionInfo
                (http/ring-handler (context {}) {:max-request-body-bytes false})))
-  (is (thrown? clojure.lang.ExceptionInfo
-               (server/start-server-on-streams (context {}) nil nil {:max-line-bytes 0})))
   (is (thrown? clojure.lang.ExceptionInfo
                (server/start-server-on-streams (context {}) nil nil {:client-req-timeout-ms 0}))))

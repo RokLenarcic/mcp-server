@@ -14,6 +14,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -23,16 +24,64 @@
   [rpc-session req-meta params]
   ((or (::mcp/exchange-fn req-meta) legacy/create-req-session) rpc-session req-meta params))
 
+(defn- strip-handler [m]
+  (dissoc m :handler))
+
+(def ^:private handler-list-specs
+  {:tools {:sort-key :name :strip-fn tool-registry/tool->wire}
+   :prompts {:sort-key :name :strip-fn strip-handler}
+   :resources {:sort-key :uri :strip-fn strip-handler}
+   :resource-templates {:sort-key :name :strip-fn nil}})
+
+(defn- build-wire-list [items-map sort-key strip-fn]
+  (if (empty? items-map)
+    []
+    (let [items (vals items-map)
+          wire-items (if strip-fn (map strip-fn items) items)]
+      (vec (sort-by sort-key wire-items)))))
+
+(defn cache-wire-list
+  "Attaches a lazy sorted wire-list cache entry for built-in handler map `kind`
+   on `session-map`, keyed by reference identity of `(get-in session-map [:handlers kind])`."
+  [session-map kind]
+  (let [items-map (get-in session-map [:handlers kind])]
+    (if (empty? items-map)
+      (if (contains? (::mcp/wire-lists session-map) kind)
+        (update session-map ::mcp/wire-lists dissoc kind)
+        session-map)
+      (let [{:keys [sort-key strip-fn]} (get handler-list-specs kind)]
+        (assoc-in session-map [::mcp/wire-lists kind]
+                  [items-map (delay (build-wire-list items-map sort-key strip-fn))])))))
+
+(defn- format-page [result-key res]
+  (if (instance? JSONRPCError res)
+    res
+    (?assoc {result-key (:items res)} :nextCursor (:nextCursor res))))
+
+(defn paginated-handler-list
+  "Paginates built-in handler map `kind` (`:tools`, `:prompts`, `:resources`,
+   `:resource-templates`) using its cached sorted wire vector when up to date,
+   falling back to building it on demand if `:handlers` was modified directly."
+  [session-map kind cursor result-key]
+  (let [{:keys [sort-key strip-fn]} (get handler-list-specs kind)
+        items-map (get-in session-map [:handlers kind])
+        wire-items (if (empty? items-map)
+                     []
+                     (let [[cached-src cached-delay] (get-in session-map [::mcp/wire-lists kind])]
+                       (if (identical? items-map cached-src)
+                         @cached-delay
+                         (build-wire-list items-map sort-key strip-fn))))]
+    (format-page result-key
+                 (pagination/paginate wire-items sort-key cursor (mcp/page-size session-map)))))
+
 (defn paginated-list
   "Sorts `items` by `:name`, paginates using the session's configured page size,
    and returns `{result-key page}` with `:nextCursor` when more pages remain,
    or a JSON-RPC error when `cursor` is invalid."
   [rpc-session cursor result-key items]
   (let [page-size (mcp/page-size @rpc-session)
-        res (pagination/paginate (sort-by :name items) :name cursor page-size)]
-    (if (instance? JSONRPCError res)
-      res
-      (?assoc {result-key (:items res)} :nextCursor (:nextCursor res)))))
+        sorted (if (empty? items) [] (vec (sort-by :name items)))]
+    (format-page result-key (pagination/paginate sorted :name cursor page-size))))
 
 (defn- reject-input-required [result]
   (if (c/input-required? result)

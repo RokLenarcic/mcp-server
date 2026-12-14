@@ -402,7 +402,7 @@ All limit/buffer/interval options follow one rule: **omitted = default; `nil` = 
 
 - `:allowed-hosts` — allowed destination hostnames (case-insensitive against Ring's `:server-name`, without ports); `nil` disables, otherwise missing/unlisted returns `403`.
 - `:allowed-origins` — allowed `Origin` header values (exact match); `nil` disables, `[]` rejects any present `Origin`.
-- `:max-request-body-bytes` — max HTTP POST body size (default: `4 MiB`; `nil` disables; excess returns `413`).
+- `:max-request-body-bytes` — HTTP POST body limit (default: `4 MiB`; `nil` disables; excess returns `413`). For a decoded Ring `Reader` body, the read limit counts UTF-16 code units. Configure the HTTP server to enforce the wire byte limit.
 - `:prefer-sse?` — prefer request-scoped SSE over JSON for modern requests when the client accepts both (default: `false`).
 - `:sse-keep-alive-ms` — keep-alive comment interval on modern SSE responses (default: `15000`; `nil` disables).
 - `:sse-executor` — optional `java.util.concurrent.Executor` to drain modern SSE writes asynchronously (default: `nil`, inline). Recommended for remote deployments — see [Denial of Service Mitigation](doc/dos-mitigation.md).
@@ -486,7 +486,9 @@ Server-side argument validation against each tool's `:inputSchema` is **opt-in**
 | **json-sKema** | `com.github.erosb/json-sKema {:mvn/version "0.33.0"}` | `(org.clojars.roklenarcic.mcp-server.schema.json-skema/validator)` (Draft 2020-12) |
 | **Harrel** *(no Jackson)* | `dev.harrel/json-schema {:mvn/version "1.9.1"}` | `(org.clojars.roklenarcic.mcp-server.schema.harrel/validator serde)` |
 
-Each adapter converts Clojure maps directly to native validator nodes without a JSON string round-trip and caches up to 128 compiled schemas. Invalid arguments return JSON-RPC `-32602` (`Invalid Params`) with JSON Pointer details without invoking the handler; schema/validator failures return `-32603`.
+Each adapter converts Clojure maps directly to native validator nodes without a JSON string round-trip. A tool's input schema is prepared on its first call and reused while the tool and validator remain registered. Invalid arguments return JSON-RPC `-32602` (`Invalid Params`) with JSON Pointer details without invoking the handler; schema/validator failures return `-32603`.
+
+Top-level tool keywords in the `org.clojars.roklenarcic.mcp-server` namespace and its dotted subnamespaces are reserved for server runtime data. `tools/list` omits those keys and preserves nested schema and metadata maps.
 
 You can also implement the portable `org.clojars.roklenarcic.mcp-schema/SchemaValidator` protocol directly (shared with `mcp-apps`):
 
@@ -495,11 +497,14 @@ You can also implement the portable `org.clojars.roklenarcic.mcp-schema/SchemaVa
 
 (def my-validator
   (reify schema/SchemaValidator
-    (-validate [_ schema-map data]
+    (-prepare [_ schema-map] schema-map)
+    (-validate [_ prepared-schema data]
       ;; Return nil if valid, or a seq of error strings
       (when-not (contains? data :required-field)
         ["required-field is missing"]))))
 ```
+
+`-prepare` can compile the input schema or return it unchanged. `-validate` receives that prepared value and the tool arguments. Existing custom validators that work directly with the raw schema can implement `-prepare` as shown above and keep their validation logic.
 
 ### Error Handling
 

@@ -24,16 +24,26 @@
       (.decode (ByteBuffer/wrap bs))
       str))
 
+(defn- valid-raw-header-value? [^String v]
+  (let [n (.length v)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (int (.charAt v i))]
+          (if (or (and (<= 0x20 c) (<= c 0x7E)) (== c 9))
+            (recur (unchecked-inc i))
+            false))
+        true))))
+
 (defn decode-value
   "Decodes a header value that may use the =?base64?...?= sentinel encoding.
    Returns the decoded string, or ::invalid if the value is malformed."
   [^String v]
-  (if (and (str/starts-with? v "=?base64?") (str/ends-with? v "?=") (>= (count v) 11))
+  (if (and (str/starts-with? v "=?base64?") (str/ends-with? v "?=") (>= (.length v) 11))
     (try
-      (strict-utf8 (.decode (Base64/getDecoder) (subs v 9 (- (count v) 2))))
+      (strict-utf8 (.decode (Base64/getDecoder) (subs v 9 (- (.length v) 2))))
       (catch IllegalArgumentException _ ::invalid)
       (catch CharacterCodingException _ ::invalid))
-    (if (every? #(let [i (int %)] (or (<= 0x20 i 0x7E) (= i 9))) v)
+    (if (valid-raw-header-value? v)
       v
       ::invalid)))
 
@@ -135,7 +145,10 @@
     (when (seq errors)
       (throw (ex-info (str "Invalid x-mcp-header annotations on tool " name ": " (str/join "; " errors))
                       {:tool name :errors errors})))
-    (vary-meta tool assoc ::cached-annotations [inputSchema annotations])))
+    (let [cached (mapv (fn [{:keys [name] :as ann}]
+                         (assoc ann :header-key (str "mcp-param-" (lower-header-name name))))
+                       annotations)]
+      (vary-meta tool assoc ::cached-annotations [inputSchema cached]))))
 
 ;; --- request validation ---------------------------------------------------------
 
@@ -155,9 +168,9 @@
   "The first Mcp-Param-* problem with the tool's annotated arguments, or nil.
    Arguments may be keyed by strings or keywords; non-map arguments are absent."
   [req tool arguments]
-  (some (fn [{:keys [path name type]}]
+  (some (fn [{:keys [path name type header-key]}]
           (let [value (reduce get-key arguments path)
-                hdr (header req (str "mcp-param-" (lower-header-name name)))]
+                hdr (header req (or header-key (str "mcp-param-" (lower-header-name name))))]
             (cond
               (nil? value)
               (when (some? hdr)

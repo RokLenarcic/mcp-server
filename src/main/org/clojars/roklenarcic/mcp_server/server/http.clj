@@ -31,7 +31,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [post-headers-error header json-resp empty-resp parse-body]]
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [post-accept-error header json-resp empty-resp parse-body]]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc fn-once papply]]
@@ -71,26 +71,29 @@
                (doto (Thread. ^Runnable r "mcp-sse-keepalive") (.setDaemon true)))))
       (.setRemoveOnCancelPolicy true))))
 
+(def ^:private ^"[B" sse-keep-alive-bytes (.getBytes ":\n\n" StandardCharsets/UTF_8))
+(def ^:private ^"[B" sse-data-prefix-bytes (.getBytes "data: " StandardCharsets/UTF_8))
+(def ^:private ^"[B" sse-frame-suffix-bytes (.getBytes "\n\n" StandardCharsets/UTF_8))
+
+(defn- write-sse-data!
+  [^OutputStream os ^String msg]
+  (.write os sse-data-prefix-bytes)
+  (.write os (.getBytes msg StandardCharsets/UTF_8))
+  (.write os sse-frame-suffix-bytes))
+
 (defn- write-sse-frame!
   [^OutputStream os msg]
   (cond
     (nil? msg) nil
     (identical? mailbox/idle-item msg)
-    (do (.write os (.getBytes ":\n\n" StandardCharsets/UTF_8))
+    (do (.write os sse-keep-alive-bytes)
         (.flush os))
     (string? msg)
-    (do (.write os (.getBytes (str "data: " msg "\n\n") StandardCharsets/UTF_8))
+    (do (write-sse-data! os msg)
         (.flush os))
     (seq msg)
-    (let [sb (StringBuilder.)]
-      (run! (fn [^String s]
-              (doto sb
-                (.append "data: ")
-                (.append s)
-                (.append "\n\n")))
-            msg)
-      (.write os (.getBytes (.toString sb) StandardCharsets/UTF_8))
-      (.flush os))))
+    (do (run! #(write-sse-data! os %) msg)
+        (.flush os))))
 
 (defn- cancel-timer!
   [^ScheduledFuture ka]
@@ -242,18 +245,19 @@
   [{:keys [method params]}]
   (let [_meta (:_meta params)]
     (or (= "subscriptions/listen" method)
-        (some? (era/meta-get _meta "progressToken"))
+        (some? (era/meta-get _meta :progressToken))
         (some? (era/meta-get _meta era/meta-log-level)))))
 
-(defn- modern-response-type [req parsed session-map]
+(defn- modern-response-type [req parsed session-map ring-opts]
   (if (= :notification (:item-type parsed))
     :empty
-    (let [accept (header req "accept")
-          sse? (http-util/accepts? accept "text/event-stream")
-          json? (http-util/accepts? accept "application/json")]
+    (let [flags (http-util/accept-flags (header req "accept"))
+          json? (not (zero? (bit-and flags 1)))
+          sse? (not (zero? (bit-and flags 2)))
+          prefer-sse? (if ring-opts (:prefer-sse? ring-opts) (::mcp/prefer-sse? session-map))]
       (cond
         (streaming? parsed) (when sse? :sse)
-        (and sse? (or (::mcp/prefer-sse? session-map) (not json?))) :sse
+        (and sse? (or prefer-sse? (not json?))) :sse
         json? :json))))
 
 (defn- json-rpc-resp
@@ -280,15 +284,24 @@
    when cancellation is unavailable, such as notifications or JSON responses
    without `:register-cancel`) for a validated modern message."
   ([req parsed session-map server-context]
-   (modern-dispatcher req parsed session-map server-context true))
-  ([req {:keys [id] :as parsed} session-map server-context sse?]
-   (let [dispatch-table (rpc/dispatch-for (mcp/dispatch session-map) true)
-         register (and id (::mcp/register-cancel session-map))
+   (modern-dispatcher req parsed session-map server-context true nil))
+  ([req parsed session-map server-context sse?]
+   (modern-dispatcher req parsed session-map server-context sse? nil))
+  ([req {:keys [id] :as parsed} session-map server-context sse? opts]
+   (let [has-resolved? (contains? opts :resolved)
+         dispatch-table (when-not has-resolved?
+                          (rpc/dispatch-for (mcp/dispatch session-map) true))
+         resolved (:resolved opts)
+         validated-meta (:validated-meta opts)
+         register (and id (if (contains? opts :register-cancel)
+                            (:register-cancel opts)
+                            (::mcp/register-cancel session-map)))
          cancellation (make-cancellation id sse? register)
          cancelled (cancel/cancelled-future cancellation)
-         cancel (fn cancel
-                  ([] (cancel/cancel! cancellation) nil)
-                  ([reason] (cancel/cancel! cancellation reason) nil))]
+         cancel (when (or sse? register)
+                  (fn cancel
+                    ([] (cancel/cancel! cancellation) nil)
+                    ([reason] (cancel/cancel! cancellation reason) nil)))]
      {:dispatch (fn dispatch
                   ([send] (dispatch send nil))
                   ([send stream-mailbox]
@@ -298,22 +311,37 @@
                    (let [req-meta (?assoc (assoc req ::mcp/send-to-client send
                                                  ::mcp/cancelled-future cancelled)
                                           ::mcp/outbound-mailbox stream-mailbox
-                                          ::mcp/outbound-batch? (when stream-mailbox true))]
+                                          ::mcp/outbound-batch? (when stream-mailbox true)
+                                          ::mcp/validated-meta validated-meta)]
                      (cancel/run-cancellable
                       cancellation
-                      #(rpc/handle-parsed parsed dispatch-table server-context req-meta)))))
+                      #(if has-resolved?
+                         (rpc/handle-resolved parsed resolved server-context req-meta)
+                         (rpc/handle-parsed parsed dispatch-table server-context req-meta))))))
       :cancel cancel
       :cancelled cancelled})))
 
-(defn- modern-request-error
-  "Returns a pre-dispatch error for a modern request, or nil when it can run."
-  [parsed session-map]
-  (when (= :request (:item-type parsed))
-    (or (modern/validate-meta (get-in parsed [:params :_meta]) session-map)
-        (let [resolved (rpc/resolve-method (rpc/dispatch-for (mcp/dispatch session-map) true)
-                                           :request
-                                           (:method parsed))]
-          (when (instance? JSONRPCError resolved) resolved)))))
+(defn- prepare-modern-post
+  "Validates a modern POST and resolves its handler once. Returns either
+   {:error JSONRPCError} or {:resolved handler-or-nil :validated-meta _meta-or-nil}."
+  [req parsed session-map]
+  (if-let [err (or (mcp-headers/validate req parsed session-map)
+                   (when (= "notifications/cancelled" (:method parsed))
+                     (c/invalid-request "HTTP cancellation is signalled by closing the response stream")))]
+    {:error err}
+    (let [dispatch-table (rpc/dispatch-for (mcp/dispatch session-map) true)
+          item-type (:item-type parsed)
+          method (:method parsed)]
+      (if (= :request item-type)
+        (let [params (:params parsed)
+              _meta (when (map? params) (:_meta params))]
+          (if-let [err (modern/validate-meta _meta session-map)]
+            {:error err}
+            (let [resolved (rpc/resolve-method dispatch-table :request method)]
+              (if (instance? JSONRPCError resolved)
+                {:error resolved}
+                {:resolved resolved :validated-meta _meta}))))
+        {:resolved (rpc/resolve-method dispatch-table item-type method)}))))
 
 (def ^:private sse-headers
   (assoc http-util/sse-headers "X-Accel-Buffering" "no"))
@@ -335,44 +363,49 @@
                           :id id :serde serde :sync? sync? :keep-alive-ms keep-alive
                           :sse-executor sse-executor :sse-buffer-size sse-buffer-size})}))
 
-(defn- modern-post-error [req parsed session-map]
-  (or (mcp-headers/validate req parsed session-map)
-      (when (= "notifications/cancelled" (:method parsed))
-        (c/invalid-request "HTTP cancellation is signalled by closing the response stream"))
-      (modern-request-error parsed session-map)))
+(defn- empty-202 [_]
+  (empty-resp 202))
 
 (defn- dispatch-modern-response
-  [req parsed {:keys [session-map server-context sync?]} response-type]
+  [req parsed {:keys [session-map server-context sync? ring-opts]} response-type prepared]
   (let [serde (mcp/serde session-map)
+        dispatch-opts (if ring-opts
+                        (assoc prepared :register-cancel (:register-cancel ring-opts))
+                        prepared)
         {:keys [dispatch cancel cancelled]}
-        (modern-dispatcher req parsed session-map server-context (= :sse response-type))
-        sse-keep-alive (if (contains? session-map ::mcp/sse-keep-alive-ms)
-                         (::mcp/sse-keep-alive-ms session-map)
-                         keep-alive-ms)
-        sse-buffer-size (if (contains? session-map ::mcp/sse-buffer-size)
-                          (::mcp/sse-buffer-size session-map)
-                          mailbox/default-buffer-size)]
+        (modern-dispatcher req parsed session-map server-context (= :sse response-type) dispatch-opts)
+        sse-keep-alive (if ring-opts
+                         (:keep-alive ring-opts)
+                         (if (contains? session-map ::mcp/sse-keep-alive-ms)
+                           (::mcp/sse-keep-alive-ms session-map)
+                           keep-alive-ms))
+        sse-buffer-size (if ring-opts
+                          (:buffer-size ring-opts)
+                          (if (contains? session-map ::mcp/sse-buffer-size)
+                            (::mcp/sse-buffer-size session-map)
+                            mailbox/default-buffer-size))
+        sse-executor (if ring-opts
+                       (:sse-executor ring-opts)
+                       (::mcp/sse-executor session-map))]
     (case response-type
-      :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
+      :empty (papply (dispatch nil) empty-202)
       :sse (streaming-response dispatch cancel cancelled (:id parsed) serde sync?
-                               sse-keep-alive
-                               (::mcp/sse-executor session-map)
-                               sse-buffer-size)
+                               sse-keep-alive sse-executor sse-buffer-size)
       :json (papply (dispatch nil) json-rpc-resp serde))))
 
 (defn- handle-modern-post
   "Validates and dispatches a modern POST, returning a Ring response or future."
-  [req parsed {:keys [session-map] :as ctx}]
+  [req parsed {:keys [session-map ring-opts] :as ctx}]
   (let [serde (mcp/serde session-map)
-        err (modern-post-error req parsed session-map)
-        response-type (when-not err (modern-response-type req parsed session-map))]
+        {:keys [error] :as prepared} (prepare-modern-post req parsed session-map)
+        response-type (when-not error (modern-response-type req parsed session-map ring-opts))]
     (cond
-      err (json-resp (error-status err) (rpc/make-response err (:id parsed)) serde)
+      error (json-resp (error-status error) (rpc/make-response error (:id parsed)) serde)
       (nil? response-type)
       (http-util/not-acceptable serde (if (streaming? parsed)
                                         "text/event-stream"
                                         "application/json or text/event-stream"))
-      :else (dispatch-modern-response req parsed ctx response-type))))
+      :else (dispatch-modern-response req parsed ctx response-type prepared))))
 
 ;; --- routing -------------------------------------------------------------------
 
@@ -397,22 +430,34 @@
         ::body-too-large
         (throw e)))))
 
-(defn- handle-legacy-post [req parsed sessions {:keys [session-map sync?]}]
+(defn- legacy-init-session-map [session-map ring-opts]
+  (if ring-opts
+    (assoc session-map
+           ::mcp/timeout-ms (:timeout ring-opts)
+           ::mcp/sse-queue-capacity (:capacity ring-opts)
+           ::mcp/sse-replay-capacity (:replay-cap ring-opts))
+    session-map))
+
+(defn- handle-legacy-post [req parsed sessions {:keys [session-map sync? ring-opts]}]
   (let [serde (mcp/serde session-map)]
     (if-let [error (legacy-version-error req parsed session-map)]
       (if (= :notification (:item-type parsed))
         (empty-resp 202)
         (json-resp 400 (rpc/make-response error (:id parsed)) serde))
-      (or (post-headers-error req serde)
-          (l.http/route-post req parsed sessions session-map sync?)))))
+      (or (post-accept-error req serde)
+          (let [route-map (if (header req "mcp-session-id")
+                            session-map
+                            (legacy-init-session-map session-map ring-opts))]
+            (l.http/route-post req parsed sessions route-map sync?))))))
 
 (defn- route-post
   "Validates common HTTP headers, parses the body, and selects the protocol
    era before dispatch. Parse errors produce JSON responses without dispatch."
-  [req sessions {:keys [session-map] :as ctx}]
-  (let [serde (mcp/serde session-map)]
+  [req sessions {:keys [session-map ring-opts] :as ctx}]
+  (let [serde (mcp/serde session-map)
+        body-limit (if ring-opts (:body-limit ring-opts) (::mcp/max-request-body-bytes session-map))]
     (or (http-util/post-content-type-error req serde)
-        (let [parsed (parse-post-body req serde (::mcp/max-request-body-bytes session-map))]
+        (let [parsed (parse-post-body req serde body-limit)]
           (cond
             (= ::body-too-large parsed)
             (http-util/text-resp 413 "Request body too large")
@@ -460,15 +505,18 @@
 
 (defn handle-common
   "Dispatches an HTTP request to the appropriate route after the host and origin check."
-  [req allowed-request? sessions session-map server-context sync?]
-  (try
-    (dispatch-http-request req allowed-request? sessions
-                           {:session-map session-map
-                            :server-context server-context
-                            :sync? sync?})
-    (catch Exception e
-      (log/error e "Error handling HTTP request")
-      (throw e))))
+  ([req allowed-request? sessions session-map server-context sync?]
+   (handle-common req allowed-request? sessions session-map server-context sync? nil))
+  ([req allowed-request? sessions session-map server-context sync? ring-opts]
+   (try
+     (dispatch-http-request req allowed-request? sessions
+                            {:session-map session-map
+                             :server-context server-context
+                             :sync? sync?
+                             :ring-opts ring-opts})
+     (catch Exception e
+       (log/error e "Error handling HTTP request")
+       (throw e)))))
 
 ;; --- public API ------------------------------------------------------------
 
@@ -526,20 +574,6 @@
        :sse-executor sse-executor
        :register-cancel register-cancel})))
 
-(defn- make-context-map-fn
-  [server {:keys [timeout prefer-sse? body-limit capacity replay-cap
-                  buffer-size keep-alive sse-executor register-cancel]}]
-  #(cond-> (assoc @server
-                  ::mcp/timeout-ms timeout
-                  ::mcp/prefer-sse? prefer-sse?
-                  ::mcp/max-request-body-bytes body-limit
-                  ::mcp/sse-queue-capacity capacity
-                  ::mcp/sse-replay-capacity replay-cap
-                  ::mcp/sse-buffer-size buffer-size
-                  ::mcp/sse-keep-alive-ms keep-alive)
-     sse-executor (assoc ::mcp/sse-executor sse-executor)
-     register-cancel (assoc ::mcp/register-cancel register-cancel)))
-
 (defn ring-handler
   "Creates a Ring handler implementing the MCP Streamable HTTP transport for
    both MCP 2026-07-28 (stateless) and legacy (session-based) clients.
@@ -562,17 +596,16 @@
   ([server] (ring-handler server {}))
   ([server opts]
    (log/debug "Creating Ring handler for MCP Streamable HTTP")
-   (let [{:keys [legacy-sessions allowed-request? timeout] :as norm} (normalize-ring-opts @server opts)
-         context-map-of (make-context-map-fn server norm)]
+   (let [{:keys [legacy-sessions allowed-request? timeout] :as norm} (normalize-ring-opts @server opts)]
      (lazy/start-warmup! server)
      (fn
        ([req]
         (when legacy-sessions (l.rpc/cleanup-requests timeout))
-        (let [resp (handle-common req allowed-request? legacy-sessions (context-map-of) server true)]
+        (let [resp (handle-common req allowed-request? legacy-sessions @server server true norm)]
           (if (instance? CompletableFuture resp) @resp resp)))
        ([req respond raise]
         (http-util/respond-async
          (fn []
            (when legacy-sessions (l.rpc/cleanup-requests timeout))
-           (handle-common req allowed-request? legacy-sessions (context-map-of) server false))
+           (handle-common req allowed-request? legacy-sessions @server server false norm))
          respond raise))))))

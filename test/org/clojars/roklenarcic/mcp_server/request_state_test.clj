@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.jsonista :as jsonista]
             [org.clojars.roklenarcic.mcp-server.request-state :as rs]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy])
   (:import (java.nio.charset StandardCharsets)
@@ -106,8 +107,56 @@
   (testing "the signed payload must also be canonical"
     (let [p (rs/hmac-provider hmac-k {:serializer (edn/serde)})
           parts (str/split (rs/emit-state p binding* :state) #"\." -1)
-          padded-payload (str/join "." (update parts 2 str "="))]
-      (is (= :malformed (reason #(rs/recall-state p binding* padded-payload)))))))
+          padded-payload (str/join "." (update parts 2 str "="))
+          sign-b64 (fn [raw-b64]
+                     (let [signed (str "h1.default." raw-b64)
+                           mac (doto (Mac/getInstance "HmacSHA256") (.init hmac-k))
+                           sig (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
+                                                (.doFinal mac (.getBytes signed StandardCharsets/UTF_8)))]
+                       (str signed "." sig)))]
+      (are [token expected] (= expected (reason #(rs/recall-state p binding* token)))
+        padded-payload :malformed
+        (sign-b64 "YQ==") :malformed
+        (sign-b64 "YB") :malformed
+        (sign-b64 "AB+C") :malformed
+        (sign-b64 "A") :malformed
+        (sign-b64 "Y=AA") :malformed
+        (str "h1.default.AAAA.BBBB." (nth parts 3)) :malformed
+        "h1.default.AAAA.A" :malformed
+        "h1.default.AAAA.Y=AA" :malformed)))
+  (testing "AES token format edge cases"
+    (let [p (rs/aes-gcm-provider aes-k {:serializer (edn/serde)})
+          a36 (apply str (repeat 36 "A"))
+          a40 (apply str (repeat 40 "A"))]
+      (are [token expected] (= expected (reason #(rs/recall-state p binding* token)))
+        (str "e1.default." a36) :malformed
+        (str "e1.default." a40 "." a40) :malformed
+        (str "e1.default." a40 "A") :malformed
+        (str "e1.default." (subs a40 0 38) "=A") :malformed))))
+
+(deftest binding-normalization-fast-path-test
+  (let [counting-serde (fn [delegate]
+                         (let [counts (atom {:serialize 0 :deserialize 0})]
+                           {:counts counts
+                            :serde (reify ser/Serializer
+                                     (serialize [_ v]
+                                       (swap! counts update :serialize inc)
+                                       (ser/serialize delegate v))
+                                     (deserialize [_ s]
+                                       (swap! counts update :deserialize inc)
+                                       (ser/deserialize delegate s)))}))]
+    (are [delegate binding expected-val expected-counts]
+         (let [{:keys [counts serde]} (counting-serde delegate)
+               p (rs/hmac-provider hmac-k {:serializer serde})
+               token (rs/emit-state p binding {:step 1})]
+           (reset! counts {:serialize 0 :deserialize 0})
+           (= {:value expected-val :counts expected-counts}
+              {:value (rs/recall-state p binding token)
+               :counts @counts}))
+      (edn/serde) binding* {:step 1} {:serialize 0 :deserialize 1}
+      (charred/serde {}) binding* {:step 1} {:serialize 0 :deserialize 1}
+      (charred/serde {}) {:principal :alice} {:step 1} {:serialize 1 :deserialize 2}
+      (charred/serde {:key-fn identity}) {:principal "alice"} {"step" 1} {:serialize 1 :deserialize 2})))
 
 (deftest expiry-test
   (doseq [[k p] (providers)]
@@ -692,6 +741,66 @@
                         :live (rs/lookup store "live")
                         :a (rs/lookup store "a")
                         :b (rs/lookup store "b")}))))))))
+    (testing "concurrent writers below capacity proceed without stalling on an in-flight sweep"
+      (let [mono (atom 0)
+            now (atom 2000)
+            scan-started (promise)
+            release-scan (promise)
+            cleanups (atom 0)]
+        (with-redefs [rs/mono-ns #(deref mono)
+                      rs/now #(deref now)
+                      rs/sweep! (fn [m]
+                                  (swap! cleanups inc)
+                                  (deliver scan-started true)
+                                  (deref release-scan 2000 nil)
+                                  (orig-sweep m))]
+          (let [store (rs/memory-store {:max-entries 4 :cleanup-interval-ms 1000})]
+            (rs/store! store "e1" {:v 1} 1000)
+            (rs/store! store "e2" {:v 2} 1000)
+            (rs/store! store "live" {:v 3} 9000)
+            (reset! mono (ms->ns 1000))
+            (let [writer-a (future (rs/store! store "a" {:v 4} 9000))
+                  _ (is (true? (deref scan-started 2000 :timeout)))
+                  ;; Store is below capacity (3 < 4), so writer-b completes immediately without waiting.
+                  writer-b (future (rs/store! store "b" {:v 5} 9000))
+                  b-before-release (deref writer-b 1000 :blocked)
+                  ;; Store is now at capacity (4 == 4), so writer-c awaits the in-flight sweep.
+                  writer-c-thread (promise)
+                  writer-c (future
+                             (deliver writer-c-thread (Thread/currentThread))
+                             (rs/store! store "c" {:v 6} 9000))
+                  ^Thread t (deref writer-c-thread 2000 nil)
+                  start (System/nanoTime)
+                  timeout-ns (ms->ns 2000)]
+              (while (and t
+                          (not= Thread$State/WAITING (.getState t))
+                          (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
+                (Thread/yield))
+              (let [c-waiting? (= Thread$State/WAITING (.getState t))
+                    b-visible-during-scan (rs/lookup store "b")]
+                (deliver release-scan true)
+                (deref writer-a 2000 :timeout)
+                (deref writer-c 2000 :timeout)
+                (is (= {:b-before-release nil
+                        :b-visible-during-scan {:v 5}
+                        :c-waiting? true
+                        :cleanups 1
+                        :e1 nil
+                        :e2 nil
+                        :live {:v 3}
+                        :a {:v 4}
+                        :b {:v 5}
+                        :c {:v 6}}
+                       {:b-before-release b-before-release
+                        :b-visible-during-scan b-visible-during-scan
+                        :c-waiting? c-waiting?
+                        :cleanups @cleanups
+                        :e1 (rs/lookup store "e1")
+                        :e2 (rs/lookup store "e2")
+                        :live (rs/lookup store "live")
+                        :a (rs/lookup store "a")
+                        :b (rs/lookup store "b")
+                        :c (rs/lookup store "c")}))))))))
     (testing "cleanup interval survives monotonic clock wraparound across Long/MAX_VALUE"
       (let [start (- Long/MAX_VALUE (ms->ns 500))
             mono (atom start)

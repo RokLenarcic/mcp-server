@@ -1,7 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-sse-test
   (:require [charred.api :as charred]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.era :as era]
@@ -607,3 +607,18 @@
             :queue-delta 0}
            {:remove-on-cancel? (.getRemoveOnCancelPolicy exec)
             :queue-delta (- (.size (.getQueue exec)) before)}))))
+
+(deftest write-sse-frame-encoding-test
+  (are [msg expected-str expected-flushes]
+       (let [flushes (atom 0)
+             os (proxy [ByteArrayOutputStream] []
+                  (flush [] (swap! flushes inc)))]
+         (#'http/write-sse-frame! os msg)
+         (= {:body expected-str :flushes expected-flushes}
+            {:body (.toString os "UTF-8") :flushes @flushes}))
+    nil "" 0
+    [] "" 0
+    mailbox/idle-item ":\n\n" 1
+    "{\"ok\":true}" "data: {\"ok\":true}\n\n" 1
+    "{\"text\":\"čšž 日本語 🚀\"}" "data: {\"text\":\"čšž 日本語 🚀\"}\n\n" 1
+    ["{\"n\":1}" "{\"n\":\"λ\"}"] "data: {\"n\":1}\n\ndata: {\"n\":\"λ\"}\n\n" 1))

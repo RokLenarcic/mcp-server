@@ -175,6 +175,7 @@
                      ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
                      called (atom [])
                      checked (atom [])
+                     prepared (atom [])
                      descriptor {:name "greet" :title "Greeting" :description "Greet by name"
                                  :inputSchema {:type "object" :properties {:name {:type "string"}} :required ["name"]
                                                :additionalProperties false}
@@ -192,8 +193,11 @@
                                       :annotations (tools/tool-annotations :read-only-hint true :open-world-hint false)
                                       :_meta {:example.org/source "iframe"})
                      validator (reify schema/SchemaValidator
-                                 (-validate [_ schema {:keys [name] :as arguments}]
-                                   (swap! checked conj [schema arguments])
+                                 (-prepare [_ input-schema]
+                                   (swap! prepared conj input-schema)
+                                   (:required input-schema))
+                                 (-validate [_ required {:keys [name] :as arguments}]
+                                   (swap! checked conj [required arguments])
                                    (when-not (string? name) ["Expected name to be a string"])))]
                  (await (.connect host host-transport))
                  (try
@@ -212,13 +216,15 @@
                                  :valid {:content [{:type "text" :text "Hello"}] :isError false :structuredContent {:greeting "Ada"}}
                                  :invalid (if validate? "Expected name to be a string" "42")
                                  :called (cond-> [[true {:name "Ada"}]] (not validate?) (conj [true {:name 42}]))
-                                 :checked (when validate? [[(:inputSchema descriptor) {:name "Ada"}]
-                                                           [(:inputSchema descriptor) {:name 42}]])}
+                                 :prepared (if validate? [(:inputSchema descriptor)] [])
+                                 :checked (when validate? [[["name"] {:name "Ada"}]
+                                                           [["name"] {:name 42}]])}
                                 {:capabilities (js->clj (.getAppCapabilities host) :keywordize-keys true)
                                  :tools (js->clj (aget list-result "tools") :keywordize-keys true)
                                  :valid (js->clj valid :keywordize-keys true)
                                  :invalid invalid
                                  :called @called
+                                 :prepared @prepared
                                  :checked (seq @checked)})))
                        (finally (await (apps/disconnect! app)))))
                    (finally (await (.close host))))))))

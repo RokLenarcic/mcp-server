@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.io ByteArrayInputStream)
@@ -210,7 +211,37 @@
       :ns.example/flag false
       "explicit-nil" nil
       "missing" nil)
-    (is (nil? (c/meta-get nil "progressToken")))))
+    (is (nil? (c/meta-get nil "progressToken"))))
+  (testing "era/meta-get resolves reserved keys in both string and keyword form"
+    (let [str-map {era/meta-protocol-version "2026-07-28"
+                   era/meta-client-info {:name "c"}
+                   era/meta-client-capabilities {:a 1}
+                   era/meta-log-level "info"
+                   era/meta-server-info {:name "s"}
+                   era/meta-subscription-id 9
+                   "progressToken" "tok-s"}
+          kw-map {:io.modelcontextprotocol/protocolVersion "2026-07-28"
+                  :io.modelcontextprotocol/clientInfo {:name "c"}
+                  :io.modelcontextprotocol/clientCapabilities {:a 1}
+                  :io.modelcontextprotocol/logLevel false
+                  :io.modelcontextprotocol/serverInfo nil
+                  :io.modelcontextprotocol/subscriptionId 9
+                  :progressToken "tok-k"}]
+      (are [m k expected] (= expected (era/meta-get m k))
+        str-map era/meta-protocol-version "2026-07-28"
+        str-map :io.modelcontextprotocol/protocolVersion "2026-07-28"
+        str-map :progressToken "tok-s"
+        str-map "progressToken" "tok-s"
+        kw-map era/meta-protocol-version "2026-07-28"
+        kw-map era/meta-client-info {:name "c"}
+        kw-map era/meta-client-capabilities {:a 1}
+        kw-map era/meta-log-level false
+        kw-map era/meta-server-info nil
+        kw-map era/meta-subscription-id 9
+        kw-map "progressToken" "tok-k"
+        kw-map :progressToken "tok-k"
+        {} era/meta-log-level nil
+        {} :progressToken nil))))
 
 (deftest tool-result-and-error-test
   (let [c1 (c/text-content "Step 1")

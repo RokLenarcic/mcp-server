@@ -4,11 +4,11 @@
   This handler manages tool registration, listing, and execution."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
-            [org.clojars.roklenarcic.mcp-server.handler.content :as content])
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn map->tool-message
@@ -55,11 +55,9 @@
 
    Returns a map with :tools key containing the (possibly paginated) list of
    available tools. :nextCursor is included only when more pages remain."
-  [rpc-session req-meta {:keys [cursor]}]
+  [rpc-session _req-meta {:keys [cursor]}]
   (log/debug "Client requested tool list")
-  (let [res (common/paginated-list rpc-session cursor :tools
-                                   (map #(dissoc % :handler)
-                                        (-> @rpc-session :handlers :tools vals)))]
+  (let [res (common/paginated-handler-list @rpc-session :tools cursor :tools)]
     (log/trace "Returning" (count (:tools res)) "tools")
     res))
 
@@ -86,10 +84,7 @@
       (let [arguments (if (nil? arguments) {} arguments)]
         (if-not (map? arguments)
           (c/invalid-params "Tool arguments must be an object")
-          (let [validator (mcp/params-validator session)
-                schema (:inputSchema tool)
-                errors (when (some? schema)
-                         (schema/-validate validator schema arguments))]
+          (let [errors (tool-registry/validate-arguments (mcp/params-validator session) tool arguments)]
             (if (seq errors)
               (do (log/debug "Tool argument validation failed:" name errors)
                   (c/invalid-params (str "Schema validation failed: " (str/join "; " errors))))

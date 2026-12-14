@@ -18,6 +18,7 @@
   (:import (clojure.lang ILookup Volatile)
            (java.util ArrayDeque Objects)
            (java.util.concurrent CompletableFuture Executor)
+           (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks ReentrantLock)))
 
 (def ^:const default-buffer-size 256)
@@ -71,6 +72,12 @@
 ;;     │                                          │
 ;;     └──(abort! / overflow / write error)───────┴──(abort! / error)─► :closed
 
+(declare drain!)
+
+(def ^:private step-idle (Object.))
+(def ^:private step-yield (Object.))
+(def ^:private step-closed (Object.))
+
 (deftype Mailbox [^ReentrantLock lock
                   ^ArrayDeque queue
                   ^CompletableFuture closed-fut
@@ -84,6 +91,8 @@
                   ^Volatile state
                   ^Volatile draining
                   ^Volatile failure]
+  Runnable
+  (run [this] (drain! this))
   ILookup
   (valAt [this k] (.valAt this k nil))
   (valAt [_ k not-found]
@@ -135,34 +144,34 @@
       (.deref failure))))
 
 (defn- next-step!
-  "Locked drain step selection. Returns [:write item], [:yield],
-   [:closed failure] (releasing `draining`), or [:idle] (releasing `draining`)."
+  "Locked drain step selection. Returns the dequeued item to write, or one of
+   the private sentinels `step-yield`, `step-closed` (releasing `draining`),
+   or `step-idle` (releasing `draining`)."
   [^Mailbox mb yield?]
   (let [^ArrayDeque queue (.-queue mb)
         ^Volatile state (.-state mb)
-        ^Volatile draining (.-draining mb)
-        ^Volatile failure (.-failure mb)]
+        ^Volatile draining (.-draining mb)]
     (with-lock (.-lock mb)
       (let [s (.deref state)]
         (cond
           (= :closed s)
           (do (.reset draining false)
-              [:closed (.deref failure)])
+              step-closed)
 
           (and yield? (not (.isEmpty queue)))
-          [:yield]
+          step-yield
 
           (not (.isEmpty queue))
-          [:write (.pollFirst queue)]
+          (.pollFirst queue)
 
           (= :closing s)
           (do (.reset draining false)
               (.reset state :closed)
-              [:closed (.deref failure)])
+              step-closed)
 
           :else
           (do (.reset draining false)
-              [:idle]))))))
+              step-idle))))))
 
 (defn- offer-if-idle-locked!
   "Locked step for `offer-if-idle!`. Enqueues `idle-item` and claims `draining`
@@ -217,15 +226,13 @@
           (.reset draining true)
           true)))))
 
-(declare drain!)
-
 (defn- submit-drain!
   "Submits `drain!` to `executor`, or runs inline when nil.
    Aborts via `abort-drain-locked!` if the executor rejects the task."
   [^Mailbox mb]
   (if-let [^Executor exec (.-executor mb)]
     (try
-      (.execute exec ^Runnable #(drain! mb))
+      (.execute exec mb)
       (catch Throwable t
         (let [{:keys [cause error] :as failure} (abort-drain-locked! mb :executor-rejected t nil)]
           (when (and (= cause :executor-rejected) (identical? error t))
@@ -238,15 +245,34 @@
   (.complete ^CompletableFuture (.-closed-fut mb)
              (abort-drain-locked! mb :write-error err item)))
 
-(defn- advance-completion! [completion pending-result]
-  (= :async (first (swap-vals! completion #(case % :pending pending-result :async :done %)))))
+(defn- advance-completion!
+  [^AtomicReference completion pending-result]
+  (loop []
+    (let [cur (.get completion)]
+      (cond
+        (identical? :pending cur)
+        (if (.compareAndSet completion :pending pending-result)
+          false
+          (recur))
 
-(defn- settle-async-call! [completion sync-throw]
+        (identical? :async cur)
+        (if (.compareAndSet completion :async :done)
+          true
+          (recur))
+
+        :else false))))
+
+(defn- settle-async-call!
+  [^AtomicReference completion sync-throw]
   (if sync-throw
-    (let [[prev] (reset-vals! completion :done)]
+    (let [prev (.getAndSet completion :done)]
       (if (vector? prev) prev [:err sync-throw]))
-    (let [[prev] (swap-vals! completion #(if (= :pending %) :async :done))]
-      (if (= :pending prev) :async prev))))
+    (let [cur (.get completion)]
+      (cond
+        (identical? :ok cur) :ok
+        (and (identical? :pending cur)
+             (.compareAndSet completion :pending :async)) :async
+        :else (.getAndSet completion :done)))))
 
 (defn- invoke-async-write!
   "Invokes `(write-async-fn item succeed fail)` and arbitrates sync vs. async
@@ -257,7 +283,7 @@
   ;; State machine for `completion`:
   ;;   :pending -> :ok | [:err e] | :async | :done
   ;;   :async   -> :done
-  (let [completion (atom :pending)
+  (let [completion (AtomicReference. :pending)
         succeed #(when (advance-completion! completion :ok)
                    (submit-drain! mb))
         fail (fn [err]
@@ -301,12 +327,11 @@
         max-batch (.-max-batch mb)]
     (loop [batch 0]
       (let [yield? (boolean (and exec (>= batch max-batch)))
-            [action item] (next-step! mb yield?)]
+            item (next-step! mb yield?)]
         (cond
-          (= :idle action) nil
-          ;; item is failure
-          (= :closed action) (.complete ^CompletableFuture (.-closed-fut mb) item)
-          (= :yield action) (submit-drain! mb)
+          (identical? step-idle item) nil
+          (identical? step-closed item) (.complete ^CompletableFuture (.-closed-fut mb) (.deref ^Volatile (.-failure mb)))
+          (identical? step-yield item) (submit-drain! mb)
           (run-write-step! mb item) (recur (inc batch)))))))
 
 (defn- validate-positive-int! [k v]

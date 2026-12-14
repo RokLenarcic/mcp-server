@@ -2,8 +2,9 @@
   (:require [clojure.string :as str])
   (:import (java.io EOFException)))
 
-(def ^:private ^:const default-max-key-cache-entries 4096)
+(def ^:private ^:const default-max-key-cache-entries 8192)
 (def ^:private ^:const max-keyword-key-length 256)
+(def ^:private ^:const max-cache-slots 0x40000000)
 
 (defn- valid-keyword-key? [^String s]
   (let [n (.length s)]
@@ -24,27 +25,55 @@
                   (recur (unchecked-inc i))
                   false)))))))))
 
+(defn- key-fn-uncached [s]
+  (if (and (string? s) (valid-keyword-key? s))
+    (keyword nil s)
+    s))
+
 (defn safe-key-fn
   "Returns a JSON key-fn that converts simple ASCII identifiers of up to 256
-    characters ([A-Za-z_][A-Za-z0-9_-]*) to keywords and leaves other keys as strings.
-   Accepted keywords are cached in a bounded map."
+   characters ([A-Za-z_][A-Za-z0-9_-]*) to keywords and leaves other keys as strings.
+   Accepted keywords are cached in a bounded fixed-size 4-way set-associative table."
   ([] (safe-key-fn default-max-key-cache-entries))
   ([^long max-entries]
-   (let [cache (atom {})]
-     (fn [s]
-       (if (string? s)
-         (or (get @cache s)
-             (if (valid-keyword-key? s)
-               (let [k (keyword nil s)]
-                 (when (pos? max-entries)
-                   (swap! cache (fn [entries]
-                                  (cond
-                                    (contains? entries s) entries
-                                    (>= (count entries) max-entries) {s k}
-                                    :else (assoc entries s k)))))
-                 k)
-               s))
-         s)))))
+   (if (<= max-entries 0)
+     key-fn-uncached
+     (let [slots-count (long (Long/highestOneBit (min max-entries max-cache-slots)))
+           ways (long (min 4 slots-count))
+           way-shift (long (if (== ways 4) 2 (dec ways)))
+           way-mask (long (dec ways))
+           bucket-mask (long (dec (unsigned-bit-shift-right slots-count way-shift)))
+           ^objects slots (object-array slots-count)]
+       (fn [s]
+         (if (string? s)
+           (let [^String s s
+                 h (.hashCode s)
+                 base (bit-shift-left
+                       (bit-and (bit-xor h (unsigned-bit-shift-right h 16)) bucket-mask)
+                       way-shift)]
+             (loop [off 0]
+               (if (== off ways)
+                 (if (valid-keyword-key? s)
+                   (let [k (keyword nil s)]
+                     (aset slots (unchecked-add base (bit-and (bit-xor h (System/identityHashCode s)) way-mask)) k)
+                     k)
+                   s)
+                 (let [idx (unchecked-add base off)
+                       cached (aget slots idx)]
+                   (cond
+                     (nil? cached)
+                     (if (valid-keyword-key? s)
+                       (let [k (keyword nil s)]
+                         (aset slots idx k)
+                         k)
+                       s)
+
+                     (.equals ^String (name cached) s)
+                     cached
+
+                     :else
+                     (recur (unchecked-inc off)))))))
+           s))))))
 
 (defn read-json [parse s]
   (try

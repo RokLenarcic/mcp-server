@@ -57,7 +57,8 @@
           ::mcp/outbound-mailbox
           ::mcp/outbound-batch?
           ::mcp/cancelled-future
-          ::mcp/cancel-request))
+          ::mcp/cancel-request
+          ::mcp/validated-meta))
 
 ;; --- Dispatch ---------------------------------------------------------------
 
@@ -262,6 +263,33 @@
           (finish result)))
       (catch Exception e (recover e)))))
 
+(defn- dispatch-resolved
+  [parsed resolved context req-meta cancelled]
+  (let [{:keys [id method]} parsed]
+    (cond
+      (instance? JSONRPCError resolved)
+      (make-response resolved id)
+
+      (nil? resolved)
+      (do (log/debugf "Ignoring notification for method '%s'" method)
+          nil)
+
+      :else
+      (invoke-resolved resolved context req-meta parsed cancelled))))
+
+(defn handle-resolved
+  "Handles a parsed JSON-RPC message whose method has already been resolved
+   against a dispatch table via `resolve-method`."
+  [parsed resolved context req-meta]
+  (let [{:keys [id error method item-type]} parsed
+        req-meta (prepare-req-meta req-meta parsed)
+        cancelled (cancelled-future req-meta)]
+    (log/debug "Handling parsed message - method:" method "type:" item-type "id:" id)
+    (when-not (cancelled? cancelled)
+      (if (= :error item-type)
+        {:jsonrpc "2.0" :error error :id id}
+        (dispatch-resolved parsed resolved context req-meta cancelled)))))
+
 (defn handle-parsed
   "Handles a parsed JSON-RPC message.
    
@@ -284,17 +312,8 @@
     (when-not (cancelled? cancelled)
       (if (= :error item-type)
         {:jsonrpc "2.0" :error error :id id}
-        (let [resolved (resolve-method dispatch-table item-type method)]
-          (cond
-            (instance? JSONRPCError resolved)
-            (make-response resolved id)
-
-            (nil? resolved)
-            (do (log/debugf "Ignoring notification for method '%s'" method)
-                nil)
-
-            :else
-            (invoke-resolved resolved context req-meta parsed cancelled)))))))
+        (dispatch-resolved parsed (resolve-method dispatch-table item-type method)
+                           context req-meta cancelled)))))
 
 (defn parse-string [msg serde]
   (try

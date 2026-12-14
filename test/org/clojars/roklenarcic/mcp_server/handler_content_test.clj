@@ -3,7 +3,8 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content])
   (:import (java.io ByteArrayInputStream File StringReader)
-           (java.util HashMap)))
+           (java.util HashMap)
+           (java.util.concurrent CompletableFuture)))
 
 (deftest base64-encode-test
   (testing "input streams are read fully and closed"
@@ -101,6 +102,34 @@
                   (content/convert-result result (fn [_] (throw original)))
                   (catch Throwable t t))]
     (is (= [original [:good]] [failure @closed]))))
+
+(deftest convert-result-arities-test
+  (let [collect (fn [& xs] (vec xs))]
+    (testing "fixed and variadic arities work for sync and async results"
+      (are [extra expected]
+           (let [sync-res (apply content/convert-result :resp collect extra)
+                 async-res (apply content/convert-result (CompletableFuture/completedFuture :resp) collect extra)]
+             (= {:sync expected :async-fut? true :async expected}
+                {:sync sync-res :async-fut? (instance? CompletableFuture async-res) :async @async-res}))
+        []        [:resp]
+        [1]       [:resp 1]
+        [1 2]     [:resp 1 2]
+        [1 2 3]   [:resp 1 2 3]
+        [1 2 3 4] [:resp 1 2 3 4])))
+
+  (testing "over-limit binary stream converts to internal-error and closes remaining streams"
+    (let [closed? (atom false)
+          over-in (ByteArrayInputStream. (byte-array [1 2 3 4]))
+          tail-in (proxy [ByteArrayInputStream] [(byte-array [1])]
+                    (close [] (reset! closed? true)))
+          res (content/convert-result {:contents [(c/resource over-in nil "file:///1")
+                                                  (c/resource tail-in nil "file:///2")]}
+                                      (fn [r limit]
+                                        (mapv #(content/normalize-resource nil % limit) (:contents r)))
+                                      2)]
+      (is (= {:error (c/internal-error "Binary content stream exceeds the configured size limit")
+              :closed? true}
+             {:error res :closed? @closed?})))))
 
 (deftest sampling-params-wire-map-test
   (testing "raw wire sampling maps work unchanged while still normalizing :messages"
