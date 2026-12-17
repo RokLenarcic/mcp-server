@@ -7,9 +7,9 @@
                 (fn [_] (clojure.tools.logging.impl/jul-factory)))
 
 (doto (Logger/getLogger "")
-      (.setLevel Level/FINEST)
-      (-> .getHandlers first
-          (doto (.setFormatter (SimpleFormatter.))
-                (.setLevel Level/FINEST))))
+  (.setLevel Level/FINEST)
+  (-> .getHandlers first
+      (doto (.setFormatter (SimpleFormatter.))
+        (.setLevel Level/FINEST))))
 
 (println "Dev loaded")

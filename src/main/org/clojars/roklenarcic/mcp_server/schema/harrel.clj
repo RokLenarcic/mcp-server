@@ -16,7 +16,7 @@
                              ...}))"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
-  (:import (clojure.lang BigInt Ratio)
+  (:import (clojure.lang BigInt)
            (dev.harrel.jsonschema InvalidSchemaException JsonNode JsonNodeFactory SimpleType
                                   Validator Validator$Result ValidatorFactory)
            (java.math BigDecimal BigInteger)
@@ -33,29 +33,17 @@
 (defn- ->big-decimal ^BigDecimal [x]
   (cond
     (instance? BigDecimal x) x
-    (instance? Long x) (BigDecimal/valueOf ^long x)
-    (instance? Integer x) (BigDecimal/valueOf (long x))
+    (int? x) (BigDecimal/valueOf (.longValue ^Number x))
     (instance? BigInteger x) (BigDecimal. ^BigInteger x)
     (instance? BigInt x) (BigDecimal. (.toBigInteger ^BigInt x))
-    (instance? Double x) (if (Double/isFinite ^Double x)
-                           (BigDecimal/valueOf ^double x)
-                           (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
-    (instance? Float x) (if (Float/isFinite ^Float x)
-                          (BigDecimal/valueOf (double x))
-                          (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
-    (instance? Short x) (BigDecimal/valueOf (long x))
-    (instance? Byte x) (BigDecimal/valueOf (long x))
-    (instance? Ratio x) (BigDecimal/valueOf (double x))
+    (or (instance? Double x) (instance? Float x)) (BigDecimal/valueOf (double (common/check-finite! x)))
     :else (BigDecimal/valueOf (double x))))
 
 (defn- ->big-integer ^BigInteger [x]
   (cond
-    (instance? Long x) (BigInteger/valueOf ^long x)
-    (instance? Integer x) (BigInteger/valueOf (long x))
+    (int? x) (BigInteger/valueOf (.longValue ^Number x))
     (instance? BigInteger x) x
     (instance? BigInt x) (.toBigInteger ^BigInt x)
-    (instance? Short x) (BigInteger/valueOf (long x))
-    (instance? Byte x) (BigInteger/valueOf (long x))
     :else (.toBigIntegerExact (->big-decimal x))))
 
 (defn- node-type ^SimpleType [x]
@@ -63,15 +51,13 @@
     (nil? x) SimpleType/NULL
     (boolean? x) SimpleType/BOOLEAN
     (or (string? x) (ident? x)) SimpleType/STRING
-    (or (instance? Long x) (instance? Integer x) (instance? Short x)
-        (instance? Byte x) (instance? BigInteger x) (instance? BigInt x))
-    SimpleType/INTEGER
+    (integer? x) SimpleType/INTEGER
     (number? x) (if (decimal-integer? (->big-decimal x))
                   SimpleType/INTEGER
                   SimpleType/NUMBER)
     (map? x) SimpleType/OBJECT
-    (or (sequential? x) (set? x) (.isArray (class x))) SimpleType/ARRAY
-    :else (throw (ex-info (str "Unsupported JSON value: " (type x)) {:value x}))))
+    (common/array-like? x) SimpleType/ARRAY
+    :else (common/unsupported-value! x)))
 
 (defn- clj->harrel-node ^JsonNode [x ^String ptr]
   (let [t (node-type x)
@@ -85,9 +71,8 @@
                                       acc))
                                   m x))
                      (= t SimpleType/ARRAY)
-                     (let [xs (if (or (sequential? x) (set? x)) (seq x) (seq x))
-                           l (ArrayList.)]
-                       (loop [i 0, s xs]
+                     (let [l (ArrayList.)]
+                       (loop [i 0, s (seq x)]
                          (when s
                            (.add l (clj->harrel-node (first s) (str ptr "/" i)))
                            (recur (inc i) (next s))))

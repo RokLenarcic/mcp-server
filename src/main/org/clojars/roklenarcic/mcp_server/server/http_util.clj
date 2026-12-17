@@ -9,13 +9,13 @@
   (:import (java.io Closeable InputStream Reader)
            (java.nio.charset StandardCharsets)
            (java.util Collection Locale)
-           (java.util.concurrent CompletableFuture)
-           (java.util.function BiFunction)))
+           (java.util.concurrent CompletableFuture)))
 
 (def sse-headers
   "Common Ring headers for an SSE response."
   {"Content-Type" "text/event-stream"
-   "Cache-Control" "no-cache"})
+   "Cache-Control" "no-cache"
+   "X-Accel-Buffering" "no"})
 
 (defn respond-async
   "Runs a Ring response producer returning a response or CompletableFuture.
@@ -29,12 +29,13 @@
     (cond
       error (raise (rpc/unwrap-exception error))
       (instance? CompletableFuture response)
-      (.handle ^CompletableFuture response
-               (reify BiFunction
-                 (apply [_ response error]
-                   (if error
-                     (raise (rpc/unwrap-exception error))
-                     (respond response)))))
+      (let [bindings (get-thread-bindings)]
+        (.handle ^CompletableFuture response
+                 (fn [response error]
+                   (with-bindings bindings
+                     (if error
+                       (raise (rpc/unwrap-exception error))
+                       (respond response))))))
       :else (respond response))))
 
 (defn header
@@ -44,12 +45,18 @@
 
 (defn validate-ms
   "Validates an optional millisecond setting and converts it to a long."
-  [option v minimum]
-  (when (some? v)
-    (when-not (and (integer? v) (<= minimum v Long/MAX_VALUE))
-      (throw (ex-info (str option " must be an integer from " minimum " to " Long/MAX_VALUE " or nil")
-                      {option v})))
-    (long v)))
+  ([option v] (validate-ms option v 1))
+  ([option v minimum]
+   (when (some? v)
+     (when-not (and (integer? v) (<= minimum v Long/MAX_VALUE))
+       (throw (ex-info (str option " must be an integer from " minimum " to " Long/MAX_VALUE " or nil")
+                       {option v})))
+     (long v))))
+
+(defn validate-ms-opt
+  "Validates an optional millisecond setting from `opts`, defaulting to `default`."
+  [opts k default]
+  (validate-ms k (get opts k default)))
 
 (defn validate-collection
   "Validates an optional collection of option values."
@@ -226,9 +233,7 @@
   (let [cl (:content-length req)]
     (if (integer? cl)
       (long cl)
-      (when-let [hdr (header req "content-length")]
-        (try (Long/parseLong (str/trim hdr))
-             (catch NumberFormatException _ nil))))))
+      (some-> (header req "content-length") str/trim parse-long))))
 
 (defn parse-body
   ([req serde] (parse-body req serde nil))
@@ -272,9 +277,3 @@
   [req serde]
   (when-not (== 3 (accept-flags (header req "accept")))
     (not-acceptable serde "application/json and text/event-stream")))
-
-(defn post-headers-error
-  "Validates legacy POST headers; returns a Ring error response or nil."
-  [req serde]
-  (or (post-content-type-error req serde)
-      (post-accept-error req serde)))

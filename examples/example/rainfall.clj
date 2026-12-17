@@ -15,7 +15,7 @@
                       :instructions "This service provides data about rainfall based on location"))
 
 (defn get-rainfall [exchange {:keys [location]}]
-  (let [{:keys [report-count]} (swap! (core/state exchange) update :report-count inc)]
+  (let [{:keys [report-count]} (swap! (core/session-context exchange) update :report-count inc)]
     (format "Mock rainfall for %s last month: %d mm (session report #%d)."
             location (rand-int 120) report-count)))
 
@@ -33,8 +33,7 @@
                  mcp/serde (json/serde {})
                  mcp/supported-versions #{"2025-11-25" "2025-06-18"}
                  mcp/tools [tool]
-                 ;; Copied into a separate atom for each initialize handshake.
-                 mcp/state {:report-count 0}})]
+                 mcp/session-context-fn #(atom {:report-count 0})})]
     (run-jetty (http/ring-handler server
                                   {:allowed-hosts ["127.0.0.1" "localhost"]
                                    :allowed-origins []})

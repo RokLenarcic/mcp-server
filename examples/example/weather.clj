@@ -1,4 +1,5 @@
 (ns example.weather
+  (:gen-class)
   (:require [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.server :as server]))
 
@@ -28,3 +29,6 @@
                  :tools [tool]})]
     ;; start a STDIO server
     (server/start-server-on-streams server System/in System/out)))
+
+(defn -main [& _args]
+  (start))

@@ -4,7 +4,7 @@
   #?(:clj (:import (java.io InputStream)
                    (java.util Map))))
 
-(defn- ?assoc
+(defn ^:no-doc ?assoc
   ([m k v] (if (nil? v) m (assoc m k v)))
   ([m k v & kvs]
    (let [ret (?assoc m k v)]
@@ -21,6 +21,9 @@
   (when roles
     (mapv #(if (keyword? %) (name %) (str %))
           (if (or (sequential? roles) (set? roles)) roles [roles]))))
+
+(defn ^:no-doc normalize-role [role]
+  (or (first (to-role-list role)) "user"))
 
 (defn annotations->wire
   "Normalizes :audience to wire role strings, preserving the rest of the annotations."
@@ -67,7 +70,7 @@
   [x]
   (and (map? x) (contains? x :role) (contains? x :content)))
 
-(defn- normalize-block-annotations [m]
+(defn ^:no-doc normalize-block-annotations [m]
   (if (contains? m :annotations)
     (if-some [a (:annotations m)]
       (assoc m :annotations (annotations->wire a))
@@ -98,6 +101,12 @@
            :annotations (annotations->wire annotations)
            :_meta _meta)))
 
+(defn- media-content [type data mime-type {:keys [annotations _meta]}]
+  (?assoc {:type type :data data}
+          :mimeType mime-type
+          :annotations (annotations->wire annotations)
+          :_meta _meta))
+
 (defn image-content
   "Create an image content block map for Tools and Prompts.
 
@@ -105,11 +114,7 @@
    where data is a base64 String, byte array, or InputStream (JVM), and opts
    may contain :annotations and :_meta."
   ([data mime-type] (image-content data mime-type nil))
-  ([data mime-type {:keys [annotations _meta]}]
-   (?assoc {:type "image" :data data}
-           :mimeType mime-type
-           :annotations (annotations->wire annotations)
-           :_meta _meta)))
+  ([data mime-type opts] (media-content "image" data mime-type opts)))
 
 (defn audio-content
   "Create an audio content block map for Tools and Prompts.
@@ -118,11 +123,7 @@
    where data is a base64 String, byte array, or InputStream (JVM), and opts
    may contain :annotations and :_meta."
   ([data mime-type] (audio-content data mime-type nil))
-  ([data mime-type {:keys [annotations _meta]}]
-   (?assoc {:type "audio" :data data}
-           :mimeType mime-type
-           :annotations (annotations->wire annotations)
-           :_meta _meta)))
+  ([data mime-type opts] (media-content "audio" data mime-type opts)))
 
 (defn resource
   "Create a resource contents map for a resources/read response or embedded content.
@@ -142,23 +143,14 @@
   ([body mime-type uri]
    (resource body mime-type uri :_meta nil))
   ([body mime-type uri & {:keys [_meta]}]
-   (cond
-     (resource-contents-map? body)
+   (if (resource-contents-map? body)
      (?assoc body :mimeType mime-type :uri uri :_meta _meta)
-
-     (string? body)
-     (?assoc {:text body :mimeType (or mime-type "text/plain")}
-             :uri uri
-             :_meta _meta)
-
-     (binary-body? body)
-     (?assoc {:blob body :mimeType (or mime-type "application/octet-stream")}
-             :uri uri
-             :_meta _meta)
-
-     :else
-     (throw (ex-info "Resource body must be a string, binary data, or resource contents map"
-                     {:type (type body)})))))
+     (let [base (cond
+                  (string? body) {:text body :mimeType (or mime-type "text/plain")}
+                  (binary-body? body) {:blob body :mimeType (or mime-type "application/octet-stream")}
+                  :else (throw (ex-info "Resource body must be a string, binary data, or resource contents map"
+                                        {:type (type body)})))]
+       (?assoc base :uri uri :_meta _meta)))))
 
 (defn resource-desc
   "Create a resource descriptor map for resources/list or resource-link.
@@ -198,14 +190,13 @@
    Accepts a resource descriptor map as returned by resource-desc, or a URI and
    name with optional :title, :description, :mime-type, :annotations, :_meta,
    :icons, and :size."
+  {:arglists '([descriptor]
+               [uri name & {:keys [title description mime-type annotations _meta icons size]}])}
   ([descriptor]
    (-> (assoc descriptor :type "resource_link")
        normalize-block-annotations))
-  ([uri name & {:keys [title description mime-type annotations _meta icons size]}]
-   (resource-link (resource-desc uri name
-                                 :description description :mime-type mime-type
-                                 :annotations annotations :title title :_meta _meta
-                                 :icons icons :size size))))
+  ([uri name & opts]
+   (resource-link (apply resource-desc uri name opts))))
 
 (defn- coerce-message-content [content]
   (cond
@@ -222,25 +213,29 @@
    - role: message role (:user, :assistant, string, or nil defaulting to \"user\")
    - content: content block map, resource contents map, or string"
   [role content]
-  {:role (or (first (to-role-list role)) "user")
+  {:role (normalize-role role)
    :content (coerce-message-content content)})
 
-(defn- coerce-tool-content-item [x]
-  (cond
-    (content-block? x) (normalize-block-annotations x)
-    (resource-contents-map? x) {:type "resource" :resource x}
-    (string? x) {:type "text" :text x}
-    (map-like? x) (throw (ex-info "Tool content map must be an MCP content block or resource contents map"
-                                  {:value x}))
-    (binary-body? x) (throw (ex-info "Binary tool content must be wrapped in image-content, audio-content, or resource"
-                                     {:type (type x)}))
-    :else {:type "text" :text (str x)}))
+(defn ^:no-doc coerce-content-item
+  ([x] (coerce-content-item x normalize-block-annotations identity))
+  ([x on-block on-resource]
+   (cond
+     (content-block? x) (on-block x)
+     (resource-contents-map? x) {:type "resource" :resource (on-resource x)}
+     (string? x) {:type "text" :text x}
+     (map-like? x) (throw (ex-info "Content map must be an MCP content block or resource contents map"
+                                   {:value x}))
+     (binary-body? x) (throw (ex-info "Binary content must be wrapped in image-content, audio-content, or resource with a :uri"
+                                      {:type (type x)}))
+     :else {:type "text" :text (str x)})))
 
-(defn- coerce-tool-content-vec [content]
-  (cond
-    (nil? content) []
-    (sequential? content) (mapv coerce-tool-content-item content)
-    :else [(coerce-tool-content-item content)]))
+(defn ^:no-doc coerce-content-vec
+  ([content] (coerce-content-vec content coerce-content-item))
+  ([content coerce-item]
+   (cond
+     (nil? content) []
+     (sequential? content) (mapv coerce-item content)
+     :else [(coerce-item content)])))
 
 (defn tool-result
   "Create a plain wire CallToolResult map.
@@ -255,7 +250,7 @@
    - :error? - boolean setting :isError (default false)
    - :_meta - metadata map preserved verbatim on the wire"
   [content & {:keys [structured error? _meta]}]
-  (?assoc {:content (coerce-tool-content-vec content)
+  (?assoc {:content (coerce-content-vec content)
            :isError (boolean error?)}
           :structuredContent structured
           :_meta _meta))
@@ -271,7 +266,7 @@
   (cond
     (message-map? x)
     (assoc x
-           :role (or (first (to-role-list (:role x))) "user")
+           :role (normalize-role (:role x))
            :content (coerce-message-content (:content x)))
 
     (or (content-block? x) (resource-contents-map? x) (string? x))
@@ -305,6 +300,18 @@
     :else (throw (ex-info "Resource content item must be a resource contents map, string, or binary data"
                           {:type (type x)}))))
 
+(defn ^:no-doc extract-resource-items [contents]
+  (cond
+    (or (resource-contents-map? contents) (string? contents) (binary-body? contents))
+    [contents]
+
+    (and (coll? contents) (not (map-like? contents)))
+    contents
+
+    :else
+    (throw (ex-info "Resource contents must be a resource contents map, string, binary data, or collection of them"
+                    {:type (type contents)}))))
+
 (defn resource-result
   "Create a plain wire ReadResourceResult map.
 
@@ -314,18 +321,8 @@
    Optional keyword arguments:
    - :_meta - metadata map preserved verbatim on the wire"
   [contents & {:keys [_meta]}]
-  (let [items (cond
-                (or (resource-contents-map? contents) (string? contents) (binary-body? contents))
-                [contents]
-
-                (and (coll? contents) (not (map-like? contents)))
-                contents
-
-                :else
-                (throw (ex-info "Resource result contents must be a resource contents map, string, binary data, or collection of them"
-                                {:type (type contents)})))]
-    (?assoc {:contents (mapv coerce-resource-item items)}
-            :_meta _meta)))
+  (?assoc {:contents (mapv coerce-resource-item (extract-resource-items contents))}
+          :_meta _meta))
 
 (defn completion-result
   "Create a plain wire CompleteResult map. Protocol limits :values to 100 items.

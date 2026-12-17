@@ -1,4 +1,52 @@
-# ClojureScript MCP Apps helpers
+# MCP Apps with Clojure and ClojureScript
+
+An MCP App pairs a server tool with an HTML UI. The host calls the tool,
+loads the linked `ui://` resource into an iframe, and passes the result
+to the UI. The UI can then call more tools through the host.
+
+Try [Melody Practice](../examples/README.md#mcp-apps-build-and-open-melody-practice)
+for a working [Clojure server](../examples/example/apps.clj) and
+[ClojureScript UI](../examples/apps/melody/src/example/melody_ui.cljs).
+
+## Register the UI on the server
+
+Use the **server** library for this part. In the [Quick Start](../README.md#try-it-at-the-repl)
+REPL, register the HTML resource and link a tool to it with `apps/meta`.
+This small example uses the browser's built-in disclosure control, so it
+needs no frontend build:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.apps :as apps])
+
+(def cities-uri "ui://weather/cities.html")
+(def cities-html
+  "<details><summary>Available cities</summary>Bergen, Oslo, Paris</details>")
+
+(server/add-resource srv
+  (server/resource-spec cities-uri "cities-ui"
+                        (fn [_ _] (apps/html-resource cities-uri cities-html))
+                        :mime-type apps/html-mime-type))
+
+(server/add-tool srv
+  (server/tool "show_cities" (server/obj-schema nil {} [])
+               (fn [_ _] "Available cities: Bergen, Oslo, Paris")
+               :description "Show cities with a forecast"
+               :_meta (apps/meta cities-uri)))
+```
+
+Calling `show_cities` gives hosts without Apps support a text result.
+Use `(apps/client-supports-apps? request)` when a fallback needs different
+behavior. To declare content security policy settings, pass options such as
+`:connect-domains ["https://example.com"]` to `apps/html-resource`.
+
+For follow-up tools intended only for the UI, use `:_meta apps/app-only-meta`.
+This is a visibility hint for the host, not server authorization.
+
+## Connect from ClojureScript
+
+Use the **browser** library when your UI needs the opening tool's result
+or wants to call other tools. The `apps` alias below refers to the browser
+namespace in your ClojureScript project.
 
 The browser helpers are packaged as `org.clojars.roklenarcic/mcp-apps`, a
 ClojureScript source JAR with no Maven dependencies. It includes the shared
@@ -6,8 +54,10 @@ tool, content, and schema namespaces (`mcp-tools`, `mcp-content`, `mcp-schema`)
 without bringing the JVM server or `tools.analyzer.jvm` onto the CLJS build
 classpath.
 
-Add the Apps artifact to your CLJS project's `deps.edn` (replace `VERSION`
-with a release version):
+When working from this checkout, add `src/apps` and `src/shared` to the CLJS
+build's source paths, as in the [Melody build](../examples/apps/melody/shadow-cljs.edn).
+For a published release, add the Apps artifact to your CLJS project's `deps.edn`
+(replace `VERSION` with the release version):
 
 ```clojure
 {:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "VERSION"}}}
@@ -22,9 +72,8 @@ npm install @modelcontextprotocol/ext-apps@2.0.4
 ```
 
 Use the same release version if `mcp-apps` and `mcp-server` are on the same
-classpath, since both contain the shared namespaces. For a build from a
-checkout instead of the JAR, add `src/apps` and `src/shared` to your CLJS
-source paths. The helpers return native JavaScript promises and do not require
+classpath, since both contain the shared namespaces. The helpers return
+native JavaScript promises and do not require
 Promesa or a validator package. Those dependencies belong to the Melody example.
 
 ```clojure
@@ -179,6 +228,3 @@ The test build uses `src/apps`, `src/shared`, and `test-apps`, separate from the
 JVM `test` folder. It exercises the SDK handshake, tool calls, opening-tool
 buffering, failure cleanup, and teardown against an in-memory host in Node; no
 browser or external host is required.
-
-For a browser build and a matching stdio server, see the runnable
-[Melody Practice example](../examples/README.md#mcp-apps-build-and-open-melody-practice).

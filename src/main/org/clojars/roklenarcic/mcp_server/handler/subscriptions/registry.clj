@@ -9,10 +9,10 @@
            (java.util.concurrent.locks ReentrantLock)
            (java.util.function Consumer)))
 
-(def list-changed
-  {:tools ["toolsListChanged" "notifications/tools/list_changed"]
-   :prompts ["promptsListChanged" "notifications/prompts/list_changed"]
-   :resources ["resourcesListChanged" "notifications/resources/list_changed"]})
+(def list-changed-filters
+  {:tools "toolsListChanged"
+   :prompts "promptsListChanged"
+   :resources "resourcesListChanged"})
 
 (defrecord Registry [^ReentrantLock lock
                      ^ConcurrentHashMap entries
@@ -59,35 +59,25 @@
   (let [flt (:filter listener)]
     (if (instance? clojure.lang.IDeref flt) @flt flt)))
 
-(defn index-add-locked! [^Registry reg key listener]
-  (let [^ConcurrentHashMap entries (:entries reg)
-        ^ConcurrentHashMap by-list (:by-list-kind reg)
+(defn- update-indexes! [^Registry reg listener index-fn!]
+  (let [^ConcurrentHashMap by-list (:by-list-kind reg)
         ^ConcurrentHashMap by-uri (:by-uri reg)
         flt (listener-filter listener)]
-    (when-let [prev (.put entries key listener)]
-      (when-not (identical? prev listener)
-        (let [prev-flt (listener-filter prev)]
-          (run! (fn [[kind [filter-key _]]]
-                  (when (get prev-flt filter-key)
-                    (remove-from-index! by-list kind prev)))
-                list-changed)
-          (run! #(remove-from-index! by-uri % prev) (get prev-flt "resourceSubscriptions")))))
-    (run! (fn [[kind [filter-key _]]]
+    (run! (fn [[kind filter-key]]
             (when (get flt filter-key)
-              (add-to-index! by-list kind listener)))
-          list-changed)
-    (run! #(add-to-index! by-uri % listener) (get flt "resourceSubscriptions"))))
+              (index-fn! by-list kind listener)))
+          list-changed-filters)
+    (run! #(index-fn! by-uri % listener) (get flt "resourceSubscriptions"))))
+
+(defn index-add-locked! [^Registry reg key listener]
+  (when-let [prev (.put ^ConcurrentHashMap (:entries reg) key listener)]
+    (when-not (identical? prev listener)
+      (update-indexes! reg prev remove-from-index!)))
+  (update-indexes! reg listener add-to-index!))
 
 (defn index-remove-locked! [^Registry reg key]
   (when-let [listener (.remove ^ConcurrentHashMap (:entries reg) key)]
-    (let [^ConcurrentHashMap by-list (:by-list-kind reg)
-          ^ConcurrentHashMap by-uri (:by-uri reg)
-          flt (listener-filter listener)]
-      (run! (fn [[kind [filter-key _]]]
-              (when (get flt filter-key)
-                (remove-from-index! by-list kind listener)))
-            list-changed)
-      (run! #(remove-from-index! by-uri % listener) (get flt "resourceSubscriptions")))
+    (update-indexes! reg listener remove-from-index!)
     listener))
 
 (defn remove-listener! [^Registry reg key]

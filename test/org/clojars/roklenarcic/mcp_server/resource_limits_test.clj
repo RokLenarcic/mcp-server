@@ -35,6 +35,18 @@
       (deref result 2000 ::timeout))
     (handler req)))
 
+(deftest unknown-transport-options-test
+  (let [ctx (context {})]
+    (are [k call] (= {:unknown [k]}
+                     (try call (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      :allowed-host (http/ring-handler ctx {:allowed-host ["localhost"]})
+      :allowed-origin (http/ring-handler ctx {:allowed-origin []})
+      :max-request-bytes (http/ring-handler ctx {:max-request-bytes 1024})
+      :max-session (legacy-http/memory-sessions-store {:max-session 10})
+      :replay-capacity (legacy-http/create-session ctx {:replay-capacity 5})
+      :transport-metadata (streams/run ctx (ByteArrayInputStream. (byte-array 0))
+                                       (ByteArrayOutputStream.) {:transport-metadata {}}))))
+
 (deftest http-body-limit-test
   (doseq [async? [false true]
           [method params] [["initialize" {:protocolVersion "2025-11-25"
@@ -94,7 +106,7 @@
         http-resp (handler {:request-method :post
                             :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
                             :body (ByteArrayInputStream. (utf8 deep))})
-        stdio-resp (streams/process (context {}) deep)]
+        stdio-resp (streams/process (streams/connection (context {})) deep)]
     (is (= {:http-status 400
             :http-code -32700
             :stdio-code -32700}
@@ -121,8 +133,8 @@
         (server/add-tool ctx (server/tool "sample" (server/obj-schema nil {} []) handler :description "Sample"))
         (server/add-prompt ctx (server/prompt "sample" handler :description "Sample"))
         (server/add-resource ctx (server/resource-spec uri "sample" handler :description "Sample"))
-        (let [response (streams/process ctx (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
-                                                                  :params {:_meta metadata :name "sample" :uri uri}}))
+        (let [response (streams/process (streams/connection ctx) (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
+                                                                                       :params {:_meta metadata :name "sample" :uri uri}}))
               response (if async?
                          (do (.complete completion result) (.get ^CompletableFuture response 2 TimeUnit/SECONDS))
                          response)]
@@ -151,8 +163,8 @@
         (server/add-tool ctx (server/tool "multi" (server/obj-schema nil {} []) handler :description "Multi"))
         (server/add-prompt ctx (server/prompt "multi" handler :description "Multi"))
         (server/add-resource ctx (server/resource-spec uri "multi" handler :description "Multi"))
-        (let [response (streams/process ctx (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
-                                                                  :params {:_meta metadata :name "multi" :uri uri}}))]
+        (let [response (streams/process (streams/connection ctx) (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
+                                                                                       :params {:_meta metadata :name "multi" :uri uri}}))]
           (is (= {:error -32603 :closed #{:first :second}}
                  {:error (get-in response [:error :code])
                   :closed (set @closed)})))))))
@@ -213,6 +225,4 @@
     {:subscriptions? nil}
     {:subscriptions? "no"})
   (is (thrown? clojure.lang.ExceptionInfo
-               (http/ring-handler (context {}) {:max-request-body-bytes false})))
-  (is (thrown? clojure.lang.ExceptionInfo
-               (server/start-server-on-streams (context {}) nil nil {:client-req-timeout-ms 0}))))
+               (http/ring-handler (context {}) {:max-request-body-bytes false}))))

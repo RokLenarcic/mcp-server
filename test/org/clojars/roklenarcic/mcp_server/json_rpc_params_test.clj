@@ -15,10 +15,9 @@
    (let [session (server/create-server {:server-info (server/server-info "t" "1")
                                         :serde serde
                                         :dispatch dispatch})]
-     (swap! session assoc ::mcp/initialized? true)
      (rpc/handle-parsed (rpc/parse-string (ser/serialize serde message) serde)
                         (rpc/dispatch-for (:dispatch @session) false)
-                        session
+                        (atom {::mcp/server session ::mcp/initialized? true})
                         {}))))
 
 (deftest array-params-rejected-test

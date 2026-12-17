@@ -26,12 +26,12 @@
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
-            [org.clojars.roklenarcic.mcp-server.util :refer [defalias ?assoc]]
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
             [org.clojars.roklenarcic.mcp-tools :as tools])
-  (:import (clojure.lang IAtom)
-           (java.util.concurrent Executor)))
+  (:import (java.util.concurrent Executor)))
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
@@ -53,35 +53,35 @@
   [table]
   (rpc/dispatch (l.dispatch/wrap-table table) (:modern mcp-functions)))
 
-(defn state
-  "Returns the user application state atom from `server` (configured via `:state`
-   in `create-server`). Contains only user application data, completely
-   separated from internal library keys."
+(defn context
+  "Returns the :context value supplied to create-server, as-is."
   [server]
-  (:state @server))
+  (:context server))
+
+(defn- assoc-cached-handler [s kind k v]
+  (-> s
+      (assoc-in [:handlers kind k] v)
+      (handler/cache-wire-list kind)))
 
 (defn add-tool
   "Adds a tool to a server context and notifies subscribed clients.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - tool-spec: tool specification map created with `tool`
 
-   Returns the server context atom."
+   Returns the server."
   [server tool-spec]
   (log/info "Adding tool:" (:name tool-spec))
   (let [tool (mcp-headers/validate-tool! tool-spec)]
-    (swap! server (fn [s]
-                    (-> s
-                        (assoc-in [:handlers :tools (:name tool)]
-                                  (tool-registry/with-preparation (mcp/params-validator s) tool))
-                        (handler/cache-wire-list :tools))))
+    (swap! (runtime/definition-atom server) #(assoc-cached-handler % :tools (:name tool)
+                                                                   (tool-registry/with-preparation (mcp/params-validator %) tool)))
     (lazy/register! server (:handler tool)))
   server)
 
 (defn- remove-handler! [server kind label item-name]
   (log/info (str "Removing " label ":") item-name)
-  (swap! server
+  (swap! (runtime/definition-atom server)
          (fn [s]
            (if (contains? (get-in s [:handlers kind]) item-name)
              (-> s
@@ -94,10 +94,10 @@
   "Removes a tool from a server context and notifies subscribed clients.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - tool-name: name of the tool to remove
 
-   Returns the server context atom."
+   Returns the server."
   [server tool-name]
   (remove-handler! server :tools "tool" tool-name))
 
@@ -105,16 +105,13 @@
   "Adds a prompt to a server context and notifies subscribed clients.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - prompt-spec: prompt specification map created with `prompt`
 
-   Returns the server context atom."
+   Returns the server."
   [server prompt-spec]
   (log/info "Adding prompt:" (:name prompt-spec))
-  (swap! server (fn [s]
-                  (-> s
-                      (update-in [:handlers :prompts] assoc (:name prompt-spec) prompt-spec)
-                      (handler/cache-wire-list :prompts))))
+  (swap! (runtime/definition-atom server) assoc-cached-handler :prompts (:name prompt-spec) prompt-spec)
   (lazy/register! server (:handler prompt-spec))
   server)
 
@@ -122,10 +119,10 @@
   "Removes a prompt from a server context and notifies subscribed clients.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - prompt-name: name of the prompt to remove
 
-   Returns the server context atom."
+   Returns the server."
   [server prompt-name]
   (remove-handler! server :prompts "prompt" prompt-name))
 
@@ -137,25 +134,23 @@
    custom resources provider is currently configured via `set-resources-provider`.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - resource-spec: resource specification map created with `resource-spec`
      (must contain non-empty string `:uri` and callable `:handler`)
 
-   Returns the server context atom."
+   Returns the server."
   [server {:keys [uri handler] :as spec}]
   (when-not (and (string? uri) (seq uri))
     (throw (ex-info "Resource must have a non-empty string :uri" {:resource spec})))
   (when-not (ifn? handler)
     (throw (ex-info "Resource must have a callable :handler" {:resource spec})))
   (log/info "Adding resource:" uri)
-  (swap! server
+  (swap! (runtime/definition-atom server)
          (fn [s]
            (when (get-in s [:handlers :resources-provider])
              (throw (ex-info "Cannot add static resources while a custom resources provider is configured"
                              {:uri uri})))
-           (-> s
-               (assoc-in [:handlers :resources uri] spec)
-               (handler/cache-wire-list :resources))))
+           (assoc-cached-handler s :resources uri spec)))
   (lazy/register! server handler)
   server)
 
@@ -164,10 +159,10 @@
    clients if the resource was present.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - uri: URI of the resource to remove
 
-   Returns the server context atom."
+   Returns the server."
   [server uri]
   (remove-handler! server :resources "resource" uri))
 
@@ -176,29 +171,26 @@
    A template with the same `:name` as an existing one replaces it.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - template-spec: template specification map created with `resource-template`
 
-   Returns the server context atom."
+   Returns the server."
   [server template-spec]
   (when-not (and (string? (:name template-spec)) (seq (:name template-spec)))
     (throw (ex-info "Resource template must have a non-empty string :name" {:template template-spec})))
   (let [spec (h.resources/->resource-template template-spec)]
     (log/info "Adding resource template:" (:name spec) "for URI template:" (:uriTemplate spec))
-    (swap! server (fn [s]
-                    (-> s
-                        (update-in [:handlers :resource-templates] assoc (:name spec) spec)
-                        (handler/cache-wire-list :resource-templates)))))
+    (swap! (runtime/definition-atom server) assoc-cached-handler :resource-templates (:name spec) spec))
   server)
 
 (defn remove-resource-template
   "Removes a resource template from a server context.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - template-name: name of the template to remove
 
-   Returns the server context atom."
+   Returns the server."
   [server template-name]
   (remove-handler! server :resource-templates "resource template" template-name))
 
@@ -212,12 +204,12 @@
   "Adds a completion handler specification to a server context.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - completion-spec: completion specification map created with `completion`
      (`{:ref {:type \"ref/prompt\" :name ...} :handler fn}` or
       `{:ref {:type \"ref/resource\" :uri ...} :handler fn}`)
 
-   Returns the server context atom."
+   Returns the server."
   [server {:keys [ref handler] :as spec}]
   (let [{:keys [type name uri]} ref
         target (case type
@@ -230,7 +222,7 @@
     (when-not (ifn? handler)
       (throw (ex-info "Completion spec must have a callable :handler" {:spec spec})))
     (log/info "Adding completion handler for" type target)
-    (swap! server update-in [:handlers :completions] assoc [type target] handler)
+    (swap! (runtime/definition-atom server) update-in [:handlers :completions] assoc [type target] handler)
     (lazy/register! server handler)
     server))
 
@@ -238,15 +230,15 @@
   "Removes a completion handler from a server context.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - ref-kind: `:prompt` or `:resource`
    - target: prompt name or resource/template URI
 
-   Returns the server context atom."
+   Returns the server."
   [server ref-kind target]
   (let [ref-type (completion-ref-type ref-kind)]
     (log/info "Removing completion handler for" ref-type target)
-    (swap! server update-in [:handlers :completions] dissoc [ref-type target])
+    (swap! (runtime/definition-atom server) update-in [:handlers :completions] dissoc [ref-type target])
     server))
 
 (defn set-completion-handler
@@ -254,22 +246,22 @@
    completion handler matches the incoming ref.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - handler: 2-arity completion handler
               `(fn [request {:keys [ref argument context]}] ...)` or nil to unset.
 
-   Returns the server context atom."
+   Returns the server."
   [server handler]
   (if handler
     (do
       (when-not (ifn? handler)
         (throw (ex-info "Default completion handler must be callable or nil" {:handler handler})))
       (log/info "Setting default completion handler")
-      (swap! server update :handlers assoc :def-completion handler)
+      (swap! (runtime/definition-atom server) update :handlers assoc :def-completion handler)
       (lazy/register! server handler))
     (do
       (log/info "Unsetting default completion handler")
-      (swap! server update :handlers dissoc :def-completion)))
+      (swap! (runtime/definition-atom server) update :handlers dissoc :def-completion)))
   server)
 
 (defn set-resources-provider
@@ -284,17 +276,17 @@
    (`add-resource`); throws if static resources are currently registered.
 
    Parameters:
-   - server: the server context (or legacy session) atom
+   - server: the shared server
    - provider: object satisfying `resources/Resources`, or nil to unset
 
-   Returns the server context atom."
+   Returns the server."
   [server provider]
   (if provider
     (do
       (when-not (satisfies? res/Resources provider)
         (throw (ex-info "Resources provider must satisfy resources/Resources" {:provider provider})))
       (log/info "Setting custom resources provider")
-      (swap! server
+      (swap! (runtime/definition-atom server)
              (fn [s]
                (when (seq (get-in s [:handlers :resources]))
                  (throw (ex-info "Cannot set a custom resources provider while static resources are registered"
@@ -302,14 +294,12 @@
                (assoc-in s [:handlers :resources-provider] provider))))
     (do
       (log/info "Unsetting custom resources provider")
-      (swap! server update :handlers dissoc :resources-provider)))
+      (swap! (runtime/definition-atom server) update :handlers dissoc :resources-provider)))
   server)
 
 (def ^:private async-exempt-methods
-  "Control-plane methods kept synchronous by `add-async-to-dispatch` so incoming
-   client responses and cancellation notifications can unblock a saturated
-   bounded executor."
-  #{:client-resp "notifications/cancelled"})
+  "Keep handshake ordering and allow replies/cancellations to unblock a saturated executor."
+  #{:client-resp "notifications/cancelled" "notifications/initialized"})
 
 (defn- executor-middleware? [mw]
   (and (vector? mw) (= rpc/wrap-executor (first mw))))
@@ -352,7 +342,7 @@
 
    The handler is (fn [server-context req-meta params] result). Era specific
    middleware is applied automatically (legacy handlers require an initialized
-   session; modern handlers get _meta validation, the shared server context atom,
+   session; modern handlers get _meta validation, the shared server,
    and result decoration), followed by any middleware already configured on
    `dispatch` via `make-dispatch`, `json-rpc/with-middleware`, or
    `add-async-to-dispatch`.
@@ -390,6 +380,7 @@
    `Executor` (strongly recommended to be bounded for remote or multi-client
    servers — see `doc/async.md` and `doc/dos-mitigation.md`).
 
+   `notifications/initialized` runs inline before subsequent requests.
    Control-plane methods (`:client-resp` and `\"notifications/cancelled\"`) are left
    synchronous so incoming client responses and cancellations can always unblock a
    saturated bounded executor (matching per-handler `CompletableFuture` mode). Keep
@@ -429,23 +420,10 @@
                         (plain-dispatch dispatch))
     :else (throw (ex-info ":dispatch must be a json-rpc/Dispatch or nil" {:dispatch dispatch}))))
 
-(defn- check-optional-fn! [k v]
-  (when (and (some? v) (not (ifn? v)))
-    (throw (ex-info (str k " must be a function or nil") {k v})))
-  v)
-
-(defn- check-boolean! [k v]
-  (when-not (boolean? v)
-    (throw (ex-info (str k " must be a boolean") {k v})))
-  v)
-
 (defn- check-server-info! [info]
   (when-not (map? info)
     (throw (ex-info ":server-info must be a map created by server/server-info" {:server-info info})))
   info)
-
-(defn- check-serde! [serde]
-  (ser/check-json-serializer! serde ":serde"))
 
 (defn- check-params-validator! [v]
   (when (and (some? v) (not (satisfies? schema/SchemaValidator v)))
@@ -453,32 +431,28 @@
                     {:params-validator v})))
   v)
 
-(defn- check-unknown-keys! [opts allowed label]
-  (when-not (map? opts)
-    (throw (ex-info (str label " expects an options map") {:opts opts})))
-  (let [unknown (remove allowed (keys opts))]
-    (when (seq unknown)
-      (throw (ex-info (str "Unknown " label " option(s): " (pr-str (vec unknown)))
-                      {:unknown (vec unknown)})))))
+(def ^:private config-validators
+  {mcp/server-info check-server-info!
+   mcp/serde #(ser/check-json-serializer! % ":serde")
+   mcp/dispatch normalize-dispatch
+   mcp/supported-versions era/normalize-supported-versions
+   mcp/page-size #(bounded/validate-limit :page-size %)
+   mcp/params-validator check-params-validator!
+   mcp/expose-error-messages? #(util/check-boolean! :expose-error-messages? %)
+   mcp/max-content-stream-bytes #(bounded/validate-limit :max-content-stream-bytes %)
+   mcp/subscriptions? #(util/check-boolean! :subscriptions? %)
+   mcp/max-subscription-listeners #(bounded/validate-limit :max-subscription-listeners %)
+   mcp/max-subscription-uris #(bounded/validate-limit :max-subscription-uris %)
+   mcp/on-subscribe #(util/check-optional-fn! :on-subscribe %)
+   mcp/can-receive-event? #(util/check-optional-fn! :can-receive-event? %)
+   mcp/auto-notify-list-changes? #(util/check-boolean! :auto-notify-list-changes? %)})
 
 (def ^:private config-option-keys
-  #{mcp/server-info
-    mcp/serde
-    mcp/dispatch
-    mcp/supported-versions
-    mcp/page-size
-    mcp/params-validator
-    mcp/expose-error-messages?
-    mcp/max-content-stream-bytes
-    mcp/subscriptions?
-    mcp/max-subscription-listeners
-    mcp/max-subscription-uris
-    mcp/on-subscribe
-    mcp/can-receive-event?
-    mcp/auto-notify-list-changes?})
+  (set (keys config-validators)))
 
 (def ^:private init-only-option-keys
-  #{mcp/state
+  #{mcp/context
+    mcp/session-context-fn
     mcp/tools
     mcp/prompts
     mcp/resources
@@ -490,32 +464,10 @@
 (def ^:private create-option-keys
   (into config-option-keys init-only-option-keys))
 
-(defn- validate-config-entry [[k v]]
-  [k (case k
-       :server-info (check-server-info! v)
-       :serde (check-serde! v)
-       :dispatch (normalize-dispatch v)
-       :supported-versions (era/normalize-supported-versions v)
-       :page-size (bounded/validate-limit :page-size v)
-       :params-validator (check-params-validator! v)
-       :expose-error-messages? (check-boolean! :expose-error-messages? v)
-       :max-content-stream-bytes (bounded/validate-limit :max-content-stream-bytes v)
-       :subscriptions? (check-boolean! :subscriptions? v)
-       :max-subscription-listeners (bounded/validate-limit :max-subscription-listeners v)
-       :max-subscription-uris (bounded/validate-limit :max-subscription-uris v)
-       :on-subscribe (check-optional-fn! :on-subscribe v)
-       :can-receive-event? (check-optional-fn! :can-receive-event? v)
-       :auto-notify-list-changes? (check-boolean! :auto-notify-list-changes? v))])
-
 (defn- validate-config-map [opts]
-  (into {} (map validate-config-entry) (select-keys opts config-option-keys)))
-
-(defn- normalize-state [state]
-  (cond
-    (nil? state) [(atom {}) false]
-    (instance? IAtom state) [state true]
-    (map? state) [(atom state) false]
-    :else (throw (ex-info ":state must be a map, an atom, or nil" {:state state}))))
+  (into {}
+        (map (fn [[k v]] [k ((config-validators k) v)]))
+        (select-keys opts config-option-keys)))
 
 (defn- check-seq-opt! [k v]
   (when (and (some? v) (not (sequential? v)) (not (set? v)))
@@ -536,9 +488,9 @@
    :auto-notify-list-changes? true})
 
 (defn create-server
-  "Creates a mutable server context atom. Modern (2026-07-28) requests share this
-   atom; legacy HTTP and WebSocket sessions copy it into per-client session atoms
-   at initialization.
+  "Creates one server shared across transports and protocol sessions. Deref
+   the server to inspect its current definition. Registration and configuration
+   changes apply to existing sessions as well as future ones.
 
    Takes an options map (see `org.clojars.roklenarcic.mcp-server` for documented
    option vars; plain `:kebab-case` keywords and `mcp/*` vars are identical):
@@ -548,9 +500,8 @@
    - `:serde`       — JSON `serialization/Serializer` instance
 
    Optional configuration keys:
-   - `:state`                      — application state: a map/record (wrapped in an
-                                     atom and cloned per legacy session), an atom
-                                     (shared as-is), or nil (defaults to `(atom {})`)
+   - `:context`                    — shared application value, passed through as-is
+   - `:session-context-fn`         — zero-argument factory for legacy session context
    - `:dispatch`                   — `json-rpc/Dispatch` from `make-dispatch`
    - `:supported-versions`         — non-empty set/seq of implemented version strings
    - `:page-size`                  — positive int for list pagination, or nil (disabled)
@@ -568,43 +519,35 @@
    - `:tools`, `:prompts`, `:resources`, `:resource-templates`, `:completions`,
      `:default-completion-handler`, `:resources-provider`."
   [opts]
-  (check-unknown-keys! opts create-option-keys "create-server")
+  (util/check-unknown-keys! opts create-option-keys "create-server")
   (when-not (contains? opts :server-info)
     (throw (ex-info "create-server requires :server-info" {})))
   (when-not (contains? opts :serde)
     (throw (ex-info "create-server requires :serde" {})))
+  (util/check-optional-fn! :session-context-fn (:session-context-fn opts))
   (let [validated (validate-config-map (merge default-config {:dispatch nil} opts))
-        {:keys [server-info serde dispatch auto-notify-list-changes?]} validated
-        [state-atom shared-state?] (normalize-state (:state opts))
-        server (atom (merge (rpc/base-session server-info serde dispatch)
-                            validated
-                            {:state state-atom
-                             ::mcp/wire-server-info [server-info (h.discover/->server-info server-info)]
-                             ::mcp/shared-state? shared-state?
-                             ::mcp/subscriptions (h.subscriptions/registry)
-                             ::mcp/warmup (lazy/make-warmup)}))]
+        {:keys [server-info serde dispatch]} validated
+        definition (merge (rpc/base-session server-info serde dispatch)
+                          validated
+                          {::mcp/wire-server-info [server-info (h.discover/->server-info server-info)]})
+        server (runtime/create definition opts (h.subscriptions/registry) (lazy/make-warmup))]
     (lazy/register-entries! server (:warm-handlers dispatch))
     (when-let [provider (:resources-provider opts)]
       (set-resources-provider server provider))
-    (doseq [t (check-seq-opt! :tools (:tools opts))]
-      (add-tool server t))
-    (doseq [pr (check-seq-opt! :prompts (:prompts opts))]
-      (add-prompt server pr))
-    (doseq [r (check-seq-opt! :resources (:resources opts))]
-      (add-resource server r))
-    (doseq [rt (check-seq-opt! :resource-templates (:resource-templates opts))]
-      (add-resource-template server rt))
-    (doseq [comp (check-seq-opt! :completions (:completions opts))]
-      (add-completion server comp))
+    (doseq [[k register!] [[:tools add-tool]
+                           [:prompts add-prompt]
+                           [:resources add-resource]
+                           [:resource-templates add-resource-template]
+                           [:completions add-completion]]
+            item (check-seq-opt! k (get opts k))]
+      (register! server item))
     (when-let [def-comp (:default-completion-handler opts)]
       (set-completion-handler server def-comp))
-    (when auto-notify-list-changes?
-      (add-watch server ::subscriptions h.subscriptions/template-watcher))
+    (add-watch (:definition server) ::subscriptions (notify/definition-watcher server))
     server))
 
 (defn configure!
-  "Updates server configuration options on a live server context (or legacy
-   session) atom, using the same keys and validation as `create-server`.
+  "Updates the shared definition using the same keys and validation as `create-server`.
 
    Accepts any subset of configuration keys: `:server-info`, `:serde`,
    `:dispatch`, `:supported-versions`, `:page-size`, `:params-validator`,
@@ -612,12 +555,12 @@
    `:max-subscription-listeners`, `:max-subscription-uris`, `:on-subscribe`,
    `:can-receive-event?`, `:auto-notify-list-changes?`.
 
-   Returns the server atom."
+   Returns the server."
   [server opts]
-  (check-unknown-keys! opts config-option-keys "configure!")
+  (util/check-unknown-keys! opts config-option-keys "configure!")
   (let [validated (validate-config-map opts)]
     (when (seq validated)
-      (swap! server
+      (swap! (runtime/definition-atom server)
              (fn [s]
                (let [updated (merge s validated)
                      info (:server-info validated)]
@@ -630,11 +573,7 @@
                    (assoc ::mcp/logging-level (:logging info)
                           ::mcp/wire-server-info [info (h.discover/->server-info info)])))))
       (when-let [d (:dispatch validated)]
-        (lazy/register-entries! server (:warm-handlers d)))
-      (when (contains? validated :auto-notify-list-changes?)
-        (if (:auto-notify-list-changes? validated)
-          (add-watch server ::subscriptions h.subscriptions/template-watcher)
-          (remove-watch server ::subscriptions)))))
+        (lazy/register-entries! server (:warm-handlers d)))))
   server)
 
 (defn start-server-on-streams
@@ -643,12 +582,11 @@
    for remote or untrusted peers (lines are unbounded).
 
    Parameters:
-   - server: the server context atom from `create-server`
+   - server: the shared server from `create-server`
    - input-stream: input stream to read JSON-RPC messages from
    - output-stream: output stream to write JSON-RPC responses to
    - opts: (optional) options map with optional keys:
-     - :client-req-timeout-ms: timeout in milliseconds for client request
-       roundtrips (default 120000; nil disables)
+      - :transport-meta: map made available via core/transport-meta
 
    The server will run until input ends or the thread is interrupted.
    Interrupting the thread will cause the server to stop gracefully."
@@ -666,7 +604,7 @@
    has subscribed to this URI.
 
    Parameters:
-   - server: the server context atom (or a live legacy session atom)
+   - server: the shared server, or a `legacy/LegacyExchange` to target one client
    - uri: URI of the resource that changed
    - opts (optional): map with optional `:meta` and `:fanout-executor` for
      modern subscription delivery"
@@ -685,7 +623,7 @@
    supports list-changed notifications).
 
    Parameters:
-   - server: the server context atom (or a live legacy session atom)
+   - server: the shared server, or a `legacy/LegacyExchange` to target one client
    - kind: `:tools`, `:prompts`, or `:resources`
    - opts (optional): delivery options map (`:meta`, `:fanout-executor`) for
      modern subscriptions"
@@ -697,10 +635,11 @@
    views (`{:request :subscription-id :accepted}`), or `[]` when the server
    context has no modern subscription registry.
 
-   Useful for observability and enforcing per-principal caps inside
-   `:on-subscribe`."
+   Useful for observability and soft per-principal limits in `:on-subscribe`.
+   Concurrent requests can exceed those limits because the snapshot is taken
+   before registration."
   [server]
-  (if-let [reg (::mcp/subscriptions @server)]
+  (if-let [reg (:subscriptions server)]
     (mapv h.subscriptions/listener-view (h.subscriptions/listeners reg))
     []))
 
@@ -711,19 +650,19 @@
    Drops pending queued notifications by default."
   ([server pred] (close-subscriptions server pred nil))
   ([server pred opts]
-   (some-> (::mcp/subscriptions @server) (h.subscriptions/close-where pred opts))))
+   (some-> (:subscriptions server) (h.subscriptions/close-where pred opts))))
 
 (defn unsubscribe-resource
   "Removes `uri` from modern subscriptions/listen listeners for which
    `(pred listener)` returns a truthy value, without closing their streams."
   [server pred uri]
-  (some-> (::mcp/subscriptions @server) (h.subscriptions/unsubscribe-uri pred uri)))
+  (some-> (:subscriptions server) (h.subscriptions/unsubscribe-uri pred uri)))
 
 (defn stop-subscriptions
   "Gracefully ends all modern subscriptions/listen streams on the server
    context, e.g. on shutdown."
   [server]
-  (some-> (::mcp/subscriptions @server) h.subscriptions/close-all))
+  (some-> (:subscriptions server) h.subscriptions/close-all))
 
 (defn server-info
   "Creates server information and capabilities configuration.
@@ -827,12 +766,9 @@
    - :_meta - map of arbitrary metadata preserved verbatim on the wire
    - :icons - vector of icon maps (see `icon`)
    - :size - size of the raw resource content in bytes"
-  [uri name handler & {:keys [description mime-type annotations title _meta icons size]}]
-  (assoc (c/resource-desc uri name
-                          :description description :mime-type mime-type
-                          :annotations annotations :title title :_meta _meta
-                          :icons icons :size size)
-         :handler handler))
+  {:arglists '([uri name handler & {:keys [description mime-type annotations title _meta icons size]}])}
+  [uri name handler & opts]
+  (assoc (apply c/resource-desc uri name opts) :handler handler))
 
 (defn resource-template
   "Creates a wire-shaped resource template specification map for

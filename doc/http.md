@@ -1,0 +1,161 @@
+# Streamable HTTP with Ring
+
+`http/ring-handler` turns the server you created with `server/create-server`
+into a Ring handler. Mount it in an existing application or run it on its own
+with a Ring adapter. It supports both synchronous (one-argument) and
+asynchronous (three-argument) Ring.
+
+## Run the weather server over HTTP
+
+In the [Quick Start project](../README.md#quick-start), add
+`ring/ring-jetty-adapter {:mvn/version "1.15.6"}` to `:deps` (Java 17+).
+Save the following as `src/weather_http.clj`:
+
+```clojure
+(ns weather-http
+  (:require [weather :refer [srv]]
+            [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [ring.adapter.jetty :as jetty]))
+
+(def handler
+  (http/ring-handler srv {:allowed-hosts ["127.0.0.1" "localhost"]
+                          :allowed-origins []}))
+
+(defn -main [& _]
+  (jetty/run-jetty handler {:host "127.0.0.1" :port 5557}))
+```
+
+Run `clojure -M -m weather-http` from the project directory. Connect an MCP
+client to `http://127.0.0.1:5557/`, or call the tool from a second shell:
+
+```sh
+curl -fsS http://127.0.0.1:5557/ \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: get_current_weather' \
+  -d '{
+    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {
+      "name": "get_current_weather", "arguments": {"location": "Oslo"},
+      "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "curl", "version": "1"}
+      }
+    }
+  }'
+```
+
+Look for `Oslo: sunny, 18°C` in `result.content[0].text`. Stop Jetty with
+Ctrl-C. The separate [HTTP examples](../examples/README.md) demonstrate
+discovery, progress notifications, and session management.
+
+## Mount in an existing Ring app
+
+Route the MCP path to `handler` before middleware that consumes the request
+body or encodes responses as JSON. The MCP handler parses requests itself
+and can return a stream of server-sent events (SSE). Route all HTTP methods
+for that path, including `GET` and `DELETE` for legacy sessions:
+
+```clojure
+(defn with-mcp [app mcp-handler]
+  (fn
+    ([req]
+     ((if (= "/mcp" (:uri req)) mcp-handler app) req))
+    ([req respond raise]
+     ((if (= "/mcp" (:uri req)) mcp-handler app) req respond raise))))
+```
+
+Use `(with-mcp app handler)` as the combined handler. Set the allowed hosts
+and origins for the environment where the application runs.
+
+## Protocol versions
+
+By default, the endpoint accepts both modern (`2026-07-28`) and legacy
+(`2025-11-25`, `2025-06-18`) clients. Set `:supported-versions #{"2026-07-28"}`
+on `server/create-server` before constructing `ring-handler` to skip the
+legacy session store.
+
+- **Modern:** Each request carries its own metadata. A request can return
+  JSON or open its own SSE stream. The protocol version, method and, for
+  named operations, `Mcp-Name` headers must agree with the body. A tool can
+  also require [mirrored argument headers](tools.md#http-header-mirroring).
+  Each `tools/call` uses the tool definition from header validation, even
+  when dispatch waits for Ring to open the SSE stream. Registering, replacing,
+  or removing a tool affects subsequent requests.
+- **Legacy:** Clients initialize a session and send its `Mcp-Session-Id`
+  on subsequent requests. See [legacy HTTP session stores](legacy.md#legacy-http-session-store).
+
+## Host and origin checks
+
+By default, `ring-handler` does not filter destination hosts or origins.
+
+- **Loopback, private-network, or IP-restricted endpoints:** Reject unexpected
+  hostnames with `:allowed-hosts` to prevent browser DNS rebinding. This
+  requires your adapter to put the requested hostname in Ring's `:server-name`;
+  otherwise enforce the check at the HTTP server or reverse proxy.
+- **Browser clients:** Set `:allowed-origins` to your web frontends. The
+  example uses `[]` to reject requests with an `Origin` header while allowing
+  non-browser clients that omit it.
+- **Public HTTPS endpoints:** Authenticate and authorize every MCP request.
+  If you use browser cookies, protect against CSRF separately.
+
+## Authentication
+
+Use Ring middleware to verify credentials and attach the principal to
+the Ring request. A handler can read it with `core/transport-meta`.
+Client-supplied `params._meta` is not a verified identity. Modern HTTP
+requests share server state, so keep request identity on the request.
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.core :as core])
+
+(defn wrap-oauth [handler authenticate]
+  (let [unauthorized {:status 401 :headers {"WWW-Authenticate" "Bearer"} :body "Unauthorized"}]
+    (fn
+      ([request]
+       (if-let [principal (authenticate request)]
+         (handler (assoc request ::principal principal))
+         unauthorized))
+      ([request respond raise]
+       (if-let [principal (authenticate request)]
+         (handler (assoc request ::principal principal) respond raise)
+         (respond unauthorized))))))
+
+(defn wrap-admin [handler]
+  (fn [request arguments]
+    (if (contains? (get-in (core/transport-meta request) [::principal :roles]) :admin)
+      (handler request arguments)
+      (core/tool-error "Administrator access required"))))
+```
+
+Mount `(wrap-oauth handler authenticate)` with your own `authenticate`
+function. It should verify the bearer token and return a principal such as
+`{:roles #{:admin}}` or `nil`. Wrap individual tool handlers with `wrap-admin`
+to restrict their use. Both wrappers above use the same namespace-qualified
+`::principal` key.
+
+## Ring handler options
+
+Pass these options as the second argument to `http/ring-handler`. For limits,
+buffers and intervals, omit the key for the default, use `nil` to disable the
+limit or interval, or supply a positive integer.
+
+| Option | Default | Effect |
+|---|---|---|
+| `:allowed-hosts` | `nil` | Case-insensitive match against Ring's `:server-name`, without ports. When configured, missing or unlisted hosts return `403`. |
+| `:allowed-origins` | `nil` | Exact match against `Origin` when present. `[]` rejects any present origin. |
+| `:max-request-body-bytes` | 4 MiB | Excess POST bodies return `413`. A decoded Ring `Reader` counts UTF-16 code units; enforce wire bytes at the HTTP server. |
+| `:prefer-sse?` | `false` | Prefer SSE over JSON for modern requests when the client accepts both. |
+| `:sse-keep-alive` | `15` | Seconds between keep-alive comments on modern SSE streams. |
+| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern SSE writes asynchronously. Recommended for remote deployments. |
+| `:sse-buffer-size` | `256` | Queued events per modern stream with `:sse-executor`. Overflow cancels and closes the stream. |
+| `:register-cancel` | `nil` | `(fn [ring-request cancel] ...)` lets your adapter register a disconnect callback for modern JSON and SSE requests before the handler runs. |
+
+For `:legacy-sessions`, `:sse-retention`, `:sse-queue-capacity` and
+`:sse-replay-capacity`, see the [legacy guide](legacy.md#legacy-http-session-store).
+For long-lived subscriptions and remote deployments, see
+[sync vs. async](async.md#transport-level-async-options) and
+[deployment limits](dos-mitigation.md#when-to-stay-sync-vs-when-to-go-async).

@@ -3,10 +3,9 @@
    Completions provide auto-completion suggestions for various MCP entities
    such as resource URIs, prompt arguments, tool parameters, etc."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -40,7 +39,7 @@
    MCP wire `completion/complete` params (without `:_meta`).
 
    Parameters:
-   - server-context: the server context (or legacy session) atom
+   - server-context: the shared server or legacy session
    - params: completion request parameters containing:
      - :ref: map with :type identifying what to complete. The target is :name
        for prompt refs and :uri for resource refs (ref/resource)
@@ -50,12 +49,12 @@
 
    Returns a completion response or error."
   [server-context req-meta {:keys [ref argument context] :as params}]
-  (let [{:keys [completions def-completion]} (:handlers @server-context)
+  (let [{:keys [completions def-completion]} (:handlers (runtime/definition server-context))
         supported? (or (some? def-completion) (boolean (seq completions)))]
     (cond
       (not supported?)
       (do (log/info "Completion requested but completions are not supported")
-          ((rpc/method-not-found-handler "completion/complete") server-context req-meta params))
+          (c/method-not-found "completion/complete"))
 
       (not (map? ref))
       (c/invalid-params "Param 'ref' must be an object")

@@ -3,7 +3,6 @@
   HTTP transport (MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Param-*),
   and of x-mcp-header annotations in tool input schemas."
   (:require [clojure.string :as str]
-            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.server.http-util :refer [header]]
@@ -198,6 +197,10 @@
    "prompts/get" :name
    "resources/read" :uri})
 
+(defn- value-mismatch [hdr-name hdr-val body-val]
+  (c/header-mismatch (format "Header mismatch: %s header value '%s' does not match body value '%s'"
+                             hdr-name hdr-val body-val)))
+
 (defn validate
   "Validates the standard request headers of a modern POST against the parsed
    body. Returns a JSONRPCError, or nil when valid."
@@ -211,8 +214,7 @@
       (c/header-mismatch "Missing MCP-Protocol-Version header")
 
       (and meta-version (not= hdr-version meta-version))
-      (c/header-mismatch (format "Header mismatch: MCP-Protocol-Version header value '%s' does not match body value '%s'"
-                                 hdr-version meta-version))
+      (value-mismatch "MCP-Protocol-Version" hdr-version meta-version)
 
       (not (and (era/modern-versions hdr-version) (era/version-enabled? session-map hdr-version)))
       (c/unsupported-protocol-version (era/enabled-versions session-map) hdr-version)
@@ -221,8 +223,7 @@
       (c/header-mismatch "Missing Mcp-Method header")
 
       (and (some? hdr-method) (not= hdr-method method))
-      (c/header-mismatch (format "Header mismatch: Mcp-Method header value '%s' does not match body value '%s'"
-                                 hdr-method method))
+      (value-mismatch "Mcp-Method" hdr-method method)
 
       notification?
       nil
@@ -234,9 +235,7 @@
         (cond
           (nil? hdr-name) (c/header-mismatch "Missing Mcp-Name header")
           (= ::invalid decoded) (c/header-mismatch "Invalid Mcp-Name header value")
-          (not= decoded body-name) (c/header-mismatch
-                                    (format "Header mismatch: Mcp-Name header value '%s' does not match body value '%s'"
-                                            decoded body-name))
+          (not= decoded body-name) (value-mismatch "Mcp-Name" decoded body-name)
           (= "tools/call" method)
           (when-let [tool (get-in session-map [:handlers :tools body-name])]
             (param-errors req tool (get-key params :arguments))))))))

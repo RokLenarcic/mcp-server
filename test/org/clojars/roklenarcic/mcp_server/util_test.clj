@@ -5,19 +5,6 @@
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException)))
 
-(deftest map-of-test
-  (let [id 42
-        name "weather"
-        m {:x 10}]
-    (is (= {:empty {}
-            :plain {:id 42 :name "weather"}
-            :exprs {:id 43 :x 10}
-            :literal-expansion '{:id id :name name}}
-           {:empty (util/map-of)
-            :plain (util/map-of id name)
-            :exprs (util/map-of (inc id) (:x m))
-            :literal-expansion (macroexpand-1 '(org.clojars.roklenarcic.mcp-server.util/map-of id name))}))))
-
 (deftest get-key-test
   (testing "the exact key is tried first, then the alternate form"
     (are [m k expected] (= expected (util/get-key m k))
@@ -48,100 +35,79 @@
       ["Paris"]
       "Paris")))
 
-(deftest papply-test
-  (testing "papply with immediate value"
-    (let [result (util/papply "immediate value" identity)]
-      (is (= "immediate value" result))))
+(defn- failed-future [msg]
+  (doto (CompletableFuture.) (.completeExceptionally (RuntimeException. msg))))
 
-  (testing "papply with CompletableFuture"
-    (let [future (CompletableFuture/completedFuture "future value")
-          result (util/papply future identity)]
-      (is (instance? CompletableFuture result))
-      (is (= "future value" @result))))
+(deftest future-callback-bindings-test
+  (let [pending (CompletableFuture.)
+        result (binding [*print-length* 10]
+                 (util/papply pending (fn [_] (throw (ex-info "failed" {:length *print-length*})))))
+        recovered (binding [*print-length* 20]
+                    (util/pcatch result (fn [e] [(:length (ex-data (ex-cause e))) *print-length*])))]
+    (binding [*print-length* 30]
+      (.complete pending nil)
+      (is (= [[10 20] 30] [@recovered *print-length*])))))
 
-  (testing "papply with function transformation"
-    (let [result (util/papply 5 (fn [x] (* x 2)))]
-      (is (= 10 result))))
+(deftest papply-pcatch-errors-and-edge-cases-test
+  (testing "sync/async edge cases and type preservation"
+    (let [async-nil (util/papply (CompletableFuture/completedFuture nil) identity)
+          async-catch (util/pcatch (CompletableFuture/completedFuture "no error") (fn [_] "caught"))]
+      (is (= {:papply-nil nil
+              :papply-async-nil [true nil]
+              :pcatch-nil nil
+              :pcatch-nil-handler "value"
+              :pcatch-ok-fut [true "no error"]
+              :sync-not-fut [false false]}
+             {:papply-nil (util/papply nil identity)
+              :papply-async-nil [(instance? CompletableFuture async-nil) @async-nil]
+              :pcatch-nil (util/pcatch nil (fn [_] "caught"))
+              :pcatch-nil-handler (util/pcatch "value" nil)
+              :pcatch-ok-fut [(instance? CompletableFuture async-catch) @async-catch]
+              :sync-not-fut [(instance? CompletableFuture (util/papply "immediate" identity))
+                             (instance? CompletableFuture (util/pcatch "immediate" (fn [_] "err")))]}))))
 
-  (testing "papply with CompletableFuture and transformation"
-    (let [future (CompletableFuture/completedFuture 10)
-          result (util/papply future (fn [x] (+ x 5)))]
-      (is (instance? CompletableFuture result))
-      (is (= 15 @result))))
+  (testing "sync exceptions propagate directly"
+    (are [f] (thrown? RuntimeException (f))
+      #(util/papply 5 (fn [_] (throw (RuntimeException. "Function error"))))
+      #(util/papply "value" nil)
+      #(util/pcatch (throw (RuntimeException. "Test error")) (fn [_] "caught"))))
 
-  (testing "papply with failed CompletableFuture"
-    (let [failed-future (CompletableFuture.)
-          _ (.completeExceptionally failed-future (RuntimeException. "Test error"))
-          result (util/papply failed-future identity)]
-      (is (instance? CompletableFuture result))
-      (is (thrown? ExecutionException @result))))
-
-  (testing "papply with function that throws"
-    (is (thrown? RuntimeException (util/papply 5 (fn [x] (throw (RuntimeException. "Function error")))))))
-
-  (testing "papply with CompletableFuture and function that throws"
-    (let [future (CompletableFuture/completedFuture 10)
-          result (util/papply future (fn [x] (throw (RuntimeException. "Transform error"))))]
-      (is (instance? CompletableFuture result))
-      (is (thrown? ExecutionException @result)))))
-
-(deftest pcatch-test
-  (testing "pcatch with immediate value (no exception)"
-    (let [result (util/pcatch "no error" (fn [ex] "caught"))]
-      (is (= "no error" result))))
-
-  (testing "pcatch with CompletableFuture (no exception)"
-    (let [future (CompletableFuture/completedFuture "no error")
-          result (util/pcatch future (fn [ex] "caught"))]
-      (is (instance? CompletableFuture result))
-      (is (= "no error" @result))))
-
-  (testing "pcatch with immediate exception"
-    (let [ex (RuntimeException. "Test error")]
-      (is (thrown? RuntimeException (util/pcatch (throw ex) (fn [caught-ex] (str "Caught: " (.getMessage caught-ex))))))))
-
-  (testing "pcatch with failed CompletableFuture"
-    (let [failed-future (CompletableFuture.)
-          _ (.completeExceptionally failed-future (RuntimeException. "Future error"))
-          result (util/pcatch failed-future (fn [ex] (str "Caught: " (.getMessage ex))))]
-      (is (instance? CompletableFuture result))
-      (is (= "Caught: Future error" @result))))
-
-  (testing "pcatch with exception handler that throws"
-    (let [failed-future (CompletableFuture.)
-          _ (.completeExceptionally failed-future (RuntimeException. "Original error"))
-          result (util/pcatch failed-future (fn [ex] (throw (RuntimeException. "Handler error"))))]
-      (is (instance? CompletableFuture result))
-      (is (thrown? ExecutionException @result)))))
+  (testing "async failures produce failed CompletableFutures"
+    (are [res] (and (instance? CompletableFuture res)
+                    (try @res false (catch ExecutionException _ true)))
+      (util/papply (failed-future "Test error") identity)
+      (util/papply (CompletableFuture/completedFuture 10) (fn [_] (throw (RuntimeException. "Transform error"))))
+      (util/pcatch (failed-future "Original error") (fn [_] (throw (RuntimeException. "Handler error")))))))
 
 (deftest future-composition-test
-  (testing "papply and pcatch composition"
-    (let [future (CompletableFuture/completedFuture 5)
-          result (-> future
-                     (util/papply (fn [x] (* x 2)))
-                     (util/papply (fn [x] (+ x 3)))
-                     (util/pcatch (fn [ex] "error")))]
-      (is (instance? CompletableFuture result))
-      (is (= 13 @result))))
-
-  (testing "papply and pcatch with error in chain"
-    (let [future (CompletableFuture/completedFuture 5)
-          result (-> future
-                     (util/papply (fn [x] (* x 2)))
-                     (util/papply (fn [x] (throw (RuntimeException. "Chain error"))))
-                     (util/papply (fn [x] (+ x 3)))
-                     (util/pcatch (fn [ex] "recovered")))]
-      (is (instance? CompletableFuture result))
-      (is (= "recovered" @result))))
-
-  (testing "Multiple error handling"
-    (let [future (CompletableFuture/completedFuture 10)
-          result (-> future
-                     (util/pcatch (fn [ex] "first catch"))
-                     (util/papply (fn [x] (if (string? x) (throw (RuntimeException. x)) (* x 2))))
-                     (util/pcatch (fn [ex] "second catch")))]
-      (is (instance? CompletableFuture result))
-      (is (= 20 @result)))))
+  (let [happy (-> (CompletableFuture/completedFuture 5)
+                  (util/papply #(* % 2))
+                  (util/papply #(+ % 3))
+                  (util/pcatch (constantly "error")))
+        recovered (-> (CompletableFuture/completedFuture 5)
+                      (util/papply #(* % 2))
+                      (util/papply (fn [_] (throw (RuntimeException. "Chain error"))))
+                      (util/papply #(+ % 3))
+                      (util/pcatch (constantly "recovered")))
+        multi-catch (-> (CompletableFuture/completedFuture 10)
+                        (util/pcatch (constantly "first catch"))
+                        (util/papply #(if (string? %) (throw (RuntimeException. %)) (* % 2)))
+                        (util/pcatch (constantly "second catch")))
+        complex (-> (CompletableFuture/completedFuture {:items []})
+                    (util/papply #(assoc % :items [1 2 3]))
+                    (util/papply #(update % :items (partial mapv (partial * 2))))
+                    (util/papply #(assoc % :sum (reduce + (:items %)))))]
+    (is (= {:happy [true 13]
+            :recovered [true "recovered"]
+            :multi-catch [true 20]
+            :complex [true {:items [2 4 6] :sum 12}]
+            :sync-complex {:numbers [2 3 4] :text "hello"}}
+           {:happy [(instance? CompletableFuture happy) @happy]
+            :recovered [(instance? CompletableFuture recovered) @recovered]
+            :multi-catch [(instance? CompletableFuture multi-catch) @multi-catch]
+            :complex [(instance? CompletableFuture complex) @complex]
+            :sync-complex (util/papply {:numbers [1 2 3] :text "hello"}
+                                       #(update % :numbers (partial mapv inc)))}))))
 
 (deftest long-composition-test
   (let [steps (range 1000)
@@ -151,78 +117,22 @@
     (is (= [1000 true 1000 42]
            [(apply-steps 0) (instance? CompletableFuture async-result) @async-result uncaught]))))
 
-(deftest edge-cases-test
-  (testing "papply with nil value"
-    (let [result (util/papply nil identity)]
-      (is (nil? result))))
-
-  (testing "papply with nil function"
-    (is (thrown? Exception (util/papply "value" nil))))
-
-  (testing "pcatch with nil value"
-    (let [result (util/pcatch nil (fn [ex] "caught"))]
-      (is (nil? result))))
-
-  (testing "pcatch with nil handler"
-    (is (= "value" (util/pcatch "value" nil))))
-
-  (testing "papply with complex data structures"
-    (let [data {:numbers [1 2 3] :text "hello"}
-          result (util/papply data (fn [d] (update d :numbers #(map inc %))))]
-      (is (= {:numbers [2 3 4] :text "hello"} result))))
-
-  (testing "CompletableFuture with complex transformations"
-    (let [future (CompletableFuture/completedFuture {:items []})
-          result (-> future
-                     (util/papply (fn [data] (assoc data :items [1 2 3])))
-                     (util/papply (fn [data] (update data :items #(map (partial * 2) %))))
-                     (util/papply (fn [data] (assoc data :sum (reduce + (:items data))))))]
-      (is (instance? CompletableFuture result))
-      (is (= {:items [2 4 6] :sum 12} @result)))))
-
 (deftest concurrent-operations-test
-  (testing "Concurrent papply operations"
-    (let [futures (for [i (range 10)]
-                    (future (util/papply i (fn [x] (* x x)))))
-          results (map deref futures)]
-      (is (= [0 1 4 9 16 25 36 49 64 81] results))))
+  (let [sync-futs (mapv (fn [i] (future (util/papply i #(* % %)))) (range 10))
+        mixed-futs (mapv (fn [i]
+                           (future
+                             (-> (CompletableFuture/completedFuture i)
+                                 (util/papply #(* % 2))
+                                 (util/pcatch (constantly -1))
+                                 (util/papply #(+ % 10)))))
+                         (range 5))]
+    (is (= {:sync [0 1 4 9 16 25 36 49 64 81]
+            :mixed [10 12 14 16 18]}
+           {:sync (mapv deref sync-futs)
+            :mixed (mapv #(deref (deref %)) mixed-futs)}))))
 
-  (testing "Mixed concurrent operations"
-    (let [futures (for [i (range 5)]
-                    (future
-                      (-> (CompletableFuture/completedFuture i)
-                          (util/papply (fn [x] (* x 2)))
-                          (util/pcatch (fn [ex] -1))
-                          (util/papply (fn [x] (+ x 10))))))
-          results (map #(deref (deref %)) futures)]
-      (is (= [10 12 14 16 18] results)))))
-
-(deftest type-preservation-test
-  (testing "papply preserves CompletableFuture type"
-    (let [future (CompletableFuture/completedFuture "test")
-          result (util/papply future identity)]
-      (is (instance? CompletableFuture result))
-      (is (= CompletableFuture (class result)))))
-
-  (testing "pcatch preserves CompletableFuture type"
-    (let [future (CompletableFuture/completedFuture "test")
-          result (util/pcatch future (fn [ex] "error"))]
-      (is (instance? CompletableFuture result))
-      (is (= CompletableFuture (class result)))))
-
-  (testing "papply with immediate value returns immediate result"
-    (let [result (util/papply "immediate" identity)]
-      (is (= "immediate" result))
-      (is (not (instance? CompletableFuture result)))))
-
-  (testing "pcatch with immediate value returns immediate result"
-    (let [result (util/pcatch "immediate" (fn [ex] "error"))]
-      (is (= "immediate" result))
-      (is (not (instance? CompletableFuture result))))))
-
-(deftest papply-pcompose-pcatch-arities-test
+(deftest papply-pcatch-arities-test
   (let [collect (fn [& xs] (vec xs))
-        collect-async (fn [& xs] (CompletableFuture/completedFuture (vec xs)))
         catch-collect (fn [^Throwable ex & xs]
                         (into [(.getMessage ex)] xs))]
     (testing "papply fixed and variadic arities"
@@ -231,24 +141,6 @@
                  async-res (apply util/papply (CompletableFuture/completedFuture :v) collect extra)]
              (= {:sync expected :async-fut? true :async expected}
                 {:sync sync-res :async-fut? (instance? CompletableFuture async-res) :async @async-res}))
-        []            [:v]
-        [1]           [:v 1]
-        [1 2]         [:v 1 2]
-        [1 2 3]       [:v 1 2 3]
-        [1 2 3 4]     [:v 1 2 3 4]
-        [1 2 3 4 5]   [:v 1 2 3 4 5]))
-
-    (testing "pcompose fixed and variadic arities"
-      (are [extra expected]
-           (let [sync-res (apply util/pcompose :v collect extra)
-                 plain-fut (apply util/pcompose (CompletableFuture/completedFuture :v) collect extra)
-                 nested-fut (apply util/pcompose (CompletableFuture/completedFuture :v) collect-async extra)]
-             (= {:sync expected :plain-fut? true :plain expected :nested-fut? true :nested expected}
-                {:sync sync-res
-                 :plain-fut? (instance? CompletableFuture plain-fut)
-                 :plain @plain-fut
-                 :nested-fut? (instance? CompletableFuture nested-fut)
-                 :nested @nested-fut}))
         []            [:v]
         [1]           [:v 1]
         [1 2]         [:v 1 2]

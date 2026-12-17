@@ -8,193 +8,120 @@
    vars (`request-id`, `operation`) hold namespaced keywords so they never
    collide with Ring request keys.")
 
-;; Required server options
+;; Required options (create-server / configure!)
 
 (def server-info
-  "Required option for `server/create-server` (also accepted by `server/configure!`).
-   Server information map created by `server/server-info`."
+  "Required server info map created by `server/server-info`."
   :server-info)
 
 (def serde
-  "Required option for `server/create-server` (also accepted by `server/configure!`).
-   A JSON `serialization/Serializer` instance used for wire messages."
+  "Required JSON `serialization/Serializer` instance for wire messages."
   :serde)
 
 ;; Application state & dispatch
 
-(def state
-  "Option for `server/create-server`. Application state exposed to handlers via
-   `core/state` (and outside handlers via `server/state`), completely separated
-   from library internals.
+(def context
+  "Application value shared as supplied, available via `core/context` and
+   `server/context` (create-server only)."
+  :context)
 
-   Accepts a map/record (wrapped in an atom and cloned per client session under
-   legacy HTTP/WebSocket), an existing atom (shared as-is across all requests and
-   sessions), or nil/omitted (defaults to `(atom {})`)."
-  :state)
+(def session-context-fn
+  "Optional zero-argument factory called once during legacy initialization.
+   Its value is available via `core/session-context` (create-server only)."
+  :session-context-fn)
 
 (def dispatch
-  "Option for `server/create-server` and `server/configure!`. A `json-rpc/Dispatch`
-   record built with `server/make-dispatch` and `server/assoc-method`. Defaults
-   to `(server/make-dispatch)`."
+  "`json-rpc/Dispatch` from `server/make-dispatch` (default `(server/make-dispatch)`)."
   :dispatch)
 
-;; Server configuration options
+;; Server configuration (create-server / configure!)
 
 (def supported-versions
-  "Option for `server/create-server` and `server/configure!`. A non-empty set or
-   sequence of implemented MCP version strings. Defaults to all implemented
-   versions. Applies to HTTP, WebSocket, and stdio, and `server/discover`
-   advertises only the enabled versions. For modern-only HTTP,
-   `server.http/ring-handler` skips creating a legacy session store automatically."
+  "Non-empty set/seq of implemented MCP version strings (default: all implemented)."
   :supported-versions)
 
 (def page-size
-  "Option for `server/create-server` and `server/configure!`. A positive integer
-   enables cursor pagination for built-in tool, prompt, static resource, and
-   resource-template lists. Custom `ResourceListing` providers control their own
-   pagination. Defaults to nil (no pagination); configure a page size if your
-   server exposes large catalogs to avoid unbounded list-response amplification."
+  "Positive int enabling cursor pagination on built-in list handlers, or nil (default)."
   :page-size)
 
 (def params-validator
-  "Option for `server/create-server` and `server/configure!`. A `SchemaValidator`
-   instance (from one of the `schema/*` adapter namespaces) used to check
-   `tools/call` arguments against the tool's `:inputSchema` before the
-   application handler runs. Defaults to nil (no schema validation)."
+  "`SchemaValidator` adapter validating `tools/call` arguments against `:inputSchema`,
+   or nil (default)."
   :params-validator)
 
 (def subscriptions?
-  "Option for `server/create-server` and `server/configure!`. Boolean controlling
-   whether modern `subscriptions/listen` streams are enabled. Defaults to true.
-   Set to false to disable modern `subscriptions/listen` (omitting `listChanged`
-   and `subscribe` from modern `server/discover` capabilities — useful on
-   synchronous Ring servers that should not pin worker threads on long-lived
-   subscription streams). Does not affect legacy resource subscriptions."
+  "Boolean enabling modern `subscriptions/listen` streams (default true; does not affect legacy)."
   :subscriptions?)
 
 (def max-subscription-listeners
-  "Option for `server/create-server` and `server/configure!`. Maximum number of
-   active modern `subscriptions/listen` requests sharing one registry, across
-   all clients. Defaults to 1024. At capacity, new listeners receive a JSON-RPC
-   error (-32000) without an acknowledgement.
-
-   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited.
-   To disable modern subscriptions completely, set `:subscriptions? false`.
-   Does not affect legacy resource subscriptions."
+  "Max active modern `subscriptions/listen` listeners (positive int, default 1024; nil = unlimited)."
   :max-subscription-listeners)
 
 (def max-subscription-uris
-  "Option for `server/create-server` and `server/configure!`. Maximum number of
-   requested resource URI entries in one modern `subscriptions/listen` request,
-   counting duplicates. Defaults to 1024. Larger lists are rejected with
-   JSON-RPC Invalid Params (-32602) rather than partially accepted.
-
-   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited.
-   Does not affect legacy resource subscriptions."
+  "Max requested URIs per modern `subscriptions/listen` request (positive int, default 1024; nil = unlimited)."
   :max-subscription-uris)
 
 (def on-subscribe
-  "Option for `server/create-server` and `server/configure!`. Optional admission
-   callback `(fn [request accepted] ...)` invoked before acknowledging a modern
-   `subscriptions/listen` request. Receives the `core/Request` (or nil when
-   invoked without modern request middleware) and the capability-filtered
-   `accepted` notifications map. Must return the filtered `accepted` map to
-   acknowledge, or a `JSONRPCError` to reject the subscription."
+  "Admission callback `(fn [request accepted] ...)` for modern `subscriptions/listen`;
+   return filtered `accepted` map or `JSONRPCError`."
   :on-subscribe)
 
 (def can-receive-event?
-  "Option for `server/create-server` and `server/configure!`. Optional
-   delivery-time eligibility callback `(fn [listener event] ...)` invoked before
-   enqueuing a modern subscription notification. `listener` is a map with
-   `:request`, `:subscription-id`, and `:accepted`; `event` describes the
-   notification (`{:type :list-changed :kind ... :meta ...}` or
-   `{:type :resource-updated :uri ... :meta ...}`).
-
-   Return `:allow` (or any other truthy value) to deliver, `:skip` (or nil/false)
-   to drop this event, `:unsubscribe` to remove the matching URI/list-kind from
-   this listener, or `:close` to immediately close the listener (dropping
-   pending notifications). If the callback throws an Exception, that event is
-   skipped for this listener."
+  "Delivery callback `(fn [listener event] ...)` for modern subscriptions;
+   return `:allow` (truthy), `:skip` (nil/false), `:unsubscribe`, or `:close`."
   :can-receive-event?)
 
 (def auto-notify-list-changes?
-  "Option for `server/create-server` and `server/configure!`. When true (default),
-   mutations to tools, prompts, static resources, and resource templates on the
-   server context atom automatically notify modern `subscriptions/listen`
-   listeners. Set to false in multi-server setups where local mutations are
-   broadcast through an external event bus to avoid duplicate notifications."
+  "Boolean controlling automatic modern list-change notifications on handler mutations (default true)."
   :auto-notify-list-changes?)
 
 (def max-content-stream-bytes
-  "Option for `server/create-server` and `server/configure!`. Maximum raw bytes
-   read from each binary InputStream returned in built-in tool, prompt, or
-   resource results, before base64 encoding. An oversized stream is closed and
-   the request fails with JSON-RPC Internal Error (-32603).
-
-   Pass a positive integer (up to Integer/MAX_VALUE), or nil for unlimited
-   (default). Does not limit byte arrays, strings, or total response size."
+  "Max raw bytes read per `InputStream` in built-in results before base64 encoding
+   (positive int, or nil = unlimited, default)."
   :max-content-stream-bytes)
 
 (def expose-error-messages?
-  "Option for `server/create-server` and `server/configure!`. Set to true to send
-   uncaught handler exception messages to JSON-RPC clients. Defaults to false.
-   Intended for trusted development environments only. Transport fallback errors
-   remain generic, and explicitly returned JSONRPCError values are unaffected."
+  "Boolean sending uncaught handler exception messages to clients (default false; dev use only)."
   :expose-error-messages?)
 
-;; Declarative initial registrations for `server/create-server`
+;; Initial registrations (create-server only)
 
 (def tools
-  "Option for `server/create-server`. Optional sequence of tool specification
-   maps (created with `server/tool`) registered at creation time."
+  "Initial seq of tool specs from `server/tool`."
   :tools)
 
 (def prompts
-  "Option for `server/create-server`. Optional sequence of prompt specification
-   maps (created with `server/prompt`) registered at creation time."
+  "Initial seq of prompt specs from `server/prompt`."
   :prompts)
 
 (def resources
-  "Option for `server/create-server`. Optional sequence of static resource
-   specification maps (created with `server/resource-spec`) registered at
-   creation time. Mutually exclusive with `:resources-provider`."
+  "Initial seq of static resource specs from `server/resource-spec`
+   (mutually exclusive with `:resources-provider`)."
   :resources)
 
 (def resource-templates
-  "Option for `server/create-server`. Optional sequence of resource template
-   specification maps (created with `server/resource-template`) registered at
-   creation time."
+  "Initial seq of resource template specs from `server/resource-template`."
   :resource-templates)
 
 (def completions
-  "Option for `server/create-server`. Optional sequence of completion
-   specification maps (created with `server/completion`) registered at creation
-   time."
+  "Initial seq of completion specs from `server/completion`."
   :completions)
 
 (def default-completion-handler
-  "Option for `server/create-server`. Optional 2-arity default completion handler
-   `(fn [request {:keys [ref argument context]}] ...)` called when no specific
-   completion handler matches the incoming ref."
+  "Default 2-arity completion handler `(fn [request {:keys [ref argument context]}] ...)`."
   :default-completion-handler)
 
 (def resources-provider
-  "Option for `server/create-server`. Optional custom dynamic resources provider
-   satisfying `resources/Resources`. Mutually exclusive with `:resources`."
+  "Custom `resources/Resources` provider (mutually exclusive with `:resources`)."
   :resources-provider)
 
-;; Request / transport metadata (namespaced so they never collide with Ring keys)
+;; Request / transport metadata (read-only in core/transport-meta; namespaced to avoid Ring collisions)
 
 (def request-id
-  "Read-only dispatch metadata key holding the incoming JSON-RPC request ID (a
-   string or number). Absent on notifications. Available to dispatch middleware
-   and via `core/transport-meta`."
+  "Incoming JSON-RPC request ID (string or number; absent on notifications)."
   ::request-id)
 
 (def operation
-  "Read-only dispatch metadata key identifying the parsed operation. The value
-   is a map with `:method` and, for `tools/call` and `prompts/get`, `:name`,
-   or for `resources/read`, `:uri`. Available to dispatch middleware and via
-   `core/transport-meta`; MRTR uses it to bind continuation state to the
-   original operation."
+  "Parsed operation map (`:method`, plus `:name` for `tools/call`/`prompts/get`
+   or `:uri` for `resources/read`); used by MRTR for state binding."
   ::operation)

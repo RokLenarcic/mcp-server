@@ -8,7 +8,7 @@
    registered on once its transport starts, or immediately on first invocation
    if called sooner. Pass `{:warm? false}` to resolve only on first invocation."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp])
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture)))
 
 (defn- validate-target!
@@ -19,17 +19,8 @@
 
 (defn- validate-opts!
   [opts]
-  (when (some? opts)
-    (when-not (map? opts)
-      (throw (ex-info "Lazy handler options must be a map or nil" {:opts opts})))
-    (let [unknown (remove #{:warm?} (keys opts))]
-      (when (seq unknown)
-        (throw (ex-info (str "Unknown lazy-handler option(s): " (pr-str (vec unknown)))
-                        {:unknown (vec unknown)}))))
-    (when (contains? opts :warm?)
-      (when-not (boolean? (:warm? opts))
-        (throw (ex-info ":warm? must be a boolean" {:warm? (:warm? opts)})))))
-  (get opts :warm? true))
+  (util/check-unknown-keys! opts #{:warm?} "lazy-handler" true)
+  (util/check-boolean! :warm? (get opts :warm? true)))
 
 (defn- resolve-target
   [target]
@@ -163,22 +154,30 @@
       (throw t)))
   (.copy fut))
 
+(defn- try-start-drain!
+  [server prepare-state return-existing?]
+  (when-let [warmup (:warmup server)]
+    (let [fut (CompletableFuture.)
+          [old new] (swap-vals! warmup
+                                (fn [state]
+                                  (let [{:keys [started? entries future] :as s} (prepare-state state)]
+                                    (if (and started? (seq entries) (nil? future))
+                                      (assoc s :entries [] :future fut)
+                                      s))))]
+      (cond
+        (identical? (:future new) fut)
+        (launch-drain! warmup (:entries (prepare-state old)) fut)
+
+        (and return-existing? (:future new))
+        (.copy ^CompletableFuture (:future new))))))
+
 (defn register-entries!
   "Registers warm lazy-handler entries on `server`. If warmup has already
    started for this server, immediately triggers/continues background draining."
   [server entries]
   (when (seq entries)
-    (when-let [warmup (::mcp/warmup @server)]
-      (let [fut (CompletableFuture.)
-            entries-vec (vec entries)
-            [old new] (swap-vals! warmup
-                                  (fn [{:keys [started? future] :as state}]
-                                    (let [combined (into (:entries state) entries-vec)]
-                                      (if (and started? (nil? future))
-                                        (assoc state :entries [] :future fut)
-                                        (assoc state :entries combined)))))]
-        (when (identical? (:future new) fut)
-          (launch-drain! warmup (into (:entries old) entries-vec) fut)))))
+    (let [entries-vec (vec entries)]
+      (try-start-drain! server #(update % :entries into entries-vec) false)))
   nil)
 
 (defn register!
@@ -194,19 +193,4 @@
    handlers are queued and no warmup is running, or a `CompletableFuture`
    that completes with nil once the active warmup finishes."
   [server]
-  (when-let [warmup (::mcp/warmup @server)]
-    (let [fut (CompletableFuture.)
-          [old new] (swap-vals! warmup
-                                (fn [{:keys [entries future] :as state}]
-                                  (let [state (assoc state :started? true)]
-                                    (if (and (seq entries) (nil? future))
-                                      (assoc state :entries [] :future fut)
-                                      state))))]
-      (cond
-        (identical? (:future new) fut)
-        (launch-drain! warmup (:entries old) fut)
-
-        (:future new)
-        (.copy ^CompletableFuture (:future new))
-
-        :else nil))))
+  (try-start-drain! server #(assoc % :started? true) true))

@@ -74,15 +74,6 @@
     (format-page result-key
                  (pagination/paginate wire-items sort-key cursor (mcp/page-size session-map)))))
 
-(defn paginated-list
-  "Sorts `items` by `:name`, paginates using the session's configured page size,
-   and returns `{result-key page}` with `:nextCursor` when more pages remain,
-   or a JSON-RPC error when `cursor` is invalid."
-  [rpc-session cursor result-key items]
-  (let [page-size (mcp/page-size @rpc-session)
-        sorted (if (empty? items) [] (vec (sort-by :name items)))]
-    (format-page result-key (pagination/paginate sorted :name cursor page-size))))
-
 (defn- reject-input-required [result]
   (if (c/input-required? result)
     (c/internal-error "input-required is only supported under MCP 2026-07-28")

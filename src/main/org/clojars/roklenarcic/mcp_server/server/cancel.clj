@@ -6,7 +6,7 @@
      `RequestCancellation` for per-request cancellation (modern HTTP).
    - `make-tracker` / `track-dispatch` / `cancel-id!` / `cancel-all!` backed by
      a ConcurrentHashMap for transports that receive `notifications/cancelled`
-     (stdio and legacy HTTP), without mutating the session atom or firing
+      (stdio, WebSocket and legacy HTTP), without mutating the session atom or firing
      session watchers.
    - `run-cancellable` to arbitrate sync/async dispatch completion against
      cancellation uniformly across all transports."
@@ -101,22 +101,25 @@
 
    If cancellation wins before dispatch completes (sync or async), suppresses
    the response (or async error) and returns nil. Synchronous Throwables always
-   release the cancellation state before rethrowing."
+   release the cancellation state before rethrowing. With nil cancellation,
+   returns the dispatch result directly."
   [cancellation dispatch-fn]
-  (let [result (try
-                 (dispatch-fn)
-                 (catch Throwable t
-                   (claim-finish! cancellation)
-                   (throw t)))]
-    (if (instance? CompletableFuture result)
-      (.handle ^CompletableFuture result
-               (reify BiFunction
-                 (apply [_ resp error]
-                   (handle-async-completion cancellation resp error))))
-      (when (claim-finish! cancellation)
-        result))))
+  (if (nil? cancellation)
+    (dispatch-fn)
+    (let [result (try
+                   (dispatch-fn)
+                   (catch Throwable t
+                     (claim-finish! cancellation)
+                     (throw t)))]
+      (if (instance? CompletableFuture result)
+        (.handle ^CompletableFuture result
+                 (reify BiFunction
+                   (apply [_ resp error]
+                     (handle-async-completion cancellation resp error))))
+        (when (claim-finish! cancellation)
+          result)))))
 
-;; --- Map-backed tracker (stdio & legacy HTTP) ------------------------------
+;; --- Map-backed tracker (stdio, WebSocket & legacy HTTP) -------------------
 
 (defn make-tracker
   "Creates a new per-connection / per-session cancellation tracker."
@@ -205,6 +208,28 @@
   (cancel! [_ reason]
     (cancel-request! tracker id fut reason)))
 
+(defn track!
+  "Registers a request before queueing it. Use the returned handle with
+   `run-cancellable` on dispatch, or `cancel!` if the request is discarded."
+  [tracker id]
+  (when (and tracker (some? id))
+    (let [cancellation (make-cancellation id)
+          tracked (->TrackedCancellation tracker id (cancelled-future cancellation) cancellation)]
+      (add-tracked! tracker id tracked)
+      tracked)))
+
+(defn cancel-callback
+  "Captures the requests matching id now. A delayed cancellation notification
+   must not cancel a later request that reuses the same wire ID."
+  [^ConcurrentHashMap tracker id]
+  (let [entry (when (or (string? id) (integer? id)) (.get tracker id))]
+    (fn [request-id reason]
+      (boolean
+       (when (and entry (= request-id id))
+         (if (vector? entry)
+           (reduce (fn [cancelled? tracked] (or (cancel! tracked reason) cancelled?)) false entry)
+           (cancel! entry reason)))))))
+
 (defn track-dispatch
   "Runs `(dispatch-fn cancelled-future)` while tracking `id` in `tracker`.
 
@@ -216,10 +241,6 @@
    the same ID stay tracked. When `tracker` or `id` is nil, invokes
    `(dispatch-fn nil)` directly without tracking."
   [^ConcurrentHashMap tracker id dispatch-fn]
-  (if (or (nil? tracker) (nil? id))
-    (dispatch-fn nil)
-    (let [cancellation (make-cancellation id)
-          fut (cancelled-future cancellation)
-          tracked (->TrackedCancellation tracker id fut cancellation)]
-      (add-tracked! tracker id tracked)
-      (run-cancellable tracked #(dispatch-fn fut)))))
+  (if-let [tracked (track! tracker id)]
+    (run-cancellable tracked #(dispatch-fn (:fut tracked)))
+    (dispatch-fn nil)))

@@ -1,5 +1,6 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-server.json.common
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
   (:import (java.io EOFException)))
 
 (def ^:private ^:const default-max-key-cache-entries 8192)
@@ -30,6 +31,13 @@
     (keyword nil s)
     s))
 
+(defn- cache-keyword [^objects slots ^long idx ^String s]
+  (if (valid-keyword-key? s)
+    (let [k (keyword nil s)]
+      (aset slots idx k)
+      k)
+    s))
+
 (defn safe-key-fn
   "Returns a JSON key-fn that converts simple ASCII identifiers of up to 256
    characters ([A-Za-z_][A-Za-z0-9_-]*) to keywords and leaves other keys as strings.
@@ -53,35 +61,23 @@
                        way-shift)]
              (loop [off 0]
                (if (== off ways)
-                 (if (valid-keyword-key? s)
-                   (let [k (keyword nil s)]
-                     (aset slots (unchecked-add base (bit-and (bit-xor h (System/identityHashCode s)) way-mask)) k)
-                     k)
-                   s)
+                 (cache-keyword slots
+                                (unchecked-add base (bit-and (bit-xor h (System/identityHashCode s)) way-mask))
+                                s)
                  (let [idx (unchecked-add base off)
                        cached (aget slots idx)]
                    (cond
-                     (nil? cached)
-                     (if (valid-keyword-key? s)
-                       (let [k (keyword nil s)]
-                         (aset slots idx k)
-                         k)
-                       s)
-
-                     (.equals ^String (name cached) s)
-                     cached
-
-                     :else
-                     (recur (unchecked-inc off)))))))
+                     (nil? cached) (cache-keyword slots idx s)
+                     (.equals ^String (name cached) s) cached
+                     :else (recur (unchecked-inc off)))))))
            s))))))
 
 (defn read-json [parse s]
-  (try
-    (when (or (nil? s) (and (instance? CharSequence s) (str/blank? s)))
-      (throw (EOFException. "Expected a JSON value")))
-    (parse s)
-    (catch Error e
-      ;; Babashka does not resolve StackOverflowError as a catch type.
-      (if (= "java.lang.StackOverflowError" (.getName (class e)))
-        (throw (ex-info "JSON nesting depth exceeded" {:type :json-nesting-depth-exceeded} e))
-        (throw e)))))
+  (when (or (nil? s) (and (instance? CharSequence s) (str/blank? s)))
+    (throw (EOFException. "Expected a JSON value")))
+  (ser/read-value parse s "JSON nesting depth exceeded" :json-nesting-depth-exceeded))
+
+(defn json-serializer [write-fn parse-fn]
+  (reify ser/Serializer
+    (serialize [_ o] (write-fn o))
+    (deserialize [_ s] (read-json parse-fn s))))

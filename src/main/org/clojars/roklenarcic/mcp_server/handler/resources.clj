@@ -11,9 +11,10 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire papply ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn- provider-list-result [result]
@@ -26,18 +27,22 @@
                   :ttlMs (:ttlMs result)
                   :cacheScope (:cacheScope result))))
 
+(defn- empty-resources-page [ctx cursor]
+  (let [res (pagination/paginate [] :uri cursor (mcp/page-size ctx))]
+    (if (instance? JSONRPCError res) res {:resources []})))
+
 (defn resources-list
   "Handles resources/list requests from the client.
 
    Parameters:
-   - server-context: the server context (or legacy session) atom
+   - server-context: the shared server or legacy session
    - params: request parameters containing optional :cursor for pagination
 
    Returns a list of available resources or method-not-found if resources are
    not supported."
   [server-context req-meta {:keys [cursor] :as params}]
   (log/debug "Client requested resource list" (when cursor (str " with cursor: " cursor)))
-  (let [ctx @server-context
+  (let [ctx (runtime/definition server-context)
         {:keys [resources-provider resources resource-templates]} (:handlers ctx)]
     (cond
       resources-provider
@@ -48,30 +53,15 @@
                                       (common/exchange server-context req-meta params)
                                       cursor)
                   provider-list-result))
-        (common/paginated-list server-context cursor :resources []))
+        (empty-resources-page ctx cursor))
 
-      (seq resources)
+      (or (seq resources) (seq resource-templates))
       (common/paginated-handler-list ctx :resources cursor :resources)
-
-      (seq resource-templates)
-      (common/paginated-list server-context cursor :resources [])
 
       :else
       (do
         (log/info "Resources list requested but resources not supported")
-        ((rpc/method-not-found-handler "resources/list") server-context req-meta params)))))
-
-(defn- resource-item? [x]
-  (or (mc/resource-contents-map? x)
-      (string? x)
-      (mc/binary-body? x)))
-
-(defn- extract-resource-items [contents]
-  (cond
-    (resource-item? contents) [contents]
-    (and (coll? contents) (not (mc/map-like? contents))) contents
-    :else (throw (ex-info "Resource read contents must be a resource contents map, string, binary data, or collection of them"
-                          {:type (type contents)}))))
+        (c/method-not-found "resources/list")))))
 
 (defn get-resource-result
   "Converts a resource read result to outbound MCP wire format.
@@ -89,7 +79,7 @@
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
      (let [envelope? (and (map? resp) (contains? resp :contents))
-           items (extract-resource-items (if envelope? (:contents resp) resp))
+           items (mc/extract-resource-items (if envelope? (:contents resp) resp))
            normalized (mapv #(content/normalize-resource req-uri % stream-limit) items)]
        (if envelope?
          (cond-> (assoc resp :contents normalized)
@@ -106,20 +96,20 @@
   "Handles resources/read requests from the client.
 
    Parameters:
-   - server-context: the server context (or legacy session) atom
+   - server-context: the shared server or legacy session
    - params: request parameters containing :uri
 
    Returns the resource content or an error."
   [server-context req-meta {:keys [uri] :as params}]
   (log/trace "Processing resource read for URI:" uri)
-  (let [ctx @server-context
+  (let [ctx (runtime/definition server-context)
         {:keys [resources-provider resources resource-templates]} (:handlers ctx)
         limit (mcp/max-content-stream-bytes ctx)]
     (cond
       (and (nil? resources-provider) (empty? resources) (empty? resource-templates))
       (do
         (log/warn "Resource request but resources not supported")
-        ((rpc/method-not-found-handler "resources/read") server-context req-meta params))
+        (c/method-not-found "resources/read"))
 
       (not (string? uri))
       (do
@@ -144,7 +134,7 @@
 
 (defn templates-list [server-context _req-meta {:keys [cursor]}]
   (log/trace "Templates list called")
-  (common/paginated-handler-list @server-context :resource-templates cursor :resourceTemplates))
+  (common/paginated-handler-list (runtime/definition server-context) :resource-templates cursor :resourceTemplates))
 
 (defn ->resource-template
   "Validates and normalizes a resource template spec to wire format. :annotations,
@@ -156,7 +146,7 @@
       (throw (ex-info "Resource template :annotations must be a map or nil"
                       {:annotations annotations})))
     (cond-> (dissoc all :annotations)
-      (some? annotations) (assoc :annotations (annotations->wire annotations)))))
+      (some? annotations) (assoc :annotations (mc/annotations->wire annotations)))))
 
 (defn add-resources-handlers
   "Adds resource-related handlers to the dispatch table.

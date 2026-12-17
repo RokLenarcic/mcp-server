@@ -1,22 +1,123 @@
 (ns org.clojars.roklenarcic.mcp-server.test-inputs
-  (:require #_[org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-   [charred.api :as json]
+  (:require [charred.api :as json]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer :all]
             [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.server.streams :as streams])
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
+            [ring.adapter.jetty :as jetty])
   (:import (clojure.lang IFn)
-           (java.io BufferedReader InputStream PipedInputStream PipedOutputStream)
+           (java.io BufferedReader IOException InputStream OutputStream PipedInputStream PipedOutputStream)
            (java.util.concurrent LinkedBlockingQueue TimeUnit)
            (org.eclipse.jetty.server Server ServerConnector)))
 
+(def ^:dynamic *request-tag* nil)
+
 (defn local-port [^Server server]
   (.getLocalPort ^ServerConnector (first (.getConnectors server))))
+
+(defmacro ^{:clj-kondo/lint-as 'clojure.core/let} with-jetty
+  "Starts an ephemeral Jetty server on port 0, binds `binding` to
+  {:server :port :base-url}, executes body, and stops the server in finally.
+  `spec` is a Ring handler fn or a map of {:handler fn ...jetty-opts}."
+  [[binding spec] & body]
+  `(let [spec# ~spec
+         handler# (if (map? spec#) (:handler spec#) spec#)
+         opts# (if (map? spec#) (dissoc spec# :handler) {})
+         server# (jetty/run-jetty handler# (merge {:port 0 :join? false} opts#))
+         port# (local-port server#)
+         ~binding {:server server#
+                   :port port#
+                   :base-url (str "http://localhost:" port#)}]
+     (try
+       ~@body
+       (finally (.stop server#)))))
+
+(defn modern-meta
+  "Builds a 2026-07-28 request _meta map with protocolVersion and clientCapabilities."
+  ([] (modern-meta {}))
+  ([caps] (modern-meta caps nil))
+  ([caps extra]
+   (merge {era/meta-protocol-version era/latest-modern-version
+           era/meta-client-capabilities caps}
+          extra)))
+
+(defn parse-sse-events
+  "Parses an SSE response body into a vector of {:event-id :data} maps.
+  Pass {:key-fn keyword} to decode JSON keys as keywords."
+  ([body] (parse-sse-events body nil))
+  ([body {:keys [key-fn]}]
+   (if (str/blank? body)
+     []
+     (->> (str/split body #"\n\n")
+          (remove str/blank?)
+          (keep (fn [event]
+                  (let [lines (str/split-lines event)
+                        id-line (some #(when (str/starts-with? % "id: ") %) lines)
+                        data-line (some #(when (str/starts-with? % "data: ") %) lines)]
+                    (when data-line
+                      {:event-id (when id-line (Long/parseLong (subs id-line (count "id: "))))
+                       :data (if key-fn
+                               (json/read-json (subs data-line (count "data: ")) :key-fn key-fn)
+                               (json/read-json (subs data-line (count "data: "))))}))))
+          vec))))
+
+(defn parse-sse-body
+  "Parses an SSE response body into a vector of JSON-decoded event payloads."
+  ([body] (parse-sse-body body nil))
+  ([body opts]
+   (mapv :data (parse-sse-events body opts))))
+
+(defn read-sse-event
+  "Reads the next SSE event with a data: line from a BufferedReader, skipping
+  comment/keep-alive frames. Returns {:event-id :data} or nil at EOF."
+  ([^BufferedReader reader] (read-sse-event reader nil))
+  ([^BufferedReader reader opts]
+   (loop [lines []]
+     (when-let [line (.readLine reader)]
+       (if (str/blank? line)
+         (or (first (parse-sse-events (str/join "\n" lines) opts))
+             (recur []))
+         (recur (conj lines line)))))))
+
+(defn failing-os
+  "Returns an OutputStream proxy for failure testing.
+  With no args, every write and flush throws IOException(\"broken pipe\").
+  Options:
+    :write-error - Throwable or 0-arg fn returning Throwable; nil/false disables write failure
+    :flush-error - Throwable or 0-arg fn returning Throwable; nil/false disables flush failure
+    :fail-after  - number of writes allowed before :write-error triggers (default 0)
+    :on-write    - 0-arg side-effect fn invoked before write check
+    :on-flush    - 0-arg side-effect fn invoked before flush check
+    :on-close    - 0-arg side-effect fn invoked on close"
+  ([] (failing-os {}))
+  ([opts]
+   (let [default-err #(IOException. "broken pipe")
+         write-err (if (contains? opts :write-error) (:write-error opts) default-err)
+         flush-err (if (contains? opts :flush-error) (:flush-error opts) default-err)
+         remaining (atom (or (:fail-after opts) 0))
+         {:keys [on-write on-flush on-close]} opts
+         throw-err (fn [err] (throw (if (fn? err) (err) err)))
+         do-write (fn []
+                    (when on-write (on-write))
+                    (when write-err
+                      (if (pos? @remaining)
+                        (do (swap! remaining dec) nil)
+                        (throw-err write-err))))]
+     (proxy [OutputStream] []
+       (write
+         ([_] (do-write))
+         ([_ _ _] (do-write)))
+       (flush []
+         (when on-flush (on-flush))
+         (when flush-err (throw-err flush-err)))
+       (close []
+         (when on-close (on-close)))))))
 
 (defn read-bytes [q arr off len]
   (if @q
@@ -58,45 +159,40 @@
      (.flush))))
 
 (defn create-server
-  []
-  (let [is (PipedInputStream.)
-        os (PipedOutputStream. is)
-
-        os2 (PipedOutputStream.)
-        out (PipedInputStream. os2)
-        session (server/create-server
-                 {:server-info (server/server-info "Test MCP Server" "1.0.0"
-                                                   :instructions "Instructions on how to use this server"
-                                                   :logging :debug)
-                  :serde (cheshire/serde {})})
-        stdin (io/writer os)
-        ^BufferedReader stdout (io/reader out)]
-    (future (try (streams/run session is os2 {})
-                 (catch Exception e
-                   (log/error e))
-                 (finally (.close os2))))
-    {:server session
-     :stdin stdin
-     :stdout stdout}))
+  ([] (create-server (server/create-server
+                      {:server-info (server/server-info "Test MCP Server" "1.0.0"
+                                                        :instructions "Instructions on how to use this server"
+                                                        :logging :debug)
+                       :serde (cheshire/serde {})}) {}))
+  ([server opts]
+   (let [is (PipedInputStream.)
+         os (PipedOutputStream. is)
+         os2 (PipedOutputStream.)
+         out (PipedInputStream. os2)
+         stdin (io/writer os)
+         ^BufferedReader stdout (io/reader out)
+         runner (future (try (streams/run server is os2 opts)
+                             (catch Exception e
+                               (log/error e)
+                               (throw e))
+                             (finally (.close os2))))]
+     {:server server
+      :runner runner
+      :stdin stdin
+      :stdout stdout})))
 
 (defn initialize
   ([s] (initialize s {:roots {} :sampling {} :elicitation {}}))
-  ([{:keys [server stdin stdout]} capabilities]
+  ([{:keys [stdin stdout]} capabilities]
    (print-req stdin "initialize"
               {:protocolVersion init/server-protocol-version
                :capabilities capabilities
                :clientInfo {:name "Test Client" :version "1.0.0"}})
    (.readLine stdout)
-   (let [initialized (promise)
-         watch-key (Object.)]
-     (add-watch server watch-key (fn [_ _ _ state]
-                                   (when (::mcp/initialized? state)
-                                     (deliver initialized true))))
-     (try
-       (print-notif stdin "notifications/initialized" nil)
-       (when-not (deref initialized 5000 false)
-         (throw (ex-info "Test server did not finish initialization" {})))
-       (finally (remove-watch server watch-key))))))
+   (print-notif stdin "notifications/initialized" nil)
+   ;; A round trip through the reader is a barrier for the inline notification.
+   (print-req stdin "ping" {} "ready")
+   (.readLine stdout)))
 
 (defn get-req-and-resp
   "Gets a request from the server and responds, with supplied result, returns request."

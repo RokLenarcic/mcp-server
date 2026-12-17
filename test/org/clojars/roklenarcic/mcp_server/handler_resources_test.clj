@@ -125,10 +125,10 @@
                                      :serde (charred/serde {})})
           sent (atom 0)]
       (server/add-resource srv (server/resource-spec uri "t" (constantly "x")))
-      (set-validator! srv (fn [state]
-                            (or (contains? (get-in state [:handlers :resources]) uri)
-                                (do (.countDown removing)
-                                    (.await removing 5 TimeUnit/SECONDS)))))
+      (set-validator! (:definition srv) (fn [state]
+                                          (or (contains? (get-in state [:handlers :resources]) uri)
+                                              (do (.countDown removing)
+                                                  (.await removing 5 TimeUnit/SECONDS)))))
       (with-redefs [subscriptions/notify-list-changed (fn [_ _ _] (swap! sent inc))]
         (let [r1 (future (server/remove-resource srv uri))
               r2 (future (server/remove-resource srv uri))]

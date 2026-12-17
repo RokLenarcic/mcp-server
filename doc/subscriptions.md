@@ -23,12 +23,15 @@ notifications:
 ### Automatic & Manual Notifications
 
 By default (`:auto-notify-list-changes? true`), adding or removing tools,
-prompts, static resources, or resource templates on the server context atom
-automatically notifies matching active listeners.
+prompts, static resources, or resource templates on the shared server
+automatically notifies matching active listeners. Installing, replacing, or
+removing a resource provider also triggers `notifications/resources/list_changed`
+if either the previous or new provider supports list-change notifications.
+Re-registering the same instance sends no notification.
 
-For changes originating outside the atom (background jobs, database triggers,
-external event buses), pass the server context atom (or live legacy session
-atom) directly:
+For changes originating outside the server (background jobs, database triggers,
+external event buses), pass the server to notify both modern and legacy clients.
+Pass a legacy exchange to target just that client:
 
 ```clojure
 ;; Notify subscribers of a resource content update
@@ -36,6 +39,10 @@ atom) directly:
 
 ;; Notify subscribers of a list change (:tools, :prompts, or :resources)
 (server/notify-list-changed server :resources)
+
+;; Notify a single legacy client that subscribed to this URI
+(when-let [exchange (legacy/session-exchange server saved-id)]
+  (server/notify-resource-changed exchange "file:///a-resource.txt"))
 ```
 
 In multi-server deployments where local mutations are broadcast through an
@@ -47,8 +54,8 @@ modern subscription streams gracefully.
 
 ## Subscription ACL & Filtering Hooks
 
-Three composable hooks let you enforce authorization, existence checks, and
-per-tenant caps on modern `subscriptions/listen` streams:
+Three composable hooks let you check authorization and resource existence
+and apply soft per-tenant limits to modern `subscriptions/listen` streams:
 
 ### 1. Provider-Level URI Filtering (`resources/ResourceSubscriptions`)
 
@@ -79,8 +86,13 @@ before the subscription is acknowledged.
 - Return the (optionally further filtered) `accepted` map to acknowledge, or
   return a `JSONRPCError` to reject the subscription.
 
-Example enforcing a per-user active subscription cap using
-`server/subscription-listeners`:
+This example sets a **soft limit** of five active subscriptions per user.
+`server/subscription-listeners` returns a snapshot. Concurrent requests can
+each see fewer than five listeners before any of them registers, so the count
+can exceed five. The hook rejects new requests while it sees five or more
+listeners. Excess listeners stay active until they close and are removed
+normally. The server-wide `:max-subscription-listeners` limit is enforced
+atomically at registration.
 
 ```clojure
 (server/create-server
@@ -98,10 +110,11 @@ Example enforcing a per-user active subscription cap using
 
 ### 3. Delivery-Time Eligibility (`:can-receive-event?`)
 
-Pass `:can-receive-event? (fn [listener event] ...)` to `server/create-server`
-(or override per call via `:can-receive-event?` in `notify-resource-changed` /
-`notify-list-changed` options). It runs before enqueuing each notification so
-revoked permissions or tenant scoping can be enforced at delivery time:
+Configure `:can-receive-event? (fn [listener event] ...)` through
+`server/create-server` or `server/configure!`. The server-level callback runs
+before enqueuing each matching modern subscription notification and cannot be
+overridden per call. Pass `:meta` to `server/notify-resource-changed` or
+`server/notify-list-changed` to supply event-specific information to the callback:
 
 - `listener` — map with `:request`, `:subscription-id`, and `:accepted`.
 - `event` — `{:type :list-changed :kind ... :meta ...}` or
@@ -129,7 +142,7 @@ Configure in `server/create-server` (or `server/configure!`):
   `true`). Set to `false` on synchronous Ring servers to reject
   `subscriptions/listen` with `-32000` and omit `listChanged` / `subscribe`
   from `server/discover`.
-- `:max-subscription-listeners` — server-wide cap across HTTP and WebSocket
+- `:max-subscription-listeners` — server-wide cap across HTTP, stdio and WebSocket
   (default: `1024`; `nil` = unlimited; excess gets `-32000`).
 - `:max-subscription-uris` — max requested URI entries per listen request,
   including duplicates (default: `1024`; `nil` = unlimited; excess gets

@@ -1,40 +1,42 @@
 (ns org.clojars.roklenarcic.mcp-server.legacy.handler.client
   "Legacy (2025-11-25 and earlier) session behavior: server-to-client requests
-  (roots, sampling, elicitation), client notifications about progress, and
-  list-changed notifications driven by session changes."
+  (roots, sampling, elicitation) and client notifications about progress."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.resources :as resources]
-            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
-            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [get-key]])
   (:import (java.util UUID)
            (java.util.concurrent CancellationException CompletableFuture)
            (java.util.function BiConsumer)))
 
 (defn notify-progress
-  [rpc-session progress-token msg]
+  [rpc-session sender progress-token msg]
   (if (and progress-token (::mcp/send-to-client @rpc-session))
     (do (log/debugf "Notifying progress on token %s: %s" progress-token msg)
-        (rpc/send-notification rpc-session "notifications/progress" (assoc msg :progressToken progress-token))
+        (rpc/send-notification rpc-session sender "notifications/progress" (assoc msg :progressToken progress-token))
         true)
     false))
 
 (defn- attach-progress-token [rpc-session params progress-callback]
   (if progress-callback
     (let [token (str (UUID/randomUUID))]
-      (swap! rpc-session assoc-in [::mcp/client-progress token] progress-callback)
+      (swap! rpc-session assoc-in [::mcp/client-progress token] (bound-fn* progress-callback))
       [(assoc-in params [:_meta :progressToken] token)
        #(swap! rpc-session update ::mcp/client-progress dissoc token)])
     [params nil]))
 
-(defn- send-tracked-request [rpc-session method params cleanup-progress!]
-  (let [cancel-handler #(rpc/send-notification rpc-session "notifications/cancelled" {:requestId %})]
+(defn- request-options [opts default-timeout]
+  (util/check-unknown-keys! opts #{:timeout :progress-callback} "Legacy client request" true)
+  (util/check-optional-fn! :progress-callback (:progress-callback opts))
+  (assoc opts :timeout (util/seconds-opt opts :timeout default-timeout)))
+
+(defn- send-tracked-request [rpc-session sender method params cleanup-progress! timeout]
+  (let [cancel-handler #(rpc/send-notification rpc-session sender "notifications/cancelled" {:requestId %})]
     (try
-      (let [^CompletableFuture fut (l.rpc/send-request rpc-session method params cancel-handler)]
+      (let [^CompletableFuture fut (l.rpc/send-request rpc-session sender method params cancel-handler timeout)]
         (when cleanup-progress!
           (.whenComplete fut (reify BiConsumer
                                (accept [_ _ _] (cleanup-progress!)))))
@@ -43,21 +45,22 @@
         (when cleanup-progress! (cleanup-progress!))
         (throw e)))))
 
-(defn send-request
+(defn- send-request
   "Sends a request to the client and returns a CompletableFuture for the response.
 
    This also handles progress callback, unlike the json-rpc version.
 
    Parameters:
    - rpc-session: the session atom
+   - sender: exchange-specific sender, or nil to use the session transport
    - method: request method name
    - params: (optional) request parameters
-   - progress-callback: optional progress callback
+   - opts: resolved :timeout in seconds and optional :progress-callback
 
    Returns a CompletableFuture that will complete with the client's response."
-  [rpc-session method params progress-callback]
+  [rpc-session sender method params {:keys [progress-callback timeout]}]
   (let [[params cleanup!] (attach-progress-token rpc-session params progress-callback)]
-    (send-tracked-request rpc-session method params cleanup!)))
+    (send-tracked-request rpc-session sender method params cleanup! timeout)))
 
 (defn wrap-check-init
   "Middleware that ensures the session is initialized."
@@ -72,9 +75,9 @@
 
    Returns a CompletableFuture containing a vector of root objects. Cancelling
    the returned future propagates cancellation to the underlying client request."
-  [rpc-session progress-callback]
+  [rpc-session sender opts]
   (log/trace "Requesting root list from client")
-  (let [^CompletableFuture req-fut (send-request rpc-session "roots/list" nil progress-callback)
+  (let [^CompletableFuture req-fut (send-request rpc-session sender "roots/list" nil opts)
         ^CompletableFuture mapped
         (proxy [CompletableFuture] []
           (cancel [interrupt-if-running]
@@ -98,49 +101,78 @@
 (def handle-progress
   "Handler for progress notification from the client."
   (wrap-check-init
-   (fn [rpc-session req-meta params]
+   (fn [rpc-session _ params]
      (log/debug "Client reported progress")
      (when-let [token (:progressToken params)]
        (when-let [cb (get-in @rpc-session [::mcp/client-progress token])]
          (cb params)))
      nil)))
 
-(defn- evict-cached-roots! [rpc-session cached]
+(defn- evict-cached-roots! [rpc-session waiters]
   (swap! rpc-session
          (fn [s]
-           (if (identical? (::mcp/roots s) @cached)
+           (if (identical? (:waiters (::mcp/roots s)) waiters)
              (dissoc s ::mcp/roots)
              s))))
 
-(defn- make-cached-roots-delay [rpc-session progress-callback cached]
-  (delay
-    (try
-      (let [^CompletableFuture fut (list-roots-req rpc-session progress-callback)]
-        (.whenComplete fut (reify BiConsumer
-                             (accept [_ _ err]
-                               (when err (evict-cached-roots! rpc-session cached)))))
-        fut)
-      (catch Throwable t
-        (evict-cached-roots! rpc-session cached)
-        (throw t)))))
+(defn- shared-roots-request [rpc-session sender waiters]
+  (try
+    ;; The wire request lives until the last caller stops waiting.
+    (let [progress (when (some some? (vals @waiters))
+                     (fn [msg] (doseq [cb (vals @waiters) :when cb] (cb msg))))
+          ^CompletableFuture fut (list-roots-req rpc-session sender {:timeout nil :progress-callback progress})]
+      (.whenComplete fut
+                     (fn [roots err]
+                       (when err (evict-cached-roots! rpc-session waiters))
+                       (doseq [^CompletableFuture caller (keys (first (reset-vals! waiters nil)))]
+                         (if err
+                           (.completeExceptionally caller err)
+                           (.complete caller roots)))))
+      fut)
+    (catch Throwable t
+      (evict-cached-roots! rpc-session waiters)
+      (throw t))))
 
-(defn- cached-list-roots [rpc-session progress-callback]
-  ;; Use a delay to not start a request inside swap! (which can retry),
-  ;; and evict the cached delay if the request fails, times out, or is cancelled.
-  (let [cached (atom nil)
-        d (make-cached-roots-delay rpc-session progress-callback cached)
-        _ (reset! cached d)
-        state (swap! rpc-session update ::mcp/roots #(or % d))]
-    (log/trace "Using cached/delayed roots request")
-    (.copy ^CompletableFuture @(::mcp/roots state))))
+(defn- roots-cache [cached rpc-session sender]
+  ;; Never send from inside swap!, which can retry.
+  (or cached
+      (let [waiters (atom {})]
+        {:request (delay (shared-roots-request rpc-session sender waiters))
+         :waiters waiters})))
+
+(defn- stop-waiting! [^CompletableFuture request waiters caller]
+  ;; nil closes admission atomically with the last waiter leaving.
+  (let [[before after] (swap-vals! waiters #(not-empty (dissoc % caller)))]
+    (when (contains? before caller)
+      (when-not after (.cancel request true))
+      true)))
+
+(defn- cached-list-roots [rpc-session sender {:keys [timeout progress-callback]}]
+  (loop []
+    (let [{:keys [request waiters]} (::mcp/roots (swap! rpc-session update ::mcp/roots roots-cache rpc-session sender))
+          caller (CompletableFuture.)
+          progress (some-> progress-callback bound-fn*)]
+      (if (swap! waiters #(when % (assoc % caller progress)))
+        (let [shared @request]
+          (.whenComplete caller (fn [_ _] (stop-waiting! shared waiters caller)))
+          (l.rpc/schedule-timeout! caller timeout
+                                   #(when (stop-waiting! shared waiters caller)
+                                      (.completeExceptionally caller %)))
+          caller)
+        (let [^CompletableFuture shared @request]
+          (if (and (.isDone shared) (not (.isCompletedExceptionally shared)))
+            (.copy shared)
+            ;; The last caller is cancelling this request. Retry with a fresh one.
+            (do (evict-cached-roots! rpc-session waiters)
+                (recur))))))))
 
 (defn list-roots
   "Lists the client's root directories, using caching when appropriate.
 
-   Returns a CompletableFuture containing a vector of root objects. Cancelling
-   the returned future for a cached request does not cancel the shared request."
-  [rpc-session progress-callback]
-  (let [{::mcp/keys [client-capabilities]} @rpc-session
+   Callers sharing a pending request have independent timeouts."
+  [rpc-session sender opts]
+  (let [opts (request-options opts 30)
+        {::mcp/keys [client-capabilities]} @rpc-session
         roots (get-key client-capabilities :roots)]
     (log/debug "Listing client roots - capabilities:" (when (map? client-capabilities) (keys client-capabilities)))
     (cond
@@ -149,70 +181,43 @@
           (CompletableFuture/completedFuture []))
 
       (true? (get-key roots :listChanged))
-      (cached-list-roots rpc-session progress-callback)
+      (cached-list-roots rpc-session sender opts)
 
       :else
       (do (log/trace "Client doesn't support list change notifications, requesting fresh roots")
-          (list-roots-req rpc-session progress-callback)))))
+          (list-roots-req rpc-session sender opts)))))
 
 (defn do-sampling
   "Requests the client to perform LLM sampling/completion.
 
    Returns a CompletableFuture containing the sampling result."
-  [rpc-session sampling-request progress-callback]
+  [rpc-session sender sampling-request opts]
   (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
-  (send-request rpc-session "sampling/createMessage"
-                (content/sampling-params sampling-request) progress-callback))
+  (send-request rpc-session sender "sampling/createMessage"
+                (content/sampling-params sampling-request) (request-options opts 300)))
 
 (defn do-elicitation
   "Requests structured input from the user via the client (MCP elicitation/create, form mode).
 
    Returns a CompletableFuture containing the elicitation result."
-  [rpc-session message json-schema progress-callback]
+  [rpc-session sender message json-schema opts]
   (log/trace "Requesting elicitation from client - message length:" (count (str message)))
-  (send-request rpc-session
+  (send-request rpc-session sender
                 "elicitation/create"
                 {:message message
                  :requestedSchema json-schema}
-                progress-callback))
+                (request-options opts 900)))
 
 (defn do-elicitation-url
   "Requests the client to open a URL for out-of-band interaction (MCP 2025-11-25 URL mode elicitation).
 
    Returns a CompletableFuture containing the elicitation result."
-  [rpc-session message url elicitation-id progress-callback]
+  [rpc-session sender message url elicitation-id opts]
   (log/trace "Requesting URL-mode elicitation from client - url:" url)
-  (send-request rpc-session
+  (send-request rpc-session sender
                 "elicitation/create"
                 {:mode "url"
                  :message message
                  :url url
                  :elicitationId elicitation-id}
-                progress-callback))
-
-(defn- send-change-notification!
-  [rpc-session method]
-  (log/debug "List changed, notifying client:" method)
-  (try
-    (rpc/send-notification rpc-session method nil)
-    (catch Exception e
-      (log/warn e "Failed to send list change notification:" method))))
-
-(defn- resources-list-changed? [old-handlers new-handlers]
-  (when (or (not= (:resources old-handlers) (:resources new-handlers))
-            (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
-    (let [provider (or (:resources-provider new-handlers) (:resources-provider old-handlers))]
-      (or (nil? provider) (resources/list-changed-supported? provider)))))
-
-(defn change-watcher
-  "Watcher function that monitors session changes and sends notifications to client."
-  [_ rpc-session o n]
-  (when (::mcp/initialized? o)
-    (let [old-handlers (:handlers o)
-          new-handlers (:handlers n)]
-      (when (tool-registry/tools-changed? (:tools old-handlers) (:tools new-handlers))
-        (send-change-notification! rpc-session "notifications/tools/list_changed"))
-      (when (not= (:prompts old-handlers) (:prompts new-handlers))
-        (send-change-notification! rpc-session "notifications/prompts/list_changed"))
-      (when (resources-list-changed? old-handlers new-handlers)
-        (send-change-notification! rpc-session "notifications/resources/list_changed")))))
+                (request-options opts 300)))

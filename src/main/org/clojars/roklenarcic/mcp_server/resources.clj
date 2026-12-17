@@ -106,3 +106,17 @@
   [provider]
   (boolean (and (satisfies? ResourceSubscriptions provider)
                 (supports-subscriptions? provider))))
+
+(defn ^:no-doc list-changed?
+  "Detects static resource and template changes when list notifications are
+   enabled. A provider change invalidates the list if either provider supports
+   notifications."
+  [old-handlers new-handlers]
+  (let [old-provider (:resources-provider old-handlers)
+        new-provider (:resources-provider new-handlers)]
+    (if (identical? old-provider new-provider)
+      (and (or (not= (:resources old-handlers) (:resources new-handlers))
+               (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
+           (or (nil? new-provider) (list-changed-supported? new-provider)))
+      (or (list-changed-supported? new-provider)
+          (list-changed-supported? old-provider)))))

@@ -2,9 +2,9 @@
   "Modern (MCP 2026-07-28) request handling.
 
   Every modern request carries its protocol version, client capabilities and
-  client info in `params._meta`. Dispatch receives the shared server context
-  atom and request-local transport metadata. User handlers receive a `core/Request`
-  exposing the shared mutable server context atom (the server cannot send
+  client info in `params._meta`. Dispatch receives the shared server
+  and request-local transport metadata. User handlers receive a `core/Request`
+  exposing the server (the server cannot send
   requests to the client; handlers return `core/input-required` instead).
 
   This namespace provides the middleware that validates the per-request
@@ -21,16 +21,11 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc stringify-meta-keys]])
-  (:import (java.util.concurrent CompletableFuture)
-           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
+  (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- request ----------------------------------------------------------------
-
-(defn- resolve-sender [rpc-session req-meta]
-  (if (contains? req-meta ::mcp/send-to-client)
-    (::mcp/send-to-client req-meta)
-    (::mcp/send-to-client @rpc-session)))
 
 (defn- send-notification [sender rpc-session method params]
   (when sender
@@ -42,19 +37,16 @@
   "Creates an MCP 2026-07-28 `core/Request`."
   [rpc-session req-meta params]
   (let [{:keys [_meta inputResponses requestState]} params
-        transport-meta (delay (rpc/sanitize-transport-meta req-meta))
-        req-meta-map (when (map? _meta) (delay (stringify-meta-keys _meta)))
-        cancelled (when-let [^CompletableFuture fut (rpc/cancelled-future req-meta)]
-                    (delay (.copy fut)))]
+        base (rpc/base-request req-meta _meta)]
     (reify c/Request
       (server [_] rpc-session)
-      (state [_] (:state @rpc-session))
-      (transport-meta [_] @transport-meta)
+      (context [_] (:context rpc-session))
+      (transport-meta [_] (rpc/-transport-meta base))
       (notification-sender [_]
-        (when-let [sender (resolve-sender rpc-session req-meta)]
+        (when (runtime/sender req-meta)
           (fn [method notif-params]
-            (send-notification sender rpc-session method notif-params))))
-      (request-meta [_] (if req-meta-map @req-meta-map _meta))
+            (send-notification (runtime/sender req-meta) rpc-session method notif-params))))
+      (request-meta [_] (rpc/-request-meta base))
       (client-spec [_]
         {:clientInfo (era/meta-get _meta era/meta-client-info)
          :capabilities (era/meta-get _meta era/meta-client-capabilities)
@@ -67,38 +59,29 @@
         (let [server-level (:logging (mcp/server-info @rpc-session))]
           (when (and (h.logging/loggable? server-level level)
                      (h.logging/loggable? (h.logging/parse-level (era/meta-get _meta era/meta-log-level)) level))
-            (send-notification (resolve-sender rpc-session req-meta) rpc-session
+            (send-notification (runtime/sender req-meta) rpc-session
                                "notifications/message"
                                (h.logging/message-params level logger msg data)))))
       (report-progress [_ msg]
         (boolean
          (when-let [token (era/meta-get _meta :progressToken)]
-           (send-notification (resolve-sender rpc-session req-meta) rpc-session
+           (send-notification (runtime/sender req-meta) rpc-session
                               "notifications/progress"
                               (assoc msg :progressToken token)))))
-      (cancelled-future [_]
-        (when cancelled @cancelled)))))
+      (cancelled-future [_] (rpc/-cancelled-future base)))))
 
 ;; --- result decoration ------------------------------------------------------
 
 (defn- result-map? [r]
   (and (map? r) (not (instance? JSONRPCError r))))
 
-(defn- add-result-meta* [result wire-server-info]
+(defn- add-result-meta [result wire-server-info]
   (if (result-map? result)
     (cond-> result
       (not (contains? result :resultType)) (assoc :resultType "complete")
       (and wire-server-info
            (nil? (era/meta-get (:_meta result) era/meta-server-info)))
       (assoc-in [:_meta era/meta-server-info] wire-server-info))
-    result))
-
-(defn add-result-meta
-  "Adds resultType and serverInfo _meta to a result map. Values already set by
-   the handler win."
-  [result server-info]
-  (if (result-map? result)
-    (add-result-meta* result (when server-info (discover/->server-info server-info)))
     result))
 
 (defn- remap-error [result]
@@ -125,7 +108,7 @@
                  result)]
     (-> result
         remap-error
-        (add-result-meta* (wire-server-info session-map)))))
+        (add-result-meta (wire-server-info session-map)))))
 
 ;; --- _meta validation -------------------------------------------------------
 
@@ -138,20 +121,20 @@
      (cond
        (nil? version)
        (c/invalid-params (str "Missing required _meta field " era/meta-protocol-version)
-                         {:missing [era/meta-protocol-version]})
+                         {:missingMeta [era/meta-protocol-version]})
 
        (not (and (era/modern-versions version) (era/version-enabled? context version)))
        (c/unsupported-protocol-version (era/enabled-versions context) version)
 
        (not (map? caps))
        (c/invalid-params (str "Missing required _meta field " era/meta-client-capabilities)
-                         {:missing [era/meta-client-capabilities]})
+                         {:missingMeta [era/meta-client-capabilities]})
 
        :else
        (when-some [log-level (era/meta-get _meta era/meta-log-level)]
          (when (nil? (h.logging/parse-level log-level))
            (c/invalid-params (str "Invalid " era/meta-log-level " value")
-                             {:invalid [era/meta-log-level]})))))))
+                             {:invalidMeta [era/meta-log-level]})))))))
 
 (defn wrap-modern-request
   "Middleware for modern request handlers: validates _meta, installs the

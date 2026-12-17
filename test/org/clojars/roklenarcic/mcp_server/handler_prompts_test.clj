@@ -25,29 +25,29 @@
                                                 :description "Temperature units (optional)"
                                                 :required false)]))
 
+(defn- init-ctx [& prompt-specs]
+  (let [ctx (atom {::mcp/initialized? true})]
+    (run! #(server/add-prompt ctx %) prompt-specs)
+    ctx))
+
 (deftest prompts-list-test
-  (testing "List prompts when none exist"
-    (let [ctx (atom {:handlers {:prompts {}}})]
-      (is (= {:prompts []} (prompts/prompts-list ctx {} {})))))
-
-  (testing "List prompts with one prompt (wire-shaped directly from server/prompt)"
-    (let [ctx (doto (atom {}) (server/add-prompt sample-prompt))]
-      (is (= {:prompts [{:name "weather-prompt"
-                         :description "Get weather information for a location"
-                         :arguments [{:name "location"
-                                      :description "The location to get weather for"
-                                      :required true
-                                      :title "Location"}
-                                     {:name "units"
-                                      :description "Temperature units (optional)"
-                                      :required false}]}]}
-             (prompts/prompts-list ctx {} {})))))
-
-  (testing "List prompts with cursor when pagination is disabled returns invalid cursor"
-    (let [ctx (atom {:handlers {:prompts {"prompt1" sample-prompt
-                                          "prompt2" sample-prompt}}})]
-      (is (= (c/invalid-params "Invalid cursor")
-             (prompts/prompts-list ctx {} {:cursor "page-2"}))))))
+  (let [empty-ctx (atom {:handlers {:prompts {}}})
+        one-ctx (doto (atom {}) (server/add-prompt sample-prompt))
+        two-ctx (atom {:handlers {:prompts {"prompt1" sample-prompt "prompt2" sample-prompt}}})]
+    (is (= {:empty {:prompts []}
+            :one {:prompts [{:name "weather-prompt"
+                             :description "Get weather information for a location"
+                             :arguments [{:name "location"
+                                          :description "The location to get weather for"
+                                          :required true
+                                          :title "Location"}
+                                         {:name "units"
+                                          :description "Temperature units (optional)"
+                                          :required false}]}]}
+            :invalid-cursor (c/invalid-params "Invalid cursor")}
+           {:empty (prompts/prompts-list empty-ctx {} {})
+            :one (prompts/prompts-list one-ctx {} {})
+            :invalid-cursor (prompts/prompts-list two-ctx {} {:cursor "page-2"})}))))
 
 (deftest prompts-list-pagination-test
   (testing "prompts sorted and paginated when :page-size is set"
@@ -59,29 +59,21 @@
             p2 (prompts/prompts-list ctx {} {:cursor (:nextCursor p1)})
             p3 (prompts/prompts-list ctx {} {:cursor (:nextCursor p2)})]
         (is (= [["ant" "ant"] ["monkey" "monkey"] ["zebra" nil]]
-               [[(-> p1 :prompts first :name) (:nextCursor p1)]
-                [(-> p2 :prompts first :name) (:nextCursor p2)]
-                [(-> p3 :prompts first :name) (:nextCursor p3)]]))))))
+               (mapv (fn [p] [(-> p :prompts first :name) (:nextCursor p)]) [p1 p2 p3])))))))
 
 (deftest prompts-get-test
-  (testing "Get existing prompt with optional and required arguments"
-    (let [ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt sample-prompt))]
-      (is (match? {:description "Weather for New York"
-                   :messages [{:content {:text "It's sunny in New York (units: celsius)"
-                                         :type "text"}}]}
-                  (prompts/prompts-get ctx {} {:name "weather-prompt"
-                                               :arguments {:location "New York"
-                                                           :units "celsius"}})))
-      (is (match? {:description "Weather for London"
-                   :messages [{:content {:text "It's sunny in London"
-                                         :type "text"}}]}
-                  (prompts/prompts-get ctx {} {:name "weather-prompt"
-                                               :arguments {:location "London"}})))))
+  (let [ctx (init-ctx sample-prompt)]
+    (are [params expected] (match? expected (prompts/prompts-get ctx {} params))
+      {:name "weather-prompt" :arguments {:location "New York" :units "celsius"}}
+      {:description "Weather for New York"
+       :messages [{:content {:text "It's sunny in New York (units: celsius)" :type "text"}}]}
 
-  (testing "Get non-existent prompt"
-    (let [ctx (atom {:handlers {:prompts {}} ::mcp/initialized? true})]
-      (is (= (c/invalid-params "Prompt non-existent not found")
-             (prompts/prompts-get ctx {} {:name "non-existent" :arguments {}}))))))
+      {:name "weather-prompt" :arguments {:location "London"}}
+      {:description "Weather for London"
+       :messages [{:content {:text "It's sunny in London" :type "text"}}]}
+
+      {:name "non-existent" :arguments {}}
+      (c/invalid-params "Prompt non-existent not found"))))
 
 (deftest prompt-validation-and-arg-builder-test
   (testing "prompt-arg builds wire-shaped PromptArgument maps"
@@ -103,120 +95,101 @@
                                         :arguments [(server/prompt-arg "required-param" :description "This is required" :required true)
                                                     (server/prompt-arg "optional-param" :description "This is optional" :required false)
                                                     (server/prompt-arg "another-optional" :description "Another optional")])
-          ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt complex-prompt))]
-      (is (match? {:description "Complex response" :messages vector?}
-                  (prompts/prompts-get ctx {} {:name "complex-prompt"
-                                               :arguments {:required-param "test"}})))
-      (is (match? {:description "Complex response" :messages vector?}
-                  (prompts/prompts-get ctx {} {:name "complex-prompt"
-                                               :arguments {:required-param "test"
-                                                           :optional-param "optional-value"}}))))))
+          ctx (init-ctx complex-prompt)]
+      (are [arguments] (match? {:description "Complex response" :messages vector?}
+                               (prompts/prompts-get ctx {} {:name "complex-prompt" :arguments arguments}))
+        {:required-param "test"}
+        {:required-param "test" :optional-param "optional-value"}))))
 
 (deftest prompt-complex-responses-test
-  (testing "Prompt with multiple content types"
-    (let [rich-prompt (server/prompt "rich-prompt"
-                                     (fn [_ _]
-                                       (c/prompt-result
-                                        [(c/text-content "Text message" {:annotations {:priority 1.0 :audience :user}})
-                                         (c/image-content (byte-array [1 2 3]) "image/png" {:annotations {:priority 2.0 :audience :assistant}})
-                                         (c/text-content "Simple string")
-                                         (c/audio-content (byte-array [4 5 6]) "audio/mp3")]
-                                        :description "Rich content response"))
-                                     :description "Prompt with rich content")
-          ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt rich-prompt))]
-      (is (match? {:description "Rich content response"
-                   :messages [{:role "user" :content {:type "text"}}
-                              {:role "user" :content {:type "image"}}
-                              {:role "user" :content {:type "text"}}
-                              {:role "user" :content {:type "audio"}}]}
-                  (prompts/prompts-get ctx {} {:name "rich-prompt" :arguments {}})))))
-
-  (testing "Prompt with resource content"
-    (let [resource-prompt (server/prompt "resource-prompt"
-                                         (fn [_ _]
-                                           (c/prompt-result
-                                            [(c/embedded-content (c/resource "JSON data" "text/plain" "resource://example/data")
-                                                                 {:annotations {:priority 1.0 :audience :user}})]
-                                            :description "Resource response"))
-                                         :description "Prompt with resource")
-          ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt resource-prompt))]
-      (is (match? {:description "Resource response"
-                   :messages [{:role "user"
-                               :content {:type "resource"
-                                         :resource {:uri "resource://example/data"
-                                                    :text "JSON data"}}}]}
-                  (prompts/prompts-get ctx {} {:name "resource-prompt" :arguments {}}))))))
+  (let [rich-prompt (server/prompt "rich-prompt"
+                                   (fn [_ _]
+                                     (c/prompt-result
+                                      [(c/text-content "Text message" {:annotations {:priority 1.0 :audience :user}})
+                                       (c/image-content (byte-array [1 2 3]) "image/png" {:annotations {:priority 2.0 :audience :assistant}})
+                                       (c/text-content "Simple string")
+                                       (c/audio-content (byte-array [4 5 6]) "audio/mp3")]
+                                      :description "Rich content response"))
+                                   :description "Prompt with rich content")
+        resource-prompt (server/prompt "resource-prompt"
+                                       (fn [_ _]
+                                         (c/prompt-result
+                                          [(c/embedded-content (c/resource "JSON data" "text/plain" "resource://example/data")
+                                                               {:annotations {:priority 1.0 :audience :user}})]
+                                          :description "Resource response"))
+                                       :description "Prompt with resource")
+        ctx (init-ctx rich-prompt resource-prompt)]
+    (is (match? {:rich {:description "Rich content response"
+                        :messages [{:role "user" :content {:type "text"}}
+                                   {:role "user" :content {:type "image"}}
+                                   {:role "user" :content {:type "text"}}
+                                   {:role "user" :content {:type "audio"}}]}
+                 :resource {:description "Resource response"
+                            :messages [{:role "user"
+                                        :content {:type "resource"
+                                                  :resource {:uri "resource://example/data"
+                                                             :text "JSON data"}}}]}}
+                {:rich (prompts/prompts-get ctx {} {:name "rich-prompt" :arguments {}})
+                 :resource (prompts/prompts-get ctx {} {:name "resource-prompt" :arguments {}})}))))
 
 (deftest prompt-error-handling-test
-  (testing "Missing name parameter"
-    (let [ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt sample-prompt))]
-      (is (= (c/invalid-params "Prompt null not found")
-             (prompts/prompts-get ctx {} {:arguments {}})))))
+  (testing "missing name parameter and plain-string prompt result"
+    (let [ctx (init-ctx sample-prompt (server/prompt "string-prompt" (fn [_ _] "plain-string")))]
+      (is (= {:missing-name (c/invalid-params "Prompt null not found")
+              :plain-string {:messages [{:role "user" :content {:type "text" :text "plain-string"}}]}}
+             {:missing-name (prompts/prompts-get ctx {} {:arguments {}})
+              :plain-string (prompts/prompts-get ctx {} {:name "string-prompt" :arguments {}})}))))
 
-  (testing "Prompt function returning a plain string produces a text message"
-    (let [ctx (doto (atom {::mcp/initialized? true})
-                (server/add-prompt (server/prompt "string-prompt" (fn [_ _] "plain-string"))))]
-      (is (= {:messages [{:role "user" :content {:type "text" :text "plain-string"}}]}
-             (prompts/prompts-get ctx {} {:name "string-prompt" :arguments {}}))))))
+  (testing "a handler result that is not a message sequence is an internal error"
+    (are [ret] (= (c/internal-error "Prompt handler returned an invalid result")
+                  (prompts/prompts-get (init-ctx (server/prompt "bad" (fn [_ _] ret) :description "Bad"))
+                                       {} {:name "bad" :arguments {}}))
+      42
+      {:not :a-message}
+      nil)))
 
 (deftest prompt-message-conversion-test
   (testing "Message extraction from various response types"
-    (let [text-content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})]
+    (let [text-content (c/text-content "Hello" {:annotations {:priority 1.0 :audience :user}})
+          wire-content {:annotations {:audience ["user"] :priority 1.0} :text "Hello" :type "text"}]
       (are [arg result]
            (= result (prompts/get-prompt-result arg))
         (c/prompt-result [text-content] :description "Test")
-        {:description "Test"
-         :messages [{:role "user"
-                     :content {:annotations {:audience ["user"]
-                                             :priority 1.0}
-                               :text "Hello"
-                               :type "text"}}]}
+        {:description "Test" :messages [{:role "user" :content wire-content}]}
+
         {:description "Plain" :messages [{:role "user" :content {:type "text" :text "Plain"}}]}
         {:description "Plain" :messages [{:role "user" :content {:type "text" :text "Plain"}}]}
+
         text-content
-        {:messages [{:role "user"
-                     :content {:annotations {:audience ["user"] :priority 1.0}
-                               :text "Hello"
-                               :type "text"}}]}
+        {:messages [{:role "user" :content wire-content}]}
+
         [text-content]
-        {:messages [{:role "user"
-                     :content {:annotations {:audience ["user"]
-                                             :priority 1.0}
-                               :text "Hello"
-                               :type "text"}}]}
+        {:messages [{:role "user" :content wire-content}]}
+
         (c/message :assistant text-content)
-        {:messages [{:role "assistant"
-                     :content {:annotations {:audience ["user"] :priority 1.0}
-                               :text "Hello"
-                               :type "text"}}]}
+        {:messages [{:role "assistant" :content wire-content}]}
+
         (c/invalid-params "Test error")
         (c/invalid-params "Test error")
+
         (c/prompt-result [text-content]
                          :description "Test"
-                         :_meta {:com.example/trace-id "abc-123"
-                                 :other-key "v"})
+                         :_meta {:com.example/trace-id "abc-123" :other-key "v"})
         {:description "Test"
-         :messages [{:role "user"
-                     :content {:annotations {:audience ["user"]
-                                             :priority 1.0}
-                               :text "Hello"
-                               :type "text"}}]
-         :_meta {:com.example/trace-id "abc-123"
-                 :other-key "v"}}))))
+         :messages [{:role "user" :content wire-content}]
+         :_meta {:com.example/trace-id "abc-123" :other-key "v"}}))))
 
 (deftest prompts-get-validation-test
-  (let [ctx (doto (atom {::mcp/initialized? true}) (server/add-prompt sample-prompt))]
-    (testing "a missing required argument is an invalid params error"
-      (is (= (c/invalid-params "Missing required prompt arguments" {:missing ["location"]})
-             (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments {:units "celsius"}}))))
+  (let [ctx (init-ctx sample-prompt)]
+    (are [arguments expected] (match? expected (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments arguments}))
+      {:units "celsius"}
+      (c/invalid-params "Missing required prompt arguments" {:missing ["location"]})
 
-    (testing "required arguments are found under string keys"
-      (is (contains? (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments {"location" "London"}})
-                     :messages)))
+      {"location" "London"}
+      {:messages vector?}
 
-    (testing "arguments must be an object"
-      (is (= (c/invalid-params "Prompt arguments must be an object")
-             (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments ["London"]}))))))
+      ["London"]
+      (c/invalid-params "Prompt arguments must be an object"))))
 
 (deftest prompt-result-element-validation-test
   (testing "elements must be messages, content or resource contents"
@@ -236,18 +209,8 @@
 
   (testing "messages, content and strings are accepted in a vector or a set"
     (let [text (c/text-content "hi")]
-      (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}
-                         {:role "user" :content {:type "text" :text "plain"}}]}
-             (prompts/get-prompt-result [(c/message :user text) "plain"])))
-      (is (= {:messages [{:role "user" :content {:type "text" :text "hi"}}]}
-             (prompts/get-prompt-result #{text}))))))
-
-(deftest prompts-get-invalid-result-test
-  (testing "a handler result that is not a message sequence is an internal error"
-    (are [ret] (= (c/internal-error "Prompt handler returned an invalid result")
-                  (let [ctx (doto (atom {::mcp/initialized? true})
-                              (server/add-prompt (server/prompt "bad" (fn [_ _] ret) :description "Bad")))]
-                    (prompts/prompts-get ctx {} {:name "bad" :arguments {}})))
-      42
-      {:not :a-message}
-      nil)))
+      (is (= {:vec {:messages [{:role "user" :content {:type "text" :text "hi"}}
+                               {:role "user" :content {:type "text" :text "plain"}}]}
+              :set {:messages [{:role "user" :content {:type "text" :text "hi"}}]}}
+             {:vec (prompts/get-prompt-result [(c/message :user text) "plain"])
+              :set (prompts/get-prompt-result #{text})})))))

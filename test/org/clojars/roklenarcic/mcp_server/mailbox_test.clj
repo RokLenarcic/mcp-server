@@ -1,61 +1,73 @@
 (ns org.clojars.roklenarcic.mcp-server.mailbox-test
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox])
-  (:import (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)))
+  (:import (java.util.concurrent CompletableFuture CountDownLatch Executor ExecutorService Executors TimeUnit)))
+
+(defn- with-executor
+  ([f] (with-executor (Executors/newSingleThreadExecutor) f))
+  ([^ExecutorService exec f]
+   (try (f exec)
+        (finally (.shutdownNow exec)))))
+
+(defn- blocking-gate []
+  (let [entered (CountDownLatch. 1)
+        release (CountDownLatch. 1)]
+    {:block! (fn []
+               (.countDown entered)
+               (.await release 5 TimeUnit/SECONDS))
+     :await-entered! #(.await entered 2 TimeUnit/SECONDS)
+     :release! #(.countDown release)}))
+
+(defn- writer-opts [mode f]
+  (case mode
+    :sync {:write-fn f}
+    :async-reentrant {:write-async-fn (fn [v succeed _] (f v) (succeed))}))
 
 (deftest fifo-ordering-and-non-nil-validation-test
-  (let [written (atom [])
-        entered (CountDownLatch. 1)
-        release (CountDownLatch. 1)
-        exec (Executors/newSingleThreadExecutor)]
-    (try
-      (let [mb (mailbox/create
+  (with-executor
+    (fn [exec]
+      (let [written (atom [])
+            {:keys [block! await-entered! release!]} (blocking-gate)
+            mb (mailbox/create
                 {:write-fn (fn [v]
                              (swap! written conj v)
-                             (when (= v :a1)
-                               (.countDown entered)
-                               (.await release 5 TimeUnit/SECONDS)))
+                             (when (= v :a1) (block!)))
                  :executor exec
                  :buffer-size 3})]
         (is (thrown? NullPointerException (mailbox/offer! mb nil)))
         (mailbox/offer! mb :a1)
-        (is (.await entered 2 TimeUnit/SECONDS))
+        (is (await-entered!))
         (let [statuses [(mailbox/offer! mb :a2)
                         (mailbox/offer! mb :a3)
                         (mailbox/offer! mb :b1)]]
-          (.countDown release)
+          (release!)
           @(mailbox/close! mb)
           (is (= {:statuses [:ok :ok :ok]
                   :written [:a1 :a2 :a3 :b1]}
                  {:statuses statuses
-                  :written @written}))))
-      (finally (.shutdownNow exec)))))
+                  :written @written})))))))
 
 (deftest single-flight-stalled-mailbox-submits-once-test
-  (let [submitted (atom 0)
-        entered (CountDownLatch. 1)
-        release (CountDownLatch. 1)
-        backing (Executors/newFixedThreadPool 2)
-        counting-exec (reify Executor
-                        (execute [_ r]
-                          (swap! submitted inc)
-                          (.execute backing r)))]
-    (try
-      (let [mb (mailbox/create
-                {:write-fn (fn [_]
-                             (.countDown entered)
-                             (.await release 5 TimeUnit/SECONDS))
+  (with-executor (Executors/newFixedThreadPool 2)
+    (fn [backing]
+      (let [submitted (atom 0)
+            {:keys [block! await-entered! release!]} (blocking-gate)
+            counting-exec (reify Executor
+                            (execute [_ r]
+                              (swap! submitted inc)
+                              (.execute backing r)))
+            mb (mailbox/create
+                {:write-fn (fn [_] (block!))
                  :executor counting-exec
                  :buffer-size 32})]
         (mailbox/offer! mb 0)
-        (is (.await entered 2 TimeUnit/SECONDS))
+        (is (await-entered!))
         ;; 20 offers while stalled must submit 0 new tasks.
         (dotimes [i 20]
           (mailbox/offer! mb (inc i)))
         (is (= 1 @submitted))
-        (.countDown release)
-        @(mailbox/abort! mb))
-      (finally (.shutdownNow backing)))))
+        (release!)
+        @(mailbox/abort! mb)))))
 
 (deftest abort-with-shut-down-executor-test
   (let [executor (Executors/newSingleThreadExecutor)
@@ -68,70 +80,65 @@
            [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected))]))))
 
 (deftest batch-yielding-fairness-test
-  (let [order (atom [])
-        ready (CountDownLatch. 1)
-        exec (Executors/newSingleThreadExecutor)]
-    (try
-      ;; Hold the single executor thread until both mailboxes are loaded with 6 items each.
-      (.execute exec ^Runnable #(.await ready 5 TimeUnit/SECONDS))
-      (let [mb-a (mailbox/create {:write-fn #(swap! order conj [:a %])
-                                  :executor exec :buffer-size 16 :max-batch 2})
-            mb-b (mailbox/create {:write-fn #(swap! order conj [:b %])
-                                  :executor exec :buffer-size 16 :max-batch 2})]
-        (dotimes [i 6]
-          (mailbox/offer! mb-a i)
-          (mailbox/offer! mb-b i))
-        (.countDown ready)
-        @(mailbox/close! mb-a)
-        @(mailbox/close! mb-b)
-        ;; With max-batch 2, A yields after 2 items so B runs before A finishes all 6.
-        (is (= [[:a 0] [:a 1] [:b 0] [:b 1] [:a 2] [:a 3] [:b 2] [:b 3] [:a 4] [:a 5] [:b 4] [:b 5]]
-               @order)))
-      (finally (.shutdownNow exec)))))
+  (doseq [mode [:sync :async-reentrant]]
+    (testing (name mode)
+      (with-executor
+        (fn [exec]
+          (let [order (atom [])
+                ready (CountDownLatch. 1)]
+            ;; Hold the single executor thread until both mailboxes are loaded with 6 items each.
+            (.execute exec ^Runnable #(.await ready 5 TimeUnit/SECONDS))
+            (let [mb-a (mailbox/create (assoc (writer-opts mode #(swap! order conj [:a %]))
+                                              :executor exec :buffer-size 16 :max-batch 2))
+                  mb-b (mailbox/create (assoc (writer-opts mode #(swap! order conj [:b %]))
+                                              :executor exec :buffer-size 16 :max-batch 2))]
+              (dotimes [i 6]
+                (mailbox/offer! mb-a i)
+                (mailbox/offer! mb-b i))
+              (.countDown ready)
+              @(mailbox/close! mb-a)
+              @(mailbox/close! mb-b)
+              ;; With max-batch 2, A yields after 2 items so B runs before A finishes all 6.
+              (is (= [[:a 0] [:a 1] [:b 0] [:b 1] [:a 2] [:a 3] [:b 2] [:b 3] [:a 4] [:a 5] [:b 4] [:b 5]]
+                     @order)))))))))
 
 (deftest close-final-item-and-abort-drop-pending-test
   (doseq [mode [:close-with-final :abort-clean]]
     (testing (name mode)
-      (let [written (atom [])
-            entered (CountDownLatch. 1)
-            release (CountDownLatch. 1)
-            exec (Executors/newSingleThreadExecutor)]
-        (try
-          (let [mb (mailbox/create {:write-fn (fn [v]
+      (with-executor
+        (fn [exec]
+          (let [written (atom [])
+                {:keys [block! await-entered! release!]} (blocking-gate)
+                mb (mailbox/create {:write-fn (fn [v]
                                                 (swap! written conj v)
-                                                (when (= v :first)
-                                                  (.countDown entered)
-                                                  (.await release 5 TimeUnit/SECONDS)))
+                                                (when (= v :first) (block!)))
                                     :executor exec :buffer-size 2})]
             (mailbox/offer! mb :first)
-            (is (.await entered 2 TimeUnit/SECONDS))
+            (is (await-entered!))
             (mailbox/offer! mb :stale-1)
             (mailbox/offer! mb :stale-2)
             (let [closed (if (= mode :close-with-final)
                            (mailbox/close! mb :done)
                            (mailbox/abort! mb))]
-              (.countDown release)
+              (release!)
               (is (= {:outcome nil
                       :written (if (= mode :close-with-final)
                                  [:first :stale-1 :stale-2 :done]
                                  [:first])}
                      {:outcome (deref closed 2000 ::timeout)
-                      :written @written}))))
-          (finally (.shutdownNow exec)))))))
+                      :written @written})))))))))
 
 (deftest overflow-defers-close-and-invokes-on-overflow-immediately-test
-  (let [exec (Executors/newSingleThreadExecutor)]
-    (try
-      (let [entered (CountDownLatch. 1)
-            release (CountDownLatch. 1)
+  (with-executor
+    (fn [exec]
+      (let [{:keys [block! await-entered! release!]} (blocking-gate)
             in-write? (atom false)
             overlap? (atom false)
             on-overflow-called? (atom false)
             closed-val (promise)
             mb (mailbox/create {:write-fn (fn [_]
                                             (reset! in-write? true)
-                                            (.countDown entered)
-                                            (try (.await release 5 TimeUnit/SECONDS)
+                                            (try (block!)
                                                  (finally (reset! in-write? false))))
                                 :on-overflow #(reset! on-overflow-called? true)
                                 :executor exec
@@ -140,23 +147,26 @@
                        (fn [failure _]
                          (when @in-write? (reset! overlap? true))
                          (deliver closed-val failure)))
-        (is (= :ok (mailbox/offer! mb :in-flight)))
-        (is (.await entered 2 TimeUnit/SECONDS))
-        (is (= :ok (mailbox/offer! mb :queued-1)))
-        (is (= :overflow (mailbox/offer! mb :overflows)))
-        ;; :on-overflow fires immediately while :closed-fut waits for the active write.
-        (let [callback-before-release? @on-overflow-called?
+        (let [s1 (mailbox/offer! mb :in-flight)
+              entered? (await-entered!)
+              s2 (mailbox/offer! mb :queued-1)
+              s3 (mailbox/offer! mb :overflows)
+              ;; :on-overflow fires immediately while :closed-fut waits for the active write.
+              callback-before-release? @on-overflow-called?
               closed-before-release? (realized? closed-val)]
-          (.countDown release)
-          (is (= {:callback-before-release? true
+          (release!)
+          (is (= {:statuses [:ok :ok :overflow]
+                  :entered? true
+                  :callback-before-release? true
                   :closed-before-release? false
                   :failure {:cause :overflow :error nil :item nil}
                   :overlap? false}
-                 {:callback-before-release? callback-before-release?
+                 {:statuses [s1 s2 s3]
+                  :entered? entered?
+                  :callback-before-release? callback-before-release?
                   :closed-before-release? closed-before-release?
                   :failure (deref closed-val 2000 ::timeout)
-                  :overlap? @overlap?}))))
-      (finally (.shutdownNow exec)))))
+                  :overlap? @overlap?})))))))
 
 (deftest write-error-and-clean-close-outcomes-test
   (let [err (RuntimeException. "boom")
@@ -174,53 +184,63 @@
             :clean (deref (mailbox/close! clean) 2000 ::timeout)}))))
 
 (deftest async-idle-abort-completes-on-executor-test
-  (let [exec (Executors/newSingleThreadExecutor)
-        caller-thread (Thread/currentThread)]
-    (try
-      (let [abort-thread (promise)
-            mb-abort (mailbox/create {:write-fn (fn [_]) :executor exec})]
-        (.whenComplete ^CompletableFuture (:closed-fut mb-abort)
-                       (fn [_ _] (deliver abort-thread (Thread/currentThread))))
-        (let [abort-res (deref (mailbox/abort! mb-abort :cancelled) 2000 ::timeout)]
-          (is (= {:abort-res {:cause :cancelled :error nil :item nil}
-                  :abort-off-caller? true}
-                 {:abort-res abort-res
-                  :abort-off-caller? (not (identical? caller-thread (deref abort-thread 2000 nil)))}))))
-      (finally (.shutdownNow exec)))))
+  (let [caller-thread (Thread/currentThread)]
+    (with-executor
+      (fn [exec]
+        (let [abort-thread (promise)
+              mb-abort (mailbox/create {:write-fn (fn [_]) :executor exec})]
+          (.whenComplete ^CompletableFuture (:closed-fut mb-abort)
+                         (fn [_ _] (deliver abort-thread (Thread/currentThread))))
+          (let [abort-res (deref (mailbox/abort! mb-abort :cancelled) 2000 ::timeout)]
+            (is (= {:abort-res {:cause :cancelled :error nil :item nil}
+                    :abort-off-caller? true}
+                   {:abort-res abort-res
+                    :abort-off-caller? (not (identical? caller-thread (deref abort-thread 2000 nil)))}))))))))
 
 (deftest offer-if-idle-test
-  (let [written (atom [])
-        ready (CountDownLatch. 1)
-        exec (Executors/newSingleThreadExecutor)]
-    (try
-      (let [mb-sync (mailbox/create {:write-fn #(swap! written conj %)})
-            mb-async (mailbox/create {:write-fn #(swap! written conj %) :executor exec})]
-        ;; Delivered when :open, empty, and idle.
-        (is (true? (mailbox/offer-if-idle! mb-sync)))
-        @(mailbox/close! mb-sync)
-        (is (false? (mailbox/offer-if-idle! mb-sync)))
-        ;; Evicted when a real offer arrives before the idle item is popped.
-        (.execute exec ^Runnable #(.await ready 5 TimeUnit/SECONDS))
-        (is (true? (mailbox/offer-if-idle! mb-async)))
-        (is (= :ok (mailbox/offer! mb-async :real)))
+  (with-executor
+    (fn [exec]
+      (let [written (atom [])
+            ready (CountDownLatch. 1)
+            mb-sync (mailbox/create {:write-fn #(swap! written conj %)})
+            mb-async (mailbox/create {:write-fn #(swap! written conj %) :executor exec})
+            ;; Delivered when :open, empty, and idle.
+            sync-open (mailbox/offer-if-idle! mb-sync)
+            _ @(mailbox/close! mb-sync)
+            sync-closed (mailbox/offer-if-idle! mb-sync)
+            ;; Evicted when a real offer arrives before the idle item is popped.
+            _ (.execute exec ^Runnable #(.await ready 5 TimeUnit/SECONDS))
+            async-idle (mailbox/offer-if-idle! mb-async)
+            async-real (mailbox/offer! mb-async :real)]
         (.countDown ready)
         @(mailbox/close! mb-async)
-        (is (= [mailbox/idle-item :real] @written)))
-      (finally (.shutdownNow exec)))))
+        (is (= {:sync-open true
+                :sync-closed false
+                :async-idle true
+                :async-real :ok
+                :written [mailbox/idle-item :real]}
+               {:sync-open sync-open
+                :sync-closed sync-closed
+                :async-idle async-idle
+                :async-real async-real
+                :written @written}))))))
 
 (deftest sync-mode-drains-burst-with-constant-stack-test
   ;; Regression check against Agent + direct-executor StackOverflowError:
   ;; enqueuing thousands of items while draining synchronously uses a flat loop.
-  (let [count-written (atom 0)
-        mb-ref (atom nil)
-        mb (mailbox/create {:write-fn (fn [n]
-                                        (swap! count-written inc)
-                                        (when (< n 5000)
-                                          (mailbox/offer! @mb-ref (inc n))))
-                            :buffer-size 16})]
-    (reset! mb-ref mb)
-    (mailbox/offer! mb 1)
-    (is (= 5000 @count-written))))
+  (doseq [mode [:sync :async-reentrant]]
+    (testing (name mode)
+      (let [count-written (atom 0)
+            mb-ref (atom nil)
+            mb (mailbox/create
+                (assoc (writer-opts mode (fn [n]
+                                           (swap! count-written inc)
+                                           (when (< n 5000)
+                                             (mailbox/offer! @mb-ref (inc n)))))
+                       :buffer-size 16))]
+        (reset! mb-ref mb)
+        (mailbox/offer! mb 1)
+        (is (= 5000 @count-written))))))
 
 (deftest async-write-single-flight-fifo-test
   (let [written (atom [])
@@ -236,62 +256,27 @@
                                       (fn []
                                         (swap! concurrent dec)
                                         (succeed))))
-             :buffer-size 3})]
-    (is (= :ok (mailbox/offer! mb :a1)))
-    (let [statuses [(mailbox/offer! mb :a2)
-                    (mailbox/offer! mb :b1)
-                    (mailbox/offer! mb :n1)]
-          mid-written @written
-          closed (mailbox/close! mb :end)]
-      (is (false? (.isDone ^CompletableFuture closed)))
-      (while (not (.isDone ^CompletableFuture closed))
-        (let [cb (first @pending-callbacks)]
-          (swap! pending-callbacks subvec 1)
-          (cb)))
-      (is (= {:statuses [:ok :ok :ok]
-              :mid-written [:a1]
-              :max-concurrent 1
-              :written [:a1 :a2 :b1 :n1 :end]
-              :closed-outcome nil}
-             {:statuses statuses
-              :mid-written mid-written
-              :max-concurrent @max-concurrent
-              :written @written
-              :closed-outcome (deref closed 2000 ::timeout)})))))
-
-(deftest async-write-reentrant-sync-burst-and-batch-fairness-test
-  (testing "re-entrant synchronous succeed runs in O(1) stack"
-    (let [written (atom 0)
-          mb-ref (atom nil)
-          mb (mailbox/create {:write-async-fn (fn [n succeed _]
-                                                (swap! written inc)
-                                                (when (< n 5000)
-                                                  (mailbox/offer! @mb-ref (inc n)))
-                                                (succeed))
-                              :buffer-size 16})]
-      (reset! mb-ref mb)
-      (mailbox/offer! mb 1)
-      (is (= 5000 @written))))
-
-  (testing "re-entrant synchronous succeed respects max-batch yielding on shared executor"
-    (let [order (atom [])
-          ready (CountDownLatch. 1)
-          exec (Executors/newSingleThreadExecutor)]
-      (try
-        (.execute exec ^Runnable #(.await ready 5 TimeUnit/SECONDS))
-        (let [mb-a (mailbox/create {:write-async-fn (fn [v succeed _] (swap! order conj [:a v]) (succeed))
-                                    :executor exec :buffer-size 16 :max-batch 2})
-              mb-b (mailbox/create {:write-async-fn (fn [v succeed _] (swap! order conj [:b v]) (succeed))
-                                    :executor exec :buffer-size 16 :max-batch 2})]
-          (dotimes [i 4]
-            (mailbox/offer! mb-a i)
-            (mailbox/offer! mb-b i))
-          (.countDown ready)
-          @(mailbox/close! mb-a)
-          @(mailbox/close! mb-b)
-          (is (= [[:a 0] [:a 1] [:b 0] [:b 1] [:a 2] [:a 3] [:b 2] [:b 3]]
-                 @order)))
-        (finally (.shutdownNow exec))))))
+             :buffer-size 3})
+        statuses (mapv #(mailbox/offer! mb %) [:a1 :a2 :b1 :n1])
+        mid-written @written
+        closed (mailbox/close! mb :end)
+        done-before-drain? (.isDone ^CompletableFuture closed)]
+    (while (not (.isDone ^CompletableFuture closed))
+      (let [cb (first @pending-callbacks)]
+        (swap! pending-callbacks subvec 1)
+        (cb)))
+    (is (= {:statuses [:ok :ok :ok :ok]
+            :done-before-drain? false
+            :mid-written [:a1]
+            :max-concurrent 1
+            :written [:a1 :a2 :b1 :n1 :end]
+            :closed-outcome nil}
+           {:statuses statuses
+            :done-before-drain? done-before-drain?
+            :mid-written mid-written
+            :max-concurrent @max-concurrent
+            :written @written
+            :closed-outcome (deref closed 2000 ::timeout)}))))
 
 (deftest async-write-failure-and-double-callback-safety-test
   (let [err (RuntimeException. "socket broken")
@@ -348,24 +333,20 @@
     {:write-fn identity :max-batch nil})
 
   (testing ":buffer-size nil allows unbounded queueing beyond default-buffer-size"
-    (let [written (atom [])
-          entered (CountDownLatch. 1)
-          release (CountDownLatch. 1)
-          exec (Executors/newSingleThreadExecutor)]
-      (try
-        (let [mb (mailbox/create {:write-fn (fn [v]
-                                              (when (zero? v)
-                                                (.countDown entered)
-                                                (.await release 5 TimeUnit/SECONDS))
+    (with-executor
+      (fn [exec]
+        (let [written (atom [])
+              {:keys [block! await-entered! release!]} (blocking-gate)
+              mb (mailbox/create {:write-fn (fn [v]
+                                              (when (zero? v) (block!))
                                               (swap! written conj v))
                                   :executor exec
                                   :buffer-size nil})]
           (mailbox/offer! mb 0)
-          (is (.await entered 2 TimeUnit/SECONDS))
+          (is (await-entered!))
           (let [n (+ mailbox/default-buffer-size 20)
                 statuses (mapv #(mailbox/offer! mb %) (range 1 n))]
-            (.countDown release)
+            (release!)
             @(mailbox/close! mb)
             (is (= {:all-ok? true :count n}
-                   {:all-ok? (every? #{:ok} statuses) :count (count @written)}))))
-        (finally (.shutdownNow exec))))))
+                   {:all-ok? (every? #{:ok} statuses) :count (count @written)}))))))))

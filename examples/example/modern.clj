@@ -9,7 +9,7 @@
 
 (defn get-forecast [request {:keys [city]}]
   (let [client-name (get-in (core/client-spec request) [:clientInfo :name])
-        {:keys [forecast-count]} (swap! (core/state request) update :forecast-count inc)]
+        {:keys [forecast-count]} (swap! (core/context request) update :forecast-count inc)]
     ;; A no-op unless the client requested progress and the transport can send it.
     (core/report-progress request {:progress 1 :total 1 :message "Mock forecast ready"})
     (format "Mock forecast for %s: sunny (server report #%d, requested by %s)."
@@ -31,7 +31,7 @@
                   mcp/supported-versions #{"2026-07-28"}
                   mcp/tools [forecast-tool]
                   ;; Shared by every request; the client's metadata is not stored here.
-                  mcp/state {:forecast-count 0}})]
+                  mcp/context (atom {:forecast-count 0})})]
     ;; No legacy session store or initialize handshake.
     (run-jetty (http/ring-handler context
                                   {:allowed-hosts ["127.0.0.1" "localhost"]

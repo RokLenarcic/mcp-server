@@ -3,18 +3,20 @@
   (:import (java.io InputStream Reader)
            (java.nio.charset StandardCharsets)))
 
-(defn- valid-limit? [limit min-val]
-  (and (integer? limit) (<= min-val limit Integer/MAX_VALUE)))
-
 (defn validate-limit
   ([option limit] (validate-limit option limit 1))
   ([option limit min-val]
    (when (some? limit)
-     (when-not (valid-limit? limit min-val)
+     (when-not (and (integer? limit) (<= min-val limit Integer/MAX_VALUE))
        (let [kind (if (zero? min-val) "a non-negative" "a positive")]
          (throw (ex-info (str option " must be nil or " kind " integer up to " Integer/MAX_VALUE)
                          {option limit})))))
    (some-> limit int)))
+
+(defn validate-limit-opt
+  "Validates an optional integer limit key `k` from `opts`, defaulting to `default`."
+  [opts k default]
+  (validate-limit k (get opts k default)))
 
 (defn- too-large! [option limit]
   (throw (ex-info (str "Input exceeds " option) {::limit-exceeded option :limit limit})))
@@ -30,8 +32,11 @@
         (too-large! option limit))
       data)))
 
-(defn- exceeds-utf8-limit? [^String s limit]
-  (let [length (.length s)]
+(defn exceeds-utf8-limit?
+  "True if `s` exceeds `limit` UTF-8 bytes."
+  [^String s limit]
+  (let [limit (long limit)
+        length (.length s)]
     (or (> length limit)
         (and (> (* 3 (long length)) limit)
              (> (alength (.getBytes s StandardCharsets/UTF_8)) limit)))))

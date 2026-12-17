@@ -31,27 +31,25 @@
     obj-schema {}
     nil nil))
 
-;;; ──────────────────────────────────────────────────────────────
-;;; com.networknt/json-schema-validator
-;;; ──────────────────────────────────────────────────────────────
+(defn- validators []
+  {:harrel (harrel/validator serde) :json-skema (skema/validator) :networknt (nnt/validator)})
 
-(deftest networknt-valid-data-test
-  (let [v (nnt/validator)]
-    (are [schema-map data] (nil? (validate v schema-map data))
-      string-schema "hello"
-      number-schema 42
-      obj-schema    {:name "Alice" :age 30}
-      obj-schema    {:name "Bob"})))
+(deftest valid-and-invalid-data-test
+  (doseq [[adapter v] (validators)]
+    (testing (str (name adapter) " accepts valid data")
+      (are [schema-map data] (nil? (validate v schema-map data))
+        string-schema "hello"
+        number-schema 42
+        obj-schema    {:name "Alice" :age 30}
+        obj-schema    {:name "Bob"}))
+    (testing (str (name adapter) " rejects invalid data with string errors")
+      (are [schema-map data] (errors-are-strings? (validate v schema-map data))
+        string-schema 42
+        number-schema "not-a-number"
+        obj-schema    {}
+        obj-schema    {:name 123}))))
 
-(deftest networknt-invalid-data-test
-  (let [v (nnt/validator)]
-    (are [schema-map data] (errors-are-strings? (validate v schema-map data))
-      string-schema 42
-      number-schema "not-a-number"
-      obj-schema    {}
-      obj-schema    {:name 123})))
-
-(deftest networknt-draft-option-test
+(deftest networknt-options-and-dialect-test
   (testing "explicit draft selection still validates correctly"
     (let [v (nnt/validator {:draft :draft-2020-12})
           prepared (schema/-prepare v string-schema)]
@@ -60,59 +58,15 @@
               (boolean (seq (schema/-validate v prepared 0)))]))))
   (testing "unknown draft throws"
     (is (thrown? clojure.lang.ExceptionInfo
-                 (nnt/validator {:draft :draft-99})))))
-
-(deftest networknt-unknown-dialect-test
-  (is (thrown-with-msg? Exception #"Unknown dialect"
-                        (validate (nnt/validator) {:$schema "urn:example:unknown-dialect"} {}))))
-
-;;; ──────────────────────────────────────────────────────────────
-;;; com.github.erosb/json-sKema
-;;; ──────────────────────────────────────────────────────────────
-
-(deftest skema-valid-data-test
-  (let [v (skema/validator)]
-    (are [schema-map data] (nil? (validate v schema-map data))
-      string-schema "hello"
-      number-schema 42
-      obj-schema    {:name "Alice" :age 30}
-      obj-schema    {:name "Bob"})))
-
-(deftest skema-invalid-data-test
-  (let [v (skema/validator)]
-    (are [schema-map data] (errors-are-strings? (validate v schema-map data))
-      string-schema 42
-      number-schema "not-a-number"
-      obj-schema    {}
-      obj-schema    {:name 123})))
-
-;;; ──────────────────────────────────────────────────────────────
-;;; dev.harrel/json-schema
-;;; ──────────────────────────────────────────────────────────────
-
-(deftest harrel-valid-data-test
-  (let [v (harrel/validator serde)]
-    (are [schema-map data] (nil? (validate v schema-map data))
-      string-schema "hello"
-      number-schema 42
-      obj-schema    {:name "Alice" :age 30}
-      obj-schema    {:name "Bob"})))
-
-(deftest harrel-invalid-data-test
-  (let [v (harrel/validator serde)]
-    (are [schema-map data] (errors-are-strings? (validate v schema-map data))
-      string-schema 42
-      number-schema "not-a-number"
-      obj-schema    {}
-      obj-schema    {:name 123})))
+                 (nnt/validator {:draft :draft-99}))))
+  (testing "unknown dialect throws"
+    (is (thrown-with-msg? Exception #"Unknown dialect"
+                          (validate (nnt/validator) {:$schema "urn:example:unknown-dialect"} {})))))
 
 (deftest harrel-requires-json-serializer-test
   (are [bad-serde] (thrown? clojure.lang.ExceptionInfo (harrel/validator bad-serde))
     nil
     (edn/serde)))
-
-(defn- validators []
-  {:harrel (harrel/validator serde) :json-skema (skema/validator) :networknt (nnt/validator)})
 
 (deftest number-and-integer-types-test
   (let [int-schema {:type "integer"}]

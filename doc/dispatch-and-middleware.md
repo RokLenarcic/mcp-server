@@ -2,7 +2,7 @@
 
 ## Dispatch Table vs. Application Handlers
 
-The server context atom holds two registries with different responsibilities:
+The server definition (`@server`) holds two registries with different responsibilities:
 
 | Context key | Purpose | Configuration API |
 |---|---|---|
@@ -30,11 +30,14 @@ configured):
  :prompts {"summarize" {:name "summarize"
                         :arguments []
                         :handler summarize-handler}}
- :resources resources-provider       ; implements the Resources protocol
+ :resources-provider resources-provider ; implements the Resources protocol
  :resource-templates {"document" {:name "document" :uriTemplate "file:///{name}"}}
  :completions {["ref/prompt" "summarize"] completion-handler}
  :def-completion fallback-completion-handler}
 ```
+
+Static resources are stored by URI under `:resources`. A server can use either
+static resources or a custom `:resources-provider`.
 
 Use the `server/add-*` / `server/remove-*` registration APIs to manage
 `:handlers`. Adding a tool registers an application callback under a name;
@@ -73,7 +76,8 @@ legacy table.
 Dispatch handlers and dispatch middleware follow a Ring-like pattern with three
 arguments:
 
-- `rpc-session`: the server context atom (modern) or per-client session atom (legacy)
+- `rpc-session`: the shared server (modern) or per-client protocol session atom (legacy).
+  To access the same server in either era, use `core/server` on the request returned by `handler.common/exchange`.
 - `req-meta`: transport/request metadata (Ring request map + `mcp/request-id` + `mcp/operation`)
 - `params`: parsed JSON-RPC method params (wire-shaped)
 
@@ -88,7 +92,7 @@ Wrap a dispatch with `json-rpc/with-middleware` (or pass middleware directly to
                                [middleware2 :param1 :param2]])
 
 ;; Or apply only to one era (:legacy or :modern):
-(rpc/with-middleware dispatch :modern [[modern-only-mw]])
+(rpc/with-middleware dispatch [[modern-only-mw]] :modern)
 ```
 
 Middleware composes in Reitit order — `middleware1` is outermost:

@@ -3,13 +3,15 @@
    compiled code and continuation IDs. The compiler is loaded separately."
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.request-state :as state])
+            [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.request-state :as state]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util Iterator)
            (java.util.concurrent CompletableFuture)
-           (java.util.function Function)
            (org.clojars.roklenarcic.mcp_server.core InputRequest)))
 
-;; :entries maps a step id to its implementation (fn [captures values]).
+;; :entries maps a step id to its implementation (fn [request captures values]).
 ;; :captures maps a portable step id to its diagnostic capture names.
 ;; :owners maps a function (ns/name) to its step ids, so redefining a function
 ;; removes the steps of its previous definition.
@@ -44,16 +46,16 @@
       (throw (ex-info "Unknown MRTR continuation; its defining code may have changed or is not loaded"
                       {:type :org.clojars.roklenarcic.mcp-server.mrtr/unknown-continuation :continuation id}))))
 
-(defn invoke-entry [id captures values]
-  ((entry id) captures values))
+(defn invoke-entry [request id captures values]
+  ((entry id) request captures values))
 
 (defn run-steps
   "Trampoline: runs Jump results until a value or suspension is produced."
-  [result]
+  [request result]
   (loop [result result]
     (if (instance? Jump result)
       (let [^Jump j result]
-        (recur (invoke-entry (.-id j) (.-captures j) (.-values j))))
+        (recur (invoke-entry request (.-id j) (.-captures j) (.-values j))))
       result)))
 
 (defn jump
@@ -91,28 +93,30 @@
     clojure.lang.ArraySeq
     clojure.lang.PersistentVector$ChunkedSeq})
 
-(declare portable-value?)
+(declare find-non-portable)
 
-(defn- portable-kv? [_ k v]
-  (if (and (portable-value? k) (portable-value? v))
-    true
-    (reduced false)))
+(defn- find-non-portable-kv [_ k v]
+  (if-let [err (find-non-portable k)]
+    (reduced (update err :rpath conj [:key k]))
+    (when-let [err (find-non-portable v)]
+      (reduced (update err :rpath conj k)))))
 
-(defn- portable-elem? [_ v]
-  (if (portable-value? v)
-    true
-    (reduced false)))
-
-(defn- portable-iterable? [^Iterable coll]
+(defn- find-non-portable-iterable [^Iterable coll]
   (let [^Iterator it (.iterator coll)]
-    (loop []
-      (if (.hasNext it)
-        (if (portable-value? (.next it))
-          (recur)
-          false)
-        true))))
+    (loop [i 0]
+      (when (.hasNext it)
+        (if-let [err (find-non-portable (.next it))]
+          (update err :rpath conj i)
+          (recur (unchecked-inc i)))))))
 
-(defn- portable-value? [value]
+(defn- find-non-portable-seq [coll]
+  (loop [i 0, s (seq coll)]
+    (when s
+      (if-let [err (find-non-portable (first s))]
+        (update err :rpath conj i)
+        (recur (unchecked-inc i) (next s))))))
+
+(defn- find-non-portable [value]
   (cond
     (or (nil? value)
         (string? value)
@@ -123,72 +127,54 @@
         (char? value)
         (symbol? value)
         (contains? portable-number-classes (class value)))
-    true
+    nil
 
     (record? value)
-    false
+    {:rpath () :class (class value) :record? true}
 
     (map? value)
-    (reduce-kv portable-kv? true value)
+    (reduce-kv find-non-portable-kv nil value)
 
     (vector? value)
     (let [n (count value)]
       (loop [i 0]
-        (if (< i n)
-          (if (portable-value? (nth value i))
-            (recur (unchecked-inc i))
-            false)
-          true)))
+        (when (< i n)
+          (if-let [err (find-non-portable (nth value i))]
+            (update err :rpath conj i)
+            (recur (unchecked-inc i))))))
 
     (set? value)
     (if (instance? Iterable value)
-      (portable-iterable? value)
-      (every? portable-value? value))
+      (find-non-portable-iterable value)
+      (find-non-portable-seq value))
 
+    ;; PersistentQueue implements IPersistentList (list? is true) but not ISeq
+    ;; and does not round-trip as EDN. Allow finite realized seqs produced by
+    ;; variadic args (ArraySeq), (seq vec) (ChunkedSeq), and cons (Cons),
+    ;; while still rejecting LazySeq and potentially infinite seqs.
     (or (and (list? value) (seq? value))
         (contains? portable-seq-classes (class value)))
-    (reduce portable-elem? true value)
+    (find-non-portable-seq value)
 
-    :else false))
-
-(defn- portable-value! [capture path value]
-  (let [visit #(portable-value! capture %1 %2)]
-    (cond
-      (or (nil? value) (boolean? value) (string? value) (char? value)
-          (keyword? value) (symbol? value)
-          (contains? portable-number-classes (class value))) nil
-      (record? value) (throw (ex-info "Records are not portable MRTR captures"
-                                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
-                                       :capture capture :path path :class (class value)}))
-      (map? value) (run! (fn [[k v]]
-                           (visit (conj path [:key k]) k)
-                           (visit (conj path k) v))
-                         value)
-      ;; PersistentQueue implements IPersistentList (list? is true) but not ISeq
-      ;; and does not round-trip as EDN. Allow finite realized seqs produced by
-      ;; variadic args (ArraySeq), (seq vec) (ChunkedSeq), and cons (Cons),
-      ;; while still rejecting LazySeq and potentially infinite seqs.
-      (or (vector? value)
-          (set? value)
-          (and (list? value) (seq? value))
-          (contains? portable-seq-classes (class value)))
-      (run! (fn [[i v]] (visit (conj path i) v)) (map-indexed vector value))
-      :else (throw (ex-info (str "Non-portable MRTR capture " capture " at " (pr-str path)
-                                 "; construct it after suspension, use process-local storage, or set :check-portable? false")
-                            {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
-                             :capture capture :path path :class (class value)})))))
+    :else
+    {:rpath () :class (class value)}))
 
 (defn- check-portable-captures! [id captures]
   (let [n (count captures)]
     (loop [i 0]
       (when (< i n)
-        (let [v (nth captures i)]
-          (when-not (portable-value? v)
-            (let [names (get-in @registry [:captures id])
-                  capture (if (and names (< i (count names)))
-                            (nth names i)
-                            (symbol (str "capture-" i)))]
-              (portable-value! capture [] v))))
+        (when-let [{:keys [rpath record?] cls :class} (find-non-portable (nth captures i))]
+          (let [names (get-in @registry [:captures id])
+                capture (if (and names (< i (count names)))
+                          (nth names i)
+                          (symbol (str "capture-" i)))
+                path (vec rpath)]
+            (throw (ex-info (if record?
+                              "Records are not portable MRTR captures"
+                              (str "Non-portable MRTR capture " capture " at " (pr-str path)
+                                   "; construct it after suspension, use process-local storage, or set :check-portable? false"))
+                            {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
+                             :capture capture :path path :class cls}))))
         (recur (unchecked-inc i))))))
 
 (defn- string-map [m]
@@ -206,41 +192,30 @@
                input-keys)
        (= (count input-keys) (count (set (map second input-keys))))))
 
-(def ^:dynamic *current-request*
-  "Dynamic var bound to the active round's core/Request during an MRTR
-   handler invocation. Prefer `mrtr/current-request` and `mrtr/with-request`."
-  nil)
-
-(defn current-request
-  "Returns the active round's core/Request inside an MRTR handler invocation.
-   Throws ex-info with :type :org.clojars.roklenarcic.mcp-server.mrtr/no-current-request
-   when called outside an active invocation (or on a thread without binding conveyance)."
-  []
-  (or *current-request*
-      (throw (ex-info "mrtr/current-request is only available during an MRTR handler invocation"
-                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/no-current-request}))))
-
 (defn- finish
   "Runs pending steps and encodes a suspension into a provider token. A
    CompletableFuture result is finished when it completes; its value may itself
    be a pending step or another future."
   [request provider state-binding check-portable? result]
-  (let [result (run-steps result)]
+  (let [result (run-steps request result)]
     (cond
       (instance? CompletableFuture result)
       (.thenCompose ^CompletableFuture result
-                    (reify Function
-                      (apply [_ value]
-                        (binding [*current-request* request]
-                          (let [r (finish request provider state-binding check-portable? value)]
-                            (if (instance? CompletableFuture r) r (CompletableFuture/completedFuture r)))))))
+                    (util/bound-function
+                     (fn [value]
+                       (let [r (finish request provider state-binding check-portable? value)]
+                         (if (instance? CompletableFuture r) r (CompletableFuture/completedFuture r))))))
 
       (and (c/input-required? result) (instance? Continuation (:request-state result)))
-      (let [{:keys [id captures input-keys]} (:request-state result)]
-        (when check-portable?
-          (check-portable-captures! id captures))
-        (assoc result :request-state
-               (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys})))
+      ;; A rejected suspension must not occupy a KV slot until expiry.
+      (or (when (legacy/legacy-exchange? request)
+            (c/internal-error "input-required is only supported under MCP 2026-07-28"))
+          (input-required/validation-error (:capabilities (c/client-spec request)) result)
+          (let [{:keys [id captures input-keys]} (:request-state result)]
+            (when check-portable?
+              (check-portable-captures! id captures))
+            (assoc result :request-state
+                   (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys}))))
 
       :else result)))
 
@@ -273,47 +248,34 @@
                  [(if keyword-key? (keyword k) k) (get by-name k)]))
           input-keys)))
 
-(defn- resume-continuation [provider state-binding token responses]
+(defn- resume-continuation [request provider state-binding token responses]
   (let [descriptor (state/recall-state provider state-binding token)
         [id captures input-keys] (extract-continuation! descriptor)]
-    (invoke-entry id captures (decode-answers responses input-keys))))
+    (invoke-entry request id captures (decode-answers responses input-keys))))
 
-(defn- run-mrtr-1 [f provider additional-binding check-portable? request arg responses]
-  (let [operation (require-operation! request)
-        token (c/request-state request)]
-    (binding [*current-request* request]
-      (let [state-binding {:operation operation
-                           :additional (when additional-binding (additional-binding request arg))}
+(defn- run-mrtr
+  [f provider additional-binding check-portable? request single-arg? arg-or-args]
+  (let [responses (c/input-responses request)]
+    (if-not (or (nil? responses) (map? responses))
+      (c/invalid-params "inputResponses must be an object or null")
+      (let [operation (require-operation! request)
+            token (c/request-state request)
+            invoke (fn [handler]
+                     (if single-arg?
+                       (handler request arg-or-args)
+                       (apply handler request arg-or-args)))
+            state-binding {:operation operation
+                           :additional (when additional-binding (invoke additional-binding))}
             result (if (nil? token)
-                     (f arg)
-                     (resume-continuation provider state-binding token responses))]
-        (finish request provider state-binding check-portable? result)))))
-
-(defn- run-mrtr-n [f provider additional-binding check-portable? request args responses]
-  (let [operation (require-operation! request)
-        token (c/request-state request)]
-    (binding [*current-request* request]
-      (let [state-binding {:operation operation
-                           :additional (when additional-binding (apply additional-binding request args))}
-            result (if (nil? token)
-                     (apply f args)
-                     (resume-continuation provider state-binding token responses))]
+                     (invoke f)
+                     (resume-continuation request provider state-binding token responses))]
         (finish request provider state-binding check-portable? result)))))
 
 (defn make-handler [f provider additional-binding check-portable?]
   (fn
     ([request]
-     (let [responses (c/input-responses request)]
-       (if (or (nil? responses) (map? responses))
-         (run-mrtr-n f provider additional-binding check-portable? request nil responses)
-         (c/invalid-params "inputResponses must be an object or null"))))
+     (run-mrtr f provider additional-binding check-portable? request false nil))
     ([request arg]
-     (let [responses (c/input-responses request)]
-       (if (or (nil? responses) (map? responses))
-         (run-mrtr-1 f provider additional-binding check-portable? request arg responses)
-         (c/invalid-params "inputResponses must be an object or null"))))
+     (run-mrtr f provider additional-binding check-portable? request true arg))
     ([request arg1 arg2 & more]
-     (let [responses (c/input-responses request)]
-       (if (or (nil? responses) (map? responses))
-         (run-mrtr-n f provider additional-binding check-portable? request (list* arg1 arg2 more) responses)
-         (c/invalid-params "inputResponses must be an object or null"))))))
+     (run-mrtr f provider additional-binding check-portable? request false (list* arg1 arg2 more)))))

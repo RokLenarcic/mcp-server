@@ -7,25 +7,20 @@
    namespace does not close them. When `run` returns the caller can close
    the streams (or reuse them for another session).
 
-   `run` mutates the supplied session atom by assoc-ing `::mcp/send-to-client`
-   and installing a change-watcher. Both are removed when `run` returns. If
-   you want to preserve the original atom value across multiple `run`
-   invocations, pass a fresh copy:
-
-     (run (atom @session-template) is os opts)"
+   Each run owns its sender, cancellation tracker and legacy protocol state.
+   The server and its definition can be shared by multiple concurrent runs."
   (:require [clojure.java.io :as io]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
-            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply pcatch]])
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream OutputStream)
            (java.nio.channels ClosedByInterruptException)
            (java.util.concurrent CompletableFuture Phaser)))
@@ -46,25 +41,10 @@
   (when (or (= :request item-type) (= :pre-parse item-type))
     (rpc/internal-error-response id)))
 
-(defn- unsupported-modern-version? [session-map version]
-  (and (some? version)
-       (not (and (era/modern-versions version)
-                 (era/version-enabled? session-map version)))))
-
-(defn- protocol-error [session-map modern method params]
-  (let [version (era/meta-get (:_meta params) era/meta-protocol-version)]
-    (cond
-      (and modern (unsupported-modern-version? session-map version))
-      (c/unsupported-protocol-version (era/enabled-versions session-map) version)
-
-      (and (not modern) (not= "initialize" method) (not (era/legacy-enabled? session-map)))
-      (c/invalid-request "Legacy protocol versions are disabled"
-                         {:supported (era/enabled-versions session-map)}))))
-
-(defn- dispatch-parsed [session parsed table tracker]
+(defn- dispatch-parsed [target parsed table tracker metadata]
   (let [{:keys [item-type method id]} parsed
         dispatch (fn [req-meta]
-                   (pcatch (rpc/handle-parsed parsed table session req-meta)
+                   (pcatch (rpc/handle-parsed parsed table target (merge metadata req-meta))
                            recover-process-error item-type id))]
     (cond
       (and (= :request item-type) (not= "initialize" method) tracker)
@@ -76,32 +56,46 @@
       :else
       (dispatch nil))))
 
-(defn- process-parsed [session session-map parsed tracker]
-  (let [{:keys [item-type method id params]} parsed
-        modern (modern? session-map parsed)
-        error (protocol-error session-map modern method params)]
+(defn- process-parsed [connection definition parsed tracker]
+  (let [{:keys [item-type id]} parsed
+        state @connection
+        modern (modern? state parsed)
+        error (era/protocol-version-error definition modern parsed)]
     (if (and error (not= :error item-type))
       (when (= :request item-type) (rpc/make-response error id))
-      (dispatch-parsed session parsed (rpc/dispatch-for (:dispatch session-map) modern) tracker))))
+      (dispatch-parsed (if modern (::mcp/server state) connection)
+                       parsed (rpc/dispatch-for (:dispatch definition) modern) tracker
+                       (cond-> (::transport-meta state)
+                         modern (assoc ::mcp/stream-connection connection))))))
+
+(defn connection
+  "Creates a connection for low-level `process` calls. Reuse it for the
+   lifetime of one stream pair. `run` manages this automatically."
+  ([server] (connection server nil {}))
+  ([server send! opts]
+   (util/check-unknown-keys! opts #{:transport-meta} "stream" true)
+   (runtime/new-session server
+                        {::mcp/send-to-client send!
+                         ::transport-meta (:transport-meta opts)})))
 
 (defn process
   "Processes a single JSON-RPC message string.
 
    Parameters:
-   - session: the session atom containing server state and configuration
+   - conn: the connection created by `connection`
    - str-msg: the JSON-RPC message string to process
    - tracker: (optional) cancellation tracker from `server.cancel/make-tracker`
 
    Returns a JSON-RPC response object or CompletableFuture, or nil for notifications."
-  ([session str-msg] (process session str-msg nil))
-  ([session str-msg tracker]
+  ([conn str-msg] (process conn str-msg nil))
+  ([conn str-msg tracker]
    (try
-     (let [{:keys [serde] :as session-map} @session
+     (let [{:keys [serde] :as definition} (runtime/definition conn)
            parsed (rpc/parse-string str-msg serde)
            {:keys [item-type id]} parsed]
        (log/trace "Processing message of length:" (count str-msg))
        (try
-         (process-parsed session session-map parsed tracker)
+         (process-parsed conn definition parsed tracker)
          (catch Exception e (recover-process-error e item-type id))))
      (catch Exception e (recover-process-error e :pre-parse nil)))))
 
@@ -124,13 +118,9 @@
           (.flush))
         nil))))
 
-(defn- make-line-reader [^InputStream is]
-  (let [^BufferedReader reader (io/reader is :encoding "UTF-8")]
-    #(.readLine reader)))
-
-(defn- write-response! [response session-atom write-string-fn]
+(defn- write-response! [response server write-string-fn]
   (when-let [json-response (when response
-                             (serialize-stdio-response (mcp/serde @session-atom) response))]
+                             (serialize-stdio-response (mcp/serde @server) response))]
     (log/trace "Sending response of length:" (count json-response))
     (write-string-fn json-response)))
 
@@ -140,28 +130,26 @@
     ;; is incremented before the future can complete and decrement it.
     (.register phaser)
     (.whenComplete ^CompletableFuture write-fut
-                   (reify java.util.function.BiConsumer
-                     (accept [_ _ err]
-                       (when err
-                         (log/error (rpc/unwrap-exception err) "Failed to write async response to stream"))
-                       (.arriveAndDeregister phaser))))))
+                   (fn [_ err]
+                     (when err
+                       (log/error (rpc/unwrap-exception err) "Failed to write async response to stream"))
+                     (.arriveAndDeregister phaser)))))
 
-(defn- read-loop! [{:keys [session-atom read-line! write-string-fn timeout-ms phaser tracker]}]
+(defn- read-loop! [{:keys [conn server read-line! write-string-fn phaser tracker]}]
   (loop []
     (if-let [msg (read-line!)]
-      (do (l.rpc/cleanup-requests timeout-ms)
-          (track-async-write! phaser
-                              (papply (process session-atom msg tracker)
-                                      write-response! session-atom write-string-fn))
+      (do (track-async-write! phaser
+                              (papply (process conn msg tracker)
+                                      write-response! server write-string-fn))
           (recur))
       (log/info "EOF reached, stopping server"))))
 
-(defn- close-session-subscriptions! [session-atom]
-  ;; Prevent queued listen handlers from opening after close-all and end
-  ;; open subscriptions/listen streams so they don't hold up the drain.
-  (if-let [registry (::mcp/subscriptions @session-atom)]
-    (h.subscriptions/close-all registry #(swap! session-atom dissoc ::mcp/send-to-client))
-    (swap! session-atom dissoc ::mcp/send-to-client)))
+(defn close-connection!
+  "Detaches one stream's sender, subscriptions and pending client requests."
+  [conn]
+  (runtime/disconnect! conn)
+  (h.subscriptions/close-stream! (:subscriptions (runtime/server conn)) conn)
+  (l.rpc/fail-session-requests! conn "Stream server stopped"))
 
 (defn- await-drain! [^Phaser phaser tracker]
   ;; Release the sentinel party. If all write futures have already
@@ -173,24 +161,19 @@
     (.awaitAdvanceInterruptibly phaser 0)
     (catch InterruptedException _
       (log/info "Stream server drain interrupted, cancelling remaining in-flight requests")
-      (cancel/cancel-all! tracker "Stream server stopped")
       (.interrupt (Thread/currentThread)))
     (finally
       (cancel/cancel-all! tracker "Stream server stopped"))))
 
-(defn- shutdown-stream-server! [{:keys [session-atom phaser tracker had-timeout? prev-timeout]}]
-  (remove-watch session-atom ::watcher)
-  (close-session-subscriptions! session-atom)
-  (l.rpc/fail-session-requests! session-atom "Stream server stopped")
-  (swap! session-atom (if had-timeout?
-                        #(assoc % ::mcp/timeout-ms prev-timeout)
-                        #(dissoc % ::mcp/timeout-ms)))
+(defn- shutdown-stream-server! [{:keys [conn phaser tracker]}]
+  (close-connection! conn)
   (await-drain! phaser tracker))
 
-(defn- make-run-context [session-atom ^InputStream is ^OutputStream os opts]
-  (let [opts (or opts {})
-        timeout-ms (http-util/validate-ms :client-req-timeout-ms (get opts :client-req-timeout-ms 120000) 1)
-        session-map @session-atom]
+(defn- make-run-context [server ^InputStream is ^OutputStream os opts]
+  (let [conn (connection server nil opts)
+        ^BufferedReader reader (io/reader is :encoding "UTF-8")
+        send! (make-line-writer os)]
+    (swap! conn assoc ::mcp/send-to-client send!)
     ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
     ;; loop itself. Each async write future adds a party via .register before
     ;; it is submitted, and removes it via .arriveAndDeregister in its
@@ -198,12 +181,10 @@
     ;; throws). Phase 0 cannot advance until every registered party has
     ;; arrived, which means the sentinel party prevents premature completion
     ;; even if all in-flight write futures finish before the loop exits.
-    {:session-atom session-atom
-     :read-line! (make-line-reader is)
-     :write-string-fn (make-line-writer os)
-     :timeout-ms timeout-ms
-     :had-timeout? (contains? session-map ::mcp/timeout-ms)
-     :prev-timeout (::mcp/timeout-ms session-map)
+    {:server server
+     :conn conn
+     :read-line! #(.readLine reader)
+     :write-string-fn send!
      :phaser (Phaser. 1)
      :tracker (cancel/make-tracker)}))
 
@@ -212,15 +193,12 @@
    JSON-RPC messages. Intended for trusted local stdio pipes; use HTTP or
    WebSocket transports for remote or untrusted peers (lines are unbounded).
 
-   Mutates `session-atom` by assoc-ing `::mcp/send-to-client` and
-   installing a change-watcher. Both are removed when `run` returns.
-
    Parameters:
-   - server-context: atom containing the server context (from `server/create-server`)
+   - server: shared server from `server/create-server`
    - is: InputStream to read JSON-RPC messages from
    - os: OutputStream to write JSON-RPC responses to
    - opts: (optional) options map containing:
-      - :client-req-timeout-ms: timeout in milliseconds for client requests (default 120000; nil disables)
+      - :transport-meta: map available via core/transport-meta on every message
 
    The server will continue running until:
    - The input stream is closed (EOF reached)
@@ -232,15 +210,12 @@
    not closed; the caller owns their lifecycle.
 
    The function blocks until the server stops."
-  ([session-atom ^InputStream is ^OutputStream os]
-   (run session-atom is os {}))
-  ([session-atom ^InputStream is ^OutputStream os opts]
-   (let [{:keys [write-string-fn timeout-ms] :as ctx}
-         (make-run-context session-atom is os opts)]
-     (swap! session-atom assoc ::mcp/send-to-client write-string-fn ::mcp/timeout-ms timeout-ms)
-     (add-watch session-atom ::watcher l.client/change-watcher)
-     (lazy/start-warmup! session-atom)
-     (log/debug "Starting MCP server main loop with timeout:" timeout-ms "ms")
+  ([server ^InputStream is ^OutputStream os]
+   (run server is os {}))
+  ([server ^InputStream is ^OutputStream os opts]
+   (let [ctx (make-run-context server is os opts)]
+     (lazy/start-warmup! server)
+     (log/debug "Starting MCP server main loop")
      (try
        (read-loop! ctx)
        (catch InterruptedException _

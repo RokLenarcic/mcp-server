@@ -24,23 +24,18 @@
           -1)))))
 
 (defn- paginate-vec [v sort-key cursor ^long page-size]
-  (let [n (long (count v))]
-    (if (nil? cursor)
-      (if (<= n page-size)
-        {:items v :nextCursor nil}
-        {:items (subvec v 0 page-size)
-         :nextCursor (get (nth v (dec page-size)) sort-key)})
-      (let [idx (lower-bound v sort-key cursor)]
-        (if (neg? idx)
-          (c/invalid-params "Invalid cursor")
-          (let [start (inc idx)]
-            (if (>= start n)
-              {:items [] :nextCursor nil}
-              (let [remaining (- n start)
-                    end (if (<= remaining page-size) n (+ start page-size))]
-                {:items (subvec v start end)
-                 :nextCursor (when (< end n)
-                               (get (nth v (dec end)) sort-key))}))))))))
+  (let [n (long (count v))
+        start (if (nil? cursor)
+                0
+                (let [idx (lower-bound v sort-key cursor)]
+                  (if (neg? idx) -1 (inc idx))))]
+    (cond
+      (neg? start) (c/invalid-params "Invalid cursor")
+      (>= start n) {:items [] :nextCursor nil}
+      :else (let [end (if (<= (- n start) page-size) n (+ start page-size))]
+              {:items (if (and (zero? start) (== end n)) v (subvec v start end))
+               :nextCursor (when (< end n)
+                             (get (nth v (dec end)) sort-key))}))))
 
 (defn- take-page [coll sort-key ^long page-size]
   (if (== page-size Long/MAX_VALUE)

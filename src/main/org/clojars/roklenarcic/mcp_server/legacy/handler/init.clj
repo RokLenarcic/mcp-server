@@ -4,13 +4,12 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]]))
 
 (def server-protocol-version era/latest-legacy-version)
 
 (def allowed-protocol-versions era/legacy-versions)
-
-(def ->capabilities discover/->capabilities)
 
 (defn- valid-client-info? [client-info]
   (and (map? client-info)
@@ -18,7 +17,7 @@
        (string? (get-key client-info :version))))
 
 (defn initialize-handler [rpc-session _req-meta {:keys [protocolVersion capabilities clientInfo]}]
-  (let [{:keys [server-info handlers] :as sess} @rpc-session
+  (let [{:keys [server-info handlers] :as sess} (runtime/definition rpc-session)
         enabled (era/enabled-versions sess)
         enabled-legacy (filterv allowed-protocol-versions enabled)]
     (cond
@@ -46,25 +45,19 @@
                                 (era/version-enabled? sess protocolVersion))
                          protocolVersion
                          (first enabled-legacy))
-            [old _] (swap-vals! rpc-session
-                                (fn [s]
-                                  (if (some? (::mcp/initialized? s))
-                                    s
-                                    (assoc s
-                                           ::mcp/initialized? false
-                                           ::mcp/client-capabilities capabilities
-                                           ::mcp/client-info clientInfo
-                                           ::mcp/protocol-version negotiated))))]
-        (if (some? (::mcp/initialized? old))
+            initialized? (runtime/initialize! rpc-session
+                                              {::mcp/client-capabilities capabilities
+                                               ::mcp/client-info clientInfo
+                                               ::mcp/protocol-version negotiated})]
+        (if-not initialized?
           (c/invalid-params "Session is initialized already")
           (?assoc {:protocolVersion negotiated
                    :serverInfo (discover/->server-info server-info)
-                   :capabilities (->capabilities server-info handlers)}
+                   :capabilities (discover/->capabilities server-info handlers)}
                   :instructions (:instructions server-info)))))))
 
 (defn init-notify-handler [rpc-session _ _]
-  (swap! rpc-session update ::mcp/initialized? #(if (false? %) true %))
-  nil)
+  (runtime/initialized! rpc-session))
 
 (defn add-init-handlers [m]
   (assoc m

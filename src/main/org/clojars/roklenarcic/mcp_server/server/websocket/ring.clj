@@ -10,6 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws-conn]
+            [org.clojars.roklenarcic.mcp-server.util :as util]
             [ring.websocket :as ws]
             [ring.websocket.protocols :as wsp])
   (:import (java.nio ByteBuffer CharBuffer)
@@ -34,16 +35,11 @@
     (reify wsp/Listener
       (on-open [_ socket]
         (let [async? (satisfies? wsp/AsyncSocket socket)
-              transport (cond-> {:ping-fn #(ws/ping socket)
-                                 :close-fn (fn [code reason]
-                                             (ws/close socket (int code) (close-reason reason)))
-                                 :transport-meta transport-meta}
-                          async? (assoc :send-async-fn
-                                        (fn [text succeed fail]
-                                          (ws/send socket text succeed fail)))
-                          (not async?) (assoc :send-fn
-                                              (fn [text]
-                                                (ws/send socket text))))]
+              transport (assoc {:ping-fn #(ws/ping socket)
+                                :close-fn #(ws/close socket (int %1) (close-reason %2))
+                                :transport-meta transport-meta}
+                               (if async? :send-async-fn :send-fn)
+                               (if async? #(ws/send socket %1 %2 %3) #(ws/send socket %)))]
           (reset! conn (ws-conn/connect session-template transport ws-opts))))
       (on-message [_ _ message]
         (when-let [c @conn]
@@ -81,7 +77,7 @@
   "Creates a Ring 1.11+ WebSocket handler backed by `server.websocket`.
 
    Parameters:
-   - server: mutable server context atom from `server/create-server`
+   - server: shared server from `server/create-server`
    - opts: option map supporting all `server.websocket/connect` options plus:
      - :allowed-hosts        collection of allowed Host hostnames (403 on mismatch; nil disables)
      - :allowed-origins      collection of allowed Origin header values (403 on mismatch; nil disables).
@@ -95,16 +91,15 @@
   ([session-template] (ring-handler session-template {}))
   ([session-template {:keys [allowed-hosts allowed-origins subprotocols require-subprotocol?] :as opts}]
    (log/debug "Creating Ring WebSocket handler for MCP")
-   (when-not (or (nil? require-subprotocol?) (boolean? require-subprotocol?))
-     (throw (ex-info ":require-subprotocol? must be a boolean or nil" {:require-subprotocol? require-subprotocol?})))
-   (let [ws-opts (ws-conn/validate-opts opts)
+   (util/check-boolean! :require-subprotocol? require-subprotocol? true)
+   (let [ws-opts (ws-conn/validate-opts
+                  (if (map? opts)
+                    (dissoc opts :allowed-hosts :allowed-origins :subprotocols :require-subprotocol?)
+                    opts))
          allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
-         supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))]
+         supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))
+         upgrade #(handle-upgrade % session-template allowed-request? supported require-subprotocol? ws-opts)]
      (lazy/start-warmup! session-template)
      (fn
-       ([req]
-        (handle-upgrade req session-template allowed-request? supported require-subprotocol? ws-opts))
-       ([req respond raise]
-        (http-util/respond-async
-         #(handle-upgrade req session-template allowed-request? supported require-subprotocol? ws-opts)
-         respond raise))))))
+       ([req] (upgrade req))
+       ([req respond raise] (http-util/respond-async #(upgrade req) respond raise))))))

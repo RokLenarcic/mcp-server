@@ -12,21 +12,23 @@
    (omit-nils {:type "string" :description description :format format :enum enum
                :pattern pattern :minLength min-length :maxLength max-length})))
 
+(defn- numeric-schema
+  [type description minimum maximum exclusive-minimum exclusive-maximum multiple-of]
+  (omit-nils {:description description :minimum minimum :maximum maximum
+              :exclusiveMinimum exclusive-minimum :exclusiveMaximum exclusive-maximum
+              :multipleOf multiple-of :type type}))
+
 (defn num-schema
   "Creates a number JSON Schema with optional inclusive or exclusive bounds and multipleOf."
-  ([description] (num-schema description nil nil nil nil nil))
+  ([description] (numeric-schema "number" description nil nil nil nil nil))
   ([description minimum maximum exclusive-minimum exclusive-maximum multiple-of]
-   (omit-nils {:description description :minimum minimum :maximum maximum
-               :exclusiveMinimum exclusive-minimum :exclusiveMaximum exclusive-maximum
-               :multipleOf multiple-of :type "number"})))
+   (numeric-schema "number" description minimum maximum exclusive-minimum exclusive-maximum multiple-of)))
 
 (defn int-schema
   "Creates an integer JSON Schema with optional inclusive or exclusive bounds and multipleOf."
-  ([description] (int-schema description nil nil nil nil nil))
+  ([description] (numeric-schema "integer" description nil nil nil nil nil))
   ([description minimum maximum exclusive-minimum exclusive-maximum multiple-of]
-   (omit-nils {:description description :minimum minimum :maximum maximum
-               :exclusiveMinimum exclusive-minimum :exclusiveMaximum exclusive-maximum
-               :multipleOf multiple-of :type "integer"})))
+   (numeric-schema "integer" description minimum maximum exclusive-minimum exclusive-maximum multiple-of)))
 
 (defn bool-schema
   "Creates a boolean JSON Schema with an optional description."

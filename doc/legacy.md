@@ -33,7 +33,7 @@ selections are rejected. When only `"2026-07-28"` is enabled,
 Register your tools, prompts, resources, and completions once. Every handler
 receives a unified `core/Request` (`org.clojars.roklenarcic.mcp-server.core`):
 
-- **Era-neutral operations (`core`):** `core/server`, `core/state`,
+- **Era-neutral operations (`core`):** `core/server`, `core/context`,
   `core/transport-meta`, `core/request-meta`, `core/client-spec`,
   `core/protocol-version`, `core/report-progress`, `core/cancelled-future`,
   `core/notification-sender`, and `core/log-msg` work identically in both eras.
@@ -41,27 +41,34 @@ receives a unified `core/Request` (`org.clojars.roklenarcic.mcp-server.core`):
   object also implements `legacy/LegacyExchange`
   (`org.clojars.roklenarcic.mcp-server.legacy`).
 
-Branch on `legacy/legacy-exchange?` only when a handler needs client input in
-both eras:
+Branch on `legacy/legacy-exchange?` when a handler needs client input in
+both eras. This version of the [forecast example](../examples/README.md#manual-retry-confirm_forecast)
+uses the same decision in both cases. An `"accept"` action means the user
+submitted the form; check the boolean answer too.
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.core :as core]
          '[org.clojars.roklenarcic.mcp-server.legacy :as legacy]
          '[org.clojars.roklenarcic.mcp-server.server :as server])
 
-(defn confirm-schema []
-  (server/obj-schema nil {:ok (server/bool-schema "Confirm")} ["ok"]))
+(def confirm-schema
+  (server/obj-schema nil {:confirmed (server/bool-schema "Confirm")} ["confirmed"]))
 
-(defn delete-files [request {:keys [paths]}]
-  (if (legacy/legacy-exchange? request)
-    ;; Legacy: server-to-client elicitation request
-    (some-> (legacy/elicitation request "Delete these files?" (confirm-schema))
-            (.thenApply (fn [{:keys [action]}]
-                          (if (= "accept" action) (do (delete! paths) "Deleted") "Cancelled"))))
-    ;; Modern: multi round-trip request (MRTR)
-    (if-let [{:keys [confirm]} (core/input-responses request)]
-      (if (= "accept" (:action confirm)) (do (delete! paths) "Deleted") "Cancelled")
-      (core/input-required {"confirm" (core/elicitation-input "Delete these files?" (confirm-schema))}))))
+(defn confirm-forecast [request {:keys [city]}]
+  (let [question (str "Show the forecast for " city "?")
+        finish (fn [{:keys [action content]}]
+                 (if (and (= "accept" action) (true? (:confirmed content)))
+                   (str "Mock forecast for " city ": sunny.")
+                   "Forecast cancelled."))]
+    (if (legacy/legacy-exchange? request)
+      ;; Legacy: the client replies to a server request.
+      (if-let [reply (legacy/elicitation request question confirm-schema)]
+        (.thenApply reply finish)
+        "Client does not support forms.")
+      ;; Modern: the client retries the original call with its answer.
+      (if-let [answers (core/input-responses request)]
+        (finish (:confirm answers))
+        (core/input-required {"confirm" (core/elicitation-input question confirm-schema)})))))
 ```
 
 Returning `core/input-required` from a legacy request produces a JSON-RPC
@@ -69,22 +76,45 @@ internal error — there is no legacy MRTR emulation.
 
 ## Legacy Server-to-Client RPC
 
-All functions below live in `org.clojars.roklenarcic.mcp-server.legacy` and
-return a `CompletableFuture` (or `nil` if the client did not advertise support
-for the capability).
+The client requests `list-roots`, `sampling`, `elicitation` and `elicitation-url`
+live in `org.clojars.roklenarcic.mcp-server.legacy` and return a `CompletableFuture`.
+If the client lacks the capability, `list-roots` returns a future containing
+`[]`; the other methods return `nil`.
+
+Each method accepts an optional final map with `:timeout` (positive integer
+**seconds**, or `nil` to disable) and `:progress-callback` (a function of one
+progress map). Omit `:timeout` to use the method's default:
+
+| Method | Default | What the client must return |
+|---|---:|---|
+| `list-roots` | 30 s | Available roots |
+| `sampling` | 300 s | Generated response, including any user review |
+| `elicitation` | 900 s | Submitted form, decline, or cancellation |
+| `elicitation-url` | 300 s | Decision to open the URL; browser interaction can finish later |
+
+The timeout applies to the whole request, even if the client reports progress.
+On expiry the future fails with `TimeoutException`, the server sends
+`notifications/cancelled` and ignores late replies.
 
 > [!WARNING]
 > On synchronous stdio (`server/start-server-on-streams`), **never deref**
 > `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or
 > `@(legacy/list-roots ...)` inside a handler: the stdio read loop is the only
 > thread reading the client's reply, so blocking it deadlocks until
-> `:client-req-timeout-ms`. Compose on the returned `CompletableFuture` with
+> the request times out (indefinitely with `:timeout nil`). Compose on the returned `CompletableFuture` with
 > `.thenApply` instead.
+
+On legacy HTTP, the exchange routes progress, notifications and client
+requests to its originating POST, even from an asynchronous callback.
+If that stream has closed, the sender tries the session's GET stream,
+then other open POSTs, then the queue.
 
 ### Listing Roots & Root Change Callbacks
 
 If the client advertises `roots.listChanged`, results from `legacy/list-roots`
-are cached until the client sends a roots-changed notification.
+are cached until the client sends a roots-changed notification. Concurrent
+callers share the same request but have independent timeouts. The server
+cancels the request only when the last caller stops waiting.
 
 ```clojure
 ;; Basic root listing
@@ -96,13 +126,15 @@ are cached until the client sends a roots-changed notification.
 
 ;; With progress callback
 (.thenApply (legacy/list-roots exchange
-                               (fn [progress]
-                                 (println "Root listing progress:" (:message progress))))
+                               {:timeout 10
+                                :progress-callback
+                                (fn [progress]
+                                  (println "Root listing progress:" (:message progress)))})
             (fn [roots]
               (println "Got" (count roots) "roots")))
 
 ;; Register callback for client roots changes
-(legacy/set-roots-changed-callback session (fn [exchange] ...))
+(legacy/set-roots-changed-callback server (fn [exchange] ...))
 ```
 
 ### Sampling
@@ -132,8 +164,10 @@ also work unchanged):
 ;; With progress callback
 (some-> (legacy/sampling exchange
                          sampling-req
-                         (fn [{:keys [message progress total]}]
-                           (println "Sampling progress:" message progress "/" total)))
+                         {:timeout 600
+                          :progress-callback
+                          (fn [{:keys [message progress total]}]
+                            (println "Sampling progress:" message progress "/" total))})
         (.thenApply (fn [sampling-result]
                       (println "Generation complete:" (:content sampling-result)))))
 ```
@@ -151,34 +185,43 @@ primitive properties):
             "Confirmation"
             {:confirm (server/bool-schema "Confirm deletion")
              :reason  (server/str-schema "Optional comment" nil)}
-            ["confirm"]))
+            ["confirm"])
+          {:timeout 120})
         (.thenApply (fn [{:keys [action content]}]
                       ;; action is "accept", "decline", or "cancel"
                       ;; content is the user's response map when action = "accept"
                       (case action
-                        "accept"  (do-the-deletion content)
+                        "accept"  (if (true? (:confirm content))
+                                    (do-the-deletion content)
+                                    (log-decline content))
                         "decline" (log-decline content)
                         "cancel"  (log-cancel)))))
 ```
 
-For out-of-band interactions (such as signing in at a URL), use
-`legacy/elicitation-url` and notify completion later with
-`legacy/notify-elicitation-complete`:
+For URL mode (`2025-11-25`), save the initiating session ID with the
+interaction in your application. The client accepting the URL and the user
+finishing in the browser are separate events:
 
 ```clojure
-(legacy/elicitation-url exchange
-                        "Connect your account to continue."
-                        "https://auth.example.com/connect"
-                        elicitation-id)
+;; In a handler, for a client supporting URL mode.
+(save-interaction! elicitation-id (legacy/session-id exchange))
+(legacy/elicitation-url exchange "Connect your account to continue."
+                        (connect-url elicitation-id) elicitation-id {:timeout 60})
 
-;; Later, once the user finishes in the browser
-(legacy/notify-elicitation-complete session elicitation-id)
+;; Later, after verifying the browser callback, consume the saved interaction.
+(when-let [id (take-interaction! elicitation-id)]
+  (when-let [exchange (legacy/session-exchange server id)]
+    (legacy/notify-elicitation-complete exchange elicitation-id)))
 ```
+
+`save-interaction!`, `connect-url` and `take-interaction!` are application
+functions. Keep the session ID on the server; use the separate interaction
+identifier to correlate the callback.
 
 ### Cancelling Server Requests to the Client
 
-Cancel an in-flight `legacy/list-roots`, `legacy/sampling`, or
-`legacy/elicitation` future with `(.cancel future true)`
+Cancel an in-flight `legacy/list-roots`, `legacy/sampling`, `legacy/elicitation`
+or `legacy/elicitation-url` future with `(.cancel future true)`
 (`mayInterruptIfRunning = true`) to send `notifications/cancelled` to the
 client automatically:
 
@@ -189,19 +232,23 @@ client automatically:
 
 ### Out-of-Band Legacy Exchanges
 
-To send legacy session-level messages (logging, roots, sampling, elicitation)
-from background code outside a handler, construct an exchange from the running
-stdio session atom or a live legacy HTTP client session atom via
-`legacy/exchange`:
+To contact a particular client after the handler returns, save
+`(legacy/session-id exchange)` and look it up on the same server. To reach
+all initialized clients, iterate over `(legacy/session-ids server)`:
 
 ```clojure
-(let [ex (legacy/exchange live-session)]
-  (legacy/list-roots ex))
+(doseq [id (legacy/session-ids server)]
+  (when-let [exchange (legacy/session-exchange server id)]
+    (legacy/list-roots exchange)))
 ```
 
-The HTTP server template does not identify a client. An out-of-band exchange
-has no inbound request params, progress token, or cancellation tracking. Inside
-handlers, always use the `request` argument passed to you.
+`legacy/session-exchange` returns `nil` for unknown, uninitialized or
+disconnected sessions. Each successful lookup creates a fresh exchange with
+the same client capabilities, session context, logging and notification
+channel. `core/transport-meta` returns `{}`, `core/report-progress` returns
+`false`, and `core/request-meta`, `core/cancelled-future`, `core/request-state`
+and `core/input-responses` return `nil`. Inside handlers use the supplied
+request to access request-specific data.
 
 ## Legacy HTTP Session Store
 
@@ -217,8 +264,8 @@ supply a custom `legacy-http/Sessions` implementation:
 (def sessions
   (legacy-http/memory-sessions-store
     {:max-sessions 50000        ; nil = unlimited; full store returns HTTP 503
-     :idle-timeout-ms 1800000   ; 30 minutes; nil = unlimited
-     :init-timeout-ms 30000     ; 30s for half-initialized sessions; nil = unlimited
+     :idle-timeout 1800         ; 30 minutes; nil = unlimited
+     :init-timeout 30           ; 30 seconds; nil = use only :idle-timeout
      :cleanup-interval-ms 1000}))
 
 (http/ring-handler server {:legacy-sessions sessions})
@@ -227,20 +274,25 @@ supply a custom `legacy-http/Sessions` implementation:
 (legacy-http/cleanup-sessions! sessions)
 ```
 
+- Between `initialize` and `notifications/initialized`, the shorter of
+  `:init-timeout` and `:idle-timeout` applies. Both measure inactivity in
+  seconds. Accessing a session resets its idle timer.
+- `:cleanup-interval-ms` sets the minimum time in milliseconds between automatic
+  sweeps when adding sessions. `nil` removes the throttle.
 - In-flight POST-SSE requests keep a session alive while passive GET-SSE
   streams expire on inactivity.
 - Use an **async (3-arity) Ring adapter** if legacy clients need live
   server-to-client messages over a long-lived GET-SSE stream. With a sync
   adapter, legacy clients must reconnect to drain queued messages.
 - Legacy HTTP Ring handler options:
-  - `:client-req-timeout-ms` — legacy server-to-client request timeout in ms (default: `120000`; `nil` disables).
+  - `:sse-retention` — maximum age of queued and replay events in seconds, checked on send and GET attachment (default: `120`; `nil` disables age-based eviction). Independent of client request timeouts.
   - `:sse-queue-capacity` — per-session buffer for server-to-client messages queued while no SSE stream is attached (default: `1024`).
   - `:sse-replay-capacity` — per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`).
 - Legacy POSTs require an `Accept` header allowing both `application/json` and
   `text/event-stream`; legacy GET streams require `text/event-stream`.
 
-See [Server Context, Application State & Legacy Sessions](session.md) for how
-legacy sessions clone the server template and `:state` maps.
+See [Servers, application context and sessions](session.md) for how
+`core/SessionScoped` requests access per-session data via `core/session-context`.
 
 ## Deprecated SEP-2577 Helpers & Unsupported Legacy Features
 

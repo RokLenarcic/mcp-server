@@ -154,8 +154,9 @@
          handle (AppHandle. sdk-app opening promise signal close)]
      (set! (.-onclose sdk-app)
            (fn []
+             ;; During startup, let connect's rejection preserve the handshake error.
              (when (:connected? (opening/snapshot opening))
-               (opening/stop! opening (abort-error)))))
+               @close)))
      (-> (js/Promise.resolve)
          (.then (fn []
                   (when-not (.-aborted signal)

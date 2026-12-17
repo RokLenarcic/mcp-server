@@ -3,15 +3,17 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
+            [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
-            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io IOException)
-           (java.util.concurrent CancellationException CompletableFuture ExecutionException TimeUnit)))
+           (java.util.concurrent CancellationException CompletableFuture ExecutionException TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -26,7 +28,7 @@
                                                 (when (= "notifications/tools/list_changed" method)
                                                   (throw (IOException. "Broken pipe")))))})
         handlers {:tools {"tool" {}} :prompts {"prompt" {}} :resource-templates {"template" {}}}]
-    (add-watch session ::list-changes client/change-watcher)
+    (add-watch session ::list-changes (notify/definition-watcher {:sessions {"client" session}}))
     (add-watch session ::observe (fn [_ _ _ new] (reset! observed (:handlers new))))
     (let [updated (swap! session assoc :handlers handlers)]
       (is (= {:updated handlers :observed handlers
@@ -50,7 +52,7 @@
                             :handlers (cond-> {} res (assoc :resources-provider res))
                             ::mcp/send-to-client (fn [msg]
                                                    (swap! sent conj (:method (ser/deserialize serde msg))))})]
-         (add-watch session ::list-changes client/change-watcher)
+         (add-watch session ::list-changes (notify/definition-watcher {:sessions {"client" session}}))
          (swap! session assoc-in [:handlers :resource-templates] {"t" {:name "t" :uriTemplate "file:///{x}"}})
          (= expected @sent))
     false []
@@ -87,12 +89,12 @@
                          ::mcp/client-info {:name "old-client" :version "1.0"}
                          ::mcp/client-capabilities {:roots {}}
                          ::mcp/protocol-version "2025-11-25"
-                         ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
+                         ::mcp/send-to-client identity})
           exchange (legacy/create-req-session session
                                               {:ring :req
                                                ::mcp/request-id 7
                                                ::mcp/exchange-fn identity
-                                               ::mcp/send-to-client identity}
+                                               ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))}
                                               {:_meta {"com.example/trace" "abc" :progressToken "p1"}
                                                :inputResponses {:k {:action "accept"}}
                                                :requestState "ignored"})
@@ -154,14 +156,74 @@
                 :original? (identical? cancelled fut)
                 :reason (.getNow fut ::missing)}))))))
 
+(deftest legacy-client-request-options-test
+  (let [session (atom {:serde serde
+                       ::mcp/client-capabilities {:roots {} :sampling {} :elicitation {:form {} :url {}}}
+                       ::mcp/send-to-client identity})
+        exchange (legacy/create-req-session session nil nil)
+        sample {:messages ["question"] :maxTokens 10}
+        timeouts (atom [])]
+    (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout _] (swap! timeouts conj timeout))]
+      (try
+        (legacy/list-roots exchange)
+        (legacy/sampling exchange sample)
+        (legacy/elicitation exchange "Name?" {})
+        (legacy/elicitation-url exchange "Connect" "https://example.com" "id")
+        (legacy/list-roots exchange {:timeout nil})
+        (legacy/sampling exchange sample {:timeout 7})
+        (legacy/elicitation exchange "Name?" {} {:timeout 10})
+        (legacy/elicitation-url exchange "Connect" "https://example.com" "id" {:timeout 12})
+        (is (= [30 300 900 300 nil 7 10 12] @timeouts))
+        (finally (l.rpc/fail-session-requests! session))))
+    (are [opts] (thrown? clojure.lang.ExceptionInfo (legacy/list-roots exchange opts))
+      {:timeout 0} {:timeout -1} {:timeout 0.5} {:timeout "10"} {:timeout false}
+      {:timeout-ms 10} {:progress-callback 1} identity)
+    (is (not (l.rpc/has-pending-requests? session)))))
+
+(deftest client-request-timeout-test
+  (let [sent (atom [])
+        session (atom {:serde serde ::mcp/client-capabilities {:elicitation {}}
+                       ::mcp/send-to-client #(swap! sent conj [(ser/deserialize serde %) test-in/*request-tag*])})
+        exchange (legacy/create-req-session session nil nil)
+        expire (atom nil)
+        fut (with-redefs [l.rpc/schedule-timeout! (fn [_ _ expire!] (reset! expire expire!))]
+              (binding [test-in/*request-tag* :original]
+                (legacy/elicitation exchange "Name?" {} {:timeout 1 :progress-callback identity})))
+        id (:id (ffirst @sent))
+        error (TimeoutException.)]
+    (@expire error)
+    (l.rpc/handle-client-response session nil {:id id :result {:action "accept"}})
+    (is (= {:cause error :pending? false :progress {} :cancelled? false
+            :notifications [[{:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId id}} :original]]}
+           {:cause (try (deref fut 1000 ::pending) (catch ExecutionException e (ex-cause e)))
+            :pending? (l.rpc/has-pending-requests? session)
+            :progress (::mcp/client-progress @session)
+            :cancelled? (.cancel fut true)
+            :notifications (rest @sent)}))))
+
 (deftest send-request-progress-and-cancel-propagation-test
+  (testing "progress and cancellation callbacks retain application bindings"
+    (let [seen (atom [])
+          session (atom {::mcp/initialized? true :serde serde
+                         ::mcp/send-to-client (fn [msg]
+                                                (swap! seen conj [(:method (ser/deserialize serde msg)) test-in/*request-tag*]))})
+          fut (binding [test-in/*request-tag* :original]
+                (client/do-sampling session nil {:messages []}
+                                    {:progress-callback (fn [_] (swap! seen conj [:progress test-in/*request-tag*]))}))
+          token (first (keys (::mcp/client-progress @session)))]
+      (binding [test-in/*request-tag* :other]
+        (client/handle-progress session nil {:progressToken token :progress 1})
+        (.cancel fut true))
+      (is (= [["sampling/createMessage" :original] [:progress :original] ["notifications/cancelled" :original]]
+             @seen))))
+
   (testing "cancelling send-request with a progress callback sends notifications/cancelled once and cleans up progress"
     (let [sent (atom [])
           session (atom {::mcp/initialized? true
                          :serde serde
                          ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
           progress-events (atom [])
-          fut (client/send-request session "sampling/createMessage" {} #(swap! progress-events conj %))
+          fut (client/do-sampling session nil {:messages []} {:progress-callback #(swap! progress-events conj %)})
           req (first @sent)
           token (get-in req [:params :_meta :progressToken])]
       (client/handle-progress session nil {:progressToken token :progress 1})
@@ -179,14 +241,14 @@
     (let [session (atom {:serde serde
                          ::mcp/send-to-client (fn [_] (throw (ex-info "transport down" {})))})]
       (is (thrown? clojure.lang.ExceptionInfo
-                   (client/send-request session "sampling/createMessage" {} identity)))
+                   (client/do-sampling session nil {:messages []} {:progress-callback identity})))
       (is (= {} (::mcp/client-progress @session)))))
 
   (testing "progress callbacks are isolated per session"
     (let [seen (atom [])
           session-a (atom {::mcp/initialized? true :serde serde ::mcp/send-to-client (fn [_])})
           session-b (atom {::mcp/initialized? true :serde serde ::mcp/send-to-client (fn [_])})
-          fut (client/send-request session-a "sampling/createMessage" {} #(swap! seen conj %))
+          fut (client/do-sampling session-a nil {:messages []} {:progress-callback #(swap! seen conj %)})
           token (first (keys (::mcp/client-progress @session-a)))]
       (try
         (client/handle-progress session-b nil {:progressToken token :progress 50})
@@ -199,7 +261,8 @@
       (let [attempt (atom 0)
             session (atom {::mcp/initialized? true
                            :serde serde
-                           ::mcp/client-capabilities {:roots {:listChanged true}}})]
+                           ::mcp/client-capabilities {:roots {:listChanged true}}})
+            ex (legacy/create-req-session session nil nil)]
         (swap! session assoc ::mcp/send-to-client
                (fn [msg]
                  (let [parsed (ser/deserialize serde msg)]
@@ -219,14 +282,14 @@
                           session nil {:id (:id parsed)
                                        :result {:roots [{:uri "file:///ok" :name "ok"}]}})))))))
         (case mode
-          :throw (is (thrown? clojure.lang.ExceptionInfo (client/list-roots session nil)))
-          :error (let [f1 (client/list-roots session nil)]
+          :throw (is (thrown? clojure.lang.ExceptionInfo (legacy/list-roots ex)))
+          :error (let [f1 (legacy/list-roots ex)]
                    (is (thrown? ExecutionException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS))))
-          :disconnect (let [f1 (client/list-roots session nil)]
+          :disconnect (let [f1 (legacy/list-roots ex)]
                         (l.rpc/fail-session-requests! session)
                         (is (thrown? ExecutionException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS)))))
         (is (not (contains? @session ::mcp/roots)) (str "mode " mode " should evict poisoned cache"))
-        (let [f2 (client/list-roots session nil)]
+        (let [f2 (legacy/list-roots ex)]
           (is (= [{:uri "file:///ok" :name "ok"}] (.get ^CompletableFuture f2 1 TimeUnit/SECONDS))))))))
 
 (deftest cached-list-roots-caller-cancellation-test
@@ -235,16 +298,43 @@
                        ::mcp/client-capabilities {:roots {:listChanged true}}
                        ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
         roots [{:uri "file:///ok" :name "ok"}]
-        ^CompletableFuture first-caller (client/list-roots session nil)
-        ^CompletableFuture second-caller (client/list-roots session nil)]
+        ex (legacy/create-req-session session nil nil)
+        ^CompletableFuture first-caller (legacy/list-roots ex)
+        ^CompletableFuture second-caller (legacy/list-roots ex)]
     (try
       (is (.cancel first-caller true))
       (is (thrown? CancellationException (.get first-caller 1 TimeUnit/SECONDS)))
       (l.rpc/handle-client-response session nil {:id (:id (first @sent)) :result {:roots roots}})
       (is (= {:second roots :later roots :methods ["roots/list"]}
              {:second (.get second-caller 1 TimeUnit/SECONDS)
-              :later (.get ^CompletableFuture (client/list-roots session nil) 1 TimeUnit/SECONDS)
+              :later (.get ^CompletableFuture (legacy/list-roots ex) 1 TimeUnit/SECONDS)
               :methods (mapv :method @sent)}))
+      (finally (l.rpc/fail-session-requests! session)))))
+
+(deftest cached-list-roots-independent-timeouts-test
+  (let [sent (atom [])
+        progress (atom [])
+        session (atom {:serde serde ::mcp/initialized? true
+                       ::mcp/client-capabilities {:roots {:listChanged true}}
+                       ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
+        ex (legacy/create-req-session session nil nil)
+        timers (atom {})
+        error (TimeoutException.)]
+    (try
+      (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout expire!] (swap! timers assoc timeout expire!))]
+        (let [first-call (legacy/list-roots ex {:timeout 1 :progress-callback (fn [_] (swap! progress conj :first))})
+              second-call (legacy/list-roots ex {:timeout 10 :progress-callback (fn [_] (swap! progress conj :second))})
+              id (:id (first @sent))
+              token (get-in (first @sent) [:params :_meta :progressToken])]
+          ((get @timers 1) error)
+          (client/handle-progress session nil {:progressToken token :progress 1})
+          (is (= [error true false ["roots/list"] [:second]]
+                 [(try (deref first-call 1000 ::pending) (catch ExecutionException e (ex-cause e)))
+                  (l.rpc/has-pending-requests? session) (.isDone second-call) (mapv :method @sent) @progress]))
+          ((get @timers 10) error)
+          (is (= [true false nil {:method "notifications/cancelled" :params {:requestId id}}]
+                 [(.isCompletedExceptionally second-call) (l.rpc/has-pending-requests? session)
+                  (::mcp/roots @session) (select-keys (second @sent) [:method :params])]))))
       (finally (l.rpc/fail-session-requests! session)))))
 
 (deftest list-roots-invalid-capabilities-test
@@ -252,7 +342,8 @@
                     session (atom {:serde serde
                                    ::mcp/client-capabilities caps
                                    ::mcp/send-to-client #(swap! sent conj %)})]
-                (= [[] []] [(.get ^CompletableFuture (client/list-roots session nil) 1 TimeUnit/SECONDS) @sent]))
+                (= [[] []] [(.get ^CompletableFuture (legacy/list-roots (legacy/create-req-session session nil nil))
+                                  1 TimeUnit/SECONDS) @sent]))
     nil
     "invalid"
     ["roots"]

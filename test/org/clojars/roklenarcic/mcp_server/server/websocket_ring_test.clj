@@ -10,7 +10,6 @@
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
             [org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
-            [ring.adapter.jetty :as jetty]
             [ring.websocket :as rws]
             [ring.websocket.protocols :as wsp])
   (:import (java.net URI)
@@ -20,11 +19,8 @@
 (def ^:private serde (charred/serde {}))
 
 (defn- modern-meta
-  ([] (modern-meta {}))
-  ([extra]
-   (merge {era/meta-protocol-version era/latest-modern-version
-           era/meta-client-capabilities {}}
-          extra)))
+  ([] (test-in/modern-meta))
+  ([extra] (test-in/modern-meta {} extra)))
 
 (defn- make-template []
   (let [ctx (server/create-server {:server-info (server/server-info "Ring WS" "1.0" :logging :debug)
@@ -87,6 +83,12 @@
 
 (deftest ring-handler-validates-options-at-creation-test
   (let [ctx (make-template)]
+    (are [k call] (= {:unknown [k]}
+                     (try call (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      :allowed-origin (ws-ring/ring-handler ctx {:allowed-origin []})
+      :allowed-host (ws-ring/ring-handler ctx {:allowed-host ["localhost"]})
+      :max-inflight (ws-ring/ring-handler ctx {:allowed-hosts ["localhost"] :max-inflight 1})
+      :allowed-hosts (ws/validate-opts {:allowed-hosts ["localhost"]}))
     (are [opts] (= opts (try (ws-ring/ring-handler ctx opts)
                              (catch clojure.lang.ExceptionInfo e (ex-data e))))
       {:allowed-hosts [""]}
@@ -103,7 +105,7 @@
         emoji-does-not-fit (subs ascii-limit 0 120)]
     (are [reason expected] (= [ws/close-going-away expected]
                               (let [conns (ws/connections)
-                                    handler (ws-ring/ring-handler ctx {:connections conns :ping-interval-ms nil})
+                                    handler (ws-ring/ring-handler ctx {:connections conns :ping-interval nil})
                                     listener (::rws/listener (handler (upgrade-req)))
                                     sent (promise)]
                                 (with-redefs [rws/close (fn [_ code text] (deliver sent [code text]))]
@@ -185,63 +187,62 @@
                                                       :allowed-origins ["http://localhost"]
                                                       :inbound-executor in-exec
                                                       :outbound-executor out-exec
-                                                      :ping-interval-ms nil
-                                                      :connections conns}))
-        srv (jetty/run-jetty handler {:port 0 :join? false})]
+                                                      :ping-interval nil
+                                                      :connections conns}))]
     (try
-      (let [url (str "ws://localhost:" (test-in/local-port srv) "/mcp")]
-        (testing "modern tools/call with auth metadata, progress, and subscriptions/listen over real Jetty WebSocket"
-          (let [{:keys [send! recv! close!]} (ws-client-connect url {"Origin" "http://localhost" "X-User" "alice"})]
-            (send! {:jsonrpc "2.0" :id 1 :method "tools/call"
-                    :params {:name "greet" :arguments {:name "world"}
-                             :_meta (modern-meta {:progressToken "pt-1"})}})
-            (let [m1 (recv!)
-                  m2 (recv!)]
-              (send! {:jsonrpc "2.0" :id "sub-1" :method "subscriptions/listen"
-                      :params {:_meta (modern-meta)
-                               :notifications {:resourceSubscriptions ["file:///live"]}}})
-              (let [ack (recv!)]
-                (server/notify-resource-changed ctx "file:///live")
-                (let [upd (recv!)]
-                  (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId "sub-1"}})
-                  (close!)
-                  (is (= {:progress-method "notifications/progress"
-                          :tool-text "hello world (alice)"
-                          :ack-method "notifications/subscriptions/acknowledged"
-                          :upd-method "notifications/resources/updated"
-                          :upd-uri "file:///live"
-                          :upd-sub-id "sub-1"}
-                         {:progress-method (:method m1)
-                          :tool-text (get-in m2 [:result :content 0 :text])
-                          :ack-method (:method ack)
-                          :upd-method (:method upd)
-                          :upd-uri (get-in upd [:params :uri])
-                          :upd-sub-id (era/meta-get (get-in upd [:params :_meta]) era/meta-subscription-id)})))))))
+      (test-in/with-jetty [{:keys [port]} handler]
+        (let [url (str "ws://localhost:" port "/mcp")]
+          (testing "modern tools/call with auth metadata, progress, and subscriptions/listen over real Jetty WebSocket"
+            (let [{:keys [send! recv! close!]} (ws-client-connect url {"Origin" "http://localhost" "X-User" "alice"})]
+              (send! {:jsonrpc "2.0" :id 1 :method "tools/call"
+                      :params {:name "greet" :arguments {:name "world"}
+                               :_meta (modern-meta {:progressToken "pt-1"})}})
+              (let [m1 (recv!)
+                    m2 (recv!)]
+                (send! {:jsonrpc "2.0" :id "sub-1" :method "subscriptions/listen"
+                        :params {:_meta (modern-meta)
+                                 :notifications {:resourceSubscriptions ["file:///live"]}}})
+                (let [ack (recv!)]
+                  (server/notify-resource-changed ctx "file:///live")
+                  (let [upd (recv!)]
+                    (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId "sub-1"}})
+                    (close!)
+                    (is (= {:progress-method "notifications/progress"
+                            :tool-text "hello world (alice)"
+                            :ack-method "notifications/subscriptions/acknowledged"
+                            :upd-method "notifications/resources/updated"
+                            :upd-uri "file:///live"
+                            :upd-sub-id "sub-1"}
+                           {:progress-method (:method m1)
+                            :tool-text (get-in m2 [:result :content 0 :text])
+                            :ack-method (:method ack)
+                            :upd-method (:method upd)
+                            :upd-uri (get-in upd [:params :uri])
+                            :upd-sub-id (era/meta-get (get-in upd [:params :_meta]) era/meta-subscription-id)})))))))
 
-        (testing "legacy initialize + server-to-client roots/list + server close-all!"
-          (let [{:keys [send! recv! closed]} (ws-client-connect url {"Origin" "http://localhost"})]
-            (send! {:jsonrpc "2.0" :id 1 :method "initialize"
-                    :params {:protocolVersion era/latest-legacy-version
-                             :capabilities {:roots {}}
-                             :clientInfo {:name "ws-legacy" :version "1"}}})
-            (let [init-resp (recv!)]
-              (send! {:jsonrpc "2.0" :method "notifications/initialized"})
-              (send! {:jsonrpc "2.0" :id 2 :method "tools/call"
-                      :params {:name "greet" :arguments {:name "bob"}}})
-              (let [roots-req (recv!)]
-                (send! {:jsonrpc "2.0" :id (:id roots-req)
-                        :result {:roots [{:uri "file:///a"} {:uri "file:///b"}]}})
-                (let [tool-resp (recv!)]
-                  @(ws/close-all! conns)
-                  (is (= {:init-ver era/latest-legacy-version
-                          :roots-method "roots/list"
-                          :tool-text "legacy:bob:2"
-                          :close-code ws/close-going-away}
-                         {:init-ver (get-in init-resp [:result :protocolVersion])
-                          :roots-method (:method roots-req)
-                          :tool-text (get-in tool-resp [:result :content 0 :text])
-                          :close-code (first (deref closed 2000 [::timeout]))}))))))))
+          (testing "legacy initialize + server-to-client roots/list + server close-all!"
+            (let [{:keys [send! recv! closed]} (ws-client-connect url {"Origin" "http://localhost"})]
+              (send! {:jsonrpc "2.0" :id 1 :method "initialize"
+                      :params {:protocolVersion era/latest-legacy-version
+                               :capabilities {:roots {}}
+                               :clientInfo {:name "ws-legacy" :version "1"}}})
+              (let [init-resp (recv!)]
+                (send! {:jsonrpc "2.0" :method "notifications/initialized"})
+                (send! {:jsonrpc "2.0" :id 2 :method "tools/call"
+                        :params {:name "greet" :arguments {:name "bob"}}})
+                (let [roots-req (recv!)]
+                  (send! {:jsonrpc "2.0" :id (:id roots-req)
+                          :result {:roots [{:uri "file:///a"} {:uri "file:///b"}]}})
+                  (let [tool-resp (recv!)]
+                    @(ws/close-all! conns)
+                    (is (= {:init-ver era/latest-legacy-version
+                            :roots-method "roots/list"
+                            :tool-text "legacy:bob:2"
+                            :close-code ws/close-going-away}
+                           {:init-ver (get-in init-resp [:result :protocolVersion])
+                            :roots-method (:method roots-req)
+                            :tool-text (get-in tool-resp [:result :content 0 :text])
+                            :close-code (first (deref closed 2000 [::timeout]))})))))))))
       (finally
-        (.stop srv)
         (.shutdownNow in-exec)
         (.shutdownNow out-exec)))))

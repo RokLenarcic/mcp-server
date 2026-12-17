@@ -8,8 +8,11 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as logging]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
+            [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
-            [org.clojars.roklenarcic.mcp-server.server :as server]))
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]))
 
 ;; ---------------------------------------------------------------------------
 ;; loggable? predicate
@@ -28,90 +31,67 @@
       :warning :error
       :error   :critical))
 
-  (testing "message below the threshold is suppressed"
+  (testing "message below the threshold or unknown is suppressed"
     (are [threshold msg-level] (not (logging/loggable? threshold msg-level))
       :error   :debug
       :error   :info
       :error   :warning
       :warning :debug
-      :warning :info)))
+      :warning :info
+      :debug   :bogus
+      :debug   nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; do-log — client notification behaviour
 
-(defn- make-session
-  "Minimal session atom for logging tests."
-  [logging-level]
-  (atom {::mcp/logging-level logging-level
-         :serde              nil
-         ::mcp/send-to-client (fn [_])}))
+(defn- run-do-log
+  "Calls l.logging/do-log with send-notification captured and returns the sent vector."
+  [threshold level logger msg details]
+  (let [notifications (atom [])
+        session (atom (cond-> {::mcp/send-to-client (fn [_])}
+                        threshold (assoc ::mcp/logging-level threshold :serde nil)))]
+    (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
+                  (fn [_ _ method params] (swap! notifications conj {:method method :params params}))]
+      (l.logging/do-log session nil level logger msg details))
+    @notifications))
 
-(deftest do-log-no-threshold-test
-  (testing "nothing sent to client when logging-level is not configured"
-    (let [notifications (atom [])
-          session       (atom {::mcp/send-to-client (fn [_])})]
-      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
-                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-        (l.logging/do-log session :error "my-logger" "boom" nil))
-      (is (empty? @notifications)))))
+(deftest do-log-test
+  (are [threshold level logger msg details expected]
+       (= expected (run-do-log threshold level logger msg details))
+    nil      :error   "my-logger" "boom"             nil           []
+    :error   :debug   "my-logger" "verbose detail"   {:k 1}        []
+    :warning :warning "my-logger" "heads up"         nil
+    [{:method "notifications/message"
+      :params {:level "warning" :logger "my-logger" :data {:message "heads up" :details nil}}}]
+    :warning :error   "svc"       "something failed" {:detail "x"}
+    [{:method "notifications/message"
+      :params {:level "error" :logger "svc" :data {:message "something failed" :details {:detail "x"}}}}]))
 
-(deftest do-log-filtered-test
-  (testing "message below threshold is NOT forwarded"
-    (let [notifications (atom [])
-          session       (make-session :error)]
-      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
-                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-        (l.logging/do-log session :debug "my-logger" "verbose detail" {:k 1}))
-      (is (empty? @notifications))))
-
-  (testing "message at threshold IS forwarded"
-    (let [notifications (atom [])
-          session       (make-session :warning)]
-      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
-                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-        (l.logging/do-log session :warning "my-logger" "heads up" nil))
-      (is (= 1 (count @notifications)))))
-
-  (testing "message above threshold IS forwarded"
-    (let [notifications (atom [])
-          session       (make-session :warning)]
-      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
-                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-        (l.logging/do-log session :error "my-logger" "bad thing" {:detail "x"}))
-      (is (= 1 (count @notifications))))))
-
-(deftest do-log-notification-shape-test
-  (testing "notification carries actual message level, not the threshold"
-    (let [notifications (atom [])
-          session       (make-session :warning)]   ; threshold = :warning
-      (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
-                    (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-        ;; log at :error while threshold is :warning — level in notification must be "error"
-        (l.logging/do-log session :error "svc" "something failed" nil))
-      (is (match? [{:method "notifications/message"
-                    :params {:level  "error"
-                             :logger "svc"
-                             :data   {:message "something failed"}}}]
-                  @notifications)))))
+(deftest legacy-logging-reconfiguration-test
+  (let [info (server/server-info "test" "1" :logging :info)
+        serde (cheshire/serde {})
+        srv (server/create-server {:server-info info :serde serde})
+        sent (atom [])
+        session (runtime/new-session srv {::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})]
+    (l.logging/logging-set-level session nil {:level "debug"})
+    (l.logging/do-log session nil :debug nil "before" nil)
+    (server/configure! srv {:server-info (dissoc info :logging)})
+    (l.logging/do-log session nil :info nil "disabled" nil)
+    (server/configure! srv {:server-info info})
+    (l.logging/do-log session nil :debug nil "after" nil)
+    (is (= ["before" "after"] (mapv #(get-in % [:params :data :message]) @sent)))))
 
 ;; ---------------------------------------------------------------------------
 ;; logging/setLevel handler
 
 (deftest logging-set-level-test
-  (testing "valid level is stored in session"
-    (let [session (atom {})]
-      (l.logging/logging-set-level session nil {:level "warning"})
-      (is (= :warning (::mcp/logging-level @session)))))
-
-  (testing "valid level returns empty map"
-    (let [session (atom {})]
-      (is (= {} (l.logging/logging-set-level session nil {:level "debug"})))))
-
-  (testing "invalid level returns an error"
-    (let [session (atom {})
-          result  (l.logging/logging-set-level session nil {:level "LOUD"})]
-      (is (= (c/invalid-params "Unsupported logging level LOUD")
-             result)))))
+  (are [input expected]
+       (let [session (atom {})
+             result (l.logging/logging-set-level session nil {:level input})]
+         (= expected {:result result :level (::mcp/logging-level @session)}))
+    "warning" {:result {} :level :warning}
+    "debug"   {:result {} :level :debug}
+    "LOUD"    {:result (c/invalid-params "Unsupported logging level LOUD") :level nil}))
 
 (deftest message-params-test
   (is (= {:level "info" :data {:message "m" :details nil}}
@@ -154,11 +134,6 @@
              {:parsed (logging/parse-level unseen)
               :interned (find-keyword unseen)})))))
 
-(deftest unknown-level-not-loggable-test
-  (testing "unknown message levels are never forwarded, even at the lowest threshold"
-    (is (false? (logging/loggable? :debug :bogus)))
-    (is (false? (logging/loggable? :debug nil)))))
-
 (deftest log-locally-unknown-level-test
   (testing "a level without a tools.logging equivalent does not throw"
     (is (= :ok (try (logging/log-locally nil "logger" "msg" nil)
@@ -194,7 +169,7 @@
 (deftest modern-log-level-error-shape-test
   (testing "an invalid _meta log level is reported with the same data shape as other _meta errors"
     (is (= (c/invalid-params "Invalid io.modelcontextprotocol/logLevel value"
-                             {:invalid ["io.modelcontextprotocol/logLevel"]})
+                             {:invalidMeta ["io.modelcontextprotocol/logLevel"]})
            (modern-handler/validate-meta {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
                                           "io.modelcontextprotocol/clientCapabilities" {}
                                           "io.modelcontextprotocol/logLevel" "LOUD"}

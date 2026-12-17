@@ -58,12 +58,7 @@
 (defn- normalize-number ^Number [x]
   (cond
     (instance? BigInt x) (.toBigInteger ^BigInt x)
-    (instance? Double x) (if (Double/isFinite ^Double x)
-                           x
-                           (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
-    (instance? Float x) (if (Float/isFinite ^Float x)
-                          x
-                          (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
+    (or (instance? Double x) (instance? Float x)) (common/check-finite! x)
     (instance? Ratio x) (double x)
     :else x))
 
@@ -85,16 +80,14 @@
                        m))
                    props x)
         (JsonObject. props loc))
-      (or (sequential? x) (set? x))
+      (common/array-like? x)
       (let [elems (ArrayList.)]
         (loop [i 0, xs (seq x)]
           (when xs
             (.add elems (clj->json-value (first xs) (.plus ptr (str i))))
             (recur (inc i) (next xs))))
         (JsonArray. elems loc))
-      (.isArray (class x))
-      (clj->json-value (seq x) ptr)
-      :else (throw (ex-info (str "Unsupported JSON value: " (type x)) {:value x})))))
+      :else (common/unsupported-value! x))))
 
 (defn validator
   "Creates a SchemaValidator backed by com.github.erosb/json-sKema.

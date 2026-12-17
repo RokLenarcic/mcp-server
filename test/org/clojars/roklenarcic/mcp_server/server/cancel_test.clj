@@ -13,20 +13,23 @@
 
 (deftest request-cancellation-protocol-test
   (testing "nil implements Cancellation as an uncancellable no-op"
-    (let [ran (atom false)]
+    (let [ran (atom false)
+          pending (CompletableFuture.)]
       (cancel/on-cancel! nil #(reset! ran true))
       (is (= {:fut nil
               :cancel1 false
               :cancel2 false
               :finish true
               :hook-ran? false
-              :run-res :ok}
+              :run-res :ok
+              :async-result pending}
              {:fut (cancel/cancelled-future nil)
               :cancel1 (cancel/cancel! nil)
               :cancel2 (cancel/cancel! nil "reason")
               :finish (cancel/claim-finish! nil)
               :hook-ran? @ran
-              :run-res (cancel/run-cancellable nil (constantly :ok))}))))
+              :run-res (cancel/run-cancellable nil (constantly :ok))
+              :async-result (cancel/run-cancellable nil (constantly pending))}))))
 
   (testing "RequestCancellation runs on-cancel! hooks before completing future and releases references"
     (let [events (atom [])

@@ -5,59 +5,77 @@
 > specification (it is provided as a custom transport for environments where you
 > control both client and server). Its API and options may still change.
 
-WebSocket support serves both modern (`2026-07-28`) and legacy (`initialize`
-handshake) MCP messages over a single multiplexed connection. Each connection
-uses two bounded single-flight FIFO mailboxes (`mailbox.clj`)—one outbound
-(serializing writes, pulling conflated subscription notifications per listener
-for round-robin fairness, and coalescing keep-alive pings) and one inbound
-(bounding queued frames and isolating worker pools from flooding clients, with
-fast-path dispatch for `notifications/cancelled` and legacy client responses).
-
-Two layers are provided:
-
-- `org.clojars.roklenarcic.mcp-server.server.websocket` — container-agnostic
-  connection engine with no Ring/Jetty/Netty dependency (`ws/connect`,
-  `ws/connections`, `ws/close-all!`). Wire `:send-async-fn` (preferred,
-  non-blocking) or `:send-fn`, plus `:ping-fn` and `:close-fn`, for any
-  WebSocket server library.
-- `org.clojars.roklenarcic.mcp-server.server.websocket.ring` — Ring 1.11+
-  `ring.websocket` handler (`ws-ring/ring-handler`) supporting both 1-arity and
-  3-arity Ring conventions and non-blocking 4-arity `ring.websocket/send`.
-
-> [!WARNING]
-> **Set `:outbound-executor` when using Ring WebSockets with keep-alive enabled.**
-> Even when Ring sends text frames asynchronously, the Ring adapter sends
-> `ring.websocket/ping` synchronously. Keep-alive is enabled by default, and
-> with `:outbound-executor` left at its default of `nil`, pings run on one
-> scheduler thread shared by all WebSocket connections in the process. A blocked
-> ping can delay keep-alive pings and configured ping timeout checks for every
-> connection. Pass an outbound executor as shown below, or set
-> `:ping-interval-ms` to `nil` to disable keep-alive if you don't need it.
+WebSocket lets you run requests and subscriptions over a single connection.
+It supports both modern (`2026-07-28`) and legacy (`initialize` handshake)
+MCP messages.
 
 ## Ring Example (Jetty)
 
+To try this with the [Quick Start](../README.md#quick-start) server, add
+`ring/ring-jetty-adapter {:mvn/version "1.15.6"}` to `:deps` and start a REPL.
+This example uses Java 21+ virtual threads for inbound and outbound work.
+
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
+(require '[weather :refer [srv]]
+         '[org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
          '[org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
          '[ring.adapter.jetty :as jetty])
 
 (def conns (ws/connections))
+(def inbound (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor))
+(def outbound (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor))
 
 (def ws-handler
-  (ws-ring/ring-handler server
-                        {:allowed-hosts ["localhost"]
-                         :allowed-origins ["http://localhost:8080"]
-                         :inbound-executor (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
-                         :outbound-executor (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
+  (ws-ring/ring-handler srv
+                        {:allowed-hosts ["127.0.0.1"]
+                         :allowed-origins ["http://127.0.0.1:8080"]
+                         :inbound-executor inbound
+                         :outbound-executor outbound
                          :connections conns}))
 
-(def jetty-server (jetty/run-jetty ws-handler {:port 8080 :join? false}))
-
-;; On shutdown, close all active WebSocket connections with 1001 Going Away:
-@(ws/close-all! conns)
+(def jetty-server
+  (jetty/run-jetty ws-handler {:host "127.0.0.1" :port 8080 :join? false}))
 ```
 
+Connect to `ws://127.0.0.1:8080/` and send the [stdio example's JSON request](../examples/README.md#weather-over-stdio)
+as a single text message. When you're done, close the connections (status
+`1001` Going Away), stop Jetty, and shut down the executors:
+
+```clojure
+@(ws/close-all! conns)
+(.stop jetty-server)
+(.shutdown inbound)
+(.shutdown outbound)
+```
+
+> [!WARNING]
+> **Set `:outbound-executor` when using Ring WebSockets with keep-alive enabled.**
+> The Ring adapter sends `ring.websocket/ping` synchronously. With the default
+> `nil` executor, a blocked ping can delay pings and timeout checks for every
+> connection sharing the scheduler. Pass an executor as above or disable
+> keep-alive with `:ping-interval nil` if you don't need it.
+
+## Choosing an adapter
+
+- **Ring 1.11+:** `org.clojars.roklenarcic.mcp-server.server.websocket.ring`
+  provides `ws-ring/ring-handler` with both 1-arity and 3-arity Ring conventions
+  and non-blocking 4-arity `ring.websocket/send` on async sockets.
+- **Other servers:** `org.clojars.roklenarcic.mcp-server.server.websocket`
+  provides `ws/connect`, `ws/connections`, and `ws/close-all!` without a Ring,
+  Jetty, or Netty dependency. Wire `:send-async-fn` (preferred, non-blocking)
+  or `:send-fn`, plus `:ping-fn` and `:close-fn`.
+
 ## Per-Connection Limits & Backpressure
+
+`:on-text` checks the message size and parses JSON on the calling thread.
+If your adapter offloads `:on-text`, preserve wire order with a serial queue
+per connection. `:inbound-executor` controls dispatch after parsing.
+
+The inbound FIFO mailbox queues parsed messages for dispatch. The outbound
+mailbox serializes writes, takes turns serving subscriptions, and coalesces
+keep-alive pings. With `:inbound-executor` configured, a separate mailbox
+handles cancellations and legacy client replies on an internal executor.
+Both incoming queues are independently bounded by `:inbound-buffer-size`.
 
 Each WebSocket connection enforces four independent **per-connection** limits
 (total open connections are left to your HTTP server, proxy, or Ring
@@ -70,7 +88,7 @@ throws).
 | `:max-in-flight` | `8` (`nil` = unlimited) | Concurrent unfinished non-subscription requests and async notifications on one connection | Pauses inbound draining (no thread blocked); further frames queue in `:inbound-buffer-size` until a running handler finishes |
 | `:inbound-buffer-size` | `256` (`nil` = unlimited) | Incoming frames queued waiting to be dispatched | Closes the connection with `1008` |
 | `:outbound-buffer-size` | `256` (`nil` = unlimited) | Outbound frames/events queued waiting to be written to the socket | Closes the connection with `1008` |
-| `:max-subscriptions` | `16` (`nil` = unlimited; `:subscriptions? false` disables) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
+| `:max-subscriptions` | `16` (`nil` = unlimited) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
 
 A few interactions worth knowing:
 
@@ -80,9 +98,11 @@ A few interactions worth knowing:
   handler (returning a `CompletableFuture`) lets the mailbox start up to
   `:max-in-flight` requests concurrently, then pauses draining and queues bursts
   in `:inbound-buffer-size` instead of failing them—keeping a single client from
-  saturating a shared handler pool. `notifications/cancelled` and legacy client
-  responses bypass the inbound queue on a fast path so in-flight requests can
-  still be cancelled while the mailbox is paused or busy.
+  saturating a shared handler pool.
+- **Cancellation and client replies:** `notifications/cancelled` and legacy
+  client responses bypass the inbound queue even when it is paused or busy.
+  Requests are tracked before queueing. If cancellation takes effect while a
+  request is queued, its handler is skipped and no response is sent.
 - **Subscriptions and `:outbound-buffer-size`:** Each active subscription holds
   at most one pull-ticket in the outbound mailbox at a time. Updates for the
   same list kind or resource URI coalesce in the listener's own pending map
@@ -97,13 +117,14 @@ A few interactions worth knowing:
 - `:outbound-buffer-size` — max queued outbound frames/events per connection (default: 256, `nil` disables; overflow closes with `1008`).
 - `:inbound-buffer-size` — max queued incoming frames waiting to dispatch (default: 256, `nil` disables; overflow closes with `1008`).
 - `:max-in-flight` — max concurrent non-subscription requests and async notifications per connection (default: 8, `nil` disables); when reached, inbound draining pauses and further frames wait in the inbound mailbox up to `:inbound-buffer-size`.
-- `:subscriptions?` — boolean enabling modern `subscriptions/listen` streams on this connection (default: `true`; `false` rejects with `-32000`).
 - `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `nil` removes the cap; excess gets `-32000`).
 - `:inbound-executor` / `:outbound-executor` — optional `java.util.concurrent.Executor`s for draining inbound and outbound mailboxes (`nil` by default, drains inline). Set `:outbound-executor` for Ring keep-alive as described above. Use separate pools if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
-- `:ping-interval-ms` — idle keep-alive ping interval in ms (default: `15000`; `nil` disables).
-- `:ping-timeout-ms` — dead-peer timeout in ms after an unanswered ping (default: `45000`, closes with `1011`; `nil` disables). Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout-ms nil` (at their own risk for half-open peers).
-- `:client-req-timeout-ms` — legacy server-to-client request timeout in ms (default: `120000`; `nil` disables).
+- `:ping-interval` — seconds between idle keep-alive pings (default: `15`; `nil` disables pings and timeout checks).
+- `:ping-timeout` — seconds to wait after an unanswered ping (default: `45`; `nil` disables the timeout). The server checks on each ping tick and closes unresponsive connections with `1011`. Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout nil`.
 - `:connections` — optional set from `(ws/connections)` for tracking connections and graceful `ws/close-all!`.
+
+Set `:subscriptions? false` on `server/create-server` to disable modern subscriptions across all transports.
+Set `:timeout` in seconds on each [legacy client request](legacy.md#legacy-server-to-client-rpc).
 
 `ws-ring/ring-handler` additionally accepts:
 

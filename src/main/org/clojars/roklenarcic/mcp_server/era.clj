@@ -10,6 +10,9 @@
    This namespace can be required from anywhere; its dependencies do not load
    the server or transports."
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]]))
 
 (def modern-versions
@@ -60,29 +63,24 @@
 (def meta-server-info "io.modelcontextprotocol/serverInfo")
 (def meta-subscription-id "io.modelcontextprotocol/subscriptionId")
 
-(defn- alt-meta-key [k]
-  (case k
-    "io.modelcontextprotocol/protocolVersion" :io.modelcontextprotocol/protocolVersion
-    :io.modelcontextprotocol/protocolVersion "io.modelcontextprotocol/protocolVersion"
-    "io.modelcontextprotocol/clientInfo" :io.modelcontextprotocol/clientInfo
-    :io.modelcontextprotocol/clientInfo "io.modelcontextprotocol/clientInfo"
-    "io.modelcontextprotocol/clientCapabilities" :io.modelcontextprotocol/clientCapabilities
-    :io.modelcontextprotocol/clientCapabilities "io.modelcontextprotocol/clientCapabilities"
-    "io.modelcontextprotocol/logLevel" :io.modelcontextprotocol/logLevel
-    :io.modelcontextprotocol/logLevel "io.modelcontextprotocol/logLevel"
-    "io.modelcontextprotocol/serverInfo" :io.modelcontextprotocol/serverInfo
-    :io.modelcontextprotocol/serverInfo "io.modelcontextprotocol/serverInfo"
-    "io.modelcontextprotocol/subscriptionId" :io.modelcontextprotocol/subscriptionId
-    :io.modelcontextprotocol/subscriptionId "io.modelcontextprotocol/subscriptionId"
-    "progressToken" :progressToken
-    :progressToken "progressToken"
-    nil))
+(def ^:private alt-meta-keys
+  (into {}
+        (mapcat (fn [s]
+                  (let [kw (keyword s)]
+                    [[s kw] [kw s]])))
+        [meta-protocol-version
+         meta-client-info
+         meta-client-capabilities
+         meta-log-level
+         meta-server-info
+         meta-subscription-id
+         "progressToken"]))
 
 (defn meta-get
   "Reads a reserved `_meta` key. JSON parsers may produce string or keyword
   keys, so both are tried (see util/get-key)."
   [m k]
-  (if-some [alt (alt-meta-key k)]
+  (if-some [alt (get alt-meta-keys k)]
     (get-key m k alt)
     (get-key m k)))
 
@@ -113,3 +111,31 @@
     (modern-message? parsed) true
     (= :notification (:item-type parsed)) (not legacy-initialized?)
     :else false))
+
+(defn protocol-version-error
+  "Validates the protocol era/version of a parsed message on a multiplexed
+   connection (stdio, WebSocket). Returns a `JSONRPCError` or nil if allowed."
+  [context modern? {:keys [method params]}]
+  (let [version (meta-get (:_meta params) meta-protocol-version)]
+    (cond
+      (and modern? (some? version) (not (and (modern-versions version) (version-enabled? context version))))
+      (c/unsupported-protocol-version (enabled-versions context) version)
+
+      (and (not modern?) (not= "initialize" method) (not (legacy-enabled? context)))
+      (c/invalid-request "Legacy protocol versions are disabled"
+                         {:supported (enabled-versions context)}))))
+
+(def list-changed-methods
+  {:tools "notifications/tools/list_changed"
+   :prompts "notifications/prompts/list_changed"
+   :resources "notifications/resources/list_changed"})
+
+(defn changed-list-kinds
+  "Returns a vector of changed list kinds (:tools, :prompts, :resources)
+   between `old-handlers` and `new-handlers`, or nil when handlers are identical."
+  [old-handlers new-handlers]
+  (when-not (identical? old-handlers new-handlers)
+    (cond-> []
+      (tool-registry/tools-changed? (:tools old-handlers) (:tools new-handlers)) (conj :tools)
+      (not= (:prompts old-handlers) (:prompts new-handlers)) (conj :prompts)
+      (resources/list-changed? old-handlers new-handlers) (conj :resources))))

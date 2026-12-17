@@ -39,8 +39,7 @@ Changes from the previous release:
 
 - `server/make-session` is replaced by `(server/create-server opts)` taking a
   single options map with plain `:kebab-case` keys (also exported as documented
-  Vars in `org.clojars.roklenarcic.mcp-server`), separating `:state` into its
-  own atom exposed via `core/state` / `server/state`. Use `server/configure!`
+  Vars in `org.clojars.roklenarcic.mcp-server`). Use `server/configure!`
   for runtime option updates (`server/set-page-size` and
   `server/set-params-validator` are removed). `server/server-info-ext` is
   merged into `server/server-info`.
@@ -53,6 +52,21 @@ Changes from the previous release:
 - `legacy/sampling-request` and `legacy/model-preferences` emit wire camelCase
   keys (`:modelPreferences`, `:intelligencePriority`, `:speedPriority`,
   `:systemPrompt`, `:maxTokens`), and raw wire sampling maps work unchanged.
+- [Legacy client requests](legacy.md#legacy-server-to-client-rpc) take a final
+  options map instead of a positional progress callback. Replace the transport
+  option `:client-req-timeout-ms` with per-call `:timeout` in **seconds**, e.g.
+  `(legacy/sampling exchange req {:timeout 120 :progress-callback report})`.
+  Configure legacy HTTP event retention separately with `:sse-retention`.
+- Transport, session store, and request state constructors now reject unknown
+  option keys. For example, use `:allowed-hosts` and `:allowed-origins` on Ring
+  handlers; the singular spellings now throw at handler creation.
+- Timeouts and other durations use **whole seconds** unless the option name
+  specifies another unit. For `:idle-timeout`, `:init-timeout`, `:sse-retention`,
+  `:sse-keep-alive`, `:ping-interval`, `:ping-timeout` and MRTR provider `:ttl`,
+  remove the old `-ms` suffix and convert the value to seconds (e.g.
+  `:ping-interval-ms 15000` becomes `:ping-interval 15`). The old names are
+  rejected. Keep `:cleanup-interval-ms`, `server-info`'s `:cache {:ttl-ms ...}`
+  and the wire field `:ttlMs` in milliseconds.
 - `core/request-meta` normalizes top-level keys of inbound `params._meta` to
   strings (leaving nested values untouched), and `core/meta-get` provides a
   public accessor for string/keyword lookup on metadata and wire maps.
@@ -64,7 +78,9 @@ Changes from the previous release:
 - All transport, server, and `request-state/memory-store` limit/buffer/interval
   options follow one rule: omitted = library default, `nil` =
   disabled/unlimited, positive int = active bound (`0` throws; use
-  `:subscriptions? false` to disable modern subscriptions).
+  `:subscriptions? false` on `server/create-server` to disable modern subscriptions).
+- `ws/connect` and `ws-ring/ring-handler` no longer accept `:subscriptions?`.
+  Use `:max-subscriptions` to cap active subscriptions per WebSocket connection.
 - `http/ring-handler` is `([server] [server opts])` with `:legacy-sessions`
   inside `opts` (defaulting to an in-memory store when legacy versions are
   enabled, or `nil` when modern-only).
@@ -80,6 +96,11 @@ Changes from the previous release:
 - All application handlers (tools, prompts, static resources, and both specific
   and default completions) use a uniform 2-arity `(fn [request params] ...)`
   signature.
+- [MRTR handlers](mrtr.md) also take the request first. Add a request symbol
+  to every `mrtr/defn` arity and pass it in direct calls. Replace
+  `(mrtr/current-request)` with that parameter and remove `mrtr/with-request`.
+  Recompile MRTR namespaces together; old continuation tokens may no longer
+  resolve after this change.
 - Resource providers no longer camelCase resource descriptions or resource
   templates. Hand-built maps must use `:mimeType`, `:uriTemplate`, etc.;
   `core/resource-desc`, `server/resource-spec`, and `server/resource-template`
@@ -110,9 +131,16 @@ Changes from the previous release:
   Handlers in both eras receive a unified `core/Request`. Legacy exchanges
   additionally implement `legacy/LegacyExchange` (`org.clojars.roklenarcic.mcp-server.legacy`);
   use `legacy/legacy-exchange?` when branching for legacy server-to-client RPC.
-- `core/context` is renamed to `core/server`. It returns the server atom for MCP
-  operations (the live per-client session atom on legacy HTTP and WebSocket).
-  Use `core/state` for the separate application state atom. Request-local data
+- `core/server` returns the same server on every transport. Existing legacy
+  sessions see registration and configuration changes. Replace per-session
+  tool registration with separate servers if independent catalogs are required.
+  Pass the server directly to `streams/run` and `legacy.server.http/create-session`.
+  For manual stream dispatch, pass a `streams/connection` to `streams/process`.
+- Replace `:state`, `core/state` and `server/state` with `:context`, `core/context`
+  and `server/context`. Values are shared unchanged: supply an atom yourself if
+  needed. For per-session data use `:session-context-fn #(atom initial-value)`
+  and `core/session-context` on requests satisfying `core/SessionScoped`.
+  See [application and session context](session.md). Request-local data
   is read via `core/request-meta`, `core/transport-meta`, and `core/client-spec`
   (`{:clientInfo ... :capabilities ... :protocolVersion ...}`).
 - Under MCP 2026-07-28 handlers get client input by returning
@@ -161,10 +189,14 @@ default if omitted), and remains uncompleted otherwise.
 ## Namespaces
 
 - Legacy-only code lives under `legacy` and `legacy.*`: `org.clojars.roklenarcic.mcp-server.legacy`
-  holds `LegacyExchange` (`sampling`, `elicitation`, `elicitation-url`, `list-roots`),
-  `legacy-exchange?`, `exchange`, `notify-elicitation-complete`,
+  holds `LegacyExchange` (`session-id`, `sampling`, `elicitation`, `elicitation-url`,
+  `notify-elicitation-complete`, `list-roots`), `legacy-exchange?`, `session-ids`, `session-exchange`,
   `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers.
   `legacy.server.http` holds the HTTP session store (`Sessions`,
   `memory-sessions-store`, `get-session`, `all-sessions`, ...); `server.http`
   only exports `ring-handler` and `legacy-request?`. `legacy.server.sse` and
   `legacy.handler.*` hold internal legacy transport and handshake handlers.
+- For background communication, replace `legacy/sessions` and `legacy/exchange`
+  with `legacy/session-ids` and `(legacy/session-exchange server id)`. Save
+  `(legacy/session-id request)` to reach a specific client later. Pass an
+  exchange to `legacy/notify-elicitation-complete` instead of a session atom.

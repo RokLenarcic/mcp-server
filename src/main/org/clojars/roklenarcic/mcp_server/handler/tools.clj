@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -50,14 +51,14 @@
   "Handles tools/list requests from the client.
 
    Parameters:
-   - rpc-session: the session atom
+   - rpc-session: the shared server or legacy session
    - cursor: optional pagination cursor from params
 
    Returns a map with :tools key containing the (possibly paginated) list of
    available tools. :nextCursor is included only when more pages remain."
   [rpc-session _req-meta {:keys [cursor]}]
   (log/debug "Client requested tool list")
-  (let [res (common/paginated-handler-list @rpc-session :tools cursor :tools)]
+  (let [res (common/paginated-handler-list (runtime/definition rpc-session) :tools cursor :tools)]
     (log/trace "Returning" (count (:tools res)) "tools")
     res))
 
@@ -65,7 +66,7 @@
   "Handles tools/call requests from the client.
    
    Parameters:
-   - rpc-session: the session atom
+   - rpc-session: the shared server or legacy session
    - params: request parameters containing :name (tool name) and :arguments (tool arguments)
    
    If a SchemaValidator is configured on the server (via `:params-validator`) and
@@ -79,8 +80,9 @@
   (log/debug "Client requested tool execution - name:" name)
   (log/trace "Tool arguments:" arguments)
 
-  (let [session @rpc-session]
-    (if-let [tool (get-in session [:handlers :tools name])]
+  (let [session (runtime/definition rpc-session)
+        tools (or (::mcp/validated-tools req-meta) (get-in session [:handlers :tools]))]
+    (if-let [tool (get tools name)]
       (let [arguments (if (nil? arguments) {} arguments)]
         (if-not (map? arguments)
           (c/invalid-params "Tool arguments must be an object")

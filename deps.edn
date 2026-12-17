@@ -37,4 +37,6 @@
                                    clj-http/clj-http {:mvn/version "3.13.1"}}
                       :exec-fn example.runner/start
                       :exec-args {}
-                      :extra-paths ["examples"]}}}
+                      :extra-paths ["examples"]}
+           :native-example {:extra-deps {com.cnuernber/charred {:mvn/version "1.044"}}
+                            :extra-paths ["examples" "target/graal/classes"]}}}

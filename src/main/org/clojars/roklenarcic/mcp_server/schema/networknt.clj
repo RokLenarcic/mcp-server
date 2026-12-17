@@ -11,7 +11,7 @@
   With a non-default schema draft:
     (server/create-server {... :params-validator (nnt/validator {:draft :draft-07})})"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common])
-  (:import (clojure.lang BigInt Ratio)
+  (:import (clojure.lang BigInt)
            (com.networknt.schema Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
                                  SchemaRegistryConfig Specification SpecificationVersion)
            (com.networknt.schema.path PathType)
@@ -41,18 +41,13 @@
   (cond
     (instance? Long x) (.numberNode node-factory ^Long x)
     (instance? Integer x) (.numberNode node-factory ^Integer x)
-    (instance? Double x) (if (Double/isFinite ^Double x)
-                           (.numberNode node-factory ^Double x)
-                           (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
+    (instance? Double x) (.numberNode node-factory ^Double (common/check-finite! x))
     (instance? BigDecimal x) (.numberNode node-factory ^BigDecimal x)
     (instance? BigInteger x) (.numberNode node-factory ^BigInteger x)
     (instance? BigInt x) (.numberNode node-factory (.toBigInteger ^BigInt x))
-    (instance? Float x) (if (Float/isFinite ^Float x)
-                          (.numberNode node-factory ^Float x)
-                          (throw (ex-info "Non-finite number cannot be represented in JSON" {:value x})))
+    (instance? Float x) (.numberNode node-factory ^Float (common/check-finite! x))
     (instance? Short x) (.numberNode node-factory ^Short x)
     (instance? Byte x) (.numberNode node-factory ^Byte x)
-    (instance? Ratio x) (.numberNode node-factory (double x))
     :else (.numberNode node-factory (double x))))
 
 (defn- clj->json-node ^JsonNode [x]
@@ -68,17 +63,12 @@
                    (.set acc (common/key->string k) (clj->json-node v))
                    acc)
                  obj x))
-    (or (sequential? x) (set? x))
+    (common/array-like? x)
     (let [^ArrayNode arr (.arrayNode node-factory)]
       (doseq [item x]
         (.add arr (clj->json-node item)))
       arr)
-    (.isArray (class x))
-    (let [^ArrayNode arr (.arrayNode node-factory)]
-      (doseq [item (seq x)]
-        (.add arr (clj->json-node item)))
-      arr)
-    :else (throw (ex-info (str "Unsupported JSON value: " (type x)) {:value x}))))
+    :else (common/unsupported-value! x)))
 
 (defn validator
   "Creates a SchemaValidator backed by com.networknt/json-schema-validator.

@@ -4,7 +4,8 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as p]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (clojure.lang IDeref)
            (java.util.concurrent CompletableFuture CompletionException)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -25,17 +26,6 @@
     :handlers {}
     ::mcp/logging-level (:logging server-info)}))
 
-(defn clone-session-state
-  "Prepares `:state` for a cloned legacy client session. When the server was
-   created from a map/value (`::mcp/shared-state?` false), copies the current
-   state value into a fresh atom; when created from a user-supplied atom,
-   keeps the shared atom."
-  [session-map]
-  (let [st (:state session-map)]
-    (if (and st (not (::mcp/shared-state? session-map)))
-      (assoc session-map :state (atom @st))
-      session-map)))
-
 (defn cancelled-future
   "Returns the request's cancellation future from `req-meta`, or nil when
    cancellation is not tracked for this request."
@@ -53,12 +43,32 @@
   [req-meta]
   (dissoc (or req-meta {})
           ::mcp/exchange-fn
+          ::mcp/stream-connection
           ::mcp/send-to-client
           ::mcp/outbound-mailbox
           ::mcp/outbound-batch?
           ::mcp/cancelled-future
           ::mcp/cancel-request
-          ::mcp/validated-meta))
+          ::mcp/validated-meta
+          ::mcp/validated-tools))
+
+(defprotocol ^:no-doc RequestBase
+  (-transport-meta [this])
+  (-request-meta [this])
+  (-cancelled-future [this]))
+
+(defn ^:no-doc base-request
+  "Builds shared lazy request accessors (`-transport-meta`, `-request-meta`,
+   and `-cancelled-future`) for era-specific `core/Request` implementations."
+  [req-meta raw-meta]
+  (let [transport-meta (delay (sanitize-transport-meta req-meta))
+        req-meta-map (when (map? raw-meta) (delay (util/stringify-meta-keys raw-meta)))
+        cancelled (when-let [^CompletableFuture fut (cancelled-future req-meta)]
+                    (delay (.copy fut)))]
+    (reify RequestBase
+      (-transport-meta [_] @transport-meta)
+      (-request-meta [_] (if req-meta-map @req-meta-map raw-meta))
+      (-cancelled-future [_] (when cancelled @cancelled)))))
 
 ;; --- Dispatch ---------------------------------------------------------------
 
@@ -102,7 +112,7 @@
       (= :request item-type) (c/invalid-request (format "Method '%s' is a notification and must not have an id." method))
       :else nil)
     (when (= :request item-type)
-      (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil))))
+      (c/method-not-found method))))
 
 (defn make-error-response
   "Creates a JSON-RPC error response map.
@@ -133,17 +143,6 @@
     (make-error-response (:code result) (:message result) (:data result) id)
     {:jsonrpc "2.0" :result result :id id}))
 
-(defn invalid-request
-  "Creates an invalid request error response.
-   
-   Parameters:
-   - data: (optional) error data
-   - id: request ID
-   
-   Returns an invalid request error response."
-  ([id] (invalid-request nil id))
-  ([data id] (make-error-response p/INVALID_REQUEST "Invalid Request" data id)))
-
 (def ^:private internal-error-message "Internal server error")
 
 (defn internal-error-response
@@ -159,7 +158,7 @@
     error))
 
 (defn- expose-error-messages? [context]
-  (mcp/expose-error-messages? (if (instance? IDeref context) @context context)))
+  (mcp/expose-error-messages? (if (instance? IDeref context) (runtime/definition context) context)))
 
 (defn- exception-error [cause expose-message?]
   (c/internal-error (or (when (true? expose-message?) (not-empty (ex-message cause)))
@@ -177,14 +176,11 @@
                        (log/logp logging-level cause "Error in handler")
                        (exception-error cause (get options :expose-message? (expose-error-messages? context)))))]
        (try
-         (let [resp (handler context req-meta params)]
-           (if (instance? CompletableFuture resp)
-             (.exceptionally ^CompletableFuture resp recover)
-             resp))
+         (util/pcatch (handler context req-meta params) recover)
          (catch Exception e (recover e)))))))
 
 (defn wrap-executor
-  "Wraps a handler to run asynchronously using the provided executor.
+  "Runs a handler on the provided executor with the caller's dynamic bindings.
    
    Parameters:
    - handler: the handler function to wrap
@@ -196,23 +192,14 @@
     (let [cancelled (cancelled-future req-meta)]
       (if (cancelled? cancelled)
         (CompletableFuture/completedFuture nil)
-        (-> #(when-not (cancelled? cancelled)
-               (handler context req-meta params))
+        (-> (bound-fn []
+              (when-not (cancelled? cancelled)
+                (handler context req-meta params)))
             (CompletableFuture/supplyAsync executor)
             (.thenCompose (fn [ret]
                             (if (instance? CompletableFuture ret)
                               ret
                               (CompletableFuture/completedFuture ret)))))))))
-
-(defn method-not-found-handler
-  "Creates a handler that always reports that a method hasn't been found.
-   
-   Parameters:
-   - method: the method name that was not found
-   
-   Returns a handler function that returns a method not found error."
-  [method]
-  (fn [_ _ _] (c/->JSONRPCError p/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil)))
 
 (defn- prepare-req-meta
   [req-meta {:keys [id method params]}]
@@ -277,10 +264,8 @@
       :else
       (invoke-resolved resolved context req-meta parsed cancelled))))
 
-(defn handle-resolved
-  "Handles a parsed JSON-RPC message whose method has already been resolved
-   against a dispatch table via `resolve-method`."
-  [parsed resolved context req-meta]
+(defn- handle-message
+  [parsed dispatch-table resolved context req-meta]
   (let [{:keys [id error method item-type]} parsed
         req-meta (prepare-req-meta req-meta parsed)
         cancelled (cancelled-future req-meta)]
@@ -288,7 +273,17 @@
     (when-not (cancelled? cancelled)
       (if (= :error item-type)
         {:jsonrpc "2.0" :error error :id id}
-        (dispatch-resolved parsed resolved context req-meta cancelled)))))
+        (dispatch-resolved parsed
+                           (if (identical? ::unresolved resolved)
+                             (resolve-method dispatch-table item-type method)
+                             resolved)
+                           context req-meta cancelled)))))
+
+(defn handle-resolved
+  "Handles a parsed JSON-RPC message whose method has already been resolved
+   against a dispatch table via `resolve-method`."
+  [parsed resolved context req-meta]
+  (handle-message parsed nil resolved context req-meta))
 
 (defn handle-parsed
   "Handles a parsed JSON-RPC message.
@@ -296,7 +291,7 @@
    Parameters:
    - parsed: parsed message object
    - dispatch-table: function dispatch table
-   - context: server context atom (legacy HTTP uses its client session atom)
+   - context: shared server (modern) or client session atom (legacy)
    - req-meta: request-specific metadata passed to dispatch handlers. Transports
      supply `::mcp/cancelled-future` (a CompletableFuture completed with a
      reason on cancel, or nil/absent when cancellation is unavailable) on
@@ -305,15 +300,7 @@
    
    Returns a JSON-RPC response object or CompletableFuture."
   [parsed dispatch-table context req-meta]
-  (let [{:keys [id error method item-type]} parsed
-        req-meta (prepare-req-meta req-meta parsed)
-        cancelled (cancelled-future req-meta)]
-    (log/debug "Handling parsed message - method:" method "type:" item-type "id:" id)
-    (when-not (cancelled? cancelled)
-      (if (= :error item-type)
-        {:jsonrpc "2.0" :error error :id id}
-        (dispatch-resolved parsed (resolve-method dispatch-table item-type method)
-                           context req-meta cancelled)))))
+  (handle-message parsed dispatch-table ::unresolved context req-meta))
 
 (defn parse-string [msg serde]
   (try
@@ -362,11 +349,12 @@
                            {:era era})))))
 
 (defn send-notification
-  "Sends notification to the client. Dropped when the session has no client transport."
-  [rpc-session method params]
-  (let [{:keys [serde] ::mcp/keys [send-to-client]} @rpc-session]
-    (if send-to-client
-      (do (log/debug "Sending notification:" method "with params:" (some? params))
-          (send-to-client (ser/serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))
-      (log/debug "No client transport, dropping notification:" method))
-    nil))
+  "Sends via the exchange's sender or the session default. Drop after disconnect."
+  ([rpc-session method params] (send-notification rpc-session nil method params))
+  ([rpc-session sender method params]
+   (if-let [session-sender (::mcp/send-to-client @rpc-session)]
+     (let [serde (mcp/serde (runtime/definition rpc-session))]
+       (log/debug "Sending notification:" method "with params:" (some? params))
+       ((or sender session-sender) (ser/serialize serde (?assoc {:jsonrpc "2.0" :method method} :params params))))
+     (log/debug "No client transport, dropping notification:" method))
+   nil))

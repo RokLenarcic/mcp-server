@@ -13,7 +13,6 @@
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
@@ -26,14 +25,7 @@
 
 (def version "2026-07-28")
 
-(defn meta*
-  ([] (meta* {}))
-  ([caps] (meta* caps nil))
-  ([caps extra]
-   (merge {"io.modelcontextprotocol/protocolVersion" version
-           "io.modelcontextprotocol/clientCapabilities" caps
-           "io.modelcontextprotocol/clientInfo" {:name "c" :version "1"}}
-          extra)))
+(def meta* test-in/modern-meta)
 
 (def server-info-meta {(keyword "io.modelcontextprotocol" "serverInfo") {:name "Modern" :version "1.0"}})
 
@@ -60,7 +52,6 @@
                                                            :cache {:ttl-ms 60000 :scope "public"})
                           :serde (charred/serde {})}
                          ctx))]
-     (swap! session assoc ::mcp/send-to-client #(swap! sent conj (json/read-json % :key-fn keyword)))
      (server/add-tool session (ask-tool))
      (server/add-tool session (server/tool "echo" (server/obj-schema nil {:text (server/str-schema "t" nil)} [])
                                            (fn [ex {:keys [text]}]
@@ -69,14 +60,30 @@
                                              (c/report-progress ex {:progress 1 :total 2})
                                              text)
                                            :description "Echo"))
-     {:session session :sent sent :tracker (cancel/make-tracker)})))
+     {:session session :sent sent :tracker (cancel/make-tracker)
+      :conn (streams/connection session #(swap! sent conj (json/read-json % :key-fn keyword)) {})})))
 
 (defn call
   "Processes a request map and returns the parsed response (keyword keys)."
-  [{:keys [session tracker]} msg]
-  (let [r (streams/process session (json/write-json-str (assoc msg :jsonrpc "2.0")) tracker)
+  [{:keys [session conn tracker]} msg]
+  (let [r (streams/process (or conn (streams/connection session)) (json/write-json-str (assoc msg :jsonrpc "2.0")) tracker)
         r (if (instance? CompletableFuture r) (.get ^CompletableFuture r) r)]
     (when r (json/read-json (json/write-json-str r) :key-fn keyword))))
+
+(defn- call-tool
+  ([s name args] (call-tool s name args (meta*) nil))
+  ([s name args meta-map] (call-tool s name args meta-map nil))
+  ([s name args meta-map extra]
+   (call s {:id 1 :method "tools/call"
+            :params (merge {:_meta meta-map :name name :arguments args} extra)})))
+
+(defn- listing-provider [list-fn list-changed?]
+  (reify
+    resources/Resources
+    (read-resource [_ _ _] nil)
+    resources/ResourceListing
+    (list-resources [_ _ _] (list-fn))
+    (supports-list-changed? [_] list-changed?)))
 
 (deftest discover-test
   (let [s (make-session)]
@@ -110,7 +117,7 @@
       {:code -32022}
 
       (dissoc (meta*) "io.modelcontextprotocol/clientCapabilities")
-      {:code -32602 :data {:missing ["io.modelcontextprotocol/clientCapabilities"]}}
+      {:code -32602 :data {:missingMeta ["io.modelcontextprotocol/clientCapabilities"]}}
 
       (meta* {} {"io.modelcontextprotocol/logLevel" "loud"})
       {:code -32602})))
@@ -169,33 +176,23 @@
                             :resultType "complete"
                             :ttlMs m/absent
                             :_meta server-info-meta}}
-                  (call s {:id 2 :method "tools/call" :params {:_meta (meta*) :name "echo" :arguments {:text "hi"}}}))))))
+                  (call-tool s "echo" {:text "hi"}))))))
 
 (deftest resources-list-result-decoration-test
   (let [{:keys [session] :as s} (make-session)
         call-list (fn [result async?]
-                    (server/set-resources-provider session
-                                                   (reify
-                                                     resources/Resources
-                                                     (read-resource [_ _ _] nil)
-                                                     resources/ResourceListing
-                                                     (list-resources [_ _ _]
-                                                       (if async?
-                                                         (CompletableFuture/completedFuture result)
-                                                         result))
-                                                     (supports-list-changed? [_] false)))
+                    (server/set-resources-provider
+                     session (listing-provider #(if async? (CompletableFuture/completedFuture result) result) false))
                     (call s {:id 1 :method "resources/list" :params {:_meta (meta*)}}))
         result {:resources [] :nextCursor "next"
                 :_meta {:example/trace "listed"}
                 :ttlMs 0 :cacheScope "private"}
         input-required (c/input-required nil "state")]
     (doseq [async? [false true]]
-      (is (= {:result (-> result
-                          (assoc :resultType "complete")
-                          (update :_meta merge server-info-meta))}
-             (select-keys (call-list result async?) [:result :error])))
-      (is (= {:error {:code -32603 :message "resources/list does not support input-required"}}
-             (select-keys (call-list input-required async?) [:result :error]))))))
+      (is (= {:ok {:result (-> result (assoc :resultType "complete") (update :_meta merge server-info-meta))}
+              :mrtr {:error {:code -32603 :message "resources/list does not support input-required"}}}
+             {:ok (select-keys (call-list result async?) [:result :error])
+              :mrtr (select-keys (call-list input-required async?) [:result :error])})))))
 
 (deftest mrtr-modern-test
   (let [s (make-session)]
@@ -205,16 +202,24 @@
                                                    :params {:mode "form" :message "Name?"}}}
                             :requestState "state-1"
                             :_meta server-info-meta}}
-                  (call s {:id 1 :method "tools/call" :params {:_meta (meta* {:elicitation {}}) :name "ask" :arguments {}}}))))
+                  (call-tool s "ask" {} (meta* {:elicitation {}})))))
     (testing "round 2: retry with input responses completes"
       (is (match? {:result {:resultType "complete" :content [{:text "hello Bob state-1"}]}}
-                  (call s {:id 2 :method "tools/call"
-                           :params {:_meta (meta* {:elicitation {}}) :name "ask" :arguments {}
-                                    :inputResponses {:name {:action "accept" :content {:name "Bob"}}}
-                                    :requestState "state-1"}}))))
-    (testing "client without the elicitation capability gets -32021"
-      (is (match? {:error {:code -32021 :data {:requiredCapabilities {:elicitation {:form {}}}}}}
-                  (call s {:id 3 :method "tools/call" :params {:_meta (meta*) :name "ask" :arguments {}}}))))))
+                  (call-tool s "ask" {} (meta* {:elicitation {}})
+                             {:inputResponses {:name {:action "accept" :content {:name "Bob"}}}
+                              :requestState "state-1"}))))
+    (testing "elicitation mode capability negotiation"
+      (are [caps allowed?]
+           (= allowed? (= "input_required" (get-in (call-tool s "ask" {} (meta* caps)) [:result :resultType])))
+        {:elicitation {}} true
+        {:elicitation {:form {}}} true
+        {:elicitation {:form {} :url {}}} true
+        {:elicitation {:url {}}} false
+        {} false)
+      (are [caps] (match? {:error {:code -32021 :data {:requiredCapabilities {:elicitation {:form {}}}}}}
+                          (call-tool s "ask" {} (meta* caps)))
+        {}
+        {:elicitation {:url {}}}))))
 
 (deftest unknown-input-request-method-test
   (let [s (make-session)]
@@ -224,24 +229,7 @@
                                   :description "d"))
     (is (match? {:error {:code -32603
                          :data {:method "unknown/method"}}}
-                (call s {:id 1 :method "tools/call"
-                         :params {:_meta (meta*) :name "unknown-input" :arguments {}}})))))
-
-(deftest elicitation-mode-capabilities-test
-  (let [s (make-session)]
-    (are [caps allowed?]
-         (= allowed? (= "input_required"
-                        (get-in (call s {:id 1 :method "tools/call"
-                                         :params {:_meta (meta* caps) :name "ask" :arguments {}}})
-                                [:result :resultType])))
-      {:elicitation {}} true
-      {:elicitation {:form {}}} true
-      {:elicitation {:form {} :url {}}} true
-      {:elicitation {:url {}}} false
-      {} false)
-    (is (match? {:error {:code -32021 :data {:requiredCapabilities {:elicitation {:form {}}}}}}
-                (call s {:id 2 :method "tools/call"
-                         :params {:_meta (meta* {:elicitation {:url {}}}) :name "ask" :arguments {}}})))))
+                (call-tool s "unknown-input" {})))))
 
 (deftest resource-read-modern-mrtr-test
   (let [{:keys [session] :as s} (make-session)
@@ -278,32 +266,26 @@
                                           :u {:method "elicitation/create"
                                               :params {:mode "url" :url "https://example.com"}}}
                           :requestState m/absent}}
-                (call s {:id 1 :method "tools/call"
-                         :params {:_meta (meta* {:sampling {} :roots {} :elicitation {:url {}}}) :name "multi" :arguments {}}})))
+                (call-tool s "multi" {} (meta* {:sampling {} :roots {} :elicitation {:url {}}}))))
     (is (match? {:error {:code -32021 :data {:requiredCapabilities {:sampling {} :elicitation {:url {}}}}}}
-                (call s {:id 2 :method "tools/call"
-                         :params {:_meta (meta* {:roots {} :elicitation {}}) :name "multi" :arguments {}}})))))
+                (call-tool s "multi" {} (meta* {:roots {} :elicitation {}}))))))
 
 (deftest per-request-logging-and-progress-test
   (testing "no log notifications without logLevel; progress only with progressToken"
     (let [{:keys [sent] :as s} (make-session)]
-      (call s {:id 1 :method "tools/call" :params {:_meta (meta*) :name "echo" :arguments {:text "x"}}})
+      (call-tool s "echo" {:text "x"})
       (is (= [] @sent))))
   (testing "logLevel threshold and progress token"
     (let [{:keys [sent] :as s} (make-session)]
-      (call s {:id 1 :method "tools/call"
-               :params {:_meta (meta* {} {"io.modelcontextprotocol/logLevel" "info" :progressToken "tok"})
-                        :name "echo" :arguments {:text "x"}}})
+      (call-tool s "echo" {:text "x"} (meta* {} {"io.modelcontextprotocol/logLevel" "info" :progressToken "tok"}))
       (is (match? [{:method "notifications/message" :params {:level "info" :logger "echo" :data {:message "debugging"}}}
                    {:method "notifications/progress" :params {:progress 1 :total 2 :progressToken "tok"}}]
                   @sent))))
   (testing "client log level cannot override the server's minimum or enable logging"
     (are [server-level forwarded-levels] (= forwarded-levels
                                             (let [{:keys [session sent] :as s} (make-session)]
-                                              (swap! session assoc-in [:server-info :logging] server-level)
-                                              (call s {:id 1 :method "tools/call"
-                                                       :params {:_meta (meta* {} {"io.modelcontextprotocol/logLevel" "debug"})
-                                                                :name "echo" :arguments {:text "x"}}})
+                                              (swap! (:definition session) assoc-in [:server-info :logging] server-level)
+                                              (call-tool s "echo" {:text "x"} (meta* {} {"io.modelcontextprotocol/logLevel" "debug"}))
                                               (mapv #(get-in % [:params :level]) @sent)))
       :info ["info"]
       nil [])))
@@ -320,7 +302,7 @@
                                               :client (c/client-spec ex)})
                                     "ok")
                                   :description "d"))
-    (call s {:id 1 :method "tools/call" :params {:_meta (meta* {:sampling {}}) :name "probe" :arguments {}}})
+    (call-tool s "probe" {} (meta* {:sampling {}} {"io.modelcontextprotocol/clientInfo" {:name "c" :version "1"}}))
     (is (match? {:legacy? false
                  :server true
                  :client {:protocolVersion version
@@ -337,12 +319,12 @@
 (deftest subscriptions-listen-test
   (let [{:keys [session sent tracker] :as s} (make-session)
         _ (server/add-resource session (server/resource-spec "file:///a" "a" (constantly "x")))
-        fut (streams/process session (json/write-json-str
-                                      {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
-                                       :params {:_meta (meta*)
-                                                :notifications {:toolsListChanged true
-                                                                :resourceSubscriptions ["file:///a"]
-                                                                :unknownThing true}}})
+        fut (streams/process (:conn s) (json/write-json-str
+                                        {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
+                                         :params {:_meta (meta*)
+                                                  :notifications {:toolsListChanged true
+                                                                  :resourceSubscriptions ["file:///a"]
+                                                                  :unknownThing true}}})
                              tracker)
         outcome (get (cancel/in-flight tracker) 7)]
     (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
@@ -363,6 +345,35 @@
             {:jsonrpc "2.0" :method "notifications/resources/updated"
              :params {:uri "file:///a" :_meta {(keyword "io.modelcontextprotocol" "subscriptionId") 7}}}]
            @sent))))
+
+(deftest resource-provider-list-changes-test
+  (let [{:keys [session conn sent]} (make-session)
+        provider (listing-provider (constantly {:resources []}) true)
+        replacement (listing-provider (constantly {:resources []}) true)
+        silent (listing-provider (constantly {:resources []}) false)
+        read-only (reify resources/Resources (read-resource [_ _ _] nil))
+        changed ["notifications/resources/list_changed"]
+        events (fn [old new]
+                 (server/set-resources-provider session old)
+                 (reset! sent [])
+                 (server/set-resources-provider session new)
+                 (mapv :method @sent))]
+    (server/set-resources-provider session provider)
+    (streams/process conn (json/write-json-str
+                           {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
+                            :params {:_meta (meta*) :notifications {:resourcesListChanged true}}}))
+    (try
+      (are [old new expected] (= expected (events old new))
+        nil provider changed
+        provider provider []
+        provider replacement changed
+        provider nil changed
+        provider silent changed
+        silent provider changed
+        silent read-only []
+        read-only nil [])
+      (finally
+        (server/stop-subscriptions session)))))
 
 (deftest subscriptions-accepted-filter-test
   (let [all {"toolsListChanged" true "promptsListChanged" true "resourcesListChanged" true
@@ -396,16 +407,19 @@
   (let [{:keys [session] :as s} (make-session)
         caps #(get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}}) [:result :capabilities])]
     (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
-    (server/set-resources-provider session (reify
-                                             resources/Resources
-                                             (read-resource [_ _ _] nil)
-                                             resources/ResourceListing
-                                             (list-resources [_ _ _] {:resources []})
-                                             (supports-list-changed? [_] true)))
-    (is (match? {:tools {:listChanged true}
-                 :prompts {:listChanged true}
-                 :resources {:listChanged true :subscribe false}}
-                (caps)))))
+    (server/set-resources-provider session (listing-provider (constantly {:resources []}) true))
+    (server/add-completion session (server/completion :prompt "p" (fn [_ _] nil)))
+    (let [with-all (caps)]
+      (server/remove-completion session :prompt "p")
+      (is (= {:with-all {:logging {} :completions {}
+                         :tools {:listChanged true}
+                         :prompts {:listChanged true}
+                         :resources {:listChanged true :subscribe false}}
+              :after-remove {:logging {}
+                             :tools {:listChanged true}
+                             :prompts {:listChanged true}
+                             :resources {:listChanged true :subscribe false}}}
+             {:with-all with-all :after-remove (caps)})))))
 
 (deftest discover-capabilities-values-test
   (testing "an empty completions map does not advertise completions"
@@ -448,19 +462,11 @@
                                                 :clientInfo {:name "c" :version "1"}}})
                               [:result :capabilities])})))))
 
-(deftest completions-capability-follows-handlers-test
-  (let [{:keys [session] :as s} (make-session)
-        caps #(get-in (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}}) [:result :capabilities])]
-    (server/add-completion session (server/completion :prompt "p" (fn [_ _] nil)))
-    (is (= {:logging {} :completions {} :tools {:listChanged true}} (caps)))
-    (server/remove-completion session :prompt "p")
-    (is (= {:logging {} :tools {:listChanged true}} (caps)))))
-
 (deftest subscriptions-graceful-close-test
-  (let [{:keys [session]} (make-session)
-        fut (streams/process session (json/write-json-str
-                                      {:jsonrpc "2.0" :id 8 :method "subscriptions/listen"
-                                       :params {:_meta (meta*) :notifications {}}}))]
+  (let [{:keys [session conn]} (make-session)
+        fut (streams/process conn (json/write-json-str
+                                   {:jsonrpc "2.0" :id 8 :method "subscriptions/listen"
+                                    :params {:_meta (meta*) :notifications {}}}))]
     (server/stop-subscriptions session)
     (is (match? {:id 8 :result {:resultType "complete"
                                 :_meta {"io.modelcontextprotocol/subscriptionId" 8}}}
@@ -484,8 +490,9 @@
       (testing "legacy entries require initialization"
         (is (match? {:error {:code -32602 :message "Session not initialized."}}
                     (call {:session session} {:id 1 :method "custom"}))))
-      (swap! session assoc ::mcp/initialized? true)
-      (is (match? {:result {:custom true}} (call {:session session} {:id 2 :method "custom"})))
+      (let [conn (streams/connection session)]
+        (swap! conn assoc ::mcp/initialized? true)
+        (is (match? {:result {:custom true}} (call {:conn conn} {:id 2 :method "custom"}))))
       (is (match? {:result {:supportedVersions vector?}}
                   (call {:session session} {:id 3 :method "server/discover" :params {:_meta (meta*)}}))))))
 
@@ -643,83 +650,76 @@
   (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                        :serde (charred/serde {})})]
     (are [x expected] (= expected (legacy/legacy-exchange? x))
-      (legacy/exchange session) true
+      (legacy/create-req-session (streams/connection session) nil nil) true
       (h.modern/create-exchange session {} {}) false
       {} false
       nil false)))
 
 (deftest era-coexistence-on-stdio-test
   (testing "legacy session and modern requests on the same stdio connection"
-    (let [{:keys [server stdout stdin] :as srv} (test-in/create-server)]
+    (let [{:keys [stdout stdin] :as srv} (test-in/create-server)]
       (test-in/initialize srv)
-      (test-in/print-req stdin "ping" {} 1)
-      (is (match? {"id" 1 "result" {}} (json/read-json (.readLine stdout))))
-      (test-in/print-req stdin "tools/list" {:_meta (meta*)} 2)
-      (is (match? {"id" 2 "result" {"resultType" "complete" "tools" []}} (json/read-json (.readLine stdout))))
-      (test-in/print-req stdin "tools/list" {} 3)
-      (is (match? {"id" 3 "result" {"tools" [] "resultType" m/absent}} (json/read-json (.readLine stdout))))
-      (.close stdin))))
+      (with-open [out stdout
+                  in stdin]
+        (are [method params id expected]
+             (match? expected
+                     (do (test-in/print-req in method params id)
+                         (json/read-json (.readLine out))))
+          "ping" {} 1 {"id" 1 "result" {}}
+          "tools/list" {:_meta (meta*)} 2 {"id" 2 "result" {"resultType" "complete" "tools" []}}
+          "tools/list" {} 3 {"id" 3 "result" {"tools" [] "resultType" m/absent}})))))
 
 (deftest modern-shared-server-and-state-test
-  (let [{:keys [session] :as s} (make-session {:state {:counter 0}})
+  (let [{:keys [session] :as s} (make-session {:context (atom {:counter 0})})
         servers (atom [])
         states (atom [])]
     (server/add-tool session
                      (server/tool "increment" (server/obj-schema nil {} [])
                                   (fn [request _]
                                     (swap! servers conj (c/server request))
-                                    (swap! states conj (c/state request))
-                                    (str (:counter (swap! (c/state request) update :counter inc))))
+                                    (swap! states conj (c/context request))
+                                    (str (:counter (swap! (c/context request) update :counter inc))))
                                   :description "Increment shared state"))
-    (let [results (mapv (fn [id]
-                          (get-in (call s {:id id :method "tools/call"
-                                           :params {:_meta (meta*) :name "increment" :arguments {}}})
-                                  [:result :content 0 :text]))
-                        [1 2])]
+    (let [results (mapv (fn [_] (get-in (call-tool s "increment" {}) [:result :content 0 :text])) [1 2])]
       (is (= {:results ["1" "2"] :state {:counter 2} :same-server? true :same-state? true :request-data {}}
              {:results results
-              :state @(server/state session)
+              :state @(server/context session)
               :same-server? (every? #(identical? session %) @servers)
-              :same-state? (every? #(identical? (server/state session) %) @states)
+              :same-state? (every? #(identical? (server/context session) %) @states)
               :request-data (select-keys @session [::mcp/client-info ::mcp/client-capabilities
-                                                   ::mcp/protocol-version ::mcp/log-level ::mcp/transport])}))))
+                                                   ::mcp/protocol-version ::mcp/log-level ::mcp/transport])})))))
 
-  (deftest request-lazy-caching-and-validated-meta-stripping-test
-    (let [session (server/create-server {:server-info (server/server-info "S" "1")
-                                         :serde (charred/serde {})})
-          req-meta {:ring :req ::mcp/request-id 7 ::mcp/validated-meta {:checked true}}
-          params {:_meta {:progressToken "tok"}}
-          modern-req (h.modern/create-exchange session req-meta params)
-          legacy-req (legacy/create-req-session session req-meta params)]
-      (is (= {:modern-tm {:ring :req ::mcp/request-id 7}
-              :modern-tm-cached? true
-              :modern-rm {"progressToken" "tok"}
-              :modern-rm-cached? true
-              :legacy-tm {:ring :req ::mcp/request-id 7}
-              :legacy-tm-cached? true
-              :legacy-rm {"progressToken" "tok"}
-              :legacy-rm-cached? true}
-             {:modern-tm (c/transport-meta modern-req)
-              :modern-tm-cached? (identical? (c/transport-meta modern-req) (c/transport-meta modern-req))
-              :modern-rm (c/request-meta modern-req)
-              :modern-rm-cached? (identical? (c/request-meta modern-req) (c/request-meta modern-req))
-              :legacy-tm (c/transport-meta legacy-req)
-              :legacy-tm-cached? (identical? (c/transport-meta legacy-req) (c/transport-meta legacy-req))
-              :legacy-rm (c/request-meta legacy-req)
-              :legacy-rm-cached? (identical? (c/request-meta legacy-req) (c/request-meta legacy-req))}))))
+(deftest request-lazy-caching-and-validated-meta-stripping-test
+  (let [session (server/create-server {:server-info (server/server-info "S" "1")
+                                       :serde (charred/serde {})})
+        req-meta {:ring :req ::mcp/request-id 7 ::mcp/validated-meta {:checked true}
+                  ::mcp/validated-tools {"weather" {:handler identity}}}
+        params {:_meta {:progressToken "tok"}}
+        modern-req (h.modern/create-exchange session req-meta params)
+        legacy-req (legacy/create-req-session session req-meta params)]
+    (are [req] (= {:tm {:ring :req ::mcp/request-id 7}
+                   :tm-cached? true
+                   :rm {"progressToken" "tok"}
+                   :rm-cached? true}
+                  {:tm (c/transport-meta req)
+                   :tm-cached? (identical? (c/transport-meta req) (c/transport-meta req))
+                   :rm (c/request-meta req)
+                   :rm-cached? (identical? (c/request-meta req) (c/request-meta req))})
+      modern-req
+      legacy-req)))
 
-  (deftest wire-server-info-cache-invalidation-test
-    (let [{:keys [session] :as s} (make-session)
-          call-list #(get-in (call s {:id % :method "tools/list" :params {:_meta (meta*)}})
-                             [:result :_meta "io.modelcontextprotocol/serverInfo"])]
-      (let [initial (call-list 1)]
-        (server/configure! session {:server-info (server/server-info "Updated" "2.0" :title "T2")})
-        (let [configured (call-list 2)]
-          (swap! session assoc :server-info {:name "Swapped" :version "3.0"})
-          (let [swapped (call-list 3)]
-            (is (= {:initial {:name "ModernTest" :version "1.0"}
-                    :configured {:name "Updated" :version "2.0" :title "T2"}
-                    :swapped {:name "Swapped" :version "3.0"}}
-                   {:initial initial
-                    :configured configured
-                    :swapped swapped}))))))))
+(deftest wire-server-info-cache-invalidation-test
+  (let [{:keys [session] :as s} (make-session)
+        call-list #(get-in (call s {:id % :method "tools/list" :params {:_meta (meta*)}})
+                           [:result :_meta (keyword "io.modelcontextprotocol" "serverInfo")])
+        initial (call-list 1)
+        _ (server/configure! session {:server-info (server/server-info "Updated" "2.0" :title "T2")})
+        configured (call-list 2)
+        _ (swap! (:definition session) assoc :server-info {:name "Swapped" :version "3.0"})
+        swapped (call-list 3)]
+    (is (= {:initial {:name "Modern" :version "1.0"}
+            :configured {:name "Updated" :version "2.0" :title "T2"}
+            :swapped {:name "Swapped" :version "3.0"}}
+           {:initial initial
+            :configured configured
+            :swapped swapped}))))

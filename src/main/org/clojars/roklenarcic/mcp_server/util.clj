@@ -2,28 +2,12 @@
   "This namespace provides utility functions used throughout the MCP server
    implementation. It includes helper functions for functional programming,
    map manipulation, and async operations."
-  (:require [clojure.walk :refer [walk]])
-  (:import (java.util.concurrent CompletableFuture ExecutorService Executors ThreadFactory)
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-content :as mc])
+  (:import (java.lang ReflectiveOperationException)
+           (java.util.concurrent CompletableFuture Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory)
            (java.util.concurrent.atomic AtomicLong AtomicReference)
            (java.util.function Function)))
-
-(defn- ->sym
-  "Extract a symbol from the form.
-
-  They symbol extracted will be:
-  - the first symbol not in function name function call position.
-  - the first keyword in function call position
-
-  e.g. (->sym '(1 23 (inc {:a a}))) -> 'a'
-       (->sym '(:x y)) -> 'x'
-       (->sym '(inc y)) -> 'y'"
-  [form]
-  (walk ->sym
-        #(if (coll? %) (first (filter symbol? %)) (when (symbol? %) %))
-        (cond (and (seq? form) (symbol? (first form))) (rest form)
-              (and (seq? form) (keyword? (first form))) (symbol (name (first form)))
-              (map? form) (mapcat identity form)
-              :else form)))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/def} defalias
   "Defines `sym` in the current namespace as an alias of the var `target`,
@@ -33,14 +17,6 @@
   `(do (def ~sym ~target)
        (alter-meta! (var ~sym) merge (select-keys (meta (var ~target)) [:doc :arglists]))
        (var ~sym)))
-
-(defmacro map-of
-  "Creates map with symbol names as keywords as keys and
-   symbol values as values.
-
-   Example: (map-of id name) => {:id id :name name}"
-  [& syms]
-  (zipmap (map (comp keyword ->sym) syms) syms))
 
 (defn once-fn
   "Wraps `f` so it runs at most once across threads; subsequent calls return nil.
@@ -60,16 +36,7 @@
   [& sigs]
   `(once-fn (fn ~@sigs)))
 
-(defn ?assoc
-  ([m k v] (if (nil? v) m (assoc m k v)))
-  ([m k v & kvs]
-   (let [ret (?assoc m k v)]
-     (if kvs
-       (if (next kvs)
-         (recur ret (first kvs) (second kvs) (nnext kvs))
-         (throw (IllegalArgumentException.
-                 "?assoc expects even number of arguments after map/vector, found odd number")))
-       ret))))
+(defalias ?assoc mc/?assoc)
 
 (defn get-key
   "Reads key k from map m, trying the exact key first, then its string or
@@ -105,96 +72,94 @@
                 m))
     m))
 
-(defn to-role-list
-  "Converts a role, sequential collection, or set of roles to a vector of
-   wire strings, or nil. Keywords are converted to their unqualified names."
-  [roles]
-  (when roles
-    (mapv #(if (keyword? %) (name %) (str %))
-          (if (or (sequential? roles) (set? roles)) roles [roles]))))
+(defn ^:no-doc check-boolean!
+  ([k v] (check-boolean! k v false))
+  ([k v nilable?]
+   (when-not (or (boolean? v) (and nilable? (nil? v)))
+     (throw (ex-info (str k " must be a boolean" (when nilable? " or nil")) {k v})))
+   v))
 
-(defn annotations->wire
-  "Normalizes :audience to wire role strings, preserving the rest of the annotations."
-  [annotations]
-  (if-some [audience (:audience annotations)]
-    (assoc annotations :audience (to-role-list audience))
-    annotations))
+(defn ^:no-doc seconds-opt
+  "Reads an optional duration in seconds."
+  [opts k default]
+  (let [v (get opts k default)]
+    (when (some? v)
+      (when-not (and (integer? v) (<= 1 v Long/MAX_VALUE))
+        (throw (ex-info (str k " must be a positive integer in seconds or nil") {k v})))
+      (long v))))
 
-(defn papply
+(defn ^:no-doc check-optional-fn! [k v]
+  (when (and (some? v) (not (ifn? v)))
+    (throw (ex-info (str k " must be a function or nil") {k v})))
+  v)
+
+(defn ^:no-doc check-optional-executor! [k v]
+  (when (and (some? v) (not (instance? Executor v)))
+    (throw (ex-info (str k " must be a java.util.concurrent.Executor or nil") {k v})))
+  v)
+
+(def ^:private renamed-durations
+  {:idle-timeout-ms :idle-timeout
+   :init-timeout-ms :init-timeout
+   :sse-retention-ms :sse-retention
+   :sse-keep-alive-ms :sse-keep-alive
+   :ping-interval-ms :ping-interval
+   :ping-timeout-ms :ping-timeout
+   :ttl-ms :ttl})
+
+(defn ^:no-doc check-unknown-keys!
+  ([opts allowed label] (check-unknown-keys! opts allowed label false))
+  ([opts allowed label nilable?]
+   (when-not (and nilable? (nil? opts))
+     (when-not (map? opts)
+       (throw (ex-info (str label " expects an options map" (when nilable? " or nil")) {:opts opts})))
+     (let [unknown (into [] (remove allowed) (keys opts))]
+       (when (seq unknown)
+         (doseq [old-key unknown
+                 :let [k (renamed-durations old-key)]
+                 :when (allowed k)]
+           (throw (ex-info (str "Replace " old-key " with " k " in seconds") {old-key (get opts old-key)})))
+         (throw (ex-info (str "Unknown " label " option(s): " (pr-str unknown))
+                         {:unknown unknown})))))))
+
+(defn ^:no-doc bound-function
+  "Like bound-fn* for java.util.function.Function. Reify explicitly so SAM
+   proxy conversion doesn't wrap checked exceptions in UndeclaredThrowableException."
+  ^Function [f]
+  (let [callback (bound-fn* f)]
+    (reify Function
+      (apply [_ value] (callback value)))))
+
+(defmacro ^:private cf-op
+  [fn-name cf-method apply-sync?]
+  (let [p 'p
+        f 'f
+        v 'v
+        method-sym (symbol (str "." (name cf-method)))
+        arity (fn [extras varargs?]
+                (let [params (if varargs?
+                               (into [p f] (concat extras '[& args]))
+                               (into [p f] extras))
+                      call (fn [x]
+                             (if varargs?
+                               `(apply ~f ~x ~@extras ~'args)
+                               `(~f ~x ~@extras)))]
+                  `(~params
+                    (if (instance? CompletableFuture ~p)
+                      (~method-sym ~(with-meta p {:tag `CompletableFuture})
+                                   (bound-function (fn [~v] ~(call v))))
+                      ~(if apply-sync? (call p) p)))))]
+    `(fn ~(symbol (name fn-name))
+       ~@(map #(arity % false) [[] '[a] '[a b] '[a b c]])
+       ~(arity '[a b c] true))))
+
+(def ^{:arglists '([p f] [p f a] [p f a b] [p f a b c] [p f a b c & args])} papply
   "Apply f to CompletableFuture or a non-future value"
-  ([p f]
-   (if (instance? CompletableFuture p)
-     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v))))
-     (f p)))
-  ([p f a]
-   (if (instance? CompletableFuture p)
-     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a))))
-     (f p a)))
-  ([p f a b]
-   (if (instance? CompletableFuture p)
-     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a b))))
-     (f p a b)))
-  ([p f a b c]
-   (if (instance? CompletableFuture p)
-     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (f v a b c))))
-     (f p a b c)))
-  ([p f a b c & args]
-   (if (instance? CompletableFuture p)
-     (.thenApply ^CompletableFuture p (reify Function (apply [_ v] (apply f v a b c args))))
-     (apply f p a b c args))))
+  (cf-op :papply :thenApply true))
 
-(defn- compose-result [res]
-  (if (instance? CompletableFuture res)
-    res
-    (CompletableFuture/completedFuture res)))
-
-(defn pcompose
-  "Apply f to CompletableFuture or a non-future value, flattening when f
-   returns a CompletableFuture."
-  ([p f]
-   (if (instance? CompletableFuture p)
-     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v)))))
-     (f p)))
-  ([p f a]
-   (if (instance? CompletableFuture p)
-     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a)))))
-     (f p a)))
-  ([p f a b]
-   (if (instance? CompletableFuture p)
-     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a b)))))
-     (f p a b)))
-  ([p f a b c]
-   (if (instance? CompletableFuture p)
-     (.thenCompose ^CompletableFuture p (reify Function (apply [_ v] (compose-result (f v a b c)))))
-     (f p a b c)))
-  ([p f a b c & args]
-   (if (instance? CompletableFuture p)
-     (.thenCompose ^CompletableFuture p
-                   (reify Function (apply [_ v] (compose-result (apply f v a b c args)))))
-     (apply f p a b c args))))
-
-(defn pcatch
+(def ^{:arglists '([p f] [p f a] [p f a b] [p f a b c] [p f a b c & args])} pcatch
   "Adds catch handler to CompletableFuture, non-future value is left alone."
-  ([p f]
-   (if (instance? CompletableFuture p)
-     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex))))
-     p))
-  ([p f a]
-   (if (instance? CompletableFuture p)
-     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a))))
-     p))
-  ([p f a b]
-   (if (instance? CompletableFuture p)
-     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a b))))
-     p))
-  ([p f a b c]
-   (if (instance? CompletableFuture p)
-     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (f ex a b c))))
-     p))
-  ([p f a b c & args]
-   (if (instance? CompletableFuture p)
-     (.exceptionally ^CompletableFuture p (reify Function (apply [_ ex] (apply f ex a b c args))))
-     p)))
+  (cf-op :pcatch :exceptionally false))
 
 (def ^:private virtual-threads-available?
   (delay
@@ -210,12 +175,38 @@
 (defn ^:no-doc new-daemon-task-executor
   "Creates a virtual-thread executor, or a daemon cached pool on older JDKs."
   ^ExecutorService [^String fallback-thread-prefix]
-  (if (runtime-vthreads?)
-    (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-        (.invoke nil (make-array Class 0)))
-    (let [n (AtomicLong. 0)]
-      (Executors/newCachedThreadPool
-       (reify ThreadFactory
-         (newThread [_ task]
-           (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
-             (.setDaemon true))))))))
+  (or (when (runtime-vthreads?)
+        (try
+          (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+              (.invoke nil (make-array Class 0)))
+          (catch ReflectiveOperationException _
+            nil)))
+      (let [n (AtomicLong. 0)]
+        (Executors/newCachedThreadPool
+         (reify ThreadFactory
+           (newThread [_ task]
+             (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
+               (.setDaemon true))))))))
+
+(defn ^:no-doc new-daemon-scheduler
+  "Creates a single-threaded daemon ScheduledExecutorService with
+   remove-on-cancel enabled."
+  ^ScheduledExecutorService [^String thread-name]
+  (doto (ScheduledThreadPoolExecutor.
+         1
+         (reify ThreadFactory
+           (newThread [_ r]
+             (doto (Thread. ^Runnable r thread-name) (.setDaemon true)))))
+    (.setRemoveOnCancelPolicy true)))
+
+(defn ^:no-doc cancel-timer!
+  "Best-effort cancels a ScheduledFuture without interrupting, logging any error."
+  [^ScheduledFuture sf label]
+  (when sf
+    (try (.cancel sf false)
+         (catch Throwable e (log/error e (str label " timer cancellation failed"))))))
+
+(defn ^:no-doc cancel-timer-atom!
+  "Atomically clears a timer atom and cancels any previously installed ScheduledFuture."
+  [timer-atom label]
+  (cancel-timer! (first (reset-vals! timer-atom nil)) label))

@@ -27,7 +27,7 @@
     (core/input-required
      {"confirm" (core/elicitation-input (str "Show the forecast for " city "?") confirmation-schema)})))
 
-(mrtr/defn plan-outing [{:keys [city]}]
+(mrtr/defn plan-outing [_request {:keys [city]}]
   ;; Each => ends the current request. On retry it evaluates to the answers;
   ;; code and locals from earlier rounds don't need to be reconstructed.
   (let [{:keys [activity]}

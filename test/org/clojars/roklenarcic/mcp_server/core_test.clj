@@ -176,6 +176,9 @@
     (c/invalid-request "Custom message" "Custom data")
     {:code -32600 :message "Custom message" :data "Custom data"}
 
+    (c/method-not-found "tools/unknown")
+    {:code -32601 :message "Method 'tools/unknown' not found." :data nil}
+
     (c/invalid-params "Wrong type")
     {:code -32602 :message "Wrong type" :data nil}
 

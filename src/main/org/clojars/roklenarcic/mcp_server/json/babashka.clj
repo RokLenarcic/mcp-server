@@ -1,19 +1,16 @@
 (ns org.clojars.roklenarcic.mcp-server.json.babashka
   (:require [babashka.json :as json]
-            [org.clojars.roklenarcic.mcp-server.json.common :as common]
-            [org.clojars.roklenarcic.mcp-server.serialization :as ser]))
+            [org.clojars.roklenarcic.mcp-server.json.common :as common]))
 
 (defn serde [opts]
   ;; Our data.json adapter preserves namespaces and supports encoding options.
   (if (= 'org.clojure/data.json (json/get-provider))
     ((requiring-resolve 'org.clojars.roklenarcic.mcp-server.json.clj-data/serde) opts)
     (let [read-opts (merge {:key-fn (common/safe-key-fn)} opts)
-          write-opts (dissoc opts :key-fn)
-          parse-fn (fn [text]
-                     (let [value (json/read-str text read-opts)]
-                       ;; The Cheshire provider lazily parses top-level arrays.
-                       (if (seq? value) (vec value) value)))]
-      (reify ser/Serializer
-        (serialize [_ o] (json/write-str o write-opts))
-        (deserialize [_ s]
-          (common/read-json parse-fn s))))))
+          write-opts (dissoc opts :key-fn)]
+      (common/json-serializer
+       #(json/write-str % write-opts)
+       (fn [text]
+         (let [value (json/read-str text read-opts)]
+           ;; The Cheshire provider lazily parses top-level arrays.
+           (if (seq? value) (vec value) value)))))))

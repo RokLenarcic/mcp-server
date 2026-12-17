@@ -7,7 +7,7 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.util :refer [annotations->wire to-role-list ?assoc papply]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (java.io InputStream)
            (java.util Base64)))
 
@@ -110,7 +110,7 @@
       :mimeType "text/plain"
       :text o}
 
-     (or (bytes? o) (instance? InputStream o))
+     (mc/binary-body? o)
      {:uri (require-resource-uri! base-uri nil)
       :mimeType "application/octet-stream"
       :blob (base64-encode o stream-limit)}
@@ -118,44 +118,27 @@
      (and (map? o) (not (contains? o :type)))
      (let [has-text? (contains? o :text)
            has-blob? (contains? o :blob)]
-       (cond
-         (and has-text? has-blob?)
-         (throw (ex-info "Resource contents map cannot contain both :text and :blob" {:keys (keys o)}))
-
-         has-text?
-         (let [body (:text o)]
-           (when-not (string? body)
-             (throw (ex-info "Resource :text must be a string" {:type (type body)})))
-           (cond-> (assoc o :uri (require-resource-uri! base-uri (:uri o)))
-             (nil? (:mimeType o)) (dissoc :mimeType)
-             (nil? (:_meta o)) (dissoc :_meta)))
-
-         has-blob?
-         (let [uri (require-resource-uri! base-uri (:uri o))
-               encoded (base64-encode (:blob o) stream-limit)]
-           (cond-> (assoc o :uri uri :blob encoded)
-             (nil? (:mimeType o)) (dissoc :mimeType)
-             (nil? (:_meta o)) (dissoc :_meta)))
-
-         :else
-         (throw (ex-info "Resource contents map must contain :text or :blob" {:keys (keys o)}))))
+       (when (and has-text? has-blob?)
+         (throw (ex-info "Resource contents map cannot contain both :text and :blob" {:keys (keys o)})))
+       (when-not (or has-text? has-blob?)
+         (throw (ex-info "Resource contents map must contain :text or :blob" {:keys (keys o)})))
+       (when (and has-text? (not (string? (:text o))))
+         (throw (ex-info "Resource :text must be a string" {:type (type (:text o))})))
+       (let [uri (require-resource-uri! base-uri (:uri o))
+             res (if has-text?
+                   (assoc o :uri uri)
+                   (assoc o :uri uri :blob (base64-encode (:blob o) stream-limit)))]
+         (cond-> res
+           (nil? (:mimeType res)) (dissoc :mimeType)
+           (nil? (:_meta res)) (dissoc :_meta))))
 
      :else
      (throw (ex-info "Resource content must be a resource contents map, string, byte array, or InputStream"
                      {:type (type o)})))))
 
-(defn- normalize-block-meta [block]
-  (let [block (if (contains? block :annotations)
-                (if-some [a (:annotations block)]
-                  (assoc block :annotations (annotations->wire a))
-                  (dissoc block :annotations))
-                block)]
-    (if (and (contains? block :_meta) (nil? (:_meta block)))
-      (dissoc block :_meta)
-      block)))
-
 (defn- normalize-content-block [o stream-limit]
-  (let [block (normalize-block-meta o)]
+  (let [block (cond-> (mc/normalize-block-annotations o)
+                (nil? (:_meta o)) (dissoc :_meta))]
     (case (:type block)
       ("image" "audio")
       (cond-> (update block :data base64-encode stream-limit)
@@ -179,36 +162,16 @@
    str). Unrecognized maps and raw binary values throw ex-info."
   ([o] (normalize-content o nil))
   ([o stream-limit]
-   (cond
-     (mc/content-block? o)
-     (normalize-content-block o stream-limit)
-
-     (mc/resource-contents-map? o)
-     {:type "resource" :resource (normalize-resource nil o stream-limit)}
-
-     (string? o)
-     {:type "text" :text o}
-
-     (mc/map-like? o)
-     (throw (ex-info "Content map must be an MCP content block or resource contents map"
-                     {:value o}))
-
-     (or (bytes? o) (instance? InputStream o))
-     (throw (ex-info "Binary content must be wrapped in image-content, audio-content, or resource with a :uri"
-                     {:type (type o)}))
-
-     :else
-     {:type "text" :text (str o)})))
+   (mc/coerce-content-item o
+                           #(normalize-content-block % stream-limit)
+                           #(normalize-resource nil % stream-limit))))
 
 (defn ->content-vector
   "Normalizes content value(s) to a vector of outbound MCP content block maps."
   ([o] (->content-vector o nil))
   ([o stream-limit]
    (log/trace "Converting to content vector - input type:" (type o))
-   (cond
-     (nil? o) []
-     (sequential? o) (mapv #(normalize-content % stream-limit) o)
-     :else [(normalize-content o stream-limit)])))
+   (mc/coerce-content-vec o #(normalize-content % stream-limit))))
 
 (defn normalize-message
   "Normalizes a message value (plain Message map, content block map, resource
@@ -217,7 +180,7 @@
   ([o stream-limit]
    (if (mc/message-map? o)
      (assoc o
-            :role (or (first (to-role-list (:role o))) "user")
+            :role (mc/normalize-role (:role o))
             :content (normalize-content (:content o) stream-limit))
      {:role "user"
       :content (normalize-content o stream-limit)})))
@@ -227,6 +190,6 @@
    `:messages` items via `normalize-message` and preserving all other wire keys."
   [{:keys [messages modelPreferences] :as req}]
   (cond-> (assoc req :messages (mapv normalize-message (if (sequential? messages) messages [messages])))
-    (and (contains? req :modelPreferences) (empty? modelPreferences)) (dissoc :modelPreferences)
-    (and (contains? req :systemPrompt) (nil? (:systemPrompt req))) (dissoc :systemPrompt)
-    (and (contains? req :maxTokens) (nil? (:maxTokens req))) (dissoc :maxTokens)))
+    (empty? modelPreferences) (dissoc :modelPreferences)
+    (nil? (:systemPrompt req)) (dissoc :systemPrompt)
+    (nil? (:maxTokens req)) (dissoc :maxTokens)))

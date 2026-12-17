@@ -131,11 +131,10 @@ transitively while loading a target namespace), they are warmed automatically:
   - Place lightweight authorization or logging wrappers *outside* a cold lazy
     handler (e.g. `(wrap-admin (server/lazy-handler 'my.app/admin-tool {:warm? false}))`)
     so rejected requests do not trigger loading the handler.
-  - Place heavy adapters—such as `mrtr/handler`, whose namespace pulls in
-    `clojure.tools.analyzer.jvm`—*inside* the target namespace or a 0-arg
-    factory function rather than outside the lazy wrapper. That keeps `mrtr`
-    off the startup path and ensures the namespace (and its registered
-    continuations) is loaded even if a retry arrives on a cold server:
+  - Wrap the `[request params]` function with `mrtr/handler` *inside* the
+    target namespace or a 0-arg factory. Loading the namespace registers
+    continuations even if a retry arrives on a cold server. Only expanding
+    `mrtr/defn` loads `clojure.tools.analyzer.jvm`.
 
 ```clojure
 ;; Preferred when the target namespace already defines an adapted handler:
@@ -146,5 +145,5 @@ transitively while loading a target namespace), they are warmed automatically:
   (fn []
     (let [mrtr-handler (requiring-resolve 'org.clojars.roklenarcic.mcp-server.mrtr/handler)
           confirm (requiring-resolve 'my.app.confirm/confirm)]
-      (mrtr-handler confirm shared-state-provider))))
+      (mrtr-handler confirm {:provider shared-state-provider}))))
 ```

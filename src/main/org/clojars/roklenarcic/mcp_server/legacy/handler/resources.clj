@@ -9,6 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -18,8 +19,8 @@
 (defn- subscription-mode
   "Returns :provider (with the provider), :static (with static resources map),
    or nil when legacy subscriptions are not supported."
-  [session-val allow-empty-static?]
-  (let [{:keys [resources-provider resources]} (:handlers session-val)]
+  [session allow-empty-static?]
+  (let [{:keys [resources-provider resources] :as handlers} (:handlers (runtime/definition session))]
     (cond
       resources-provider
       (when (legacy/legacy-subscriptions-supported? resources-provider)
@@ -27,11 +28,29 @@
 
       (or (seq resources)
           (and allow-empty-static?
-               (or (contains? (:handlers session-val) :resources)
-                   (seq (::mcp/resource-subscriptions session-val)))))
+               (or (contains? handlers :resources)
+                   (seq (::mcp/resource-subscriptions @session)))))
       [:static resources]
 
       :else nil)))
+
+(defn- handle-subscription
+  [rpc-session req-meta {:keys [uri] :as params} method allow-empty-static? provider-fn static-fn]
+  (let [[mode target] (subscription-mode rpc-session allow-empty-static?)]
+    (cond
+      (nil? mode)
+      (c/method-not-found method)
+
+      (not (string? uri))
+      (c/invalid-params "Param 'uri' needs to be a string.")
+
+      (= :provider mode)
+      (do (log/debug method "via provider:" uri)
+          (papply (provider-fn target (legacy/create-req-session rpc-session req-meta params) uri)
+                  subscription-result))
+
+      :else
+      (static-fn rpc-session target uri))))
 
 (defn subscribe-request
   "Handles resources/subscribe requests from the client.
@@ -39,28 +58,16 @@
    Returns an empty result map per the MCP spec. Method not found when resource
    subscriptions are not supported, invalid params when the uri is not a string,
    and resource not found when the resource does not exist."
-  [rpc-session req-meta {:keys [uri] :as params}]
-  (let [[mode target] (subscription-mode @rpc-session false)]
-    (cond
-      (nil? mode)
-      ((rpc/method-not-found-handler "resources/subscribe") rpc-session req-meta params)
-
-      (not (string? uri))
-      (c/invalid-params "Param 'uri' needs to be a string.")
-
-      (= :provider mode)
-      (do (log/debug "Subscribing to resource via provider:" uri)
-          (papply (legacy/subscribe target (legacy/create-req-session rpc-session req-meta params) uri)
-                  subscription-result))
-
-      (contains? target uri)
-      (do (log/debug "Subscribing to static resource:" uri)
-          (swap! rpc-session update ::mcp/resource-subscriptions (fnil conj #{}) uri)
-          {})
-
-      :else
-      (do (log/warn "Resource not found:" uri)
-          (c/resource-not-found uri)))))
+  [rpc-session req-meta params]
+  (handle-subscription
+   rpc-session req-meta params "resources/subscribe" false legacy/subscribe
+   (fn [session resources uri]
+     (if (contains? resources uri)
+       (do (log/debug "Subscribing to static resource:" uri)
+           (swap! session update ::mcp/resource-subscriptions (fnil conj #{}) uri)
+           {})
+       (do (log/warn "Resource not found:" uri)
+           (c/resource-not-found uri))))))
 
 (defn unsubscribe-request
   "Handles resources/unsubscribe requests from the client.
@@ -68,24 +75,13 @@
    Returns an empty result map per the MCP spec. A client can drop a
    subscription even after the static resource has been removed.
    Method not found when resource subscriptions are not supported."
-  [rpc-session req-meta {:keys [uri] :as params}]
-  (let [[mode target] (subscription-mode @rpc-session true)]
-    (cond
-      (nil? mode)
-      ((rpc/method-not-found-handler "resources/unsubscribe") rpc-session req-meta params)
-
-      (not (string? uri))
-      (c/invalid-params "Param 'uri' needs to be a string.")
-
-      (= :provider mode)
-      (do (log/debug "Unsubscribing from resource via provider:" uri)
-          (papply (legacy/unsubscribe target (legacy/create-req-session rpc-session req-meta params) uri)
-                  subscription-result))
-
-      :else
-      (do (log/debug "Unsubscribing from static resource:" uri)
-          (swap! rpc-session update ::mcp/resource-subscriptions disj uri)
-          {}))))
+  [rpc-session req-meta params]
+  (handle-subscription
+   rpc-session req-meta params "resources/unsubscribe" true legacy/unsubscribe
+   (fn [session _ uri]
+     (log/debug "Unsubscribing from static resource:" uri)
+     (swap! session update ::mcp/resource-subscriptions disj uri)
+     {})))
 
 (defn notify-changed
   "Notifies the client that a resource has changed, if subscriptions are enabled
@@ -97,7 +93,7 @@
   [rpc-session uri]
   (let [s @rpc-session]
     (when (::mcp/initialized? s)
-      (let [provider (get-in s [:handlers :resources-provider])
+      (let [provider (get-in (runtime/definition rpc-session) [:handlers :resources-provider])
             subscribed? (if provider
                           (and (legacy/legacy-subscriptions-supported? provider)
                                (legacy/subscribed? provider (legacy/create-req-session rpc-session nil nil) uri))
@@ -111,12 +107,12 @@
    initialized and the resource provider (or built-in static resources) supports
    list change notifications."
   [rpc-session]
-  (let [s @rpc-session
-        {:keys [resources-provider resources resource-templates]} (:handlers s)]
-    (when (and (::mcp/initialized? s)
+  (let [{:keys [resources-provider resources resource-templates] :as handlers}
+        (:handlers (runtime/definition rpc-session))]
+    (when (and (::mcp/initialized? @rpc-session)
                (if resources-provider
                  (res/list-changed-supported? resources-provider)
-                 (boolean (or (seq resources) (seq resource-templates) (contains? (:handlers s) :resources)))))
+                 (boolean (or (seq resources) (seq resource-templates) (contains? handlers :resources)))))
       (rpc/send-notification rpc-session "notifications/resources/list_changed" nil))))
 
 (defn add-subscription-handlers [m]

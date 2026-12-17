@@ -26,7 +26,7 @@
      {:hmac (rs/hmac-provider hmac-k o)
       :ed25519 (rs/ed25519-provider ed-kp o)
       :aes-gcm (rs/aes-gcm-provider aes-k o)
-      :kv (rs/kv-provider (rs/memory-store) o)})))
+      :kv (rs/kv-provider (rs/memory-store) (select-keys opts [:ttl]))})))
 
 (def binding* {:principal "alice" :operation ["tools/call" "ask"]})
 
@@ -52,14 +52,34 @@
         c (.charAt token i)]
     (str (subs token 0 i) (if (= c \A) \B \A) (subs token (inc i)))))
 
+(defn- b64url ^String [^bytes bs]
+  (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bs))
+
+(defn- sign-hmac-b64
+  "Signs a raw base64url payload segment as an h1.default token."
+  ([raw-b64] (sign-hmac-b64 hmac-k raw-b64))
+  ([^SecretKey key raw-b64]
+   (let [signed (str "h1.default." raw-b64)
+         mac (doto (Mac/getInstance "HmacSHA256") (.init key))]
+     (str signed "." (b64url (.doFinal mac (.getBytes signed StandardCharsets/UTF_8)))))))
+
+(defn- sign-raw-hmac-payload
+  "Builds a validly signed h1 token with an arbitrary raw UTF-8 envelope payload."
+  [^SecretKey key ^String payload-str]
+  (sign-hmac-b64 key (b64url (.getBytes payload-str StandardCharsets/UTF_8))))
+
+(defn- stub-store [lookup-fn]
+  (reify rs/KVStore
+    (store! [_ _ _ _] nil)
+    (lookup [_ k] (lookup-fn k))
+    (delete! [_ _] nil)))
+
 (deftest round-trip-test
   (doseq [[k p] (providers)
           v [{:step 2 :ids #{1 2}} nil false "s"]]
     (testing (str k " " (pr-str v))
-      (is (= v (rs/recall-state p binding* (rs/emit-state p binding* v))))
-      (testing "repeatable"
-        (let [t (rs/emit-state p binding* v)]
-          (is (= [v v] [(rs/recall-state p binding* t) (rs/recall-state p binding* t)])))))))
+      (let [t (rs/emit-state p binding* v)]
+        (is (= [v v] [(rs/recall-state p binding* t) (rs/recall-state p binding* t)]))))))
 
 (deftest serializers-test
   (are [serializer binding]
@@ -107,20 +127,14 @@
   (testing "the signed payload must also be canonical"
     (let [p (rs/hmac-provider hmac-k {:serializer (edn/serde)})
           parts (str/split (rs/emit-state p binding* :state) #"\." -1)
-          padded-payload (str/join "." (update parts 2 str "="))
-          sign-b64 (fn [raw-b64]
-                     (let [signed (str "h1.default." raw-b64)
-                           mac (doto (Mac/getInstance "HmacSHA256") (.init hmac-k))
-                           sig (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
-                                                (.doFinal mac (.getBytes signed StandardCharsets/UTF_8)))]
-                       (str signed "." sig)))]
+          padded-payload (str/join "." (update parts 2 str "="))]
       (are [token expected] (= expected (reason #(rs/recall-state p binding* token)))
         padded-payload :malformed
-        (sign-b64 "YQ==") :malformed
-        (sign-b64 "YB") :malformed
-        (sign-b64 "AB+C") :malformed
-        (sign-b64 "A") :malformed
-        (sign-b64 "Y=AA") :malformed
+        (sign-hmac-b64 "YQ==") :malformed
+        (sign-hmac-b64 "YB") :malformed
+        (sign-hmac-b64 "AB+C") :malformed
+        (sign-hmac-b64 "A") :malformed
+        (sign-hmac-b64 "Y=AA") :malformed
         (str "h1.default.AAAA.BBBB." (nth parts 3)) :malformed
         "h1.default.AAAA.A" :malformed
         "h1.default.AAAA.Y=AA" :malformed)))
@@ -158,28 +172,39 @@
       (charred/serde {}) {:principal :alice} {:step 1} {:serialize 1 :deserialize 2}
       (charred/serde {:key-fn identity}) {:principal "alice"} {"step" 1} {:serialize 1 :deserialize 2})))
 
+(deftest ttl-seconds-test
+  (doseq [[opts lifetime-ms] [[{} 900000] [{:ttl nil} 900000] [{:ttl 2} 2000]]
+          [kind provider] (providers opts)]
+    (testing (str kind " " opts)
+      (let [clock (atom 12345)]
+        (with-redefs [rs/now #(deref clock)]
+          (let [token (rs/emit-state provider binding* :live)]
+            (swap! clock + (dec lifetime-ms))
+            (is (= [:live :expired]
+                   [(rs/recall-state provider binding* token)
+                    (do (swap! clock inc)
+                        (reason #(rs/recall-state provider binding* token)))]))))))))
+
 (deftest expiry-test
-  (doseq [[k p] (providers)]
-    (testing k
-      (let [t (rs/emit-state p binding* 1)
-            wrong-binding (assoc binding* :principal "bob")]
-        (is (= {:live-wrong-binding {:message "Invalid request state"
-                                     :data {:type ::rs/invalid-state :reason :binding-mismatch}}
-                :expired-wrong-binding {:message "Invalid request state"
-                                        :data {:type ::rs/invalid-state :reason :binding-mismatch}}
-                :expired-matching-binding {:message "Invalid request state"
-                                           :data {:type ::rs/invalid-state :reason :expired}}}
-               {:live-wrong-binding (invalid-error #(rs/recall-state p wrong-binding t))
-                :expired-wrong-binding
-                (with-redefs [rs/now #(+ (System/currentTimeMillis) (* 2 rs/default-ttl-ms))]
-                  (invalid-error #(rs/recall-state p wrong-binding t)))
-                :expired-matching-binding
-                (let [t2 (rs/emit-state p binding* 2)]
-                  (with-redefs [rs/now #(+ (System/currentTimeMillis) (* 2 rs/default-ttl-ms))]
-                    (invalid-error #(rs/recall-state p binding* t2))))}))))))
+  (let [future-now #(+ (System/currentTimeMillis) (* 2 1000 rs/default-ttl))]
+    (doseq [[k p] (providers)]
+      (testing k
+        (let [t (rs/emit-state p binding* 1)
+              wrong-binding (assoc binding* :principal "bob")]
+          (is (= {:live-wrong-binding :binding-mismatch
+                  :expired-wrong-binding :binding-mismatch
+                  :expired-matching-binding :expired}
+                 {:live-wrong-binding (reason #(rs/recall-state p wrong-binding t))
+                  :expired-wrong-binding
+                  (with-redefs [rs/now future-now]
+                    (reason #(rs/recall-state p wrong-binding t)))
+                  :expired-matching-binding
+                  (let [t2 (rs/emit-state p binding* 2)]
+                    (with-redefs [rs/now future-now]
+                      (reason #(rs/recall-state p binding* t2))))})))))))
 
 (deftest kv-expiry-and-eviction-test
-  (let [future-now #(+ (System/currentTimeMillis) (* 2 rs/default-ttl-ms))]
+  (let [future-now #(+ (System/currentTimeMillis) (* 2 1000 rs/default-ttl))]
     (testing "memory-store reports :expired when found, then :not-found after eviction"
       (let [store (rs/memory-store)
             p (rs/kv-provider store nil)
@@ -200,20 +225,13 @@
                   :cleaned (rs/cleanup! store)
                   :after-cleanup (reason #(rs/recall-state p binding* t3))})))))
     (testing "external store TTL eviction reports :not-found"
-      (let [external (reify rs/KVStore
-                       (store! [_ _ _ _] nil)
-                       (lookup [_ _] nil)
-                       (delete! [_ _] nil))
-            p (rs/kv-provider external nil)
+      (let [p (rs/kv-provider (stub-store (constantly nil)) nil)
             t (rs/emit-state p binding* :v)]
         (is (= :not-found (reason #(rs/recall-state p binding* t))))))))
 
 (deftest kv-malformed-expiry-test
   (are [expiry-fields]
-       (let [store (reify rs/KVStore
-                     (store! [_ _ _ _] nil)
-                     (lookup [_ _] (merge {:binding binding* :value :v} expiry-fields))
-                     (delete! [_ _] nil))
+       (let [store (stub-store (constantly (merge {:binding binding* :value :v} expiry-fields)))
              p (rs/kv-provider store nil)
              token (rs/emit-state p binding* :v)]
          (= :malformed (reason #(rs/recall-state p binding* token))))
@@ -245,8 +263,8 @@
   (testing "a re-encoded payload with a valid structure but no matching signature is rejected"
     (let [p (rs/hmac-provider hmac-k {:serializer (edn/serde)})
           [prefix kid _ sig] (str/split (rs/emit-state p binding* {:admin false}) #"\." -1)
-          forged (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
-                                  (.getBytes (pr-str {:v 1 :d {:admin true} :e Long/MAX_VALUE :b binding*}) "UTF-8"))]
+          forged (b64url (.getBytes (pr-str {:v 1 :d {:admin true} :e Long/MAX_VALUE :b binding*})
+                                    StandardCharsets/UTF_8))]
       (is (= :verification-failed (reason #(rs/recall-state p binding* (str prefix "." kid "." forged "." sig))))))))
 
 (deftest aes-key-sizes-test
@@ -265,23 +283,24 @@
       32 #(rs/generate-aes-key 256))))
 
 (deftest auto-key-and-provider-test
-  (let [opts {:serializer (edn/serde)}]
+  (let [opts {:serializer (edn/serde)}
+        key-info (fn [^SecretKey k] {:len (alength (.getEncoded k)) :alg (.getAlgorithm k)})]
     (testing "auto key helpers and generate-hmac-key produce distinct random keys of expected sizes"
       (let [^SecretKey h1 (rs/generate-hmac-key)
             ^SecretKey h2 (rs/hmac-key :auto)
             ^SecretKey a1 (rs/aes-key :auto)
             ^SecretKey a2 (rs/aes-key :auto)]
-        (is (= {:h1-len 32 :h1-alg "HmacSHA256"
-                :h2-len 32 :h2-alg "HmacSHA256"
+        (is (= {:h1 {:len 32 :alg "HmacSHA256"}
+                :h2 {:len 32 :alg "HmacSHA256"}
                 :hmac-distinct? true
-                :a1-len 16 :a1-alg "AES"
-                :a2-len 16 :a2-alg "AES"
+                :a1 {:len 16 :alg "AES"}
+                :a2 {:len 16 :alg "AES"}
                 :aes-distinct? true}
-               {:h1-len (alength (.getEncoded h1)) :h1-alg (.getAlgorithm h1)
-                :h2-len (alength (.getEncoded h2)) :h2-alg (.getAlgorithm h2)
+               {:h1 (key-info h1)
+                :h2 (key-info h2)
                 :hmac-distinct? (not= (vec (.getEncoded h1)) (vec (.getEncoded h2)))
-                :a1-len (alength (.getEncoded a1)) :a1-alg (.getAlgorithm a1)
-                :a2-len (alength (.getEncoded a2)) :a2-alg (.getAlgorithm a2)
+                :a1 (key-info a1)
+                :a2 (key-info a2)
                 :aes-distinct? (not= (vec (.getEncoded a1)) (vec (.getEncoded a2)))}))))
     (testing ":auto providers recall their own tokens, use default key ID, and reject other instances' tokens"
       (are [prefix make-provider]
@@ -306,79 +325,42 @@
         "s1" #(rs/ed25519-provider :auto opts)))))
 
 (deftest key-ring-rotation-test
-  (let [opts {:serializer (edn/serde)}]
-    (testing "HMAC zero-downtime rotation from single-key default kid and retirement"
-      (let [k1 (rs/generate-hmac-key)
-            k2 (rs/generate-hmac-key)
-            single (rs/hmac-provider k1 opts)
-            r2 (rs/hmac-provider {:kid "k2" :keys {"default" k1 "k2" k2}} opts)
-            r3 (rs/hmac-provider {:kid "k2" :keys {"k2" k2}} opts)
-            t-single (rs/emit-state single binding* :single)
-            t2 (rs/emit-state r2 binding* :v2)]
-        (is (= {:t-single-prefix true
-                :t2-prefix true
-                :r2-recalls-single :single
-                :r2-recalls-t2 :v2
-                :r3-recalls-t2 :v2
-                :r3-rejects-retired-single :verification-failed
-                :single-rejects-k2 :verification-failed}
-               {:t-single-prefix (str/starts-with? t-single "h1.default.")
-                :t2-prefix (str/starts-with? t2 "h1.k2.")
-                :r2-recalls-single (rs/recall-state r2 binding* t-single)
-                :r2-recalls-t2 (rs/recall-state r2 binding* t2)
-                :r3-recalls-t2 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-single (reason #(rs/recall-state r3 binding* t-single))
-                :single-rejects-k2 (reason #(rs/recall-state single binding* t2))}))))
-    (testing "AES-GCM zero-downtime rotation from single-key default kid, mixed AES-128/AES-256, and retirement"
-      (let [k128 (rs/generate-aes-key 128)
-            k256 (rs/generate-aes-key 256)
-            single (rs/aes-gcm-provider k128 opts)
-            r2 (rs/aes-gcm-provider {:kid "k256" :keys {"default" k128 "k256" k256}} opts)
-            r3 (rs/aes-gcm-provider {:kid "k256" :keys {"k256" k256}} opts)
-            t-single (rs/emit-state single binding* :from-128)
-            t2 (rs/emit-state r2 binding* :from-256)]
-        (is (= {:t-single-prefix true
-                :t2-prefix true
-                :r2-recalls-128 :from-128
-                :r2-recalls-256 :from-256
-                :r3-recalls-256 :from-256
-                :r3-rejects-retired-128 :verification-failed
-                :single-rejects-k256 :verification-failed}
-               {:t-single-prefix (str/starts-with? t-single "e1.default.")
-                :t2-prefix (str/starts-with? t2 "e1.k256.")
-                :r2-recalls-128 (rs/recall-state r2 binding* t-single)
-                :r2-recalls-256 (rs/recall-state r2 binding* t2)
-                :r3-recalls-256 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-128 (reason #(rs/recall-state r3 binding* t-single))
-                :single-rejects-k256 (reason #(rs/recall-state single binding* t2))}))))
-    (testing "Ed25519 zero-downtime rotation from single-key default kid and retirement"
-      (let [kp1 (rs/ed25519-key-pair)
-            kp2 (rs/ed25519-key-pair)
-            single (rs/ed25519-provider kp1 opts)
-            r2 (rs/ed25519-provider {:kid "k2"
-                                     :private-key (.getPrivate kp2)
-                                     :public-keys {"default" (.getPublic kp1) "k2" (.getPublic kp2)}}
-                                    opts)
-            r3 (rs/ed25519-provider {:kid "k2"
-                                     :private-key (.getPrivate kp2)
-                                     :public-keys {"k2" (.getPublic kp2)}}
-                                    opts)
-            t-single (rs/emit-state single binding* :single)
-            t2 (rs/emit-state r2 binding* :v2)]
-        (is (= {:t-single-prefix true
-                :t2-prefix true
-                :r2-recalls-single :single
-                :r2-recalls-t2 :v2
-                :r3-recalls-t2 :v2
-                :r3-rejects-retired-single :verification-failed
-                :single-rejects-k2 :verification-failed}
-               {:t-single-prefix (str/starts-with? t-single "s1.default.")
-                :t2-prefix (str/starts-with? t2 "s1.k2.")
-                :r2-recalls-single (rs/recall-state r2 binding* t-single)
-                :r2-recalls-t2 (rs/recall-state r2 binding* t2)
-                :r3-recalls-t2 (rs/recall-state r3 binding* t2)
-                :r3-rejects-retired-single (reason #(rs/recall-state r3 binding* t-single))
-                :single-rejects-k2 (reason #(rs/recall-state single binding* t2))}))))))
+  (let [opts {:serializer (edn/serde)}
+        h1 (rs/generate-hmac-key) h2 (rs/generate-hmac-key)
+        a128 (rs/generate-aes-key 128) a256 (rs/generate-aes-key 256)
+        kp1 (rs/ed25519-key-pair) kp2 (rs/ed25519-key-pair)]
+    (doseq [[label prefix kid single r2 r3]
+            [["HMAC" "h1" "k2"
+              (rs/hmac-provider h1 opts)
+              (rs/hmac-provider {:kid "k2" :keys {"default" h1 "k2" h2}} opts)
+              (rs/hmac-provider {:kid "k2" :keys {"k2" h2}} opts)]
+             ["AES-GCM mixed 128/256" "e1" "k256"
+              (rs/aes-gcm-provider a128 opts)
+              (rs/aes-gcm-provider {:kid "k256" :keys {"default" a128 "k256" a256}} opts)
+              (rs/aes-gcm-provider {:kid "k256" :keys {"k256" a256}} opts)]
+             ["Ed25519" "s1" "k2"
+              (rs/ed25519-provider kp1 opts)
+              (rs/ed25519-provider {:kid "k2" :private-key (.getPrivate kp2)
+                                    :public-keys {"default" (.getPublic kp1) "k2" (.getPublic kp2)}} opts)
+              (rs/ed25519-provider {:kid "k2" :private-key (.getPrivate kp2)
+                                    :public-keys {"k2" (.getPublic kp2)}} opts)]]]
+      (testing label
+        (let [t-single (rs/emit-state single binding* :v1)
+              t2 (rs/emit-state r2 binding* :v2)]
+          (is (= {:t-single-prefix true
+                  :t2-prefix true
+                  :r2-recalls-single :v1
+                  :r2-recalls-t2 :v2
+                  :r3-recalls-t2 :v2
+                  :r3-rejects-retired :verification-failed
+                  :single-rejects-new :verification-failed}
+                 {:t-single-prefix (str/starts-with? t-single (str prefix ".default."))
+                  :t2-prefix (str/starts-with? t2 (str prefix "." kid "."))
+                  :r2-recalls-single (rs/recall-state r2 binding* t-single)
+                  :r2-recalls-t2 (rs/recall-state r2 binding* t2)
+                  :r3-recalls-t2 (rs/recall-state r3 binding* t2)
+                  :r3-rejects-retired (reason #(rs/recall-state r3 binding* t-single))
+                  :single-rejects-new (reason #(rs/recall-state single binding* t2))})))))))
 
 (deftest key-id-authentication-and-format-test
   (let [opts {:serializer (edn/serde)}
@@ -462,97 +444,140 @@
 
 (deftest constructor-validation-test
   (let [o {:serializer (edn/serde)}
-        kid-65 (apply str (repeat 65 "a"))]
-    (are [f] (thrown? clojure.lang.ExceptionInfo (f))
-      #(rs/hmac-provider hmac-k {})
-      #(rs/hmac-provider nil o)
-      #(rs/hmac-provider "not-a-key" o)
-      #(rs/hmac-provider {:kid "k1" :keys {}} o)
-      #(rs/hmac-provider {:kid "k1" :keys nil} o)
-      #(rs/hmac-provider {:kid "missing" :keys {"k1" hmac-k}} o)
-      #(rs/hmac-provider {:kid "" :keys {"" hmac-k}} o)
-      #(rs/hmac-provider {:kid "bad/id" :keys {"bad/id" hmac-k}} o)
-      #(rs/hmac-provider {:kid kid-65 :keys {kid-65 hmac-k}} o)
-      #(rs/hmac-provider {:kid "k1" :keys {"k1" hmac-k "bad id" hmac-k}} o)
-      #(rs/hmac-provider {:kid "k1" :keys {"k1" :auto}} o)
-      #(rs/hmac-provider {:kid "k1" :keys {"k1" nil}} o)
-      #(rs/hmac-provider hmac-k (assoc o :ttl-ms 0))
-      #(rs/hmac-provider hmac-k (assoc o :ttl-ms 1.5))
-      #(rs/hmac-provider hmac-k (assoc o :ttl-ms ##Inf))
-      #(rs/hmac-provider hmac-k (assoc o :ttl-ms ##NaN))
-      #(rs/hmac-provider hmac-k (assoc o :ttl-ms "1000"))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes 0))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes -1))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes 1.5))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes "100"))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes false))
-      #(rs/hmac-provider hmac-k (assoc o :max-token-bytes (inc Integer/MAX_VALUE)))
-      #(rs/ed25519-provider nil o)
-      #(rs/ed25519-provider (.getPublic ed-kp) o)
-      #(rs/ed25519-provider (.getPrivate ed-kp) o)
-      #(rs/ed25519-provider {} o)
-      #(rs/ed25519-provider {:public-keys {}} o)
-      #(rs/ed25519-provider {:public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:public-keys {"" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:public-keys {"bad/id" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:public-keys {kid-65 (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:public-keys {"k1" (.getPrivate ed-kp)}} o)
-      #(rs/ed25519-provider {:kid "k1" :public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:private-key (.getPrivate ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:kid "k2" :private-key (.getPrivate ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider {:kid "k1" :private-key (.getPublic ed-kp) :public-keys {"k1" (.getPublic ed-kp)}} o)
-      #(rs/ed25519-provider ed-kp {:serializer nil})
-      #(rs/ed25519-provider ed-kp (assoc o :max-token-bytes 0))
-      #(rs/ed25519-provider ed-kp (assoc o :max-token-bytes -5))
-      #(rs/aes-gcm-provider nil o)
-      #(rs/aes-gcm-provider hmac-k o)
-      #(rs/aes-gcm-provider {:kid "k1" :keys {}} o)
-      #(rs/aes-gcm-provider {:kid "missing" :keys {"k1" aes-k}} o)
-      #(rs/aes-gcm-provider {:kid "" :keys {"" aes-k}} o)
-      #(rs/aes-gcm-provider {:kid "bad/id" :keys {"bad/id" aes-k}} o)
-      #(rs/aes-gcm-provider {:kid kid-65 :keys {kid-65 aes-k}} o)
-      #(rs/aes-gcm-provider {:kid "k1" :keys {"k1" hmac-k}} o)
-      #(rs/aes-gcm-provider {:kid "k1" :keys {"k1" :auto}} o)
-      #(rs/aes-gcm-provider aes-k (assoc o :max-token-bytes 0))
-      #(rs/aes-gcm-provider aes-k (assoc o :max-token-bytes "512"))
-      #(rs/kv-provider nil {:ttl-ms -1})
-      #(rs/kv-provider (rs/memory-store) {:serialized? "yes"})
-      #(rs/memory-store {:max-entries 0})
-      #(rs/memory-store {:max-entries -1})
-      #(rs/memory-store {:max-entries "10"})
-      #(rs/memory-store {:cleanup-interval-ms 0})
-      #(rs/memory-store {:cleanup-interval-ms -1})
-      #(rs/memory-store {:cleanup-interval-ms 1.5})
-      #(rs/memory-store {:cleanup-interval-ms "100"}))))
+        pub (.getPublic ed-kp)
+        priv (.getPrivate ed-kp)
+        bad-kids ["" "bad/id" (apply str (repeat 65 "a"))]]
+    (testing "bad key IDs across symmetric and Ed25519 key rings"
+      (doseq [kid bad-kids]
+        (are [f] (thrown? clojure.lang.ExceptionInfo (f))
+          #(rs/hmac-provider {:kid kid :keys {kid hmac-k}} o)
+          #(rs/aes-gcm-provider {:kid kid :keys {kid aes-k}} o)
+          #(rs/ed25519-provider {:public-keys {kid pub}} o))))
+    (testing "unknown provider and store options"
+      (are [k call] (= {:unknown [k]}
+                       (try call (catch clojure.lang.ExceptionInfo e (ex-data e))))
+        :tll (rs/hmac-provider hmac-k (assoc o :tll 10))
+        :max-token-size (rs/ed25519-provider ed-kp (assoc o :max-token-size 512))
+        :max-token-byte (rs/aes-gcm-provider aes-k (assoc o :max-token-byte 512))
+        :serializer (rs/kv-provider (rs/memory-store) o)
+        :serialized (rs/kv-provider (rs/memory-store) {:serialized true})
+        :max-entry (rs/memory-store {:max-entry 100})))
+    (testing "bad provider options"
+      (doseq [[k vals] [[:ttl [0 1.5 ##Inf ##NaN "1000" Long/MAX_VALUE]]
+                        [:max-token-bytes [0 -1 1.5 "100" false (inc Integer/MAX_VALUE)]]]
+              v vals]
+        (is (thrown? clojure.lang.ExceptionInfo (rs/hmac-provider hmac-k (assoc o k v)))))
+      (are [ctor key opts] (thrown? clojure.lang.ExceptionInfo (ctor key opts))
+        rs/hmac-provider hmac-k {}
+        rs/ed25519-provider ed-kp {:serializer nil}
+        rs/ed25519-provider ed-kp (assoc o :max-token-bytes 0)
+        rs/ed25519-provider ed-kp (assoc o :max-token-bytes -5)
+        rs/aes-gcm-provider aes-k (assoc o :max-token-bytes 0)
+        rs/aes-gcm-provider aes-k (assoc o :max-token-bytes "512")
+        rs/kv-provider nil {}
+        rs/kv-provider (rs/memory-store) {:ttl -1}
+        rs/kv-provider (rs/memory-store) {:ttl-ms 1000}
+        rs/kv-provider (rs/memory-store) {:serialized? "yes"}))
+    (testing "bad key and key-ring arguments"
+      (doseq [[ctor bad-keys]
+              [[rs/hmac-provider [nil "not-a-key" {:kid "k1" :keys {}} {:kid "k1" :keys nil}
+                                  {:kid "missing" :keys {"k1" hmac-k}}
+                                  {:kid "k1" :keys {"k1" hmac-k "bad id" hmac-k}}
+                                  {:kid "k1" :keys {"k1" :auto}} {:kid "k1" :keys {"k1" nil}}]]
+               [rs/ed25519-provider [nil pub priv {} {:public-keys {}} {:public-keys {"k1" pub}}
+                                     {:public-keys {"k1" priv}} {:kid "k1" :public-keys {"k1" pub}}
+                                     {:private-key priv :public-keys {"k1" pub}}
+                                     {:kid "k2" :private-key priv :public-keys {"k1" pub}}
+                                     {:kid "k1" :private-key pub :public-keys {"k1" pub}}]]
+               [rs/aes-gcm-provider [nil hmac-k {:kid "k1" :keys {}} {:kid "missing" :keys {"k1" aes-k}}
+                                     {:kid "k1" :keys {"k1" hmac-k}} {:kid "k1" :keys {"k1" :auto}}]]]
+              k bad-keys]
+        (is (thrown? clojure.lang.ExceptionInfo (ctor k o)))))
+    (testing "bad memory-store options"
+      (doseq [[k vals] [[:max-entries [0 -1 "10"]]
+                        [:cleanup-interval-ms [0 -1 1.5 "100"]]]
+              v vals]
+        (is (thrown? clojure.lang.ExceptionInfo (rs/memory-store {k v})))))))
 
 (defn- store-full? [f]
   (try (f) false
        (catch clojure.lang.ExceptionInfo e
          (= ::rs/store-full (:type (ex-data e))))))
 
+(defn- ms->ns [ms] (* ms 1000000))
+
+(defn- lookups [store ks]
+  (into {} (map (fn [k] [(keyword k) (rs/lookup store k)])) ks))
+
+(defn- with-clocks
+  ([f] (with-clocks 0 1000 f))
+  ([mono-init now-init f]
+   (let [mono (atom mono-init)
+         now (atom now-init)]
+     (with-redefs [rs/mono-ns #(deref mono)
+                   rs/now #(deref now)]
+       (f mono now)))))
+
+(defn- with-paused-now [now-init f]
+  (let [mono (atom 0)
+        now (atom now-init)
+        pause? (atom true)
+        observed (promise)
+        release (promise)]
+    (with-redefs [rs/mono-ns #(deref mono)
+                  rs/now (fn []
+                           (when (compare-and-set! pause? true false)
+                             (deliver observed true)
+                             (deref release 2000 nil))
+                           @now)]
+      (f {:now now :observed observed :release release}))))
+
+(defn- with-blocked-sweep [now-init f]
+  (let [orig-sweep @#'rs/sweep!
+        scan-started (promise)
+        release-scan (promise)
+        cleanups (atom 0)]
+    (with-clocks 0 now-init
+      (fn [mono now]
+        (with-redefs [rs/sweep! (fn [m]
+                                  (swap! cleanups inc)
+                                  (deliver scan-started true)
+                                  (deref release-scan 2000 nil)
+                                  (orig-sweep m))]
+          (f {:mono mono :now now :cleanups cleanups
+              :scan-started scan-started :release-scan release-scan}))))))
+
+(defn- await-waiting-writer! [write-fn]
+  (let [thread-p (promise)
+        fut (future
+              (deliver thread-p (Thread/currentThread))
+              (write-fn))
+        ^Thread t (deref thread-p 2000 nil)
+        start (System/nanoTime)
+        timeout-ns (ms->ns 2000)]
+    (while (and t
+                (not= Thread$State/WAITING (.getState t))
+                (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
+      (Thread/yield))
+    {:future fut :waiting? (= Thread$State/WAITING (.getState t))}))
+
 (deftest memory-store-test
-  (let [t (atom 0)
-        now (atom 1000)]
-    (with-redefs [rs/mono-ns #(deref t)
-                  rs/now #(deref now)]
+  (with-clocks
+    (fn [_ _]
       (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
         (rs/store! store "expired" {:v 1} 999)
         (rs/store! store "live" {:v 2} 60000)
         (testing "overwrites of live and expired entries succeed at capacity"
           (rs/store! store "live" {:v 22} 60000)
           (rs/store! store "expired" {:v 11} 999)
-          (is (= {:full? true
-                  :live {:v 22}}
+          (is (= {:full? true :live {:v 22}}
                  {:full? (store-full? #(rs/store! store "extra" {:v 9} 60000))
                   :live (rs/lookup store "live")})))
         (testing "lookup returns observed expired entry, evicts it, and frees capacity"
           (let [first-read (rs/lookup store "expired")
                 second-read (rs/lookup store "expired")]
             (rs/store! store "new" {:v 3} 60000)
-            (is (= {:first-read {:v 11}
-                    :second-read nil
-                    :new {:v 3}
-                    :full-again? true}
+            (is (= {:first-read {:v 11} :second-read nil :new {:v 3} :full-again? true}
                    {:first-read first-read
                     :second-read second-read
                     :new (rs/lookup store "new")
@@ -560,9 +585,7 @@
         (testing "delete frees capacity and cleanup! counts removals"
           (rs/delete! store "live")
           (rs/store! store "expired2" {:v 5} 999)
-          (is (= {:deleted nil
-                  :cleaned 1
-                  :after-cleanup nil}
+          (is (= {:deleted nil :cleaned 1 :after-cleanup nil}
                  {:deleted (rs/lookup store "live")
                   :cleaned (rs/cleanup! store)
                   :after-cleanup (rs/lookup store "expired2")})))))))
@@ -572,17 +595,8 @@
     (doseq [[label replacement] [[:identical-contents [{:v 1} 100]]
                                  [:live-replacement [{:v 2} 500]]]]
       (testing (name label)
-        (let [mono (atom 0)
-              now (atom 200)
-              pause? (atom true)
-              observed (promise)
-              release (promise)]
-          (with-redefs [rs/mono-ns #(deref mono)
-                        rs/now (fn []
-                                 (when (compare-and-set! pause? true false)
-                                   (deliver observed true)
-                                   (deref release 2000 nil))
-                                 @now)]
+        (with-paused-now 200
+          (fn [{:keys [now observed release]}]
             (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 60000})]
               (rs/store! store "k" {:v 1} 100)
               (let [cleanup-fut (future (rs/cleanup! store))]
@@ -591,94 +605,75 @@
                 (deliver release true)
                 (let [removed (deref cleanup-fut 2000 :timeout)]
                   (reset! now 50)
-                  (is (= {:removed 0
-                          :stored (first replacement)}
-                         {:removed removed
-                          :stored (rs/lookup store "k")}))))))))))
+                  (is (= {:removed 0 :stored (first replacement)}
+                         {:removed removed :stored (rs/lookup store "k")}))))))))))
   (testing "lookup lazy eviction does not remove a concurrent replacement"
-    (let [mono (atom 0)
-          pause? (atom true)
-          observed (promise)
-          release (promise)]
-      (with-redefs [rs/mono-ns #(deref mono)
-                    rs/now (fn []
-                             (when (compare-and-set! pause? true false)
-                               (deliver observed true)
-                               (deref release 2000 nil))
-                             200)]
+    (with-paused-now 200
+      (fn [{:keys [observed release]}]
         (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 60000})]
           (rs/store! store "k" {:v :old} 100)
           (let [lookup-fut (future (rs/lookup store "k"))]
             (is (true? (deref observed 2000 :timeout)))
             (rs/store! store "k" {:v :new} 500)
             (deliver release true)
-            (is (= {:observed {:v :old}
-                    :current {:v :new}}
+            (is (= {:observed {:v :old} :current {:v :new}}
                    {:observed (deref lookup-fut 2000 :timeout)
                     :current (rs/lookup store "k")}))))))))
 
 (deftest memory-store-throttled-cleanup-test
-  (let [ms->ns #(* % 1000000)
-        orig-sweep @#'rs/sweep!]
+  (let [orig-sweep @#'rs/sweep!]
     (testing "repeated full-store writes are throttled, explicit cleanup! bypasses throttle, and writes recover after interval"
-      (let [mono (atom 0)
-            now (atom 1000)
-            cleanups (atom 0)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)
-                      rs/sweep! (fn [m] (swap! cleanups inc) (orig-sweep m))]
-          (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
-            (rs/store! store "a" {:v 1} 1500)
-            (rs/store! store "b" {:v 2} 5000)
-            (reset! now 2000)
-            (reset! mono (ms->ns 500))
-            (let [full-before-interval (store-full? #(rs/store! store "c" {:v 3} 5000))
-                  cleanups-before-interval @cleanups
-                  _ (reset! mono (ms->ns 1000))
-                  _ (rs/store! store "c" {:v 3} 5000)
-                  cleanups-after-interval @cleanups
-                  c-val (rs/lookup store "c")
-                  ;; expire "b" and "c" while inside next interval: throttled store! rejects without scanning
-                  _ (reset! now 6000)
-                  _ (reset! mono (ms->ns 1500))
-                  full-during-throttle (store-full? #(rs/store! store "d" {:v 4} 9000))
-                  cleanups-during-throttle @cleanups
-                  ;; explicit cleanup! bypasses interval throttle immediately
-                  explicit-cleaned (rs/cleanup! store)]
-              (rs/store! store "d" {:v 4} 9000)
-              (is (= {:full-before-interval true
-                      :cleanups-before-interval 0
-                      :cleanups-after-interval 1
-                      :c {:v 3}
-                      :full-during-throttle true
-                      :cleanups-during-throttle 1
-                      :explicit-cleaned 2
-                      :d {:v 4}}
-                     {:full-before-interval full-before-interval
-                      :cleanups-before-interval cleanups-before-interval
-                      :cleanups-after-interval cleanups-after-interval
-                      :c c-val
-                      :full-during-throttle full-during-throttle
-                      :cleanups-during-throttle cleanups-during-throttle
-                      :explicit-cleaned explicit-cleaned
-                      :d (rs/lookup store "d")})))))))
+      (with-clocks
+        (fn [mono now]
+          (let [cleanups (atom 0)]
+            (with-redefs [rs/sweep! (fn [m] (swap! cleanups inc) (orig-sweep m))]
+              (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
+                (rs/store! store "a" {:v 1} 1500)
+                (rs/store! store "b" {:v 2} 5000)
+                (reset! now 2000)
+                (reset! mono (ms->ns 500))
+                (let [full-before-interval (store-full? #(rs/store! store "c" {:v 3} 5000))
+                      cleanups-before-interval @cleanups
+                      _ (reset! mono (ms->ns 1000))
+                      _ (rs/store! store "c" {:v 3} 5000)
+                      cleanups-after-interval @cleanups
+                      c-val (rs/lookup store "c")
+                      ;; expire "b" and "c" while inside next interval: throttled store! rejects without scanning
+                      _ (reset! now 6000)
+                      _ (reset! mono (ms->ns 1500))
+                      full-during-throttle (store-full? #(rs/store! store "d" {:v 4} 9000))
+                      cleanups-during-throttle @cleanups
+                      ;; explicit cleanup! bypasses interval throttle immediately
+                      explicit-cleaned (rs/cleanup! store)]
+                  (rs/store! store "d" {:v 4} 9000)
+                  (is (= {:full-before-interval true
+                          :cleanups-before-interval 0
+                          :cleanups-after-interval 1
+                          :c {:v 3}
+                          :full-during-throttle true
+                          :cleanups-during-throttle 1
+                          :explicit-cleaned 2
+                          :d {:v 4}}
+                         {:full-before-interval full-before-interval
+                          :cleanups-before-interval cleanups-before-interval
+                          :cleanups-after-interval cleanups-after-interval
+                          :c c-val
+                          :full-during-throttle full-during-throttle
+                          :cleanups-during-throttle cleanups-during-throttle
+                          :explicit-cleaned explicit-cleaned
+                          :d (rs/lookup store "d")})))))))))
     (testing "automatic cleanup reclaims expired entries on store! even below capacity"
-      (let [mono (atom 0)
-            now (atom 1000)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)]
+      (with-clocks
+        (fn [mono now]
           (let [store (rs/memory-store {:max-entries 10 :cleanup-interval-ms 1000})]
             (rs/store! store "exp" {:v 1} 1500)
             (reset! now 2000)
             (reset! mono (ms->ns 1000))
             (rs/store! store "live" {:v 2} 5000)
-            (is (= {:exp nil :live {:v 2}}
-                   {:exp (rs/lookup store "exp") :live (rs/lookup store "live")}))))))
+            (is (= {:exp nil :live {:v 2}} (lookups store ["exp" "live"])))))))
     (testing ":cleanup-interval-ms nil disables the interval throttle and :max-entries nil disables the cap"
-      (let [mono (atom 0)
-            now (atom 1000)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)]
+      (with-clocks
+        (fn [_ _]
           (let [store (rs/memory-store {:max-entries 1 :cleanup-interval-ms nil})
                 unbounded (rs/memory-store {:max-entries nil})]
             (rs/store! store "a" {:v 1} 999)
@@ -687,24 +682,11 @@
             (rs/store! unbounded "u1" {:v 1} 5000)
             (rs/store! unbounded "u2" {:v 2} 5000)
             (is (= {:a nil :b nil :c {:v 3} :u1 {:v 1} :u2 {:v 2}}
-                   {:a (rs/lookup store "a")
-                    :b (rs/lookup store "b")
-                    :c (rs/lookup store "c")
-                    :u1 (rs/lookup unbounded "u1")
-                    :u2 (rs/lookup unbounded "u2")}))))))
+                   (merge (lookups store ["a" "b" "c"])
+                          (lookups unbounded ["u1" "u2"]))))))))
     (testing "concurrent writers await an in-flight automatic cleanup without starting a second scan"
-      (let [mono (atom 0)
-            now (atom 2000)
-            scan-started (promise)
-            release-scan (promise)
-            cleanups (atom 0)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)
-                      rs/sweep! (fn [m]
-                                  (swap! cleanups inc)
-                                  (deliver scan-started true)
-                                  (deref release-scan 2000 nil)
-                                  (orig-sweep m))]
+      (with-blocked-sweep 2000
+        (fn [{:keys [mono cleanups scan-started release-scan]}]
           (let [store (rs/memory-store {:max-entries 3 :cleanup-interval-ms 1000})]
             (rs/store! store "e1" {:v 1} 1000)
             (rs/store! store "e2" {:v 2} 1000)
@@ -712,48 +694,17 @@
             (reset! mono (ms->ns 1000))
             (let [writer-a (future (rs/store! store "a" {:v 4} 9000))
                   _ (is (true? (deref scan-started 2000 :timeout)))
-                  writer-b-thread (promise)
-                  writer-b (future
-                             (deliver writer-b-thread (Thread/currentThread))
-                             (rs/store! store "b" {:v 5} 9000))
-                  ^Thread t (deref writer-b-thread 2000 nil)
-                  start (System/nanoTime)
-                  timeout-ns (ms->ns 2000)]
-              (while (and t
-                          (not= Thread$State/WAITING (.getState t))
-                          (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
-                (Thread/yield))
-              (let [b-waiting? (= Thread$State/WAITING (.getState t))]
-                (deliver release-scan true)
-                (deref writer-a 2000 :timeout)
-                (deref writer-b 2000 :timeout)
-                (is (= {:b-waiting? true
-                        :cleanups 1
-                        :e1 nil
-                        :e2 nil
-                        :live {:v 3}
-                        :a {:v 4}
-                        :b {:v 5}}
-                       {:b-waiting? b-waiting?
-                        :cleanups @cleanups
-                        :e1 (rs/lookup store "e1")
-                        :e2 (rs/lookup store "e2")
-                        :live (rs/lookup store "live")
-                        :a (rs/lookup store "a")
-                        :b (rs/lookup store "b")}))))))))
+                  {writer-b :future b-waiting? :waiting?}
+                  (await-waiting-writer! #(rs/store! store "b" {:v 5} 9000))]
+              (deliver release-scan true)
+              (deref writer-a 2000 :timeout)
+              (deref writer-b 2000 :timeout)
+              (is (= {:b-waiting? true :cleanups 1 :e1 nil :e2 nil :live {:v 3} :a {:v 4} :b {:v 5}}
+                     (merge {:b-waiting? b-waiting? :cleanups @cleanups}
+                            (lookups store ["e1" "e2" "live" "a" "b"])))))))))
     (testing "concurrent writers below capacity proceed without stalling on an in-flight sweep"
-      (let [mono (atom 0)
-            now (atom 2000)
-            scan-started (promise)
-            release-scan (promise)
-            cleanups (atom 0)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)
-                      rs/sweep! (fn [m]
-                                  (swap! cleanups inc)
-                                  (deliver scan-started true)
-                                  (deref release-scan 2000 nil)
-                                  (orig-sweep m))]
+      (with-blocked-sweep 2000
+        (fn [{:keys [mono cleanups scan-started release-scan]}]
           (let [store (rs/memory-store {:max-entries 4 :cleanup-interval-ms 1000})]
             (rs/store! store "e1" {:v 1} 1000)
             (rs/store! store "e2" {:v 2} 1000)
@@ -762,90 +713,55 @@
             (let [writer-a (future (rs/store! store "a" {:v 4} 9000))
                   _ (is (true? (deref scan-started 2000 :timeout)))
                   ;; Store is below capacity (3 < 4), so writer-b completes immediately without waiting.
-                  writer-b (future (rs/store! store "b" {:v 5} 9000))
-                  b-before-release (deref writer-b 1000 :blocked)
+                  b-before-release (deref (future (rs/store! store "b" {:v 5} 9000)) 1000 :blocked)
                   ;; Store is now at capacity (4 == 4), so writer-c awaits the in-flight sweep.
-                  writer-c-thread (promise)
-                  writer-c (future
-                             (deliver writer-c-thread (Thread/currentThread))
-                             (rs/store! store "c" {:v 6} 9000))
-                  ^Thread t (deref writer-c-thread 2000 nil)
-                  start (System/nanoTime)
-                  timeout-ns (ms->ns 2000)]
-              (while (and t
-                          (not= Thread$State/WAITING (.getState t))
-                          (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
-                (Thread/yield))
-              (let [c-waiting? (= Thread$State/WAITING (.getState t))
-                    b-visible-during-scan (rs/lookup store "b")]
-                (deliver release-scan true)
-                (deref writer-a 2000 :timeout)
-                (deref writer-c 2000 :timeout)
-                (is (= {:b-before-release nil
-                        :b-visible-during-scan {:v 5}
-                        :c-waiting? true
-                        :cleanups 1
-                        :e1 nil
-                        :e2 nil
-                        :live {:v 3}
-                        :a {:v 4}
-                        :b {:v 5}
-                        :c {:v 6}}
-                       {:b-before-release b-before-release
-                        :b-visible-during-scan b-visible-during-scan
-                        :c-waiting? c-waiting?
-                        :cleanups @cleanups
-                        :e1 (rs/lookup store "e1")
-                        :e2 (rs/lookup store "e2")
-                        :live (rs/lookup store "live")
-                        :a (rs/lookup store "a")
-                        :b (rs/lookup store "b")
-                        :c (rs/lookup store "c")}))))))))
+                  {writer-c :future c-waiting? :waiting?}
+                  (await-waiting-writer! #(rs/store! store "c" {:v 6} 9000))
+                  b-visible-during-scan (rs/lookup store "b")]
+              (deliver release-scan true)
+              (deref writer-a 2000 :timeout)
+              (deref writer-c 2000 :timeout)
+              (is (= {:b-before-release nil :b-visible-during-scan {:v 5} :c-waiting? true
+                      :cleanups 1 :e1 nil :e2 nil :live {:v 3} :a {:v 4} :b {:v 5} :c {:v 6}}
+                     (merge {:b-before-release b-before-release
+                             :b-visible-during-scan b-visible-during-scan
+                             :c-waiting? c-waiting?
+                             :cleanups @cleanups}
+                            (lookups store ["e1" "e2" "live" "a" "b" "c"])))))))))
     (testing "cleanup interval survives monotonic clock wraparound across Long/MAX_VALUE"
-      (let [start (- Long/MAX_VALUE (ms->ns 500))
-            mono (atom start)
-            now (atom 1000)]
-        (with-redefs [rs/mono-ns #(deref mono)
-                      rs/now #(deref now)]
-          (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
-            (rs/store! store "exp" {:v 1} 1500)
-            (reset! now 2000)
-            ;; 999ms later (wrapped past Long/MAX_VALUE into negative longs): still throttled
-            (reset! mono (unchecked-add start (ms->ns 999)))
-            (rs/store! store "a" {:v 2} 5000)
-            (let [full-before-interval (store-full? #(rs/store! store "b" {:v 3} 5000))]
-              ;; 1000ms later (wrapped): cleanup runs and reclaims "exp"
-              (reset! mono (unchecked-add start (ms->ns 1000)))
-              (rs/store! store "b" {:v 3} 5000)
-              (is (= {:full-before-interval true
-                      :exp nil
-                      :a {:v 2}
-                      :b {:v 3}}
-                     {:full-before-interval full-before-interval
-                      :exp (rs/lookup store "exp")
-                      :a (rs/lookup store "a")
-                      :b (rs/lookup store "b")})))))))))
+      (let [start (- Long/MAX_VALUE (ms->ns 500))]
+        (with-clocks start 1000
+          (fn [mono now]
+            (let [store (rs/memory-store {:max-entries 2 :cleanup-interval-ms 1000})]
+              (rs/store! store "exp" {:v 1} 1500)
+              (reset! now 2000)
+              ;; 999ms later (wrapped past Long/MAX_VALUE into negative longs): still throttled
+              (reset! mono (unchecked-add start (ms->ns 999)))
+              (rs/store! store "a" {:v 2} 5000)
+              (let [full-before-interval (store-full? #(rs/store! store "b" {:v 3} 5000))]
+                ;; 1000ms later (wrapped): cleanup runs and reclaims "exp"
+                (reset! mono (unchecked-add start (ms->ns 1000)))
+                (rs/store! store "b" {:v 3} 5000)
+                (is (= {:full-before-interval true :exp nil :a {:v 2} :b {:v 3}}
+                       (merge {:full-before-interval full-before-interval}
+                              (lookups store ["exp" "a" "b"]))))))))))))
 
 (deftest kv-token-test
   (let [store (rs/memory-store)
         t (rs/emit-state (rs/kv-provider store nil) binding* {:secret 1})]
-    (is (re-matches #"k1\.[A-Za-z0-9_-]{43}" t))
-    (is (not (str/includes? t "secret")))))
+    (is (= [true false] [(boolean (re-matches #"k1\.[A-Za-z0-9_-]{43}" t))
+                         (str/includes? t "secret")]))))
 
 (deftest kv-format-check-before-storage-test
-  (let [lookups (atom [])
-        store (reify rs/KVStore
-                (store! [_ _ _ _] nil)
-                (lookup [_ k] (swap! lookups conj k) nil)
-                (delete! [_ _] nil))
-        p (rs/kv-provider store nil)
+  (let [seen (atom [])
+        p (rs/kv-provider (stub-store (fn [k] (swap! seen conj k) nil)) nil)
         valid-handle (apply str (repeat 43 "A"))]
     (testing "malformed and missing tokens never reach KVStore/lookup"
       (are [token expected]
            (= {:reason expected :lookups []}
-              (do (reset! lookups [])
+              (do (reset! seen [])
                   {:reason (reason #(rs/recall-state p binding* token))
-                   :lookups @lookups}))
+                   :lookups @seen}))
         nil :missing
         123 :missing
         "" :malformed
@@ -861,10 +777,10 @@
         (str "k1." valid-handle "\n") :malformed
         (str "k1." (apply str (repeat 10000 "A"))) :malformed))
     (testing "a well-formed unknown handle reaches storage and reports :not-found"
-      (reset! lookups [])
+      (reset! seen [])
       (is (= {:reason :not-found :lookups [valid-handle]}
              {:reason (reason #(rs/recall-state p binding* (str "k1." valid-handle)))
-              :lookups @lookups})))))
+              :lookups @seen})))))
 
 (deftest max-token-bytes-test
   (is (= (* 512 1024) rs/default-max-token-bytes))
@@ -883,17 +799,14 @@
                       :over-emit {:type ::rs/token-too-large
                                   :token-bytes exact-len
                                   :max-token-bytes (dec exact-len)}
-                      :over-recall {:message "Invalid request state"
-                                    :data {:type ::rs/invalid-state :reason :malformed}}}
+                      :over-recall :malformed}
                      {:exact-length (count emitted)
                       :exact-recall (rs/recall-state exact-p binding* emitted)
                       :over-emit (:data (invalid-error #(rs/emit-state smaller-p binding* {:step 1})))
-                      :over-recall (invalid-error #(rs/recall-state smaller-p binding* emitted))}))))))
+                      :over-recall (reason #(rs/recall-state smaller-p binding* emitted))}))))))
       (testing "oversized recall rejects as :malformed before crypto verification"
         (let [p (rs/ed25519-provider ed-kp {:serializer (edn/serde) :max-token-bytes 10})]
-          (is (= {:message "Invalid request state"
-                  :data {:type ::rs/invalid-state :reason :malformed}}
-                 (invalid-error #(rs/recall-state p binding* "s1.default.AAA.AAA"))))))
+          (is (= :malformed (reason #(rs/recall-state p binding* "s1.default.AAA.AAA"))))))
       (testing "default 512 KiB limit rejects oversized tokens while explicit nil opts out"
         (let [large-value {:blob (apply str (repeat (* 400 1024) "a"))}]
           (doseq [[k default-p] (crypto-providers nil)]
@@ -908,15 +821,6 @@
                         :unbounded-recall (rs/recall-state unbounded-p binding* large-token)
                         :default-emit-type (:type (:data (invalid-error #(rs/emit-state default-p binding* large-value))))
                         :default-recall-reason (reason #(rs/recall-state default-p binding* large-token))}))))))))))
-
-(defn- sign-raw-hmac-payload
-  "Builds a validly signed h1 token with an arbitrary raw UTF-8 envelope payload."
-  [^SecretKey key ^String payload-str]
-  (let [enc (.withoutPadding (Base64/getUrlEncoder))
-        signed (str "h1.default." (.encodeToString enc (.getBytes payload-str StandardCharsets/UTF_8)))
-        mac (doto (Mac/getInstance "HmacSHA256") (.init key))
-        sig (.doFinal mac (.getBytes signed StandardCharsets/UTF_8))]
-    (str signed "." (.encodeToString enc sig))))
 
 (deftest string-keyed-envelopes-test
   (let [serializers {:edn (edn/serde)
@@ -937,7 +841,7 @@
     (testing "binding mismatch and expiry work with string-keyed serializers"
       (doseq [[sname serde] (select-keys serializers [:edn :charred-str :jsonista-str])]
         (testing sname
-          (let [p (rs/hmac-provider hmac-k {:serializer serde :ttl-ms 1000})
+          (let [p (rs/hmac-provider hmac-k {:serializer serde :ttl 1})
                 t (rs/emit-state p binding* false)
                 wrong-b (assoc binding* :principal "bob")]
             (is (= {:live false
@@ -991,71 +895,54 @@
         rec-1 (assoc (->DigestRecA 1 2) :x 10 :y 20)
         rec-2 (assoc (->DigestRecA 1 2) :y 20 :x 10)
         d rs/params-digest]
-    (is (= {:map-orders-differ? true
-            :set-orders-differ? true
-            :rec-orders-differ? true}
-           {:map-orders-differ? (not= (seq m-abc) (seq m-cba))
-            :set-orders-differ? (not= (seq s-asc) (seq s-desc))
-            :rec-orders-differ? (not= (seq rec-1) (seq rec-2))}))
-    (is (= {:maps-equal? true
-            :sets-equal? true
-            :nested-equal? true
-            :mixed-keys-order-independent? true
-            :seq-types-equal? true
-            :record-extra-keys-equal? true
-            :seq-order-distinct? true
-            :mixed-key-values-distinct? true
-            :kw-vs-str-map-distinct? true
-            :set-vs-vec-distinct? true
-            :map-vs-entries-distinct? true
-            :boundary-strings-distinct? true
-            :boundary-nested-seqs-distinct? true
-            :record-vs-map-distinct? true
-            :record-classes-distinct? true
-            :distinct-leaf-kinds-count 8
-            :clojure-ints-equal? true
-            :clojure-decimals-equal? true
-            :clojure-signed-zero-equal? true
-            :clojure-numeric-categories-distinct? true
-            :nil-opts-uses-default? true
-            :nil-numbers-uses-default? true
-            :value-policy-equates-long-double? true
-            :compiled-value-policy-equates-long-double? true
-            :strict-policy-separates-int-long? true
-            :include-meta-preserves-clojure-numbers? true
-            :include-meta-distinguishes-meta? true}
-           {:maps-equal? (apply = (map d [m-abc m-cba m-sorted m-hash]))
-            :sets-equal? (apply = (map d [s-asc s-desc s-hash]))
-            :nested-equal? (= (d nested-1) (d nested-2))
-            :mixed-keys-order-independent? (= (d (array-map :a 1 "a" 2 1 :one))
-                                              (d (array-map 1 :one "a" 2 :a 1)))
-            :seq-types-equal? (apply = (map d [[1 2 3] '(1 2 3) (lazy-seq [1 2 3])]))
-            :record-extra-keys-equal? (= (d rec-1) (d rec-2))
-            :seq-order-distinct? (not= (d [1 2]) (d [2 1]))
-            :mixed-key-values-distinct? (not= (d {:a 1 "a" 2}) (d {:a 2 "a" 1}))
-            :kw-vs-str-map-distinct? (not= (d {:a 1}) (d {"a" 1}))
-            :set-vs-vec-distinct? (not= (d #{1 2}) (d [1 2]))
-            :map-vs-entries-distinct? (not= (d {:a 1}) (d [[:a 1]]))
-            :boundary-strings-distinct? (not= (d ["ab" "c"]) (d ["a" "bc"]))
-            :boundary-nested-seqs-distinct? (not= (d [[1] [2 3]]) (d [[1 2] [3]]))
-            :record-vs-map-distinct? (not= (d (->DigestRecA 1 2)) (d {:a 1 :b 2}))
-            :record-classes-distinct? (not= (d (->DigestRecA 1 2)) (d (->DigestRecB 1 2)))
-            :distinct-leaf-kinds-count (count (set (map d [nil false true "true" :a "a" 'a 1])))
-            :clojure-ints-equal? (apply = (map d [1 (int 1) 1N]))
-            :clojure-decimals-equal? (= (d 1.0M) (d 1.00M))
-            :clojure-signed-zero-equal? (= (d 0.0) (d -0.0))
-            :clojure-numeric-categories-distinct? (= 3 (count (set (map d [1 1.0 1M]))))
-            :nil-opts-uses-default? (= (d {:a 1}) (d {:a 1} nil))
-            :nil-numbers-uses-default? (not= (d 1 {:numbers nil}) (d 1.0 {:numbers nil}))
-            :value-policy-equates-long-double? (= (d 1 {:numbers :value}) (d 1.0 {:numbers :value}))
-            :compiled-value-policy-equates-long-double?
-            (let [opts (eb/options {:numbers :value})]
-              (= (d 1 opts) (d 1.0 opts)))
-            :strict-policy-separates-int-long? (not= (d 1 {:numbers :strict}) (d (int 1) {:numbers :strict}))
-            :include-meta-preserves-clojure-numbers? (not= (d 1 {:include-meta? true}) (d 1.0 {:include-meta? true}))
-            :include-meta-distinguishes-meta?
-            (not= (d (with-meta [1] {:a 1}) {:include-meta? true})
-                  (d (with-meta [1] {:a 2}) {:include-meta? true}))}))
+    (is (= [true true true]
+           [(not= (seq m-abc) (seq m-cba))
+            (not= (seq s-asc) (seq s-desc))
+            (not= (seq rec-1) (seq rec-2))]))
+    (testing "equivalent values produce equal digests"
+      (are [vs] (apply = (map d vs))
+        [m-abc m-cba m-sorted m-hash]
+        [s-asc s-desc s-hash]
+        [nested-1 nested-2]
+        [(array-map :a 1 "a" 2 1 :one) (array-map 1 :one "a" 2 :a 1)]
+        [[1 2 3] '(1 2 3) (lazy-seq [1 2 3])]
+        [rec-1 rec-2]
+        [1 (int 1) 1N]
+        [1.0M 1.00M]
+        [0.0 -0.0]))
+    (testing "distinct values produce distinct digests"
+      (are [a b] (not= (d a) (d b))
+        [1 2] [2 1]
+        {:a 1 "a" 2} {:a 2 "a" 1}
+        {:a 1} {"a" 1}
+        #{1 2} [1 2]
+        {:a 1} [[:a 1]]
+        ["ab" "c"] ["a" "bc"]
+        [[1] [2 3]] [[1 2] [3]]
+        (->DigestRecA 1 2) {:a 1 :b 2}
+        (->DigestRecA 1 2) (->DigestRecB 1 2)))
+    (testing "leaf kinds, numeric categories, and options"
+      (let [compiled-value (eb/options {:numbers :value})]
+        (is (= {:leaf-kinds 8
+                :numeric-categories 3
+                :nil-opts true
+                :nil-numbers true
+                :value-policy true
+                :compiled-value-policy true
+                :strict-policy true
+                :include-meta-numbers true
+                :include-meta-distinguishes true}
+               {:leaf-kinds (count (set (map d [nil false true "true" :a "a" 'a 1])))
+                :numeric-categories (count (set (map d [1 1.0 1M])))
+                :nil-opts (= (d {:a 1}) (d {:a 1} nil))
+                :nil-numbers (not= (d 1 {:numbers nil}) (d 1.0 {:numbers nil}))
+                :value-policy (= (d 1 {:numbers :value}) (d 1.0 {:numbers :value}))
+                :compiled-value-policy (= (d 1 compiled-value) (d 1.0 compiled-value))
+                :strict-policy (not= (d 1 {:numbers :strict}) (d (int 1) {:numbers :strict}))
+                :include-meta-numbers (not= (d 1 {:include-meta? true}) (d 1.0 {:include-meta? true}))
+                :include-meta-distinguishes
+                (not= (d (with-meta [1] {:a 1}) {:include-meta? true})
+                      (d (with-meta [1] {:a 2}) {:include-meta? true}))}))))
     (are [opts] (thrown? IllegalArgumentException (rs/params-digest {:a 1} opts))
       :bad
       {:unknown true}

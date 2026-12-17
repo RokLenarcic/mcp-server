@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -33,21 +34,12 @@
    not one of the supported shapes."
   [resp]
   (log/trace "Extracting messages from response type:" (type resp))
-  (cond
-    (and (map? resp) (contains? resp :messages))
-    (let [msgs (:messages resp)]
-      (cond
-        (message-like? msgs) [msgs]
-        (and (coll? msgs) (not (mc/map-like? msgs)) (every? message-like? msgs)) msgs
-        :else (do (log/warn "Prompt handler returned invalid :messages:" (type msgs))
-                  (c/internal-error "Prompt handler returned an invalid result"))))
-
-    (message-like? resp) [resp]
-
-    (and (coll? resp) (not (mc/map-like? resp)) (every? message-like? resp)) resp
-
-    :else (do (log/warn "Prompt handler returned an unsupported result:" (type resp))
-              (c/internal-error "Prompt handler returned an invalid result"))))
+  (let [msgs (if (and (map? resp) (contains? resp :messages)) (:messages resp) resp)]
+    (cond
+      (message-like? msgs) [msgs]
+      (and (coll? msgs) (not (mc/map-like? msgs)) (every? message-like? msgs)) msgs
+      :else (do (log/warn "Prompt handler returned an invalid result:" (type msgs))
+                (c/internal-error "Prompt handler returned an invalid result")))))
 
 (defn get-prompt-result
   "Converts a prompt execution result to outbound MCP wire format.
@@ -80,14 +72,14 @@
   "Handles prompts/list requests from the client.
 
    Parameters:
-   - rpc-session: the session atom
+   - rpc-session: the shared server or legacy session
    - cursor: optional pagination cursor from params
 
    Returns a map with :prompts key containing the (possibly paginated) list of
    available prompts. :nextCursor is included only when more pages remain."
   [rpc-session _req-meta {:keys [cursor]}]
   (log/trace "Client requested prompt list")
-  (let [res (common/paginated-handler-list @rpc-session :prompts cursor :prompts)]
+  (let [res (common/paginated-handler-list (runtime/definition rpc-session) :prompts cursor :prompts)]
     (log/debug "Returning" (count (:prompts res)) "prompts")
     res))
 
@@ -100,7 +92,7 @@
   "Handles prompts/get requests from the client.
    
    Parameters:
-   - rpc-session: the session atom
+   - rpc-session: the shared server or legacy session
    - params: request parameters containing :name (prompt name) and :arguments (prompt arguments)
    
    Returns the result of prompt execution, or an error if the prompt is not found."
@@ -108,7 +100,7 @@
   (log/debug "Client requested prompt execution - name:" name)
   (log/trace "Prompt arguments:" arguments)
 
-  (let [session @rpc-session]
+  (let [session (runtime/definition rpc-session)]
     (if-let [{prompt-handler :handler :as prompt} (get-in session [:handlers :prompts name])]
       (let [arguments (if (nil? arguments) {} arguments)
             missing (when (map? arguments)
@@ -128,7 +120,7 @@
             (-> (common/invoke rpc-session req-meta params #(prompt-handler % arguments))
                 (content/convert-result get-prompt-result (mcp/max-content-stream-bytes session))))))
       (do (log/info "Prompt not found:" name)
-          (log/trace "Available prompts:" (keys (get-in @rpc-session [:handlers :prompts])))
+          (log/trace "Available prompts:" (keys (get-in session [:handlers :prompts])))
           (c/invalid-params (format "Prompt %s not found" name))))))
 
 (defn add-prompt-handlers [m]

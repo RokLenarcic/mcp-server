@@ -6,17 +6,58 @@ walkthroughs, leave the server running and use `curl` and `jq` in a second shell
 
 | Command | Source | Demonstrates |
 | --- | --- | --- |
-| `clojure -X:examples :tool weather` | [weather.clj](example/weather.clj) | Minimal stdio server that works with either era |
-| `clojure -X:examples :tool apps` | [apps.clj](example/apps.clj) | Stdio server that serves a CLJS melody practice app |
-| `clojure -X:examples :tool legacy` | [rainfall.clj](example/rainfall.clj) | Legacy Streamable HTTP on port 5556: handshake and per-session state |
-| `clojure -X:examples :tool modern` | [modern.clj](example/modern.clj) | Modern Streamable HTTP on port 5557: discovery, request metadata, and progress |
-| `clojure -X:examples :tool mrtr` | [mrtr.clj](example/mrtr.clj) | Modern Streamable HTTP on port 5558: form elicitation with and without continuations |
+| `clojure -X:examples :tool weather` | [weather.clj](example/weather.clj) | [Call a tool over stdio](#weather-over-stdio) |
+| `clojure -X:examples :tool modern` | [modern.clj](example/modern.clj) | [Discover tools and stream progress](#modern-discover-and-call-without-a-session) on port 5557 |
+| `clojure -X:examples :tool legacy` | [rainfall.clj](example/rainfall.clj) | [Initialize a session and track per-client state](#legacy-initialize-call-and-end-a-session) on port 5556 |
+| `clojure -X:examples :tool mrtr` | [mrtr.clj](example/mrtr.clj) | [Ask for input and retry](#mrtr-ask-for-input-and-retry) on port 5558 |
+| `clojure -X:examples :tool apps` | [apps.clj](example/apps.clj) | [Build the Melody Practice UI first](#mcp-apps-build-and-open-melody-practice), then launch over stdio |
+
+## Weather over stdio
 
 The `weather` server reads newline-delimited JSON-RPC on stdin and writes it
 on stdout. Point an MCP client's stdio configuration at that command and call
 `get_current_weather` with `{"location":"Oslo"}`. The weather data is mocked.
 
+To try it without a client, send a single request from Bash or Zsh. Keep the
+JSON on one line. The server replies and exits when stdin closes.
+
+```sh
+clojure -X:examples :tool weather <<'JSON'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_current_weather","arguments":{"location":"Oslo"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"shell","version":"1"}}}}
+JSON
+```
+
+Look for `Weather at location Oslo` in `result.content[0].text`. The bundled
+example randomizes the conditions. To test the [Quick Start](../README.md#quick-start)
+project instead, run the same block in `weather-demo`, replacing
+`clojure -X:examples :tool weather` with `clojure -M -m weather`. That version
+always returns `Oslo: sunny, 18°C`.
+
+### Building `weather` as a GraalVM native binary
+
+With `GRAALVM_HOME` pointing to a GraalVM JDK (with `native-image`), AOT-compile
+`example.weather` using the same JDK and build a standalone stdio executable:
+
+```sh
+mkdir -p target/graal/classes
+JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" \
+  clojure -J-Dclojure.compiler.direct-linking=true \
+    -J-Dclojure.compile.path=target/graal/classes \
+    -M:native-example -e "(compile 'example.weather)"
+
+"$GRAALVM_HOME/bin/native-image" \
+  -cp "$(JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" clojure -A:native-example -Spath)" \
+  --initialize-at-build-time \
+  --no-fallback \
+  -o target/graal/weather \
+  example.weather
+```
+
+Point an MCP client's stdio configuration directly at `./target/graal/weather`.
+
 ## MCP Apps: Build and open Melody Practice
+
+See [MCP Apps](../doc/apps-cljs.md) for how the Clojure server and browser UI connect.
 
 From the repository root, using Node.js 20 or later:
 
@@ -56,6 +97,8 @@ connection.
 
 ## Legacy: initialize, call, and end a session
 
+Use this walkthrough to see [legacy session state](../doc/session.md#legacy-sessions) in action.
+
 Start `:tool legacy`. This server supports `2025-11-25` and `2025-06-18`; the
 walkthrough requests `2025-11-25`. Save the negotiated version and returned
 `Mcp-Session-Id` for subsequent requests. After `notifications/initialized`,
@@ -93,9 +136,11 @@ curl -fsS -X DELETE "$LEGACY_URL" -H "Mcp-Session-Id: $session_id" \
 
 The two responses show `session report #1` and `session report #2`. A new
 handshake starts the counter over because each client session gets its own
-application state atom, accessed through `core/state`.
+counter from `:session-context-fn`, accessed through `core/session-context`.
 
 ## Modern: discover and call without a session
+
+To mount the same transport in your own Ring app, see the [Streamable HTTP guide](../doc/http.md).
 
 Start `:tool modern`. There is no `initialize` and no `Mcp-Session-Id`. The
 helper below puts the protocol version, client info, and capabilities into
@@ -133,7 +178,7 @@ modern_post 3 tools/call '{"name":"get_forecast","arguments":{"city":"Oslo"}}' \
 `Mcp-Name` matches the tool name. The `city` property's `x-mcp-header`
 annotation also requires the argument to be mirrored in `Mcp-Param-City`.
 The result text uses the name from `core/client-spec` for this request and
-a counter from `core/state` shared across clients.
+a counter from `core/context` shared across clients.
 
 To opt into progress, add a `progressToken` to `_meta`. This call returns
 an SSE stream with a `notifications/progress` event followed by the final
@@ -147,8 +192,9 @@ modern_post 4 tools/call \
 
 ## MRTR: ask for input and retry
 
-Start `:tool mrtr` and define `modern_post` from the previous section in your
-client shell. Point it at the MRTR server and advertise form elicitation. The
+Run `clojure -X:examples :tool mrtr` and copy just the variables and
+`modern_post` function from the [modern HTTP walkthrough](#modern-discover-and-call-without-a-session)
+into your client shell. Point it at the MRTR server and advertise form elicitation. The
 commands below stand in for a client that shows each form and sends back the
 user's answers.
 

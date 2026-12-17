@@ -2,12 +2,12 @@
   "Lexically scoped MRTR suspension with automatic lexical capture.
    Define suspending functions with mrtr/defn and adapt the entry function once
    with mrtr/handler. => returns client answers on retry without rerunning the
-   preceding code. Access the active round's core/Request with
-   (mrtr/current-request). Suspension does not cross ordinary function-call
-   boundaries."
+   preceding code. The first parameter always receives the active round's
+   core/Request. Suspension does not cross ordinary function-call boundaries."
   (:refer-clojure :exclude [defn])
   (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as runtime]
-            [org.clojars.roklenarcic.mcp-server.request-state :as state])
+            [org.clojars.roklenarcic.mcp-server.request-state :as state]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang Namespace Var)))
 
 (clojure.core/defn- compiler-var [sym]
@@ -15,57 +15,20 @@
   (binding [*compile-files* false]
     (requiring-resolve sym)))
 
-(clojure.core/defn current-request
-  "Returns the active round's `core/Request` during an `mrtr/handler`
-   invocation (or inside `mrtr/with-request`). Throws `ex-info` with
-   `:type ::no-current-request` when no request is bound.
-
-   Because this reads a dynamic binding, call it in the round where you need
-   it rather than capturing the returned request (or its cancellation/progress
-   hooks) across `=>`. When handing work off to another thread (such as
-   `CompletableFuture/supplyAsync` or `.thenApplyAsync`), propagate the binding
-   with `bound-fn`, `mrtr/with-request`, or capture the value locally within
-   that single round."
-  []
-  (runtime/current-request))
-
-(defmacro with-request
-  "Evaluates `body` with `request` bound as `(current-request)`. Useful when
-   calling a `mrtr/defn` directly in unit tests or propagating a round's request
-   into an async callback on another thread. Like `binding`, cannot wrap a
-   suspension (`=>`)."
-  [request & body]
-  `(binding [runtime/*current-request* ~request]
-     ~@body))
-
 (def ^:private handler-option-keys
   #{:provider :additional-binding :check-portable?})
 
 (clojure.core/defn- validate-handler-opts! [opts]
-  (when (some? opts)
-    (when-not (map? opts)
-      (throw (ex-info "mrtr/handler expects an options map" {:opts opts})))
-    (let [unknown (remove handler-option-keys (keys opts))]
-      (when (seq unknown)
-        (throw (ex-info (str "Unknown mrtr/handler option(s): " (pr-str (vec unknown)))
-                        {:unknown (vec unknown)}))))
-    (when-some [ab (:additional-binding opts)]
-      (when-not (ifn? ab)
-        (throw (ex-info ":additional-binding must be a function or nil" {:additional-binding ab}))))
-    (when-some [cp (:check-portable? opts)]
-      (when-not (boolean? cp)
-        (throw (ex-info ":check-portable? must be a boolean or nil" {:check-portable? cp}))))))
+  (util/check-unknown-keys! opts handler-option-keys "mrtr/handler" true)
+  (util/check-optional-fn! :additional-binding (:additional-binding opts))
+  (util/check-boolean! :check-portable? (:check-portable? opts) true))
 
 (clojure.core/defn handler
-  "Adapts a function `(fn [& args] result)`—typically defined with `mrtr/defn`—
-   into an MCP handler `(fn [request & args] result)` with continuation
-   dispatch. Construct once.
-
-   The adapted function does not receive `request` as an argument; instead,
-   `request` is bound dynamically for the active round and read via
-   `(mrtr/current-request)` on both the initial call and retries. Because this
-   is a terminal adapter, place standard `[request & args]` middleware (auth,
-   logging, rate limiting) outside `(mrtr/handler ...)`.
+  "Adds continuation dispatch to an MCP handler `(fn [request & args] result)`,
+   typically defined with `mrtr/defn`. Construct once. The initial function
+   and each resumed step receive that round's request. Place middleware
+   (auth, logging, rate limiting) outside `(mrtr/handler ...)` to run it on
+   every round.
 
    Options map (all keys optional):
    - :provider - `request-state/StateProvider` used to emit and recall
@@ -146,6 +109,12 @@
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/defn} defn
   "Defines a function containing => continuations with automatic lexical capture.
+   The first parameter of each arity must be a simple symbol for the request,
+   e.g. `[request {:keys [city]}]`. After `=>` that parameter refers to the
+   retry's request, never a saved copy. Other locals, including aliases of
+   the request and closures over it, are ordinary captures: don't save these
+   across a suspension. Plain `fn` can close over `request` within a round.
+
    Accepts core/defn declarations and arities, except return type hints.
    Primitive parameter hints are supported. Generated continuations register
    when the namespace loads, including AOT loading, so another process can resume

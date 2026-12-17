@@ -1,7 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.discover
   "Server identity and capabilities, and the server/discover handler (MCP 2026-07-28)."
-  (:require [org.clojars.roklenarcic.mcp-server :as-alias mcp]
-            [org.clojars.roklenarcic.mcp-server.era :as era]
+  (:require [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
@@ -57,11 +56,9 @@
 (defn ->server-info
   "Builds the Implementation map identifying this server."
   [server-info]
-  (?assoc {:name (:name server-info) :version (:version server-info)}
-          :title (:title server-info)
-          :description (:description server-info)
-          :icons (when-let [icons (:icons server-info)] icons)
-          :websiteUrl (:websiteUrl server-info)))
+  (into {:name (:name server-info) :version (:version server-info)}
+        (filter (comp some? val))
+        (select-keys server-info [:title :description :icons :websiteUrl])))
 
 (defn discover
   "Handles server/discover requests (MCP 2026-07-28)."

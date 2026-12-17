@@ -259,6 +259,32 @@
                  #(is (= [nil nil] (vec %))))
           done)))
 
+(deftest remote-close-cleans-up-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (let [[view-transport host-transport] (transport-pair)
+                   ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
+                   previous (aget js/globalThis "ResizeObserver")
+                   stopped (atom 0)]
+               (await (.connect host host-transport))
+               (aset js/globalThis "ResizeObserver" (fn []))
+               (try
+                 (let [app (apps/connect! {:name "Score Player" :version "1"} {:transport view-transport})]
+                   (aset (:app app) "setupSizeChangedNotifications" (fn [] #(swap! stopped inc)))
+                   (await (timeout (:connection-promise app)))
+                   ((aget view-transport "onclose"))
+                   (let [outcome (await (timeout (promise-outcome (apps/initial-tool-result app))))
+                         call (await (timeout (promise-outcome (apps/call-server-tool! app "refresh"))))
+                         remote-stops @stopped]
+                     (await (apps/disconnect! app))
+                     (is (= [false [nil "AbortError"] [nil "AbortError"] 1 1]
+                            [(:connected? @app) outcome call remote-stops @stopped]))))
+                 (finally
+                   (restore-global! "ResizeObserver" previous)
+                   (await (.close host)))))))
+          done)))
+
 (deftest disconnect-during-handshake-test
   (async done
          (finish-test!

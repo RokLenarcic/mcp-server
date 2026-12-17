@@ -1,36 +1,42 @@
 # MRTR Continuations & Request State
 
-Multi Round-Trip Requests (MRTR, MCP `2026-07-28` only) let modern handlers
-pause to ask the client for input (`core/elicitation-input`,
-`core/elicitation-url-input`, and deprecated SEP-2577 `legacy/sampling-input` /
-`legacy/roots-input`) and resume on a later request. If the client did not
-declare the required capability (e.g. `elicitation`), the request fails with
-`-32021` (`MissingRequiredClientCapability`). Returning `input-required` from a
-legacy `2025-*` handler produces an internal error (use
-[Legacy 2025 RPC](legacy.md) instead).
+Multi Round-Trip Requests (MRTR) let a tool ask the user a question and
+continue when the client sends back the answer. With `mrtr/defn` you can
+keep the whole interaction in one function, including local bindings.
 
-Instead of managing state tokens and branching by hand with
-`core/input-required`, the `mrtr` namespace lets you write multi-step flows as
-ordinary Clojure functions.
+Try the [runnable walkthrough](../examples/README.md#mrtr-ask-for-input-and-retry):
+`confirm_forecast` handles one retry explicitly, while `plan_outing` remembers
+the chosen activity through a second round of confirmation.
+
+MRTR requires MCP `2026-07-28`. For `2025-*` clients, use
+[legacy client RPC](legacy.md#writing-dual-era-handlers).
 
 ## Basic Usage
 
-Define a function with `mrtr/defn` (taking only the domain arguments—not
-`request`), pause for client input with `mrtr/=>`, and adapt it once into an
-MCP handler with `mrtr/handler`:
+Define a handler with `mrtr/defn` using the usual `[request params]` arguments,
+pause for client input with `mrtr/=>`, and wrap it once with `mrtr/handler`
+to handle retries:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
          '[org.clojars.roklenarcic.mcp-server.core :as core])
 
-(mrtr/defn book-flight [{:keys [flight-id amount]}]
-  (let [principal (current-user (mrtr/current-request))
-        {:keys [seat confirmation]}
-        (mrtr/=> {:seat (core/elicitation-input "Seat?" seat-schema)
-                  :confirmation (core/elicitation-input "Book?" confirmation-schema)})]
-    (if (and (= "accept" (:action confirmation))
-             (true? (get-in confirmation [:content :confirmed])))
-      (finish-booking principal flight-id amount (:content seat))
+(def seat-schema
+  {:type "object" :properties {:seat {:type "string" :enum ["window" "aisle"]}}
+   :required ["seat"]})
+
+(def confirmation-schema
+  {:type "object" :properties {:confirmed {:type "boolean"}} :required ["confirmed"]})
+
+(mrtr/defn book-flight [request {:keys [flight-id]}]
+  (let [{:keys [seat confirmation]}
+        (mrtr/=> {:seat (core/elicitation-input "Seat preference?" seat-schema)
+                  :confirmation (core/elicitation-input (str "Book " flight-id "?") confirmation-schema)})
+        choice (get-in seat [:content :seat])]
+    (core/report-progress request {:progress 1 :total 1 :message "Received your answers"})
+    (if (and (= "accept" (:action seat)) (#{"window" "aisle"} choice)
+             (= "accept" (:action confirmation)) (true? (get-in confirmation [:content :confirmed])))
+      (str "Booked " flight-id " with a seat preference of " choice " (demo only).")
       "Booking declined.")))
 
 ;; Adapt once, then register as an ordinary tool/prompt/resource handler.
@@ -38,28 +44,42 @@ MCP handler with `mrtr/handler`:
 (def booking-handler (mrtr/handler book-flight))
 ```
 
-- `mrtr/handler` is a terminal adapter: it turns `(fn [& args] result)` into a
-  standard MCP handler `(fn [request & args] result)`. Standard middleware
-  (auth, logging, rate limiting) goes outside `(mrtr/handler ...)`.
+This asks both questions in **one round**. To make the second question depend
+on the first answer, use two successive `mrtr/=>` calls, as in the
+[outing planner](../examples/example/mrtr.clj).
+
+- `mrtr/handler` calls the function on the initial request and resumes the
+  saved continuation on retry. Put middleware (auth, logging, rate limiting)
+  outside `(mrtr/handler ...)` so it runs on every round.
 - `mrtr/=>` takes a map of string or keyword keys to input request objects and
   pauses the handler. On retry, it evaluates to a map with the **same keys**,
   mapped to the client's raw result maps.
 - Code before a suspension runs once; code after it runs when the client
   retries. Local bindings and intermediate values are captured automatically.
-- Use `(mrtr/current-request)` to read the **active round's** `core/Request`
-  on either the initial call or a retry (throws `::mrtr/no-current-request`
-  when called outside an active invocation). Call it in the round where you
-  need it—do not capture the returned request or its per-round hooks
-  (`cancelled-future`, `notification-sender`, etc.) across `=>`.
+- **The first parameter always refers to the active round's request.** It
+  must be a simple symbol in each arity (`request`, `req`, `_`, etc.).
+  The compiler passes it separately to every step, including loops and
+  branches. In the example, `flight-id` comes from the original call and
+  `report-progress` uses the retry's progress token.
 - `inputResponses` must be an object, `null`, or omitted. Missing answers become
   `nil`, and unexpected response keys are ignored. Decline and cancel responses
   are ordinary maps—inspect them and decide how to proceed (or prompt again
   with another `=>`).
 - Multiple suspensions, branches, loops, and `CompletableFuture` return values
-  all work. When offloading work to another thread (e.g.
-  `CompletableFuture/supplyAsync` or `.thenApplyAsync`), use `bound-fn` or
-  `mrtr/with-request` if the async callback calls `(mrtr/current-request)` (or
-  read the current request before spawning the task within that same round).
+  all work.
+
+Only the first parameter is refreshed. An alias like `(let [r request] ...)`,
+a cancellation future, or a closure created before `=>` still holds the old
+round's value and may fail portable capture validation. Read hooks and create
+callbacks **after** `=>` if they need the retry's request.
+
+### Client capabilities
+
+Use `core/elicitation-input` for forms or `core/elicitation-url-input` to
+open a URL. `legacy/sampling-input` and `legacy/roots-input` are deprecated
+under SEP-2577. If the client did not declare the required capability (e.g.
+`elicitation`), the request fails with `-32021` (`MissingRequiredClientCapability`).
+Returning `input-required` to a legacy client produces an internal error.
 
 ## Control Flow & Boundaries
 
@@ -77,7 +97,7 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 - Those constructs work normally as long as no suspension occurs inside them:
 
 ```clojure
-(mrtr/defn handler [arguments]
+(mrtr/defn handler [_ arguments]
   (let [data (with-open [r (open-reader arguments)] (read-data r))
         answer (mrtr/=> {:confirmation (core/elicitation-input "Proceed?" schema)})]
     (process data answer)))
@@ -107,7 +127,7 @@ you want to configure capacity/TTL or call `request-state/cleanup!` explicitly:
 
 (def store (rs/memory-store {:max-entries 1000 :cleanup-interval-ms 1000}))
 (def booking-handler
-  (mrtr/handler book-flight {:provider (rs/kv-provider store {:ttl-ms 600000})}))
+  (mrtr/handler book-flight {:provider (rs/kv-provider store {:ttl 600})}))
 
 ;; Reclaim idle expired entries when needed:
 (rs/cleanup! store)
@@ -151,7 +171,7 @@ For a single process where restarting may reset in-flight flows, start with
 ;; or routing a retry to another independently keyed process invalidates
 ;; in-flight tokens.
 (def states
-  (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
+  (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl 600}))
 
 (def booking-handler (mrtr/handler book-flight {:provider states}))
 ```
@@ -163,7 +183,7 @@ instance or when in-flight flows must survive process restarts:
 (def shared-states
   (rs/aes-gcm-provider
     (rs/aes-key shared-aes-bytes)
-    {:serializer (edn/serde) :ttl-ms 600000}))
+    {:serializer (edn/serde) :ttl 600}))
 ```
 
 Use a **key ring** when you also need zero-downtime key rotation (see
@@ -185,8 +205,10 @@ Token-size, expiry, and replay behavior:
   `:malformed` before decoding or crypto; oversized emissions throw `ex-info`
   with `:type ::rs/token-too-large`. KV handles are fixed-size (`k1.` plus 43
   Base64url characters). Token segments use canonical unpadded Base64url.
-- **Expiry & errors:** `:ttl-ms` is a positive integer in milliseconds (default
-  15 minutes). On recall, the binding is checked before expiry so wrong bindings
+- **Expiry & errors:** `:ttl` is a positive integer in seconds. Omitting it or
+  passing `nil` uses the default of 900 seconds (15 minutes). Custom KV stores
+  receive `expires-at` as an absolute timestamp in epoch milliseconds.
+  On recall, the binding is checked before expiry so wrong bindings
   fail with `:binding-mismatch` rather than revealing whether a token expired.
   Unusable tokens throw `ex-info` with the uniform message
   `"Invalid request state"` and `:type ::rs/invalid-state` plus a `:reason` in
@@ -205,7 +227,7 @@ rotates with **zero invalidated in-flight tokens**:
 (def states
   (rs/aes-gcm-provider
     {:kid "k2" :keys {"default" old-aes-key "k2" new-aes-key}}
-    {:serializer (edn/serde) :ttl-ms 600000}))
+    {:serializer (edn/serde) :ttl 600}))
 
 ;; Ed25519 ring:
 (def ed-states
@@ -237,7 +259,7 @@ be mixed in the same ring.
 With `mrtr/=>`:
 
 ```clojure
-(mrtr/defn describe-items [config]
+(mrtr/defn describe-items [_ config]
   (let [prefix (compute-prefix config)]
     (str prefix (mapv inc (:items (mrtr/=> {:items (items-input)}))))))
 ```
@@ -314,18 +336,22 @@ and responses with `core/input-responses`:
          '[org.clojars.roklenarcic.mcp-server.request-state :as rs]
          '[org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
 
-(def states (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl-ms 600000}))
+(def states (rs/aes-gcm-provider :auto {:serializer (edn/serde) :ttl 600}))
+(def schema {:type "object" :properties {:confirmed {:type "boolean"}}
+             :required ["confirmed"]})
 
 (fn [request {:keys [paths]}]
   (let [principal (::principal (core/transport-meta request))
         _ (when-not (:id principal)
             (throw (ex-info "Authenticated caller required" {})))
-        binding {:principal (:id principal) :operation ["tools/call" "delete-files"]}]
+        binding {:principal (:id principal) :operation ["tools/call" "delete-files"]
+                 :paths paths}]
     (if-let [token (core/request-state request)]
       (let [{:keys [step]} (rs/recall-state states binding token)
             {:keys [confirm]} (core/input-responses request)]
-        (if (= "accept" (:action confirm))
-          (do (delete! paths) "Deleted")
+        (if (and (= 1 step) (= "accept" (:action confirm))
+                 (true? (get-in confirm [:content :confirmed])))
+          (str "Confirmed deletion of " (count paths) " files (demo only).")
           "Cancelled"))
       (core/input-required {"confirm" (core/elicitation-input "Delete?" schema)}
                            (rs/emit-state states binding {:step 1})))))
@@ -346,7 +372,7 @@ testing notes.
 ### Compilation & Resumption
 
 - The compiler lives in `mrtr.compiler` and uses
-  `org.clojure/tools.analyzer.jvm` (1.3.2) on demand at compile time to
+   `org.clojure/tools.analyzer.jvm` on demand at compile time to
   CPS-transform `mrtr/defn` bodies and compute minimal lexical captures. The
   generated functions use the runtime in `mrtr.analysis`, which does not load
   the compiler. Applications that do not compile MRTR functions at runtime
@@ -391,10 +417,9 @@ testing notes.
   `request-state/cleanup!` explicitly if an idle store needs reclaiming.
 - `mrtr/handler` owns incoming `requestState` dispatch; use the low-level
   `core/input-required` API directly if you need a custom state protocol.
-- **Testing directly:** `mrtr/defn` functions can be called directly in unit
-  tests (non-suspending paths return their value; suspending paths return an
-  unencoded `input-required` value); wrap direct calls in
-  `(mrtr/with-request req ...)` if the function calls `(mrtr/current-request)`.
+- **Testing directly:** Call the function with a request as the first argument,
+  e.g. `(book-flight req {:flight-id "123"})`. Non-suspending paths return
+  their value; suspending paths return an unencoded `input-required` value.
   When calling an `mrtr/handler` directly outside HTTP/stdio dispatch, include
   `mcp/operation` (e.g. `{:method "tools/call" :name "my-tool"}`) in
   `core/transport-meta`; missing operation metadata fails with

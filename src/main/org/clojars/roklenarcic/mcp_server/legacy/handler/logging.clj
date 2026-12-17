@@ -8,7 +8,8 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]))
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]))
 
 (defn logging-set-level
   "Handles logging/setLevel requests from the client.
@@ -21,7 +22,7 @@
    - params: request parameters containing :level (string log level name)
 
    Returns an empty map on success, or an error for invalid levels."
-  [rpc-session req-meta {:keys [level]}]
+  [rpc-session _ {:keys [level]}]
   (log/debug "Client requesting logging level change to:" level)
   (if-let [lvl (h.logging/parse-level level)]
     (do
@@ -37,17 +38,17 @@
    server declares logging in its server-info."
   [handler]
   (fn [rpc-session req-meta params]
-    (if (get-in @rpc-session [mcp/server-info :logging])
+    (if (get-in (runtime/definition rpc-session) [mcp/server-info :logging])
       (handler rpc-session req-meta params)
-      ((rpc/method-not-found-handler "logging/setLevel") rpc-session req-meta params))))
+      (c/method-not-found "logging/setLevel"))))
 
 (defn do-log
-  "Logs a message locally and forwards it to the client when the session has
-   a logging level configured and the message meets the threshold."
-  [rpc-session level logger msg data]
+  "Logs locally. While the server enables client logging, forwards messages
+   that meet the session threshold or, by default, the server threshold."
+  [rpc-session sender level logger msg data]
   (h.logging/log-locally level logger msg data)
-  (when-let [threshold (::mcp/logging-level @rpc-session)]
-    (when (h.logging/loggable? threshold level)
+  (when-let [server-level (::mcp/logging-level (runtime/definition rpc-session))]
+    (when (h.logging/loggable? (or (::mcp/logging-level @rpc-session) server-level) level)
       (log/debug "Forwarding log message to client - level:" level "logger:" logger)
-      (rpc/send-notification rpc-session "notifications/message"
+      (rpc/send-notification rpc-session sender "notifications/message"
                              (h.logging/message-params level logger msg data)))))

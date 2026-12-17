@@ -29,10 +29,19 @@
 (def ^:private sep-2577
   "deprecated in MCP 2026-07-28 by SEP-2577, eligible for removal in the first revision on or after 2027-07-28")
 
+(defn ^:no-doc warn-sep-2577 [feature subject guidance]
+  (warn-deprecated feature (str subject " " sep-2577 ". " guidance)))
+
 (defn log-deprecation-warning
   "Called by 2026-07-28 Request implementations when log-msg is used."
   []
-  (warn-deprecated ::logging (str "Logging is " sep-2577 ". Log to stderr (stdio) or use OpenTelemetry instead.")))
+  (warn-sep-2577 ::logging "Logging is" "Log to stderr (stdio) or use OpenTelemetry instead."))
+
+(defprotocol SessionScoped
+  "Implemented by requests belonging to a protocol session, even when no
+   application context factory is configured."
+  (session-context [this]
+    "Returns the value produced by :session-context-fn for this session, or nil."))
 
 (defprotocol Request
   "The interface handlers receive for an incoming MCP request across protocol
@@ -41,25 +50,15 @@
    For legacy server-to-client RPC (`sampling`, `elicitation`, `list-roots`),
    check `legacy/legacy-exchange?` and use `org.clojars.roklenarcic.mcp-server.legacy`."
   (server [this]
-    "Returns the server atom for MCP operations such as `server/add-tool`,
-     `server/notify-resource-changed`, and `server/configure!`. On legacy HTTP
-     and WebSocket requests, this is the live per-client session atom. On stdio,
-     it is the atom supplied to the transport in either era.
-
-     For application data, use `state`.")
-  (state [this]
-    "Returns the application state atom configured via `:state` in
-     `server/create-server`. Contains only user data (no internal library keys),
-     so `swap!`, `reset!`, and REPL inspection are completely isolated from MCP
-     internals.
-
-     Under MCP 2026-07-28 all requests share this atom. Under legacy HTTP and
-     WebSocket, maps passed to `:state` are cloned into a fresh atom per client
-     session, while an atom passed to `:state` is shared as-is.")
+    "Returns the shared server supplied to the transport. Changes made via
+     `server/add-tool`, `server/configure!`, etc. apply across sessions.")
+  (context [this]
+    "Returns the application's :context value exactly as supplied to
+     `server/create-server`, shared across requests and sessions.")
   (transport-meta [this]
-    "Returns request-specific transport metadata. For HTTP this is the Ring
-     request map, including middleware additions, plus `mcp/request-id`. On
-     streams it contains `mcp/request-id` when present. Dispatch also supplies
+    "Returns request-specific transport metadata: the HTTP Ring request,
+     WebSocket handshake metadata, or the :transport-meta stream option.
+     Dispatch includes `mcp/request-id` when present and also supplies
      `mcp/operation`, a map with :method and, for tools/call or prompts/get,
      :name, or for resources/read, :uri. Internal library transport keys are
      stripped.")
@@ -114,8 +113,8 @@
      (e.g. modern HTTP JSON responses without `:register-cancel` on
      `server.http/ring-handler`, notifications, or untracked exchanges).
      Changing this future does not affect the request. Non-async callbacks
-     attached to this future may run on a transport thread; use
-     `.thenAcceptAsync` for blocking or heavy cleanup."))
+     attached to this future may run on a transport thread. Use
+     `.thenAcceptAsync` with your executor for blocking or heavy cleanup."))
 
 (defn protocol-version
   "Returns the protocol version in use for the request."
@@ -197,6 +196,14 @@
   ([message] (invalid-request message nil))
   ([message data]
    (->JSONRPCError rpc/INVALID_REQUEST message data)))
+
+(defn method-not-found
+  "Create a method not found error response (code -32601).
+
+   Parameters:
+   - method: the method name that was not found"
+  [method]
+  (->JSONRPCError rpc/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil))
 
 (defn invalid-params
   "Create an invalid params error response (code -32602).

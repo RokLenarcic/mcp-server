@@ -4,21 +4,29 @@ MCP servers can serve resources either through **built-in static resources** (`s
 
 ## Built-In Static Resources
 
-Static resources work out of the box—no separate lookup namespace or provider setup is required. Registering a static resource automatically advertises `{:subscribe true :listChanged true}` in server capabilities.
+Choose a static resource when you know its URI in advance. Its handler still
+runs on every read, so the content can change. By default, registering a static
+resource advertises `{:subscribe true :listChanged true}` in server capabilities.
 
 ### Adding Resources
 
+Use the server from the [Quick Start](../README.md#quick-start) or any
+server created with `server/create-server`. You can also register specs
+at startup with the `:resources` option.
+
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.server :as server]
-         '[org.clojars.roklenarcic.mcp-server.core :as core])
+         '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[weather :refer [srv]])
 
-(server/add-resource server
-                     (server/resource-spec "file:///a-resource.txt" "My Resource"
-                                           (fn [request {:keys [uri]}]
-                                             ;; Resource handler function
-                                             "Resource content here")
-                                           :description "A big file of works"
-                                           :mime-type "text/plain"))
+(server/add-resource srv
+  (server/resource-spec "weather://cities" "cities"
+                        (fn [_ {:keys [uri]}]
+                          (core/resource "Bergen, Oslo, Paris" "text/plain" uri))
+                        :description "Cities with a forecast"
+                        :mime-type "text/plain"
+                        :title "Available cities"
+                        :_meta {"com.example/source" "demo"}))
 ```
 
 The resource handler function uses the uniform 2-arity signature:
@@ -28,12 +36,12 @@ The resource handler function uses the uniform 2-arity signature:
 ### Removing Resources
 
 ```clojure
-(server/remove-resource server "file:///a-resource.txt")
+(server/remove-resource srv "weather://cities")
 ```
 
 ### Automatic Notifications
 
-When you add or remove a static resource on a server context atom (or live legacy session atom), subscribed clients automatically receive `notifications/resources/list_changed` (unless `mcp/auto-notify-list-changes?` is set to `false`).
+When you add or remove a static resource on the server, initialized legacy clients and matching modern listeners automatically receive `notifications/resources/list_changed`. Set `mcp/auto-notify-list-changes?` to `false` to disable automatic delivery to modern listeners.
 
 ## Handler Response Types
 
@@ -64,21 +72,44 @@ Resource handlers and `read-resource` implementations can return:
  :_meta {"com.example/source" "custom"}}
 ```
 
-Or wrap multiple items with envelope metadata via `(core/resource-result items :_meta {...})`.
+Return a collection for multiple items, or wrap them with envelope metadata via
+`(core/resource-result items :_meta {...})`.
+
+## Resource templates
+
+A template advertises a pattern clients can fill in. It does **not** register
+a read handler. Register the concrete URIs as static resources or supply a
+[dynamic provider](#custom-dynamic-resource-providers) to handle them.
+
+```clojure
+(server/add-resource-template srv
+  (server/resource-template "weather://forecast/{location}" "forecast"
+                            :description "Weather by city"
+                            :mime-type "text/plain"
+                            :title "City forecast"
+                            :annotations {:audience [:user :assistant] :priority 0.8}
+                            :_meta {"com.example/category" "travel"}))
+```
+
+Pass `:resource-templates` at startup or call `server/add-resource-template`
+to add or replace a template by name. Remove it with
+`(server/remove-resource-template srv "forecast")`. To suggest values for
+`location`, register a [completion handler](prompts-and-completions.md#completions)
+using the template URI.
 
 ## Resource Subscriptions
 
 Notify subscribed clients when a resource's contents change:
 
 ```clojure
-(server/notify-resource-changed server "file:///a-resource.txt")
+(server/notify-resource-changed srv "weather://cities")
 ```
 
-For modern `subscriptions/listen`, pass the shared server context atom. The server sends the update to active subscriptions that accepted the exact URI string. For legacy sessions, pass the live client session atom.
+Pass the shared server to notify modern listeners and legacy sessions subscribed to the exact URI. To target just one legacy client, pass its legacy exchange. See [subscriptions and filtering](subscriptions.md).
 
 ## Custom Dynamic Resource Providers
 
-For dynamic backends (filesystems, databases, APIs), implement composable protocols from `org.clojars.roklenarcic.mcp-server.resources` and install the provider with `(server/set-resources-provider server provider)`.
+For dynamic backends (filesystems, databases, APIs), implement composable protocols from `org.clojars.roklenarcic.mcp-server.resources` and install the provider with `(server/set-resources-provider srv provider)`. Use a server with no static resources, or remove them first.
 
 - **`resources/Resources`** (required): `(read-resource [this request uri])` — returns resource contents (or `nil` for Resource Not Found, a `JSONRPCError`, `core/input-required` under 2026-07-28, or a `CompletableFuture` of any of those).
 - **`resources/ResourceListing`** (optional): `(list-resources [this request cursor])` and `(supports-list-changed? [this])`. Providers that omit `ResourceListing` return `{:resources []}` on `resources/list` and advertise `:listChanged false`.
@@ -109,5 +140,5 @@ For dynamic backends (filesystems, databases, APIs), implement composable protoc
     (filter-subscriptions [_ _request uris]
       (filterv #(= "app://status" %) uris))))
 
-(server/set-resources-provider server my-provider)
+(server/set-resources-provider srv my-provider)
 ```
