@@ -9,7 +9,7 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc wire-id-key]])
   (:import (java.util Map$Entry)
            (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)))
 
@@ -73,7 +73,7 @@
   Uses the session ID (`::mcp/id`), falling back to atom identity for
   manually constructed sessions without an ID."
   [rpc-session id]
-  [(long id) (session-key rpc-session)])
+  [(wire-id-key id) (session-key rpc-session)])
 
 (defn- fail-request! [key ^CompletableFuture fut error]
   (when (remove-pending! key fut)
@@ -135,14 +135,14 @@
    The pending future is looked up by `[id session-key]`. The following cases
    are tolerated and ignored (returning nil, which the HTTP transport maps to
    202 No Content):
-   - missing or non-numeric `:id` (malformed client response)
+   - missing or non-integer `:id` (server-issued IDs are integers)
    - `:id` that does not correspond to any pending server-initiated request
    - `:id` that corresponds to a request issued on a different session
 
    Returns nil (this is a notification-shaped handler)."
   [context _ {:keys [id] :as params}]
-  (if (or (nil? params) (not (number? id)))
-    (log/debug "Ignoring client response with missing id")
+  (if-not (integer? id)
+    (log/debug "Ignoring client response with missing or non-integer id")
     (if-let [entry (remove-pending! (client-req-key context id))]
       (complete-client-response! entry params)
       (log/debug "Ignoring client response for unknown or wrong-session id:" id

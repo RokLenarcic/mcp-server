@@ -6,6 +6,7 @@
    core/Request. Suspension does not cross ordinary function-call boundaries."
   (:refer-clojure :exclude [defn])
   (:require [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as runtime]
+            [org.clojars.roklenarcic.mcp-server.mrtr.validation :as validation]
             [org.clojars.roklenarcic.mcp-server.request-state :as state]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang Namespace Var)))
@@ -15,20 +16,13 @@
   (binding [*compile-files* false]
     (requiring-resolve sym)))
 
-(def ^:private handler-option-keys
-  #{:provider :additional-binding :check-portable?})
-
-(clojure.core/defn- validate-handler-opts! [opts]
-  (util/check-unknown-keys! opts handler-option-keys "mrtr/handler" true)
-  (util/check-optional-fn! :additional-binding (:additional-binding opts))
-  (util/check-boolean! :check-portable? (:check-portable? opts) true))
-
 (clojure.core/defn handler
   "Adds continuation dispatch to an MCP handler `(fn [request & args] result)`,
    typically defined with `mrtr/defn`. Construct once. The initial function
    and each resumed step receive that round's request. Place middleware
    (auth, logging, rate limiting) outside `(mrtr/handler ...)` to run it on
-   every round.
+   every round. For lazy loading, construct `mrtr/handler` inside the
+   `lazy-handler` target namespace or factory so retries also load it.
 
    Options map (all keys optional):
    - :provider - `request-state/StateProvider` used to emit and recall
@@ -48,27 +42,25 @@
      required, fail when it is missing rather than binding all unauthenticated
      callers to nil. Tokens are automatically bound to the dispatched operation
      (from `mcp/operation` in `core/transport-meta`).
-   - :check-portable? - boolean controlling plain-data capture validation at
-     suspension time. Defaults to `(request-state/serialized? provider)` (true
-     for signed/encrypted providers, false for in-memory `kv-provider`). Set
-     true to verify portability even with an in-memory store, or false to opt
-     out when using a serializer configured for custom types.
+
+   Choose a provider and serializer that can round-trip your captured values.
+   The default memory store keeps them as-is.
 
    Retries invoke the continuation instead of the initial function. Missing
    input responses bind to nil; decline/cancel remain ordinary result maps.
-   No inputs are automatically reissued or accumulated. Invalid tokens fail
+   No inputs are automatically reissued or accumulated. Invalid, expired, or
+   obsolete tokens return `core/invalid-params` (-32602, \"Invalid request state\")
    without restarting. Tokens are reusable until expiry. Plain values and
    CompletableFuture results work on initial and resumed invocations."
   ([f] (handler f nil))
   ([f opts]
-   (validate-handler-opts! opts)
-   (let [provider (or (:provider opts) (state/kv-provider (state/memory-store)))
-         _ (when-not (satisfies? state/StateProvider provider)
-             (throw (ex-info ":provider must satisfy request-state/StateProvider" {:provider provider})))
-         check-portable? (if (some? (:check-portable? opts))
-                           (:check-portable? opts)
-                           (boolean (state/serialized? provider)))]
-     (runtime/make-handler f provider (:additional-binding opts) check-portable?))))
+   (util/check-unknown-keys! opts #{:provider :additional-binding} "mrtr/handler" true)
+   (util/check-optional-fn! :additional-binding (:additional-binding opts))
+   (validation/check-entry! f)
+   (let [provider (or (:provider opts) (state/kv-provider (state/memory-store)))]
+     (when-not (satisfies? state/StateProvider provider)
+       (throw (ex-info ":provider must satisfy request-state/StateProvider" {:provider provider})))
+     (runtime/make-handler f provider (:additional-binding opts)))))
 
 (defmacro =>
   "Suspend for client input within mrtr/defn. Takes a map of string or keyword
@@ -86,13 +78,6 @@
    expressions are not saved; they are evaluated after suspension, capturing
    their free locals instead. Locals surrounding the definition are captured
    too, preserving their values when the definition is evaluated again.
-
-   When `:check-portable?` is enabled on `mrtr/handler` (the default for
-   serialization-backed providers), captures are validated at suspension time
-   against plain portable data: nil, booleans, strings, characters, keywords,
-   symbols, standard Clojure numbers, and maps, vectors, lists, and sets of
-   those values. Records, functions, lazy sequences, queues, and other objects
-   are rejected with `::non-portable-capture` including capture name and path.
 
    Inferred type hints of saved values are kept, so interop on them does not
    reflect. A provider must therefore preserve their classes: a lossy

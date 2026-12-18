@@ -10,6 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
@@ -89,6 +90,13 @@
                                                           :mime-type "text/plain"
                                                           :annotations {:audience [:user :assistant]
                                                                         :priority 3.4})))
+
+(deftest pretty-printed-stdio-framing-test
+  (let [srv (server/create-server {:server-info (server/server-info "test" "1")
+                                   :serde (cheshire/serde {:pretty true})})
+        id "first\r\nsecond"]
+    (is (= [{"jsonrpc" "2.0" "result" {} "id" id}]
+           (run-lines srv [{:jsonrpc "2.0" :method "ping" :params {} :id id}])))))
 
 (deftest jsonrpc-framing-test
   (are [line expected] (match? [expected] (run-lines [line]))
@@ -1047,6 +1055,80 @@
         "prompts/list" {"prompts" [{"name" "prompt"}]}
         "resources/templates/list" {"resourceTemplates" [{"uriTemplate" "file:///{path}" "name" "files"}]}))))
 
+(deftest spec-validation-test
+  (let [handler (constantly "ok")
+        schema {:type "object"}
+        srv (server/create-server {:server-info (server/server-info "Validation" "1")
+                                   :serde (cheshire/serde {})
+                                   :tools [(server/tool "existing" schema handler)]})
+        before @srv]
+    (testing "Builders reject invalid identifiers and handlers at construction"
+      (are [form field] (thrown-with-msg? clojure.lang.ExceptionInfo field form)
+        (server/tool :kw-tool schema handler) #":name"
+        (server/tool "tool" schema nil) #":handler"
+        (server/prompt "" handler) #":name"
+        (server/prompt "prompt" 42) #":handler"
+        (server/resource-spec "file:///a" nil handler) #":name"
+        (server/resource-spec :uri "resource" handler) #":uri"
+        (server/resource-spec "file:///a" "resource" false) #":handler"
+        (server/resource-template "file:///{x}" :template) #":name"
+        (server/resource-template "" "template") #":uriTemplate"
+        (server/completion :prompt :packing handler) #":name"
+        (server/completion :resource nil handler) #":uri"
+        (server/completion :resource "file:///{x}" "handler") #":handler"))
+
+    (testing "Hand-written maps cannot introduce uncallable entries or replace a valid handler"
+      (are [add! spec field] (thrown-with-msg? clojure.lang.ExceptionInfo field (add! srv spec))
+        server/add-tool {:name :kw-tool :handler handler} #":name"
+        server/add-tool {:name "existing" :inputSchema schema} #":handler"
+        server/add-prompt {:name :packing :handler handler} #":name"
+        server/add-prompt {:name "packing" :handler false} #":handler"
+        server/add-resource {:uri "file:///a" :handler handler} #":name"
+        server/add-resource-template {:name "" :uriTemplate "file:///{x}"} #":name"
+        server/add-resource-template {:name "template" :uriTemplate :uri} #":uriTemplate"
+        server/add-completion {:ref {:type "ref/prompt" :name :packing} :handler handler} #":name"
+        server/add-completion {:ref {:type "ref/resource" :uri ""} :handler handler} #":uri"
+        server/add-completion {:ref {:type "ref/prompt" :name "packing"}} #":handler")
+      (is (identical? before @srv)))))
+
+(deftest server-info-validation-test
+  (let [serde (cheshire/serde {})
+        info {:name "S" :version "1" :logging "debug"}
+        srv (server/create-server {:server-info info :serde serde})
+        before @srv]
+    (testing "raw logging levels are normalized for both protocol eras"
+      (is (= {:server-info (assoc info :logging :debug) ::mcp/logging-level :debug}
+             (select-keys before [:server-info ::mcp/logging-level]))))
+    (testing "the builder and both configuration paths reject invalid server info"
+      (doseq [[label validate] [["server-info" #(server/server-info (:name %) (:version %) %)]
+                                ["create-server" #(server/create-server {:server-info % :serde serde})]
+                                ["configure!" #(server/configure! srv {:server-info % :page-size 5})]]]
+        (testing label
+          (are [bad field] (thrown-with-msg? clojure.lang.ExceptionInfo field (validate bad))
+            (dissoc info :name) #":name"
+            (assoc info :name "  ") #":name"
+            (assoc info :version "") #":version"
+            (assoc info :version 1) #":version"
+            (assoc info :logging false) #":logging"))))
+    (is (identical? before @srv))
+    (testing "live configuration normalizes logging"
+      (let [updated (assoc info :logging "warning")]
+        (server/configure! srv {:server-info updated})
+        (is (= {:server-info (assoc updated :logging :warning) ::mcp/logging-level :warning}
+               (select-keys @srv [:server-info ::mcp/logging-level])))))))
+
+(deftest dispatch-cache-validation-test
+  (are [opts field] (thrown-with-msg? clojure.lang.ExceptionInfo field (server/make-dispatch [] opts))
+    {:unknown true} #"make-dispatch"
+    {:cache-by-method []} #":cache-by-method"
+    {:cache-by-method {"tools/call" {}}} #"tools/call"
+    {:cache-by-method {"tools/list" false}} #"tools/list"
+    {:cache-by-method {"tools/list" {:ttl 60}}} #":ttl"
+    {:cache-by-method {"server/discover" {:ttl-ms -1}}} #":ttl-ms"
+    {:cache-by-method {"resources/read" {:ttl-ms 1.5}}} #":ttl-ms"
+    {:cache-by-method {"resources/list" {:scope :public}}} #":scope"
+    {:cache-by-method {"prompts/list" {:scope "shared"}}} #":scope"))
+
 (deftest create-server-options-and-validation-test
   (let [info (server/server-info "Opts" "1.0" :instructions "hi")
         serde (cheshire/serde {})
@@ -1273,6 +1355,48 @@
       {:unknown true}
       {:page-size 0}
       {:subscriptions? "no"})))
+
+(deftest custom-notification-test
+  (let [calls (atom [])
+        tag (fn [handler era]
+              (fn [ctx req-meta params]
+                (handler ctx (assoc req-meta :era era) params)))
+        handler (fn [_ req-meta params]
+                  (swap! calls conj [(:era req-meta) (mcp/operation req-meta) params])
+                  {:ignored true})
+        dispatch (-> (server/make-dispatch)
+                     (rpc/with-middleware [[tag :legacy]] :legacy)
+                     (rpc/with-middleware [[tag :modern]] :modern)
+                     (server/assoc-notification "x/updated" handler)
+                     (server/assoc-notification "x/extra" handler :modern))
+        srv (server/create-server {:server-info (server/server-info "Notifications" "1")
+                                   :serde (cheshire/serde {})
+                                   :dispatch dispatch})
+        session (streams/connection srv)
+        notify (fn [era method]
+                 (rpc/handle-parsed (parse/->notification method {:value 42})
+                                    (get dispatch era) (if (= era :modern) srv session) {}))]
+    (testing "legacy handlers require initialization"
+      (is (nil? (notify :legacy "x/updated")))
+      (is (empty? @calls))
+      (swap! session assoc ::mcp/initialized? true))
+    (testing "requests are rejected without invoking the notification handler"
+      (are [era target] (= -32600 (get-in (rpc/handle-parsed (parse/->request "x/updated" 1)
+                                                             (get dispatch era) target {})
+                                          [:error :code]))
+        :legacy session
+        :modern srv)
+      (is (empty? @calls)))
+    (testing "notifications inherit middleware, accept params without _meta and never reply"
+      (are [era method] (nil? (notify era method))
+        :legacy "x/updated"
+        :modern "x/updated"
+        :legacy "x/extra"
+        :modern "x/extra")
+      (is (= [[:legacy {:method "x/updated"} {:value 42}]
+              [:modern {:method "x/updated"} {:value 42}]
+              [:modern {:method "x/extra"} {:value 42}]]
+             @calls)))))
 
 (deftest dispatch-middleware-retention-test
   (let [tag (fn [label]

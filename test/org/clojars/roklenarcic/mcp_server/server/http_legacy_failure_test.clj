@@ -156,7 +156,7 @@
         scan-started (promise)
         release-scan (promise)
         cleanups (atom 0)]
-    (with-redefs [legacy/mono-ns (fn ^long [] @mono)
+    (with-redefs [sse/mono-ns (fn ^long [] @mono)
                   legacy/evict-expired-entries! (fn [storage ^long now-ns idle-ns init-ns]
                                                   (swap! cleanups inc)
                                                   (deliver scan-started true)
@@ -261,6 +261,34 @@
                  [timeout (:method req) replies (l.rpc/has-pending-requests? session)
                   (count (::mcp/q @session)) (str get-os)])))))))
 
+(deftest post-sse-cancel-before-dispatch-test
+  (doseq [sync? [false true]
+          timing [:before-attachment :during-flush]]
+    (testing (str {:sync sync? :cancel timing})
+      (let [sessions (legacy/memory-sessions-store)
+            {:keys [session cancel-tracker] :as ss} (legacy/add-session sessions (ready-session))
+            server (runtime/server session)
+            calls (atom 0)
+            _ (server/add-tool server (server/tool "run" (server/obj-schema nil {} [])
+                                                   (fn [_ _] (swap! calls inc) "ok")))
+            req {:headers {"mcp-session-id" (::mcp/id @session)}}
+            post! #(legacy/route-post req % sessions server sync?)
+            resp (post! {:item-type :request :method "tools/call" :id 7 :params {:name "run"}})
+            tracked (get (cancel/in-flight cancel-tracker) 7)
+            cancellation (delay (post! {:item-type :notification :method "notifications/cancelled"
+                                        :params {:requestId 7 :reason "stop"}}))
+            closes (atom 0)
+            os (proxy [ByteArrayOutputStream] []
+                 (flush [] (when (= timing :during-flush) @cancellation))
+                 (close [] (swap! closes inc)))]
+        (when (= timing :before-attachment) @cancellation)
+        (ring/write-body-to-stream (:body resp) nil os)
+        (is (= {:statuses [200 202] :reason "stop" :calls 0 :bytes 0 :closes 1 :streams {} :in-flight {}}
+               {:statuses [(:status resp) (when (realized? cancellation) (:status @cancellation))]
+                :reason (some-> ^CompletableFuture tracked (.getNow nil))
+                :calls @calls :bytes (.size os) :closes @closes
+                :streams @(:post-streams ss) :in-flight (cancel/in-flight cancel-tracker)}))))))
+
 (deftest post-sse-completion-test
   (doseq [sync? [false true]
           delayed? [false true]
@@ -296,13 +324,14 @@
                    {:dispatched (deref dispatched 2000 ::timeout)
                     :closed? (realized? closed) :registered? (contains? @(:post-streams ss) os)}))
             (finish-result))
-          (is (= {:closed true :finished nil :close-count 1 :streams {}
+          (is (= {:closed true :finished nil :close-count 1 :streams {} :in-flight {}
                   :events (cond
                             (#{:failed-future :throw :serialization} outcome) [internal-error]
                             (#{:success :inline} outcome) [response]
                             :else [])}
                  {:closed (deref closed 2000 ::timeout) :finished (deref writing 2000 ::timeout)
                   :close-count @close-count :streams @(:post-streams ss)
+                  :in-flight (cancel/in-flight (:cancel-tracker ss))
                   :events (test-in/parse-sse-body (.toString os "UTF-8") {:key-fn keyword})})))))))
 
 (deftest route-delete-cleanup-test
@@ -339,10 +368,13 @@
         closed (atom 0)]
     (legacy/add-session sessions ss)
     (let [post (legacy/route-post session-req parsed sessions (atom context) false)
+          tracked (get (cancel/in-flight (:cancel-tracker ss)) 1)
           get (legacy/route-get session-req sessions context false)
           delete (legacy/route-delete session-req sessions context)
           ^ByteArrayOutputStream post-os (close-tracking-os closed)
           ^ByteArrayOutputStream get-os (close-tracking-os closed)]
+      (is (= ["Session deleted" {}]
+             [(some-> ^CompletableFuture tracked (.getNow nil)) (cancel/in-flight (:cancel-tracker ss))]))
       (ring/write-body-to-stream (:body post) nil post-os)
       (ring/write-body-to-stream (:body get) nil get-os)
       ((::mcp/send-to-client session) "late notification")
@@ -425,6 +457,45 @@
             :streams {} :queued ["notification"] :writes 1 :closes 1}
            (assoc snapshot :writes @write-count :closes @close-count)))))
 
+(deftest session-idle-timeout-after-long-post-test
+  (let [now-ms (atom 0)]
+    (with-redefs [sse/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
+      (testing "a long request can be followed immediately by a ping without intervening store activity"
+        (let [sessions (legacy/memory-sessions-store {:idle-timeout 60})
+              {:keys [session]} (legacy/add-session sessions (ready-session))
+              server (runtime/server session)
+              req {:headers {"mcp-session-id" (::mcp/id @session)}}
+              finish (CompletableFuture.)
+              _ (server/add-tool server (server/tool "work" (server/obj-schema nil {} []) (fn [_ _] finish)))
+              post! (fn [msg]
+                      (let [{:keys [status body]} (legacy/route-post req msg sessions server false)
+                            os (ByteArrayOutputStream.)]
+                        (when (= 200 status) (ring/write-body-to-stream body nil os))
+                        [status os]))
+              [status work] (post! {:item-type :request :id 1 :method "tools/call" :params {:name "work"}})]
+          (reset! now-ms 61000)
+          (.complete finish "done")
+          (let [[ping-status ping] (post! {:item-type :request :id 2 :method "ping"})
+                events #(test-in/parse-sse-body (str %) {:key-fn keyword})]
+            (is (= [200 [{:jsonrpc "2.0" :id 1 :result {:content [{:type "text" :text "done"}] :isError false}}]
+                    200 [{:jsonrpc "2.0" :id 2 :result {}}]]
+                   [status (events work) ping-status (events ping)])))))
+      (testing "the full idle interval starts when the last overlapping POST ends"
+        (let [sessions (legacy/memory-sessions-store {:idle-timeout 60})
+              ss (legacy/add-session sessions (ready-session))
+              a (ByteArrayOutputStream.)
+              b (ByteArrayOutputStream.)]
+          (sse/register-post-stream ss a)
+          (sse/register-post-stream ss b)
+          (swap! now-ms + 61000)
+          (sse/deregister-post-stream ss a)
+          (swap! now-ms + 61000)
+          (sse/deregister-post-stream ss b)
+          (swap! now-ms + 59999)
+          (let [early (legacy/cleanup-sessions! sessions)]
+            (swap! now-ms inc)
+            (is (= [0 1] [early (legacy/cleanup-sessions! sessions)]))))))))
+
 (deftest memory-sessions-store-capacity-and-expiry-test
   (testing "capacity limit returns HTTP 503 with -32000 on initialize and keeps store bounded"
     (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout nil})
@@ -443,7 +514,7 @@
 
   (testing "automatic sweeps respect the interval at capacity; only active POST-SSE prevents expiry"
     (let [now-ms (atom 0)]
-      (with-redefs [legacy/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
+      (with-redefs [sse/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
         (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout 1 :cleanup-interval-ms 1500})
               handler (init-handler sessions)
               sid1 (get-in (handler (request "initialize")) [:headers "Mcp-Session-Id"])
@@ -481,7 +552,7 @@
 
   (testing "only half-initialized sessions have the additional :init-timeout idle limit"
     (let [now-ms (atom 0)]
-      (with-redefs [legacy/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
+      (with-redefs [sse/mono-ns (fn ^long [] (.toNanos TimeUnit/MILLISECONDS @now-ms))]
         (let [sessions (legacy/memory-sessions-store {:idle-timeout 60 :init-timeout 2})
               ss-ready (ready-session)]
           (run! #(legacy/add-session sessions %) [(test-session false) ss-ready])
@@ -514,7 +585,7 @@
                              (CompletableFuture.)))
     (let [pending1 (l.rpc/send-request (:session ss1) "roots/list" nil nil 30)
           pending2 (l.rpc/send-request (:session ss2) "roots/list" nil nil 30)]
-      (let [evicted (with-redefs [legacy/mono-ns (fn ^long [] (+ (System/nanoTime) 1000000000))]
+      (let [evicted (with-redefs [sse/mono-ns (fn ^long [] (+ (System/nanoTime) 1000000000))]
                       (legacy/cleanup-sessions! sessions))]
         (is (= {:evicted 2 :os1 nil :os2 nil :os2-closed? true
                 :cancelled1 "Session expired" :pending1-err :session-closed :pending2-err :session-closed}

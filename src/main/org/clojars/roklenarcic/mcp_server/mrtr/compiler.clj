@@ -562,18 +562,14 @@
                                              :step-asts step-asts}))]
     (swap! registered
            (fn [r]
-             (cond-> (-> r
-                         (assoc-in [:lifted-ids raw-id] id)
-                         (assoc-in [:entries id]
-                                   `(fn [~(or (:form request) (gensym "request__mrtr__")) ~saved ~arg]
-                                      (let [~@(mapcat (fn [i local] [local `(nth ~saved ~i)]) (range) locals)
-                                            ~@(when self [self [id saved]])
-                                            ~param ~arg]
-                                        ~@body))))
-               (= head `suspension)
-               ;; Diagnostic capture names live in the registry rather than at the call
-               ;; site, so raw macro gensyms never appear as quoted literals in step bodies.
-               (assoc-in [:captures id] `'~references))))
+             (-> r
+                 (assoc-in [:lifted-ids raw-id] id)
+                 (assoc-in [:entries id]
+                           `(fn [~(or (:form request) (gensym "request__mrtr__")) ~saved ~arg]
+                              (let [~@(mapcat (fn [i local] [local `(nth ~saved ~i)]) (range) locals)
+                                    ~@(when self [self [id saved]])
+                                    ~param ~arg]
+                                ~@body))))))
     (condp = head
       `suspension `(runtime/suspend ~id ~references ~(rewrite value captures registered in-step?))
       `loop-entry `(runtime/->Jump ~id ~references ~(rewrite value captures registered in-step?))
@@ -695,12 +691,12 @@
         transformed (form (transform-function tree context))
         ;; Analyze the transformed code to find the locals each callback captures.
         captures (capture-info (analyzer/analyze transformed (analysis-env local-tags)))
-        registered (atom {:entries {} :captures {} :lifted-ids {}})
-        function (rewrite transformed captures registered false)
-        {:keys [entries] capture-names :captures} @registered]
+        registered (atom {:entries {} :lifted-ids {}})
+        ;; Mark the fn form itself so registration can recognize the function
+        ;; value without wrapping it or losing primitive invocation methods.
+        function (vary-meta (rewrite transformed captures registered false)
+                            assoc :org.clojars.roklenarcic.mcp-server.mrtr/unwrapped owner)]
     `(do
        ~(with-meta (apply list (concat (butlast definition) [function])) (meta definition))
-       ~(if (seq capture-names)
-          `(runtime/register-continuations! ~owner ~entries ~capture-names)
-          `(runtime/register-continuations! ~owner ~entries))
+       (runtime/register-continuations! ~owner ~(:entries @registered))
        (var ~name))))

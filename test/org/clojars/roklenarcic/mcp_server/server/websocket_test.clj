@@ -383,6 +383,20 @@
               :responses (mapv (juxt :id #(get-in % [:result :content 0 :text])) (decoded))}))
       (finally ((:close! conn))))))
 
+(deftest versionless-notifications-on-websocket-test
+  (let [calls (atom [])
+        handler (fn [_ _ params] (swap! calls conj params))
+        dispatch (server/assoc-notification (server/make-dispatch) "x/updated" handler :modern)
+        ctx (make-template {:supported-versions [era/latest-legacy-version] :dispatch dispatch})
+        {:keys [conn decoded send!]} (harness ctx)
+        notify #(send! {:jsonrpc "2.0" :method "x/updated" :params {:value %}})]
+    (notify 1)
+    (server/configure! ctx {:supported-versions [era/latest-modern-version]})
+    (notify 2)
+    @((:close! conn))
+    (is (= {:calls [{:value 2}] :replies []}
+           {:calls @calls :replies (decoded)}))))
+
 (deftest bad-client-limits-and-protections-test
   (testing "oversized text frame closes with 1009 and binary frame closes with 1003"
     (let [ctx (make-template)

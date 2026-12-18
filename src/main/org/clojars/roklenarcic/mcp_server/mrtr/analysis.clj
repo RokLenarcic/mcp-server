@@ -1,21 +1,21 @@
 (ns org.clojars.roklenarcic.mcp-server.mrtr.analysis
   "Runtime for compiled MRTR functions. Keeps the namespace used by existing
    compiled code and continuation IDs. The compiler is loaded separately."
-  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.mrtr :as-alias mrtr]
             [org.clojars.roklenarcic.mcp-server.request-state :as state]
             [org.clojars.roklenarcic.mcp-server.util :as util])
-  (:import (java.util Iterator)
-           (java.util.concurrent CompletableFuture)
-           (org.clojars.roklenarcic.mcp_server.core InputRequest)))
+  (:import (java.util.concurrent CompletableFuture)
+           (org.clojars.roklenarcic.mcp_server.core InputRequest JSONRPCError)))
 
 ;; :entries maps a step id to its implementation (fn [request captures values]).
-;; :captures maps a portable step id to its diagnostic capture names.
 ;; :owners maps a function (ns/name) to its step ids, so redefining a function
 ;; removes the steps of its previous definition.
-(defonce ^:private registry (atom {:owners {} :entries {} :captures {}}))
+(defonce ^:private registry (atom {:owners {} :entries {}}))
 
 (defrecord Continuation [id captures input-keys])
 
@@ -23,16 +23,13 @@
 ;; of calling the step directly, so that loops and joins run in constant stack.
 (defrecord Jump [id captures values])
 
-(defn register-continuations!
-  ([owner entries] (register-continuations! owner entries nil))
-  ([owner entries capture-names]
-   (swap! registry (fn [{:keys [owners] :as r}]
-                     (let [previous (get owners owner)]
-                       (-> r
-                           (update :entries #(merge (apply dissoc % previous) entries))
-                           (update :captures #(merge (apply dissoc % previous) capture-names))
-                           (assoc-in [:owners owner] (set (keys entries)))))))
-   nil))
+(defn register-continuations! [owner entries]
+  (swap! registry (fn [{:keys [owners] :as r}]
+                    (let [previous (get owners owner)]
+                      (-> r
+                          (update :entries #(merge (apply dissoc % previous) entries))
+                          (assoc-in [:owners owner] (set (keys entries)))))))
+  nil)
 
 (defn registered-ids
   "Returns the step ids registered for the function `owner` (\"ns/name\")."
@@ -44,7 +41,7 @@
   [id]
   (or (get (:entries @registry) id)
       (throw (ex-info "Unknown MRTR continuation; its defining code may have changed or is not loaded"
-                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/unknown-continuation :continuation id}))))
+                      {:type ::mrtr/unknown-continuation :continuation id}))))
 
 (defn invoke-entry [request id captures values]
   ((entry id) request captures values))
@@ -68,7 +65,7 @@
   (if (keyword? k) (subs (str k) 1) k))
 
 (defn- invalid-input! [msg]
-  (throw (ex-info msg {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-input})))
+  (throw (ex-info msg {:type ::mrtr/invalid-input})))
 
 (defn- validate-input-requests! [requests]
   (when-not (and (map? requests) (every? #(instance? InputRequest %) (vals requests)))
@@ -83,99 +80,6 @@
   (let [input-keys (mapv (fn [k] [(keyword? k) (wire-key k)]) (keys requests))]
     (c/input-required (not-empty requests)
                       (->Continuation id captures input-keys))))
-
-(def ^:private portable-number-classes
-  #{Byte Short Integer Long Float Double java.math.BigInteger
-    java.math.BigDecimal clojure.lang.BigInt clojure.lang.Ratio})
-
-(def ^:private portable-seq-classes
-  #{clojure.lang.Cons
-    clojure.lang.ArraySeq
-    clojure.lang.PersistentVector$ChunkedSeq})
-
-(declare find-non-portable)
-
-(defn- find-non-portable-kv [_ k v]
-  (if-let [err (find-non-portable k)]
-    (reduced (update err :rpath conj [:key k]))
-    (when-let [err (find-non-portable v)]
-      (reduced (update err :rpath conj k)))))
-
-(defn- find-non-portable-iterable [^Iterable coll]
-  (let [^Iterator it (.iterator coll)]
-    (loop [i 0]
-      (when (.hasNext it)
-        (if-let [err (find-non-portable (.next it))]
-          (update err :rpath conj i)
-          (recur (unchecked-inc i)))))))
-
-(defn- find-non-portable-seq [coll]
-  (loop [i 0, s (seq coll)]
-    (when s
-      (if-let [err (find-non-portable (first s))]
-        (update err :rpath conj i)
-        (recur (unchecked-inc i) (next s))))))
-
-(defn- find-non-portable [value]
-  (cond
-    (or (nil? value)
-        (string? value)
-        (keyword? value)
-        (boolean? value)
-        (instance? Long value)
-        (instance? Double value)
-        (char? value)
-        (symbol? value)
-        (contains? portable-number-classes (class value)))
-    nil
-
-    (record? value)
-    {:rpath () :class (class value) :record? true}
-
-    (map? value)
-    (reduce-kv find-non-portable-kv nil value)
-
-    (vector? value)
-    (let [n (count value)]
-      (loop [i 0]
-        (when (< i n)
-          (if-let [err (find-non-portable (nth value i))]
-            (update err :rpath conj i)
-            (recur (unchecked-inc i))))))
-
-    (set? value)
-    (if (instance? Iterable value)
-      (find-non-portable-iterable value)
-      (find-non-portable-seq value))
-
-    ;; PersistentQueue implements IPersistentList (list? is true) but not ISeq
-    ;; and does not round-trip as EDN. Allow finite realized seqs produced by
-    ;; variadic args (ArraySeq), (seq vec) (ChunkedSeq), and cons (Cons),
-    ;; while still rejecting LazySeq and potentially infinite seqs.
-    (or (and (list? value) (seq? value))
-        (contains? portable-seq-classes (class value)))
-    (find-non-portable-seq value)
-
-    :else
-    {:rpath () :class (class value)}))
-
-(defn- check-portable-captures! [id captures]
-  (let [n (count captures)]
-    (loop [i 0]
-      (when (< i n)
-        (when-let [{:keys [rpath record?] cls :class} (find-non-portable (nth captures i))]
-          (let [names (get-in @registry [:captures id])
-                capture (if (and names (< i (count names)))
-                          (nth names i)
-                          (symbol (str "capture-" i)))
-                path (vec rpath)]
-            (throw (ex-info (if record?
-                              "Records are not portable MRTR captures"
-                              (str "Non-portable MRTR capture " capture " at " (pr-str path)
-                                   "; construct it after suspension, use process-local storage, or set :check-portable? false"))
-                            {:type :org.clojars.roklenarcic.mcp-server.mrtr/non-portable-capture
-                             :capture capture :path path :class cls}))))
-        (recur (unchecked-inc i))))))
 
 (defn- string-map [m]
   (into {} (map (fn [[k v]] [(wire-key k) v])) m))
@@ -196,14 +100,14 @@
   "Runs pending steps and encodes a suspension into a provider token. A
    CompletableFuture result is finished when it completes; its value may itself
    be a pending step or another future."
-  [request provider state-binding check-portable? result]
+  [request provider state-binding result]
   (let [result (run-steps request result)]
     (cond
       (instance? CompletableFuture result)
       (.thenCompose ^CompletableFuture result
                     (util/bound-function
                      (fn [value]
-                       (let [r (finish request provider state-binding check-portable? value)]
+                       (let [r (finish request provider state-binding value)]
                          (if (instance? CompletableFuture r) r (CompletableFuture/completedFuture r))))))
 
       (and (c/input-required? result) (instance? Continuation (:request-state result)))
@@ -212,8 +116,6 @@
             (c/internal-error "input-required is only supported under MCP 2026-07-28"))
           (input-required/validation-error (:capabilities (c/client-spec request)) result)
           (let [{:keys [id captures input-keys]} (:request-state result)]
-            (when check-portable?
-              (check-portable-captures! id captures))
             (assoc result :request-state
                    (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys}))))
 
@@ -223,13 +125,13 @@
   (let [operation (mcp/operation (c/transport-meta request))]
     (when-not (and (map? operation) (string? (:method operation)))
       (throw (ex-info "MRTR handler requires ::mcp/operation metadata with :method on the request"
-                      {:type :org.clojars.roklenarcic.mcp-server.mrtr/missing-operation
+                      {:type ::mrtr/missing-operation
                        :operation operation})))
     operation))
 
 (defn- invalid-continuation! []
   (throw (ex-info "Malformed MRTR continuation"
-                  {:type :org.clojars.roklenarcic.mcp-server.mrtr/invalid-continuation})))
+                  {:type ::mrtr/invalid-continuation})))
 
 (defn- extract-continuation! [descriptor]
   (when-not (map? descriptor)
@@ -248,18 +150,42 @@
                  [(if keyword-key? (keyword k) k) (get by-name k)]))
           input-keys)))
 
+(defn- invalid-request-state [reason]
+  (log/debug "Invalid request state:" reason)
+  (c/invalid-params "Invalid request state"))
+
+(defn- resolve-continuation [provider state-binding token]
+  (try
+    (let [descriptor (state/recall-state provider state-binding token)
+          [id captures input-keys] (extract-continuation! descriptor)]
+      [(entry id) captures input-keys])
+    (catch clojure.lang.ExceptionInfo e
+      (let [{:keys [type reason]} (ex-data e)]
+        (if (#{::state/invalid-state ::mrtr/invalid-continuation ::mrtr/unknown-continuation} type)
+          (invalid-request-state (or reason type))
+          (throw e))))))
+
 (defn- resume-continuation [request provider state-binding token responses]
-  (let [descriptor (state/recall-state provider state-binding token)
-        [id captures input-keys] (extract-continuation! descriptor)]
-    (invoke-entry request id captures (decode-answers responses input-keys))))
+  ;; Run application code outside the token validation catch.
+  (let [resolved (resolve-continuation provider state-binding token)]
+    (if (instance? JSONRPCError resolved)
+      resolved
+      (let [[step captures input-keys] resolved]
+        (step request captures (decode-answers responses input-keys))))))
 
 (defn- run-mrtr
-  [f provider additional-binding check-portable? request single-arg? arg-or-args]
-  (let [responses (c/input-responses request)]
-    (if-not (or (nil? responses) (map? responses))
+  [f provider additional-binding request single-arg? arg-or-args]
+  (let [responses (c/input-responses request)
+        token (c/request-state request)]
+    (cond
+      (not (or (nil? responses) (map? responses)))
       (c/invalid-params "inputResponses must be an object or null")
+
+      (and (some? token) (not (string? token)))
+      (invalid-request-state :malformed)
+
+      :else
       (let [operation (require-operation! request)
-            token (c/request-state request)
             invoke (fn [handler]
                      (if single-arg?
                        (handler request arg-or-args)
@@ -269,13 +195,13 @@
             result (if (nil? token)
                      (invoke f)
                      (resume-continuation request provider state-binding token responses))]
-        (finish request provider state-binding check-portable? result)))))
+        (finish request provider state-binding result)))))
 
-(defn make-handler [f provider additional-binding check-portable?]
+(defn make-handler [f provider additional-binding]
   (fn
     ([request]
-     (run-mrtr f provider additional-binding check-portable? request false nil))
+     (run-mrtr f provider additional-binding request false nil))
     ([request arg]
-     (run-mrtr f provider additional-binding check-portable? request true arg))
+     (run-mrtr f provider additional-binding request true arg))
     ([request arg1 arg2 & more]
-     (run-mrtr f provider additional-binding check-portable? request false (list* arg1 arg2 more)))))
+     (run-mrtr f provider additional-binding request false (list* arg1 arg2 more)))))

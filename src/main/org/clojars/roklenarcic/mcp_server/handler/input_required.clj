@@ -38,12 +38,15 @@
           :params params))
 
 (defn ->wire
-  "Converts an InputRequired value to an InputRequiredResult map."
+  "Converts an InputRequired value to an InputRequiredResult map, rejecting
+   unencoded state before it can expose captured values."
   [{:keys [input-requests request-state]}]
-  (?assoc {:resultType "input_required"}
-          :inputRequests (when (seq input-requests)
-                           (update-vals input-requests input-request->wire))
-          :requestState request-state))
+  (if (or (nil? request-state) (string? request-state))
+    (?assoc {:resultType "input_required"}
+            :inputRequests (when (seq input-requests)
+                             (update-vals input-requests input-request->wire))
+            :requestState request-state)
+    (c/internal-error "requestState must be a string; wrap mrtr/defn handlers with mrtr/handler")))
 
 (defn validation-error
   "Checks input requests before emitting continuation state or building a wire result."

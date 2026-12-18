@@ -240,16 +240,6 @@
     {:expires-at "tomorrow"}
     {:expires-at ##Inf}))
 
-(deftest serialized-flag-test
-  (let [ps (providers)]
-    (is (= {:hmac true :ed25519 true :aes-gcm true :kv false :kv-1arity false :kv-serialized true}
-           {:hmac (rs/serialized? (:hmac ps))
-            :ed25519 (rs/serialized? (:ed25519 ps))
-            :aes-gcm (rs/serialized? (:aes-gcm ps))
-            :kv (rs/serialized? (:kv ps))
-            :kv-1arity (rs/serialized? (rs/kv-provider (rs/memory-store)))
-            :kv-serialized (rs/serialized? (rs/kv-provider (rs/memory-store) {:serialized? true}))}))))
-
 (deftest wrong-key-test
   (let [o {:serializer (edn/serde)}
         other-ed (rs/ed25519-key-pair)]
@@ -476,8 +466,7 @@
         rs/aes-gcm-provider aes-k (assoc o :max-token-bytes "512")
         rs/kv-provider nil {}
         rs/kv-provider (rs/memory-store) {:ttl -1}
-        rs/kv-provider (rs/memory-store) {:ttl-ms 1000}
-        rs/kv-provider (rs/memory-store) {:serialized? "yes"}))
+        rs/kv-provider (rs/memory-store) {:ttl-ms 1000}))
     (testing "bad key and key-ring arguments"
       (doseq [[ctor bad-keys]
               [[rs/hmac-provider [nil "not-a-key" {:kid "k1" :keys {}} {:kid "k1" :keys nil}

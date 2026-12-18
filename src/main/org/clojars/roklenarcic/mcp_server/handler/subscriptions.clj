@@ -338,9 +338,10 @@
    listeners outside the lock, leaving all other transports alone."
   [r connection]
   (when r
-    (doseq [listener (reg/with-registry-lock r reg/listeners)
-            :when (identical? connection (:stream-connection listener))]
-      (close-listener! r listener {:drop-pending? true}))))
+    (run! (fn [listener]
+            (when (identical? connection (:stream-connection listener))
+              (close-listener! r listener {:drop-pending? true})))
+          (reg/with-registry-lock r reg/listeners))))
 
 (defn close-where
   "Gracefully ends all subscriptions in `r` for which `(pred listener-view)`

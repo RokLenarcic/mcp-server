@@ -68,11 +68,7 @@
   (recall-state [provider binding token]
     "Returns the value of a requestState string created with emit-state with an
      equal binding. Throws ex-info with message \"Invalid request state\", :type
-     ::invalid-state, and :reason in ex-data otherwise.")
-  (serialized? [provider]
-    "Returns true when the provider serializes state values (so MRTR defaults
-     to validating portable plain-data captures), false for process-local
-     in-memory storage."))
+     ::invalid-state, and :reason in ex-data otherwise."))
 
 (defprotocol KVStore
   "Storage for kv-provider. Implementations are responsible for physically
@@ -313,8 +309,7 @@
             (when-not (and k (verify k (utf8 (.substring token 0 (int d3))) sig-bytes))
               (invalid :verification-failed))
             (let [payload-bytes (decode (.substring token (int payload-start) (int d3)))]
-              (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8))))))
-      (serialized? [_] true))))
+              (open-envelope serializer binding (String. payload-bytes StandardCharsets/UTF_8)))))))))
 
 ;; --- HMAC-SHA256 -----------------------------------------------------------------
 
@@ -560,8 +555,7 @@
                                       b 12 (- (alength b) 12))
                             (catch javax.crypto.AEADBadTagException _ (invalid :verification-failed)))]
                 (open-envelope serializer binding (String. ^bytes pt StandardCharsets/UTF_8)))
-              (invalid :verification-failed)))))
-      (serialized? [_] true))))
+              (invalid :verification-failed))))))))
 
 ;; --- KV store --------------------------------------------------------------------
 
@@ -582,16 +576,12 @@
    until they expire.
 
    Options:
-   - :ttl - validity period in seconds (default 900; nil uses the default)
-   - :serialized? - boolean returned by StateProvider/serialized? (default false;
-     set true when backing KVStore serializes entries to an external store)"
+   - :ttl - validity period in seconds (default 900; nil uses the default)"
   ([store] (kv-provider store nil))
-  ([store {:keys [serialized?] :as opts}]
-   (util/check-unknown-keys! opts #{:ttl :serialized?} "kv-provider" true)
+  ([store opts]
+   (util/check-unknown-keys! opts #{:ttl} "kv-provider" true)
    (check-required store "KVStore")
-   (util/check-boolean! :serialized? serialized? true)
-   (let [ttl-ms (provider-ttl-ms opts)
-         serialized? (boolean serialized?)]
+   (let [ttl-ms (provider-ttl-ms opts)]
      (reify StateProvider
        (emit-state [_ binding value]
          (let [handle (b64 (random-bytes 32))
@@ -606,8 +596,7 @@
            (when-not (= binding (:binding entry)) (invalid :binding-mismatch))
            (when-not (integer? expires-at) (invalid :malformed))
            (when-not (< (now) expires-at) (invalid :expired))
-           (:value entry)))
-       (serialized? [_] serialized?)))))
+           (:value entry)))))))
 
 (defprotocol Cleanable
   (cleanup! [store] "Removes expired entries, returns the number removed."))

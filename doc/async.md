@@ -103,7 +103,7 @@ queue or enforce concurrency limits in your middleware or proxy.
 <details>
 <summary>Implementation Details</summary>
 
-`add-async-to-dispatch` wraps handlers in both tables with `rpc/wrap-executor`, including custom methods added later with `server/assoc-method`. `notifications/initialized` runs inline so a subsequent request cannot overtake the handshake. `:client-resp` and `notifications/cancelled` also run inline to unblock a saturated executor. Keep cancellation callbacks lightweight and use `*Async` with your executor if chaining heavy or blocking work onto `sampling`, `elicitation`, or `list-roots` futures. `notifications/progress` remains wrapped on `executor`.
+`add-async-to-dispatch` wraps handlers in both tables with `rpc/wrap-executor`, including custom methods added later with `server/assoc-method` or `server/assoc-notification`. `notifications/initialized` runs inline so a subsequent request cannot overtake the handshake. `:client-resp` and `notifications/cancelled` also run inline to unblock a saturated executor. Keep cancellation callbacks lightweight and use `*Async` with your executor if chaining heavy or blocking work onto `sampling`, `elicitation`, or `list-roots` futures. `notifications/progress` remains wrapped on `executor`.
 
 </details>
 

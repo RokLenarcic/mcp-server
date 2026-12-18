@@ -1,7 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.apps-test
   (:require [clojure.test :refer [are deftest is]]
             [org.clojars.roklenarcic.mcp-server.apps :as apps]
-            [org.clojars.roklenarcic.mcp-server.core :as core]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]))
 

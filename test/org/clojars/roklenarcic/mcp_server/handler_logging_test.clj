@@ -1,13 +1,13 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-logging-test
-  (:require [clojure.test :refer :all]
+  (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging :as log]
             [clojure.tools.logging.impl :as log-impl]
-            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as logging]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
@@ -50,7 +50,7 @@
   (let [notifications (atom [])
         session (atom (cond-> {::mcp/send-to-client (fn [_])}
                         threshold (assoc ::mcp/logging-level threshold :serde nil)))]
-    (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
+    (with-redefs [rpc/send-notification
                   (fn [_ _ method params] (swap! notifications conj {:method method :params params}))]
       (l.logging/do-log session nil level logger msg details))
     @notifications))

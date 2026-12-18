@@ -17,10 +17,11 @@
 
 (defn- for-legacy! [target f]
   (if-let [sessions (:sessions target)]
-    (doseq [session (.values ^java.util.Map sessions)]
-      (try (f session)
-           (catch Exception e
-             (log/warn e "Failed to notify legacy client"))))
+    (run! (fn [session]
+            (try (f session)
+                 (catch Exception e
+                   (log/warn e "Failed to notify legacy client"))))
+          (.values ^java.util.Map sessions))
     (if (legacy/legacy-exchange? target)
       (when-let [session (runtime/session-by-id (c/server target) (legacy/session-id target))]
         (f session))
@@ -34,26 +35,29 @@
      (subscriptions/notify-resource-updated registry uri (modern-opts @target opts)))
    (for-legacy! target #(l.resources/notify-changed % uri))))
 
+(defn- deliver-list-changed! [target kind opts new-definition]
+  (let [method (or (get era/list-changed-methods kind)
+                   (throw (ex-info "kind must be :tools, :prompts, or :resources" {:kind kind})))]
+    (when-let [registry (:subscriptions target)]
+      (subscriptions/notify-list-changed registry kind (modern-opts (or new-definition @target) opts)))
+    ;; The watcher already checked both providers. Only explicit notifications
+    ;; should consult the current provider, which may have just been removed.
+    (for-legacy! target (if (and (= kind :resources) (nil? new-definition))
+                          l.resources/notify-changed-list
+                          #(when (::mcp/initialized? @%)
+                             (rpc/send-notification % method nil))))))
+
 (defn list-changed
   "Notifies clients of both protocol eras that the list of `kind` (:tools,
    :prompts, or :resources) has changed."
   ([target kind] (list-changed target kind nil))
   ([target kind opts]
-   (let [method (or (get era/list-changed-methods kind)
-                    (throw (ex-info "kind must be :tools, :prompts, or :resources" {:kind kind})))]
-     (when-let [registry (:subscriptions target)]
-       (subscriptions/notify-list-changed registry kind (modern-opts @target opts)))
-     (for-legacy! target (if (= kind :resources)
-                           l.resources/notify-changed-list
-                           #(when (::mcp/initialized? @%)
-                              (rpc/send-notification % method nil)))))))
+   (deliver-list-changed! target kind opts nil)))
 
 (defn definition-watcher
-  "One change detector for the shared definition. The auto-notify option
-   controls modern subscriptions; legacy list changes follow the handshake."
+  "Automatically notifies both protocol eras of changes to the shared definition."
   [server]
   (fn [_ _ old new]
-    (doseq [kind (era/changed-list-kinds (:handlers old) (:handlers new))]
-      (when (:auto-notify-list-changes? new)
-        (subscriptions/notify-list-changed (:subscriptions server) kind (modern-opts new nil)))
-      (for-legacy! server #(rpc/send-notification % (era/list-changed-methods kind) nil)))))
+    (when (:auto-notify-list-changes? new)
+      (run! #(deliver-list-changed! server % nil new)
+            (era/changed-list-kinds (:handlers old) (:handlers new))))))

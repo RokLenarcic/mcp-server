@@ -41,7 +41,7 @@ The resource handler function uses the uniform 2-arity signature:
 
 ### Automatic Notifications
 
-When you add or remove a static resource on the server, initialized legacy clients and matching modern listeners automatically receive `notifications/resources/list_changed`. Set `mcp/auto-notify-list-changes?` to `false` to disable automatic delivery to modern listeners.
+When you add or remove a static resource on the server, initialized legacy clients and matching modern listeners automatically receive `notifications/resources/list_changed`. Set `mcp/auto-notify-list-changes?` to `false` to disable automatic delivery to both.
 
 ## Handler Response Types
 

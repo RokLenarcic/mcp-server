@@ -14,7 +14,8 @@
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn- provider-list-result [result]
@@ -141,6 +142,7 @@
    when present, must be an MCP Annotations map (:audience, :priority,
    :lastModified); nil is omitted."
   [all]
+  (validate/resource-template! all)
   (let [annotations (:annotations all)]
     (when (and (some? annotations) (not (map? annotations)))
       (throw (ex-info "Resource template :annotations must be a map or nil"

@@ -76,8 +76,8 @@
 
 (defn dispatch
   "Creates a Dispatch record with `:legacy` and `:modern` tables, retaining
-   per-era middleware stacks (so subsequent `server/assoc-method` calls apply
-   them automatically) and warm lazy-handler entries."
+   per-era middleware stacks for `server/assoc-method` and
+   `server/assoc-notification`, and warm lazy-handler entries."
   ([legacy modern]
    (->Dispatch legacy modern [] [] []))
   ([legacy modern legacy-middleware modern-middleware warm-handlers]
@@ -234,15 +234,18 @@
       :else
       (make-response resp id))))
 
+(defn params-error
+  "JSON-RPC allows arrays, but MCP requires params to be an object when present."
+  [params]
+  (when-not (or (nil? params) (map? params))
+    (c/invalid-params "Params must be an object")))
+
 (defn- invoke-resolved
   [resolved context req-meta {:keys [id params] :as parsed} cancelled]
   (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
         finish (fn [resp] (finish-response id cancelled resp))]
     (try
-      ;; MCP requires object params. Arrays are valid JSON-RPC, so this is an MCP rule.
-      (let [result (if (or (nil? params) (map? params))
-                     (resolved context req-meta params)
-                     (c/invalid-params "Params must be an object"))]
+      (let [result (or (params-error params) (resolved context req-meta params))]
         (if (instance? CompletableFuture result)
           (-> ^CompletableFuture result
               (.thenApply finish)
@@ -326,8 +329,8 @@
   "Applies same middleware to all handlers in a dispatch table. Middleware is Reitit style vectors.
 
   The two-argument form applies middleware to both tables of a Dispatch record
-  and retains the middleware so subsequent `server/assoc-method` calls receive
-  it automatically. Pass :legacy or :modern as the third argument to wrap only
+  and retains it for `server/assoc-method` and `server/assoc-notification`.
+  Pass :legacy or :modern as the third argument to wrap only
   that era's table. Plain maps are legacy-only: :legacy is accepted, :modern throws."
   ([dispatch-table middleware-stack]
    (if (dispatch? dispatch-table)

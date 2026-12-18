@@ -1,6 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.util-test
-  (:require [clojure.test :refer :all]
-            [matcher-combinators.matchers :as m]
+  (:require [clojure.test :refer [are deftest is testing]]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture CountDownLatch ExecutionException)))

@@ -48,8 +48,7 @@
          session (server/create-server
                   (merge {:server-info (server/server-info "Modern" "1.0"
                                                            :instructions "Use it well"
-                                                           :logging :debug
-                                                           :cache {:ttl-ms 60000 :scope "public"})
+                                                           :logging :debug)
                           :serde (charred/serde {})}
                          ctx))]
      (server/add-tool session (ask-tool))
@@ -92,8 +91,8 @@
                           :supportedVersions ["2026-07-28" "2025-11-25" "2025-06-18"]
                           :capabilities {:tools {:listChanged true} :logging {}}
                           :instructions "Use it well"
-                          :ttlMs 60000
-                          :cacheScope "public"
+                          :ttlMs 0
+                          :cacheScope "private"
                           :_meta server-info-meta}}
                 (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}})))
     (testing "discover validates standard request metadata"
@@ -141,12 +140,26 @@
               :initialized (get-in (initialize mixed older) [:result :protocolVersion])})))
     (is (match? {:error {:code -32022 :data {:supported [older] :requested version}}}
                 (discover (context #{older}))))
+    (is (match? {:error {:code -32600 :message "Modern protocol versions are disabled"
+                         :data {:supported [older]}}}
+                (call (context [older]) {:id 2 :method "server/discover"})))
     (let [modern (context #{version})]
       (is (= [-32600 -32600]
              (mapv #(get-in % [:error :code])
                    [(initialize modern older) (call modern {:id 3 :method "ping"})]))))
     (are [versions] (thrown? clojure.lang.ExceptionInfo (context versions))
       [] nil ["2099-01-01"] version)))
+
+(deftest versionless-notifications-on-stdio-test
+  (let [calls (atom [])
+        handler (fn [_ _ params] (swap! calls conj params))
+        dispatch (server/assoc-notification (server/make-dispatch) "x/updated" handler :modern)
+        s (make-session {:supported-versions ["2025-11-25"] :dispatch dispatch})
+        notify #(call s {:method "x/updated" :params {:value %}})]
+    (is (nil? (notify 1)))
+    (server/configure! (:session s) {:supported-versions [version]})
+    (is (nil? (notify 2)))
+    (is (= [{:value 2}] @calls))))
 
 (deftest legacy-only-methods-test
   (let [s (make-session)]
@@ -167,8 +180,8 @@
   (let [s (make-session)]
     (is (match? {:result {:tools [{:name "ask"} {:name "echo"}]
                           :resultType "complete"
-                          :ttlMs 60000
-                          :cacheScope "public"
+                          :ttlMs 0
+                          :cacheScope "private"
                           :_meta server-info-meta}}
                 (call s {:id 1 :method "tools/list" :params {:_meta (meta*)}})))
     (testing "non-cacheable results have resultType and serverInfo but no cache fields"
@@ -178,8 +191,32 @@
                             :_meta server-info-meta}}
                   (call-tool s "echo" {:text "hi"}))))))
 
+(deftest cache-by-method-test
+  (let [dispatch (server/make-dispatch
+                  [] {:cache-by-method {"server/discover" {:ttl-ms 60000 :scope "public"}
+                                        "tools/list" {:ttl-ms 5000}
+                                        "resources/read" {:ttl-ms 1000 :scope "private"}}})
+        s (make-session {:dispatch dispatch})
+        hints (fn [method params]
+                (let [response (call s {:id 1 :method method :params (assoc params :_meta (meta*))})]
+                  (select-keys (:result response) [:ttlMs :cacheScope])))]
+    (server/add-resource (:session s)
+                         (server/resource-spec "test://doc" "doc"
+                                               (fn [_ _] {:contents ["doc"] :cacheScope "public"})))
+    (server/add-resource (:session s)
+                         (server/resource-spec "test://live" "live"
+                                               (fn [_ _] (CompletableFuture/completedFuture
+                                                          {:contents ["live"] :ttlMs 0}))))
+    (are [method params expected] (= expected (hints method params))
+      "server/discover" {} {:ttlMs 60000 :cacheScope "public"}
+      "tools/list" {} {:ttlMs 5000 :cacheScope "private"}
+      "resources/list" {} {:ttlMs 0 :cacheScope "private"}
+      "resources/read" {:uri "test://doc"} {:ttlMs 1000 :cacheScope "public"}
+      "resources/read" {:uri "test://live"} {:ttlMs 0 :cacheScope "private"})))
+
 (deftest resources-list-result-decoration-test
-  (let [{:keys [session] :as s} (make-session)
+  (let [dispatch (server/make-dispatch [] {:cache-by-method {"resources/list" {:ttl-ms 60000 :scope "public"}}})
+        {:keys [session] :as s} (make-session {:dispatch dispatch})
         call-list (fn [result async?]
                     (server/set-resources-provider
                      session (listing-provider #(if async? (CompletableFuture/completedFuture result) result) false))
@@ -346,24 +383,52 @@
              :params {:uri "file:///a" :_meta {(keyword "io.modelcontextprotocol" "subscriptionId") 7}}}]
            @sent))))
 
+(defn- legacy-methods [server]
+  (let [methods (atom [])
+        client {:conn (streams/connection server #(swap! methods conj (:method (json/read-json % :key-fn keyword))) {})}]
+    (call client {:id 1 :method "initialize"
+                  :params {:protocolVersion "2025-11-25" :capabilities {}
+                           :clientInfo {:name "legacy" :version "1"}}})
+    (call client {:method "notifications/initialized"})
+    methods))
+
+(deftest list-change-bus-delivery-test
+  (let [{:keys [session conn sent]} (make-session {:auto-notify-list-changes? false})
+        legacy (legacy-methods session)
+        events #(vector (mapv :method @sent) @legacy)
+        changed ["notifications/tools/list_changed"]]
+    (streams/process conn (json/write-json-str
+                           {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
+                            :params {:_meta (meta*) :notifications {:toolsListChanged true}}}))
+    (try
+      (reset! sent [])
+      (server/remove-tool session "echo")
+      (is (= [[] []] (events)))
+      (server/notify-list-changed session :tools)
+      (is (= [changed changed] (events)))
+      (finally
+        (server/stop-subscriptions session)))))
+
 (deftest resource-provider-list-changes-test
   (let [{:keys [session conn sent]} (make-session)
         provider (listing-provider (constantly {:resources []}) true)
         replacement (listing-provider (constantly {:resources []}) true)
         silent (listing-provider (constantly {:resources []}) false)
         read-only (reify resources/Resources (read-resource [_ _ _] nil))
+        _ (server/set-resources-provider session provider)
+        legacy (legacy-methods session)
         changed ["notifications/resources/list_changed"]
         events (fn [old new]
                  (server/set-resources-provider session old)
                  (reset! sent [])
+                 (reset! legacy [])
                  (server/set-resources-provider session new)
-                 (mapv :method @sent))]
-    (server/set-resources-provider session provider)
+                 [(mapv :method @sent) @legacy])]
     (streams/process conn (json/write-json-str
                            {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
                             :params {:_meta (meta*) :notifications {:resourcesListChanged true}}}))
     (try
-      (are [old new expected] (= expected (events old new))
+      (are [old new expected] (= [expected expected] (events old new))
         nil provider changed
         provider provider []
         provider replacement changed

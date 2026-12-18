@@ -377,6 +377,15 @@
                                                 :throw-exceptions false})))
           client/get client/delete)))))
 
+(deftest modern-array-params-test
+  (let [handler (http/ring-handler (create-template))
+        headers {"mcp-protocol-version" version "mcp-method" "server/discover"}]
+    (are [params] (= [200 {:jsonrpc "2.0" :id 1 :error {:code -32602 :message "Params must be an object"}}]
+                     (let [resp (handler (ring-post "server/discover" params headers))]
+                       [(:status resp) (body resp)]))
+      []
+      [1 2])))
+
 (deftest modern-invalid-params-status-test
   (let [template (create-template)
         prompt (server/prompt "weather"

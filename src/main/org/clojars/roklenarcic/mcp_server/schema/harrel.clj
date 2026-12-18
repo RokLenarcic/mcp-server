@@ -26,6 +26,10 @@
 (defn- error-message [^dev.harrel.jsonschema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getError error)))
 
+(defn- reference-resolution-error? [^dev.harrel.jsonschema.Error error]
+  ;; When a reference resolves, Harrel reports failures under the referenced keyword.
+  (contains? #{"$ref" "$dynamicRef" "$recursiveRef"} (.getKeyword error)))
+
 (defn- decimal-integer? [^BigDecimal bd]
   (or (zero? (.signum bd))
       (<= (.scale (.stripTrailingZeros bd)) 0)))
@@ -119,4 +123,6 @@
              ;; Evaluation may update the validator's registry when resolving references.
              ^Validator$Result result (locking v (.validate v schema-uri data-node))]
          (when-not (.isValid result)
-           (mapv error-message (.getErrors result))))))))
+           (let [errors (.getErrors result)]
+             (common/check-schema! (mapv error-message (filter reference-resolution-error? errors)))
+             (mapv error-message errors))))))))

@@ -15,6 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
@@ -42,7 +43,7 @@
     (rpc/internal-error-response id)))
 
 (defn- dispatch-parsed [target parsed table tracker metadata]
-  (let [{:keys [item-type method id]} parsed
+  (let [{:keys [item-type method id params]} parsed
         dispatch (fn [req-meta]
                    (pcatch (rpc/handle-parsed parsed table target (merge metadata req-meta))
                            recover-process-error item-type id))]
@@ -51,7 +52,7 @@
       (cancel/track-dispatch tracker id #(dispatch {::mcp/cancelled-future %}))
 
       (and (= :notification item-type) (= "notifications/cancelled" method) tracker)
-      (dispatch {::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2)})
+      (dispatch {::mcp/cancel-request (cancel/cancel-callback tracker (:requestId params))})
 
       :else
       (dispatch nil))))
@@ -113,7 +114,7 @@
       (log/trace "Writing response to stream:" json-str)
       (locking mutex
         (doto writer
-          (.write ^String json-str)
+          (.write (json-common/single-line-json json-str))
           (.write (int \newline))
           (.flush))
         nil))))

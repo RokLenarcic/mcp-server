@@ -7,7 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
-            [org.clojars.roklenarcic.mcp-server.util :refer [fn-once]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [bound-bi-consumer fn-once]])
   (:import (java.util.concurrent CompletableFuture)
            (java.util.concurrent.atomic AtomicBoolean AtomicInteger)))
 
@@ -68,13 +68,14 @@
   [ctx {:keys [serde id release-once!]} result]
   (if (instance? CompletableFuture result)
     (.whenComplete ^CompletableFuture result
-                   (bound-fn [resp err]
-                     (try
-                       (if err
-                         (recover-error! ctx serde {:item-type :request :id id} err)
-                         (send-response! ctx serde id resp))
-                       (finally
-                         (release-once!)))))
+                   (bound-bi-consumer
+                    (fn [resp err]
+                      (try
+                        (if err
+                          (recover-error! ctx serde {:item-type :request :id id} err)
+                          (send-response! ctx serde id resp))
+                        (finally
+                          (release-once!))))))
     (try
       (send-response! ctx serde id result)
       (finally

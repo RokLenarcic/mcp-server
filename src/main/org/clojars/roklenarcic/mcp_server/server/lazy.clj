@@ -8,6 +8,7 @@
    registered on once its transport starts, or immediately on first invocation
    if called sooner. Pass `{:warm? false}` to resolve only on first invocation."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture)))
 
@@ -52,6 +53,7 @@
           (locking lock
             (or @cached
                 (let [handler (resolve-target target)]
+                  (mrtr-validation/check-handler! handler)
                   (vreset! cached handler)
                   handler)))))))
 
@@ -115,6 +117,12 @@
                                             (assoc state :entries [] :future nil))))]
     entries))
 
+(defn- warm-handler! [{:keys [target resolve!]}]
+  (try
+    (resolve!)
+    (catch Throwable t
+      (log/error t "Failed to warm up handler:" target))))
+
 (defn- drain-warm-queue!
   [warmup entries ^CompletableFuture fut]
   (try
@@ -124,11 +132,7 @@
              warmed 0]
         (if (seq batch)
           (do
-            (doseq [{:keys [target resolve!]} batch]
-              (try
-                (resolve!)
-                (catch Throwable t
-                  (log/error t "Failed to warm up handler:" target))))
+            (run! warm-handler! batch)
             (recur (take-warm-batch! warmup) (+ warmed (count batch))))
           (let [elapsed-ms (/ (- (System/nanoTime) start-ns) 1e6)]
             (log/debugf "Finished warming up %d handler(s) in %.1f ms" warmed elapsed-ms)))))

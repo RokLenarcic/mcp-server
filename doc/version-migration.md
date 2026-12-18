@@ -65,8 +65,11 @@ Changes from the previous release:
   `:sse-keep-alive`, `:ping-interval`, `:ping-timeout` and MRTR provider `:ttl`,
   remove the old `-ms` suffix and convert the value to seconds (e.g.
   `:ping-interval-ms 15000` becomes `:ping-interval 15`). The old names are
-  rejected. Keep `:cleanup-interval-ms`, `server-info`'s `:cache {:ttl-ms ...}`
-  and the wire field `:ttlMs` in milliseconds.
+  rejected. Keep `:cleanup-interval-ms`, cache hints (`:ttl-ms`) and the wire
+  field `:ttlMs` in milliseconds.
+- Configure modern [cache hints per method](dispatch-and-middleware.md#cache-hints-for-built-in-methods)
+  with `server/make-dispatch`'s `:cache-by-method` option instead of setting
+  `:cache` on `server-info`.
 - `core/request-meta` normalizes top-level keys of inbound `params._meta` to
   strings (leaving nested values untouched), and `core/meta-get` provides a
   public accessor for string/keyword lookup on metadata and wire maps.

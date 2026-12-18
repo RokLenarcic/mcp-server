@@ -72,7 +72,8 @@
   :can-receive-event?)
 
 (def auto-notify-list-changes?
-  "Boolean controlling automatic modern list-change notifications on handler mutations (default true)."
+  "Controls automatic list-change notifications to modern and legacy clients (default true).
+   Explicit calls to `server/notify-list-changed` work regardless of this setting."
   :auto-notify-list-changes?)
 
 (def max-content-stream-bytes
@@ -123,5 +124,7 @@
 
 (def operation
   "Parsed operation map (`:method`, plus `:name` for `tools/call`/`prompts/get`
-   or `:uri` for `resources/read`); used by MRTR for state binding."
+   or `:uri` for `resources/read`); used by MRTR for state binding.
+   In dispatch middleware, `:method` is a string for requests and notifications
+   and the keyword `:client-resp` for replies to legacy server-to-client requests."
   ::operation)

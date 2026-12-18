@@ -374,6 +374,28 @@
       (harrel/validator serde) true  #"^Invalid JSON Schema: ")
     (is (false? @called?))))
 
+(deftest tools-call-harrel-reference-validation-test
+  (let [serde (charred/serde {})
+        ctx (server/create-server {:server-info (server/server-info "Test" "1")
+                                   :serde serde
+                                   :params-validator (harrel/validator serde)})
+        session (runtime/new-session ctx {::mcp/initialized? true})
+        dispatch (rpc/dispatch-for (:dispatch @ctx) false)
+        called? (atom false)]
+    (are [input-schema code message]
+         (match? {:code code :message message}
+                 (do
+                   (server/add-tool ctx (server/tool "t" input-schema
+                                                     (fn [_ _] (reset! called? true) "ok")))
+                   (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
+                                               :params {:name "t" :arguments {:value 42}}}
+                                              dispatch session {}))))
+      {:$ref "#/$defs/missing"} -32603 "Internal server error"
+      {:$dynamicRef "#missing"} -32603 "Internal server error"
+      {:$defs {:value {:type "string"}}
+       :properties {:value {:$ref "#/$defs/value"}}} -32602 #"^Schema validation failed: ")
+    (is (false? @called?))))
+
 (deftest tools-call-arguments-shape-test
   (let [seen (atom [])
         ctx (atom {})]

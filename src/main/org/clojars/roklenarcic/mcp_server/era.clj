@@ -44,6 +44,9 @@
 (defn legacy-enabled? [context]
   (boolean (some legacy-versions (enabled-versions context))))
 
+(defn modern-enabled? [context]
+  (boolean (some modern-versions (enabled-versions context))))
+
 (defn has-capability?
   "Whether the client capabilities declare an object at path. Elicitation
    modes must be declared explicitly; an empty elicitation object also
@@ -120,6 +123,10 @@
     (cond
       (and modern? (some? version) (not (and (modern-versions version) (version-enabled? context version))))
       (c/unsupported-protocol-version (enabled-versions context) version)
+
+      (and modern? (nil? version) (not (modern-enabled? context)))
+      (c/invalid-request "Modern protocol versions are disabled"
+                         {:supported (enabled-versions context)})
 
       (and (not modern?) (not= "initialize" method) (not (legacy-enabled? context)))
       (c/invalid-request "Legacy protocol versions are disabled"

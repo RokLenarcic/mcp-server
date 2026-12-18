@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
@@ -200,7 +201,7 @@
                        (supports-list-changed? [_] lc?))
             ctx (doto (atom {::mcp/initialized? true}) (server/set-resources-provider provider))
             notifications (atom [])]
-        (with-redefs [org.clojars.roklenarcic.mcp-server.json-rpc/send-notification
+        (with-redefs [rpc/send-notification
                       (fn [_ method params] (swap! notifications conj {:method method :params params}))]
           (l.resources/notify-changed-list ctx))
         (is (= {:caps {:resources {:subscribe false :listChanged lc?}}

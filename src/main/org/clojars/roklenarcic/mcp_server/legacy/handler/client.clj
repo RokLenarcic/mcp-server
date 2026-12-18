@@ -117,17 +117,18 @@
 
 (defn- shared-roots-request [rpc-session sender waiters]
   (try
-    ;; The wire request lives until the last caller stops waiting.
-    (let [progress (when (some some? (vals @waiters))
-                     (fn [msg] (doseq [cb (vals @waiters) :when cb] (cb msg))))
+    ;; Always request progress: callers with callbacks may join after the request is sent.
+    (let [progress (fn [msg] (run! #(when % (% msg)) (vals @waiters)))
+          ;; The wire request lives until the last caller stops waiting.
           ^CompletableFuture fut (list-roots-req rpc-session sender {:timeout nil :progress-callback progress})]
       (.whenComplete fut
                      (fn [roots err]
                        (when err (evict-cached-roots! rpc-session waiters))
-                       (doseq [^CompletableFuture caller (keys (first (reset-vals! waiters nil)))]
-                         (if err
-                           (.completeExceptionally caller err)
-                           (.complete caller roots)))))
+                       (run! (fn [^CompletableFuture caller]
+                               (if err
+                                 (.completeExceptionally caller err)
+                                 (.complete caller roots)))
+                             (keys (first (reset-vals! waiters nil))))))
       fut)
     (catch Throwable t
       (evict-cached-roots! rpc-session waiters)

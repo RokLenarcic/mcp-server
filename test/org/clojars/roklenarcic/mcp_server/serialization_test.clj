@@ -22,6 +22,12 @@
   {:babashka (babashka/serde {}) :charred (charred/serde {}) :cheshire (cheshire/serde {})
    :clj-data (clj-data/serde {}) :jsonista (jsonista/serde {})})
 
+(deftest single-line-json-test
+  (let [compact "{\"text\":\"first\\r\\nsecond\"}"]
+    (is (identical? compact (json-common/single-line-json compact))))
+  (is (= " {  \"text\": \"λ\\n🚀\" } "
+         (json-common/single-line-json "\r{\r\n\"text\": \"λ\\n🚀\"\n}\r"))))
+
 (deftest json-protocol-test
   (doseq [[adapter serde] json-adapters]
     (testing (name adapter)

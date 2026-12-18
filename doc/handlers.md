@@ -13,6 +13,11 @@ whose contents depend on what the client asked for:
 
 Any of these handlers can also return a [`CompletableFuture`](async.md).
 
+Use non-empty strings for names, resource URIs, URI templates, and completion
+targets. Both the spec builders and `server/add-*` reject invalid identifiers
+and non-callable handlers. `server/prompt-arg` also accepts a keyword and
+converts it to a string.
+
 ## Application state
 
 Use `:context` for data and dependencies that handlers share. The value is
@@ -144,7 +149,12 @@ Add your preferred parser to `:deps`, require the matching namespace under
 
 For a custom adapter, implement `serialize` and `deserialize` from
 [`serialization/Serializer`](../src/main/org/clojars/roklenarcic/mcp_server/serialization.clj),
-throwing on parse failure.
+throwing on parse failure. For server `:serde`, deserialize JSON objects into
+persistent Clojure maps, with protocol keys such as `"jsonrpc"`, `"method"`,
+`"params"`, `"name"`, `"arguments"`, and `"_meta"` as unqualified keywords.
+These requirements also apply when configuring a built-in adapter:
+`{:key-fn identity}` leaves protocol keys as strings, and Charred's
+`{:profile :mutable}` returns Java maps. Neither is suitable for server `:serde`.
 
 The built-in adapters decode simple ASCII identifier keys
 (`[A-Za-z_][A-Za-z0-9_-]*`, up to 256 characters)

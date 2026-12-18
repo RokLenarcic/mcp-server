@@ -104,14 +104,15 @@
     (if-let [{prompt-handler :handler :as prompt} (get-in session [:handlers :prompts name])]
       (let [arguments (if (nil? arguments) {} arguments)
             missing (when (map? arguments)
-                      (seq (for [{arg-name :name required :required} (:arguments prompt)
-                                 :when (and required (not (argument-present? arguments arg-name)))]
-                             arg-name)))]
+                      (keep (fn [{:keys [name required]}]
+                              (when (and required (not (argument-present? arguments name)))
+                                name))
+                            (:arguments prompt)))]
         (cond
           (not (map? arguments))
           (c/invalid-params "Prompt arguments must be an object")
 
-          missing
+          (seq missing)
           (c/invalid-params "Missing required prompt arguments" {:missing (vec missing)})
 
           :else

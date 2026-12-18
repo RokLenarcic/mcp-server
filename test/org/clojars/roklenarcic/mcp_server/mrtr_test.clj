@@ -12,10 +12,12 @@
             [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
             [org.clojars.roklenarcic.mcp-server.mrtr.compiler :as compiler]
             [org.clojars.roklenarcic.mcp-server.request-state :as state]
+            [org.clojars.roklenarcic.mcp-server.request-state-test :refer [flip-char]]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.server-modern-test :as stream-test])
+            [org.clojars.roklenarcic.mcp-server.server-modern-test :as stream-test]
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy])
   (:import (clojure.lang Compiler$CompilerException)
            (java.io StringWriter)
            (java.util.concurrent CompletableFuture Executors TimeUnit)
@@ -29,6 +31,7 @@
   ([message] (c/elicitation-input message schema)))
 
 (def default-operation {:method "tools/call" :name "test"})
+(def invalid-state-error (c/invalid-params "Invalid request state"))
 
 (defn request
   ([] (request nil nil {::mcp/operation default-operation}))
@@ -104,12 +107,6 @@
                  (:type (ex-data e)) (:type (ex-data e))
                  :else (recur (ex-cause e)))))))
 
-(defn ex-keys
-  "Calls f and returns selected keys of ExceptionInfo ex-data, or ::no-error."
-  [f ks]
-  (try (f) ::no-error
-       (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) ks))))
-
 (defn ex-type
   "Calls f and returns (:type (ex-data e)) on ExceptionInfo, or ::no-error."
   [f]
@@ -146,7 +143,7 @@
 (def events (atom []))
 (defn event! [x] (swap! events conj x) x)
 
-;; --- checked data-only suspension -------------------------------------------------
+;; --- captured values and serialization --------------------------------------------
 
 (mrtr/defn portable-call [_ _]
   (str "answer: " (:x (mrtr/=> {:x (input)}))))
@@ -234,9 +231,7 @@
               :callee (with-redefs [current-callee (fn [answer] [:after answer])]
                         (callee-h (request callee-t {}) nil))})))))
 
-(defrecord NonPortableRec [x])
-
-(deftest portable-capture-validation-test
+(deftest capture-storage-test
   (testing "plain data captures round-trip through EDN"
     (let [value {:data [nil true false "text" \a :kw 'sym
                         (byte 1) (short 2) (int 3) 4 (float 1.5) 2.5
@@ -247,52 +242,34 @@
                         (seq [3 4])]}]
       (check {:edn edn-provider} portable-capture value [{}]
              {:rounds [#{:x}] :result [value {:x nil}]})))
-  (testing "capture errors identify nested values with serialized providers and when :check-portable? is enabled"
-    (let [q (conj clojure.lang.PersistentQueue/EMPTY 1)
-          rec (->NonPortableRec 1)]
-      (doseq [opts [{:provider (edn-provider)} {:check-portable? true}]]
-        (are [v path]
-             (= {:type ::mrtr/non-portable-capture :capture 'value :path path}
-                (ex-keys #((mrtr/handler portable-capture opts) (request) v) [:type :capture :path]))
-          inc []
-          #'inc []
-          (Object.) []
-          rec []
-          {:nested [inc]} [:nested 0]
-          {inc :v} [[:key inc]]
-          {:nested #{inc}} [:nested 0]
-          {:nested (list 1 inc)} [:nested 1]
-          {:nested (cons 1 (list inc))} [:nested 1]
-          {:nested (clojure.lang.ArraySeq/create (object-array [1 inc]))} [:nested 1]
-          {:nested (seq [1 inc])} [:nested 1]
-          {:nested rec} [:nested]
-          (map identity [1 2]) []
-          (input) []
-          clojure.lang.PersistentQueue/EMPTY []
-          q []
-          {:nested [q]} [:nested 0]))))
-  (testing "process-local storage allows arbitrary captures by default and does not expose ::mrtr/store metadata"
+  (testing "EDN serializes nested lazy sequences and lazy tails"
+    (check {:edn edn-provider} portable-capture
+           {:items (map inc [1 2]) :more (cons 1 (map inc [1 2]))} [{}]
+           {:rounds [#{:x}] :result [{:items '(2 3) :more '(1 2 3)} {:x nil}]}))
+  (testing "the default memory store preserves captures without realizing them"
     (let [h (mrtr/handler portable-capture)
-          obj (Object.)]
-      (is (= {:meta-store nil :result [obj {:x nil}]}
+          tail (map inc [1 2])
+          value (cons 1 tail)
+          [resumed _] (:result (drive h value [{}]))]
+      (is (= {:meta-store nil :same? true :realized? false}
              {:meta-store (::mrtr/store (meta h))
-              :result (:result (drive h obj [{}]))}))))
-  (testing "computed callables are evaluated once and rejected as captures when checking portability"
+              :same? (identical? value resumed)
+              :realized? (realized? tail)}))))
+  (testing "computed callables are evaluated once and retained in memory"
     (reset! events [])
-    (is (= {:events [:selected] :type ::mrtr/non-portable-capture}
-           {:type (ex-type #((mrtr/handler portable-computed-callee {:check-portable? true}) (request) identity))
-            :events @events})))
-  (testing ":check-portable? false opts out even on a serialized provider"
-    (let [h (mrtr/handler portable-capture {:provider (aes-provider) :check-portable? false})
-          q (conj clojure.lang.PersistentQueue/EMPTY 1)]
-      (is (= [q {:x nil}] (:result (drive h q [{}]))))))
-  (testing "handler validates options map"
-    (are [opts] (thrown? clojure.lang.ExceptionInfo (mrtr/handler portable-capture opts))
-      :not-a-map
-      {:unknown true}
-      {:provider :not-a-provider}
-      {:additional-binding 123}
-      {:check-portable? "yes"})))
+    (let [result (drive (mrtr/handler portable-computed-callee) identity [{}])]
+      (is (= [{:rounds [#{}] :result {}} [:selected]] [result @events]))))
+  (testing "Nippy preserves queues"
+    (let [q (conj clojure.lang.PersistentQueue/EMPTY 1)]
+      (check {:nippy-aes aes-provider} portable-capture q [{}]
+             {:rounds [#{:x}] :result [q {:x nil}]}))))
+
+(deftest handler-options-test
+  (are [opts] (thrown? clojure.lang.ExceptionInfo (mrtr/handler portable-capture opts))
+    :not-a-map
+    {:unknown true}
+    {:provider :not-a-provider}
+    {:additional-binding 123}))
 
 (deftest portable-reload-test
   (let [define! #(eval-in-ns '(mrtr/defn portable-reload [_ prefix]
@@ -498,17 +475,17 @@
                   :result-meta (meta (:result run))})))))))
 
 (mrtr/defn throws-after [_ _]
-  (throw (ex-info (str "boom " (:x (mrtr/=> {:x (input)}))) {:k :v})))
+  (throw (ex-info (str "boom " (:x (mrtr/=> {:x (input)}))) {:type ::state/invalid-state})))
 
 (mrtr/defn throws-before [_ _]
   (when true (throw (ex-info "early" {})))
   (mrtr/=> {:x (input)}))
 
 (deftest exceptions-test
-  (testing "exceptions thrown after a resume propagate to the caller"
+  (testing "even an invalid-state exception from resumed application code propagates"
     (let [wrapped (mrtr/handler throws-after {:provider (kv-provider)})
           token (:request-state (wrapped (request) nil))]
-      (is (= ["boom 1" {:k :v}]
+      (is (= ["boom 1" {:type ::state/invalid-state}]
              (try (wrapped (request token {:x 1}) nil)
                   (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))))))
   (testing "exceptions before the first suspension propagate"
@@ -1098,9 +1075,10 @@
     (is (thrown? AssertionError (drive (mrtr/handler prepost-with-suspending-body {:provider (edn-provider)}) 0 [{:a "ok"}])))
     (is (thrown? AssertionError (drive (mrtr/handler prepost-with-suspending-body {:provider (edn-provider)}) 1 [{:a 123}])))
     (check map-returning-pre-key nil [{:a 42}] {:rounds [#{:a}] :result {:pre 42}}))
-  (testing "a closure captured across a suspension needs process-local storage"
+  (testing "a captured closure resumes from memory but cannot be read back from EDN"
     (check {:kv kv-provider} closure-before-suspension 5 [{:a 2}] {:rounds [#{:a}] :result 7})
-    (is (thrown? Exception (drive (mrtr/handler closure-before-suspension {:provider (edn-provider)}) 5 [{:a 2}])))))
+    (check {:edn edn-provider} closure-before-suspension 5 [{:a 2}]
+           {:rounds [#{:a}] :result invalid-state-error})))
 
 ;; --- invalid input -----------------------------------------------------------------
 
@@ -1296,10 +1274,12 @@
                  (mrtr/defn with-env [_ x]
                    (let [answer (:a (mrtr/=> {:a (input)}))]
                      [(str prefix x answer) (some? unserializable)]))))
-  (testing "unserializable surrounding locals work with process-local storage"
-    (is (= {:rounds [#{:a}] :result ["p-xy" true]}
-           (run-sym 'with-env "x" [{:a "y"}])))
-    (is (thrown? Exception (run-sym 'with-env "x" [{:a "y"}] (edn-provider))))))
+  (testing "a surrounding Object resumes from memory but cannot be read back from EDN"
+    (are [provider expected]
+         (= {:rounds [#{:a}] :result expected}
+            (run-sym 'with-env "x" [{:a "y"}] provider))
+      (kv-provider) ["p-xy" true]
+      (edn-provider) invalid-state-error)))
 
 (deftest surrounding-locals-survive-redefinition-test
   (let [define (eval-in-ns
@@ -1420,20 +1400,20 @@
   (let [p (edn-provider)
         wrapped (mrtr/handler collect {:provider p})
         binding {:operation default-operation :additional nil}]
-    (are [token expected] (= expected (ex-type #(wrapped (request token nil) nil)))
-      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys []}) ::mrtr/unknown-continuation
-      (state/emit-state p binding {:continuation 5}) ::mrtr/invalid-continuation
-      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys "bad"}) ::mrtr/invalid-continuation
-      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys [[true nil]]}) ::mrtr/invalid-continuation
-      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys [[false "x"] [true "x"]]}) ::mrtr/invalid-continuation
-      (state/emit-state p binding "garbage") ::mrtr/invalid-continuation
-      "garbage" ::state/invalid-state))
+    (are [token] (= invalid-state-error (wrapped (request token nil) nil))
+      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys []})
+      (state/emit-state p binding {:continuation 5})
+      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys "bad"})
+      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys [[true nil]]})
+      (state/emit-state p binding {:continuation "absent" :captures [] :input-keys [[false "x"] [true "x"]]})
+      (state/emit-state p binding "garbage")
+      "garbage"))
   (testing "expired tokens never restart the chain"
     (let [wrapped (mrtr/handler collect {:provider (state/kv-provider (state/memory-store))})
           token (:request-state (wrapped (request) 2))]
-      (is (= ::state/invalid-state
+      (is (= invalid-state-error
              (with-redefs [state/now #(+ (System/currentTimeMillis) (* 2 1000 state/default-ttl))]
-               (ex-type #(wrapped (request token {:x 1}) nil))))))))
+               (wrapped (request token {:x 1}) nil)))))))
 
 (deftest ordinary-results-pass-through-test
   (are [result] (= result ((mrtr/handler (fn [& _] result)) (request) nil))
@@ -1454,26 +1434,22 @@
                                    :additional-binding (fn [r _] (swap! calls inc) {:principal (:principal (c/transport-meta r))})})
             metadata {::mcp/operation {:method "tools/call" :name "a"} :principal "alice"}
             r (resolved (wrapped (request nil nil metadata) 10))
-            denied (mapv #(ex-keys (fn [] (wrapped (request (:request-state r) {} %) 999)) [:type :reason])
+            denied (mapv #(wrapped (request (:request-state r) {} %) 999)
                          [(assoc metadata :principal "bob")
-                          (assoc metadata ::mcp/operation {:method "tools/call" :name "b"})
-                          (dissoc metadata ::mcp/operation)
-                          (assoc metadata ::mcp/operation nil)
-                          (assoc metadata ::mcp/operation {})])
-            missing-initial (mapv #(ex-type (fn [] (wrapped (request nil nil %) 10)))
-                                  [(dissoc metadata ::mcp/operation)
-                                   (assoc metadata ::mcp/operation nil)
-                                   (assoc metadata ::mcp/operation {})])]
-        (is (= {:denied [{:type ::state/invalid-state :reason :binding-mismatch}
-                         {:type ::state/invalid-state :reason :binding-mismatch}
-                         {:type ::mrtr/missing-operation}
-                         {:type ::mrtr/missing-operation}
-                         {:type ::mrtr/missing-operation}]
+                          (assoc metadata ::mcp/operation {:method "tools/call" :name "b"})])
+            missing (fn [token]
+                      (mapv #(ex-type (fn [] (wrapped (request token nil %) 10)))
+                            [(dissoc metadata ::mcp/operation)
+                             (assoc metadata ::mcp/operation nil)
+                             (assoc metadata ::mcp/operation {})]))]
+        (is (= {:denied [invalid-state-error invalid-state-error]
+                :missing-retry [::mrtr/missing-operation ::mrtr/missing-operation ::mrtr/missing-operation]
                 :missing-initial [::mrtr/missing-operation ::mrtr/missing-operation ::mrtr/missing-operation]
                 :result [10 true]
                 :calls 4}
                {:denied denied
-                :missing-initial missing-initial
+                :missing-retry (missing (:request-state r))
+                :missing-initial (missing nil)
                 :result (resolved (wrapped (request (:request-state r) {:a true} metadata) 999))
                 :calls @calls}))))))
 
@@ -1505,9 +1481,9 @@
       (let [ids (define before)
             wrapped (mrtr/handler @(ns-resolve test-ns 'literal-symbol))
             token (:request-state (wrapped (request) nil))]
-        (is (= {:changed? true :old-token ::mrtr/unknown-continuation}
+        (is (= {:changed? true :old-token invalid-state-error}
                {:changed? (not= ids (define after))
-                :old-token (ex-type #(wrapped (request token {}) nil))}))))))
+                :old-token (wrapped (request token {}) nil)}))))))
 
 (deftest portable-generated-capture-names-keep-ids-stable-test
   (let [define! #(eval-in-ns '(mrtr/defn portable-generated [_ _]
@@ -1609,10 +1585,10 @@
             wrapped (mrtr/handler @(ns-resolve test-ns 'layout-dependent) {:provider (edn-provider)})
             token (:request-state (wrapped (request) nil))]
         (binding [*capture-layout* after] (eval-in-ns source))
-        (is (= {:changed? true :old-token ::mrtr/unknown-continuation
+        (is (= {:changed? true :old-token invalid-state-error
                 :new-flow {:rounds [#{}] :result (conj (vec (repeat (count after) "value")) {})}}
                {:changed? (not= ids (analysis/registered-ids owner))
-                :old-token (ex-type #(wrapped (request token {}) nil))
+                :old-token (wrapped (request token {}) nil)
                 :new-flow (run-sym 'layout-dependent nil [{}] (edn-provider))}))))))
 
 (deftest downstream-step-invalidates-parent-test
@@ -1625,9 +1601,9 @@
         wrapped (mrtr/handler @(ns-resolve test-ns 'downstream-dependent) {:provider (edn-provider)})
         token (:request-state (wrapped (request) nil))]
     (binding [*capture-layout* ['left 'right]] (eval-in-ns source))
-    (is (= {:shared-ids #{} :old-token ::mrtr/unknown-continuation}
+    (is (= {:shared-ids #{} :old-token invalid-state-error}
            {:shared-ids (set (filter ids (analysis/registered-ids owner)))
-            :old-token (ex-type #(wrapped (request token {}) nil))}))))
+            :old-token (wrapped (request token {}) nil)}))))
 
 (deftest reload-test
   (let [source "(mrtr/defn reloadable [_ xs]
@@ -1640,8 +1616,8 @@
            {:same-ids? same-ids? :result result}))
     (testing "changing the source removes the old steps"
       (eval-in-ns '(mrtr/defn reloadable [_ xs] xs))
-      (is (= [::mrtr/unknown-continuation #{}]
-             [(ex-type #((edn-resumer) (request token {:a 3}) nil))
+      (is (= [invalid-state-error #{}]
+             [((edn-resumer) (request token {:a 3}) nil)
               (analysis/registered-ids (owner-id 'reloadable))])))))
 
 (defmacro with-custom-gensym [v & body]
@@ -1719,30 +1695,18 @@
                                                #(define-with ['right 'other])
                                                nil [{}])
                             [:same-ids? :result])))))
-    (testing "renaming locals across nested => keeps ids, resumes tokens, and reports current capture name"
-      (let [old-fn (atom nil)
-            {:keys [same-ids? result]}
-            (reload-and-resume 'portable-rename
-                               #(do (eval-in-ns '(mrtr/defn portable-rename [_ original-name]
-                                                   (mrtr/=> {:first (input)})
-                                                   (mrtr/=> {:second (input)})
-                                                   original-name))
-                                    (reset! old-fn @(ns-resolve test-ns 'portable-rename)))
-                               #(eval-in-ns '(mrtr/defn portable-rename [_ renamed-local]
-                                               (mrtr/=> {:first (input)})
-                                               (mrtr/=> {:second (input)})
-                                               renamed-local))
-                               "kept" [{:first 1} {:second 2}])
-            new-err (ex-keys #((mrtr/handler @(ns-resolve test-ns 'portable-rename) {:check-portable? true})
-                               (request) (Object.))
-                             [:type :capture])
-            _ (eval-in-ns '(mrtr/defn portable-rename [_ x] x))
-            stale-err (ex-type #((mrtr/handler @old-fn {:check-portable? true}) (request) (Object.)))]
-        (is (= {:same-ids? true
-                :resumed "kept"
-                :new-err {:type ::mrtr/non-portable-capture :capture 'renamed-local}
-                :stale-err ::mrtr/non-portable-capture}
-               {:same-ids? same-ids? :resumed result :new-err new-err :stale-err stale-err}))))))
+    (testing "renaming locals across nested => keeps ids and resumes tokens"
+      (let [define-with (fn [local]
+                          (eval-in-ns `(mrtr/defn ~'portable-rename [~'_ ~local]
+                                         (mrtr/=> {:first (input)})
+                                         (mrtr/=> {:second (input)})
+                                         ~local)))]
+        (is (= {:same-ids? true :result "kept"}
+               (select-keys (reload-and-resume 'portable-rename
+                                               #(define-with 'original-name)
+                                               #(define-with 'renamed-local)
+                                               "kept" [{:first 1} {:second 2}])
+                            [:same-ids? :result])))))))
 
 (def portable-factor 10)
 
@@ -1865,6 +1829,75 @@
   (let [{:keys [answer]} (mrtr/=> {:answer (input)})]
     (if (= "accept" (:action answer)) amount "Declined")))
 
+(mrtr/defn unwrapped-tool [request _]
+  (let [secret (c/context request)]
+    (mrtr/=> {})
+    secret))
+
+(deftest unwrapped-handler-registration-test
+  (let [{:keys [session]} (stream-test/make-session)
+        before @session
+        tool (server/tool "test" schema unwrapped-tool)]
+    (are [registration]
+         (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*mrtr/handler" registration)
+      (stream-test/make-session {:tools [tool]})
+      (server/add-tool session tool)
+      (server/add-prompt session (server/prompt "test" #'unwrapped-tool))
+      (server/add-resource session (server/resource-spec "test://resource" "test" unwrapped-tool)))
+    (are [registration]
+         (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*completion/complete does not support" registration)
+      (server/add-completion session (server/completion :prompt "test" unwrapped-tool))
+      (server/set-completion-handler session #'unwrapped-tool))
+    (is (identical? before @session))))
+
+(deftest inverted-lazy-handler-test
+  (let [factory #(throw (AssertionError. "Construction must not force a lazy handler"))]
+    (with-local-vars [wrapped (server/lazy-handler factory)]
+      (are [f]
+           (thrown-with-msg? clojure.lang.ExceptionInfo #"mrtr/handler inside the lazy-handler" (mrtr/handler f))
+        (server/lazy-handler factory {:warm? false})
+        (server/lazy-handler factory)
+        wrapped))))
+
+(deftest lazy-unwrapped-handler-test
+  (testing "warmup rejects a symbol resolving to an unwrapped Var"
+    (let [handler (server/lazy-handler `unwrapped-tool)]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*mrtr/handler"
+                            ((:resolve! (lazy/warm-entry handler)))))))
+  (testing "an unwrapped factory result is rejected before caching"
+    (let [attempts (atom 0)
+          handler (server/lazy-handler #(if (= 1 (swap! attempts inc)) unwrapped-tool identity)
+                                       {:warm? false})]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*mrtr/handler"
+                            (handler :first)))
+      (is (= :second (handler :second))))))
+
+(deftest lazy-handler-cold-retry-test
+  (let [builds (atom 0)
+        factory (fn []
+                  (swap! builds inc)
+                  (mrtr/handler #'tool-flow {:provider (edn-provider)}))
+        initial (server/lazy-handler factory {:warm? false})
+        retry (server/lazy-handler factory {:warm? false})
+        token (:request-state (initial (request) {:amount 17}))]
+    (is (= [1 17 2]
+           [@builds (retry (request token {:answer {:action "accept"}}) nil) @builds]))))
+
+(deftest non-string-request-state-test
+  (let [call (fn [handler]
+               (let [session (stream-test/make-session
+                              {:context "server-only" :tools [(server/tool "test" schema handler)]})]
+                 (stream-test/call session {:id 1 :method "tools/call"
+                                            :params {:name "test" :_meta (stream-test/meta*)}})))]
+    (are [handler]
+         (= {:jsonrpc "2.0" :id 1
+             :error {:code -32603 :message "requestState must be a string; wrap mrtr/defn handlers with mrtr/handler"}}
+            (call handler))
+      (fn [request args] (unwrapped-tool request args))
+      (fn [_ _] (c/input-required nil {:secret "server-only"}))
+      (fn [_ _] (c/input-required nil 42))
+      (fn [_ _] (c/input-required nil false)))))
+
 (deftest rejected-suspensions-preserve-store-capacity-test
   (let [provider (state/kv-provider (state/memory-store {:max-entries 1}))
         wrapped (mrtr/handler tool-flow {:provider provider})
@@ -1882,8 +1915,10 @@
 
 (deftest stream-round-trip-test
   (let [session (server/create-server {:server-info (server/server-info "MRTR" "1")
+                                       :expose-error-messages? true
                                        :serde (charred/serde {})})
-        wrapped (mrtr/handler tool-flow {:provider (json-provider)})]
+        provider (json-provider)
+        wrapped (mrtr/handler tool-flow {:provider provider})]
     (doseq [name ["first" "other"]]
       (server/add-tool session (server/tool name {:type "object"} wrapped :description "Test")))
     (let [r1 (stream-test/call {:session session}
@@ -1896,13 +1931,21 @@
                                     :params {:_meta (stream-test/meta* {:elicitation {}})
                                              :name name :arguments {:amount 999}
                                              :requestState token :inputResponses responses}}))
-          accept {:answer {:action "accept"}}]
-      (is (= ["input_required" "100" "Declined"
-              {:jsonrpc "2.0" :id 2 :error {:code -32603 :message "Internal server error"}}]
+          accept {:answer {:action "accept"}}
+          obsolete (state/emit-state provider {:operation {:method "tools/call" :name "first"} :additional nil}
+                                     {:continuation "absent" :captures [] :input-keys []})]
+      (is (= ["input_required" "100" "Declined"]
              [(get-in r1 [:result :resultType])
               (get-in (call "first" token accept) [:result :content 0 :text])
-              (get-in (call "first" token nil) [:result :content 0 :text])
-              (call "other" token accept)]))
+              (get-in (call "first" token nil) [:result :content 0 :text])]))
+      (are [tool state]
+           (= {:jsonrpc "2.0" :id 2 :error {:code -32602 :message "Invalid request state"}}
+              (call tool state accept))
+        "other" token
+        "first" (flip-char token)
+        "first" obsolete
+        "first" {}
+        "first" false)
       (are [state responses]
            (= {:jsonrpc "2.0" :id 2
                :error {:code -32602 :message "inputResponses must be an object or null"}}

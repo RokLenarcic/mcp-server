@@ -22,7 +22,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply ?assoc]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 ;; --- request ----------------------------------------------------------------
@@ -151,39 +151,42 @@
         (let [req-meta (assoc req-meta ::mcp/exchange-fn create-exchange)]
           (papply (handler context req-meta params) finish context _meta))))))
 
-(defn- add-cache-headers [result context]
+(defn- add-cache-hints [result ttl-ms scope]
   (if (and (result-map? result) (= "complete" (:resultType result "complete")))
-    (let [{:keys [ttl-ms scope]} (:cache (mcp/server-info @context))]
-      (cond-> result
-        (not (contains? result :ttlMs)) (assoc :ttlMs (or ttl-ms 0))
-        (not (contains? result :cacheScope)) (assoc :cacheScope (or scope "private"))))
+    (cond-> result
+      (not (contains? result :ttlMs)) (assoc :ttlMs ttl-ms)
+      (not (contains? result :cacheScope)) (assoc :cacheScope scope))
     result))
 
-(defn wrap-cacheable
-  "Adds ttlMs and cacheScope to complete results (CacheableResult). Defaults
-   come from server-info :cache {:ttl-ms .. :scope ..}; a handler can set
-   :ttlMs / :cacheScope on the result itself."
-  [handler]
-  (fn cacheable [context req-meta params]
-    (papply (handler context req-meta params) add-cache-headers context)))
+(defn- wrap-cacheable [handler method opts]
+  (util/check-unknown-keys! opts #{:ttl-ms :scope} (str ":cache-by-method " method))
+  (let [{:keys [ttl-ms scope] :or {ttl-ms 0 scope "private"}} opts]
+    (when-not (and (integer? ttl-ms) (<= 0 ttl-ms))
+      (throw (ex-info (str method " :ttl-ms must be a non-negative integer in milliseconds")
+                      {:method method :ttl-ms ttl-ms})))
+    (when-not (#{"public" "private"} scope)
+      (throw (ex-info (str method " :scope must be \"public\" or \"private\"")
+                      {:method method :scope scope})))
+    (fn cacheable [context req-meta params]
+      (papply (handler context req-meta params) add-cache-hints ttl-ms scope))))
 
 (def cacheable-methods
   #{"tools/list" "prompts/list" "resources/list" "resources/read" "resources/templates/list" "server/discover"})
 
 (defn modern-table
   "Builds the modern dispatch table from the shared (era-neutral) handlers."
-  [shared]
-  (-> (reduce-kv (fn [acc method [handler kind]]
-                   (assoc acc method
-                          (if (= :notification kind)
-                            [handler :notification]
-                            [(cond-> (wrap-modern-request handler)
-                               (cacheable-methods method) wrap-cacheable)
-                             kind])))
-                 {}
-                 shared)
-      (assoc "server/discover" [(-> discover/discover
-                                    wrap-modern-request
-                                    wrap-cacheable)
-                                :request]
-             "subscriptions/listen" [(wrap-modern-request subscriptions/listen) :request])))
+  ([shared] (modern-table shared {}))
+  ([shared cache-by-method]
+   (util/check-unknown-keys! cache-by-method cacheable-methods ":cache-by-method")
+   (reduce-kv
+    (fn [acc method [handler kind :as entry]]
+      (assoc acc method
+             (if (= :notification kind)
+               entry
+               [(cond-> (wrap-modern-request handler)
+                  (cacheable-methods method) (wrap-cacheable method (get cache-by-method method {})))
+                kind])))
+    {}
+    (assoc shared
+           "server/discover" [discover/discover :request]
+           "subscriptions/listen" [subscriptions/listen :request]))))

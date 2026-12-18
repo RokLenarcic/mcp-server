@@ -9,7 +9,7 @@
 
 (def ^:private ui-uri "ui://demo/melody.html")
 
-(def ^:private frequencies
+(def ^:private note-frequencies
   {"C4" 261.63 "D4" 293.66 "E4" 329.63 "F4" 349.23
    "G4" 392.0 "A4" 440.0 "C5" 523.25})
 
@@ -32,7 +32,7 @@
 
 (defn- melody-result [{:keys [id title notes]}]
   (core/tool-result (str title ": " (str/join " " notes))
-                    :structured {:id id :title title :notes (mapv #(hash-map :name % :hz (frequencies %)) notes)}))
+                    :structured {:id id :title title :notes (mapv #(hash-map :name % :hz (note-frequencies %)) notes)}))
 
 (defn- next-melody [_ {:keys [id]}]
   ;; The iframe holds the selected phrase; the server only supplies the catalog.

@@ -2,7 +2,6 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
@@ -14,7 +13,7 @@
             [ring.websocket.protocols :as wsp])
   (:import (java.net URI)
            (java.net.http HttpClient WebSocket WebSocket$Listener)
-           (java.util.concurrent CompletableFuture Executors LinkedBlockingQueue TimeUnit)))
+           (java.util.concurrent Executors LinkedBlockingQueue TimeUnit)))
 
 (def ^:private serde (charred/serde {}))
 

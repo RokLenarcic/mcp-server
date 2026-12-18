@@ -24,7 +24,8 @@ notifications:
 
 By default (`:auto-notify-list-changes? true`), adding or removing tools,
 prompts, static resources, or resource templates on the shared server
-automatically notifies matching active listeners. Installing, replacing, or
+automatically notifies matching modern listeners and initialized legacy
+sessions. Installing, replacing, or
 removing a resource provider also triggers `notifications/resources/list_changed`
 if either the previous or new provider supports list-change notifications.
 Re-registering the same instance sends no notification.
@@ -47,7 +48,9 @@ Pass a legacy exchange to target just that client:
 
 In multi-server deployments where local mutations are broadcast through an
 external event bus, pass `:auto-notify-list-changes? false` to
-`server/create-server` so you don't emit duplicate notifications.
+`server/create-server` to disable automatic notifications for both protocol
+eras. Call `server/notify-list-changed` once per event on each server, including
+the server where the change originated.
 
 On shutdown, call `(server/stop-subscriptions server)` to close all active
 modern subscription streams gracefully.

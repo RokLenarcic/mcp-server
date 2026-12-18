@@ -182,7 +182,8 @@ maps directly (`:name`, `:description`, `:inputSchema`, and optionally `:title`,
 `:outputSchema`, `:annotations`, and `:_meta`).
 
 The handler receives a request map with `:app` (the SDK instance), `:signal`
-(an `AbortSignal`), and `:sdk-context` (the original SDK request context),
+(an `AbortSignal` when supplied by the SDK, otherwise `nil`), and
+`:sdk-context` (the original SDK request context),
 followed by an arguments map (`{}` for no arguments). Return an MCP tool result
 map or a native JS promise of one. App-provided tool calls do not affect the
 opening-tool snapshot. The host decides whether to expose app tools to the

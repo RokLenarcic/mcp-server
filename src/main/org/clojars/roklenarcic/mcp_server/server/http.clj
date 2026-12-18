@@ -27,6 +27,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
+            [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as l.http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
@@ -71,7 +72,7 @@
 (defn- write-sse-data!
   [^OutputStream os ^String msg]
   (.write os sse-data-prefix-bytes)
-  (.write os (.getBytes msg StandardCharsets/UTF_8))
+  (.write os (.getBytes (json-common/single-line-json msg) StandardCharsets/UTF_8))
   (.write os sse-frame-suffix-bytes))
 
 (defn- write-sse-frame!
@@ -305,8 +306,9 @@
           method (:method parsed)]
       (if (= :request item-type)
         (let [params (:params parsed)
-              _meta (when (map? params) (:_meta params))]
-          (if-let [err (modern/validate-meta _meta session-map)]
+              _meta (:_meta params)]
+          (if-let [err (or (rpc/params-error params)
+                           (modern/validate-meta _meta session-map))]
             {:error err}
             (let [resolved (rpc/resolve-method dispatch-table :request method)]
               (if (instance? JSONRPCError resolved)

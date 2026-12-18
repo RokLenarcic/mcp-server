@@ -22,6 +22,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
+            [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
@@ -30,6 +31,7 @@
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate]
             [org.clojars.roklenarcic.mcp-tools :as tools])
   (:import (java.util.concurrent Executor)))
 
@@ -72,6 +74,8 @@
 
    Returns the server."
   [server tool-spec]
+  (validate/tool! tool-spec)
+  (mrtr-validation/check-handler! (:handler tool-spec))
   (log/info "Adding tool:" (:name tool-spec))
   (let [tool (mcp-headers/validate-tool! tool-spec)]
     (swap! (runtime/definition-atom server) #(assoc-cached-handler % :tools (:name tool)
@@ -110,6 +114,8 @@
 
    Returns the server."
   [server prompt-spec]
+  (validate/prompt! prompt-spec)
+  (mrtr-validation/check-handler! (:handler prompt-spec))
   (log/info "Adding prompt:" (:name prompt-spec))
   (swap! (runtime/definition-atom server) assoc-cached-handler :prompts (:name prompt-spec) prompt-spec)
   (lazy/register! server (:handler prompt-spec))
@@ -136,14 +142,12 @@
    Parameters:
    - server: the shared server
    - resource-spec: resource specification map created with `resource-spec`
-     (must contain non-empty string `:uri` and callable `:handler`)
+     (must contain non-empty strings `:uri` and `:name` and a callable `:handler`)
 
    Returns the server."
   [server {:keys [uri handler] :as spec}]
-  (when-not (and (string? uri) (seq uri))
-    (throw (ex-info "Resource must have a non-empty string :uri" {:resource spec})))
-  (when-not (ifn? handler)
-    (throw (ex-info "Resource must have a callable :handler" {:resource spec})))
+  (validate/resource! spec)
+  (mrtr-validation/check-handler! handler)
   (log/info "Adding resource:" uri)
   (swap! (runtime/definition-atom server)
          (fn [s]
@@ -176,8 +180,6 @@
 
    Returns the server."
   [server template-spec]
-  (when-not (and (string? (:name template-spec)) (seq (:name template-spec)))
-    (throw (ex-info "Resource template must have a non-empty string :name" {:template template-spec})))
   (let [spec (h.resources/->resource-template template-spec)]
     (log/info "Adding resource template:" (:name spec) "for URI template:" (:uriTemplate spec))
     (swap! (runtime/definition-atom server) assoc-cached-handler :resource-templates (:name spec) spec))
@@ -210,19 +212,11 @@
       `{:ref {:type \"ref/resource\" :uri ...} :handler fn}`)
 
    Returns the server."
-  [server {:keys [ref handler] :as spec}]
-  (let [{:keys [type name uri]} ref
-        target (case type
-                 "ref/prompt" name
-                 "ref/resource" uri
-                 (throw (ex-info "Completion spec :ref must have :type \"ref/prompt\" or \"ref/resource\""
-                                 {:spec spec})))]
-    (when-not (some? target)
-      (throw (ex-info "Completion spec :ref is missing target (:name or :uri)" {:spec spec})))
-    (when-not (ifn? handler)
-      (throw (ex-info "Completion spec must have a callable :handler" {:spec spec})))
+  [server {:keys [handler] :as spec}]
+  (let [[type target :as completion-key] (validate/completion-key! spec)]
+    (mrtr-validation/check-handler! handler :completion)
     (log/info "Adding completion handler for" type target)
-    (swap! (runtime/definition-atom server) update-in [:handlers :completions] assoc [type target] handler)
+    (swap! (runtime/definition-atom server) update-in [:handlers :completions] assoc completion-key handler)
     (lazy/register! server handler)
     server))
 
@@ -256,6 +250,7 @@
     (do
       (when-not (ifn? handler)
         (throw (ex-info "Default completion handler must be callable or nil" {:handler handler})))
+      (mrtr-validation/check-handler! handler :completion)
       (log/info "Setting default completion handler")
       (swap! (runtime/definition-atom server) update :handlers assoc :def-completion handler)
       (lazy/register! server handler))
@@ -305,40 +300,55 @@
   (and (vector? mw) (= rpc/wrap-executor (first mw))))
 
 (defn make-dispatch
-  "Creates a dispatch for JSON-RPC calls with the specified middleware.
+  "Creates a dispatch for JSON-RPC calls with the specified middleware and options.
 
    Parameters:
    - middleware: (optional) middleware stack to apply
+   - opts: (optional) `:cache-by-method` maps built-in modern method names
+     (`server/discover`, `tools/list`, `prompts/list`, `resources/list`,
+     `resources/templates/list`, `resources/read`) to cache defaults:
+     `:ttl-ms` (non-negative integer, default 0) and `:scope` (\"private\",
+     the default, or \"public\"). Result fields `:ttlMs` and `:cacheScope`
+     override the corresponding defaults.
 
    The dispatch has a legacy table and a modern table; the middleware is
    applied to all endpoints in both and retained so handlers added later with
-   `assoc-method` automatically receive it.
+   `assoc-method` or `assoc-notification` automatically receive it.
 
    Returns a configured Dispatch."
   ([] (make-dispatch []))
-  ([middleware] (rpc/with-middleware mcp-functions middleware)))
+  ([middleware] (rpc/with-middleware mcp-functions middleware))
+  ([middleware opts]
+   (util/check-unknown-keys! opts #{:cache-by-method} "make-dispatch")
+   (let [modern (h.modern/modern-table shared-functions (get opts :cache-by-method {}))]
+     (rpc/with-middleware (assoc mcp-functions :modern modern) middleware))))
 
-(defn- assoc-method* [dispatch method handler era]
+(defn- assoc-method* [dispatch method handler kind era]
   (let [mw-key (case era
                  :legacy :legacy-middleware
                  :modern :modern-middleware
                  (throw (ex-info "Era must be :legacy or :modern" {:era era})))
         era-wrapped (case era
                       :legacy (l.client/wrap-check-init handler)
-                      :modern (h.modern/wrap-modern-request handler))
+                      :modern (if (= kind :notification)
+                                handler
+                                (h.modern/wrap-modern-request handler)))
         era-mw (get dispatch mw-key)
         mw (if (async-exempt-methods method)
              (remove executor-middleware? era-mw)
              era-mw)]
-    (assoc-in dispatch [era method] [(rpc/apply-middleware era-wrapped mw) :request])))
+    (assoc-in dispatch [era method] [(rpc/apply-middleware era-wrapped mw) kind])))
 
-(defn- conj-warm-handler [dispatch handler]
-  (if-let [entry (lazy/warm-entry handler)]
-    (update dispatch :warm-handlers (fnil conj []) entry)
-    dispatch))
+(defn- register-method [dispatch method handler kind eras]
+  (let [dispatch (if (rpc/dispatch? dispatch) dispatch (plain-dispatch dispatch))
+        registered (reduce #(assoc-method* %1 method handler kind %2) dispatch eras)]
+    (if-let [entry (lazy/warm-entry handler)]
+      (update registered :warm-handlers (fnil conj []) entry)
+      registered)))
 
 (defn assoc-method
-  "Adds a custom method handler to a dispatch.
+  "Adds a custom JSON-RPC request handler to a dispatch. For notifications
+   (messages without an id), use `assoc-notification`.
 
    The handler is (fn [server-context req-meta params] result). Era specific
    middleware is applied automatically (legacy handlers require an initialized
@@ -355,16 +365,22 @@
 
    Returns the updated Dispatch."
   ([dispatch method handler]
-   (let [dispatch (if (rpc/dispatch? dispatch) dispatch (plain-dispatch dispatch))]
-     (-> dispatch
-         (assoc-method* method handler :legacy)
-         (assoc-method* method handler :modern)
-         (conj-warm-handler handler))))
+   (register-method dispatch method handler :request [:legacy :modern]))
   ([dispatch method handler era]
-   (let [dispatch (if (rpc/dispatch? dispatch) dispatch (plain-dispatch dispatch))]
-     (-> dispatch
-         (assoc-method* method handler era)
-         (conj-warm-handler handler)))))
+   (register-method dispatch method handler :request [era])))
+
+(defn assoc-notification
+  "Adds a custom JSON-RPC notification handler to both dispatch tables or
+   just the specified era (:legacy or :modern). A call with an id is rejected.
+
+   As with `assoc-method`, the handler takes [server-context req-meta params]
+   and inherits dispatch middleware. Legacy sessions must be initialized.
+   Modern notifications skip request _meta validation and result decoration.
+   The handler may return a CompletableFuture; no JSON-RPC response is sent."
+  ([dispatch method handler]
+   (register-method dispatch method handler :notification [:legacy :modern]))
+  ([dispatch method handler era]
+   (register-method dispatch method handler :notification [era])))
 
 (defn- wrap-table-async
   [table executor]
@@ -389,7 +405,7 @@
    futures. `\"notifications/progress\"` remains wrapped on `executor`.
 
    Retains the executor middleware on `Dispatch` so custom methods added later
-   with `assoc-method` also run on `executor`.
+   with `assoc-method` or `assoc-notification` also run on `executor`.
 
    Parameters:
    - dispatch: the Dispatch (or plain dispatch table) to modify
@@ -423,7 +439,14 @@
 (defn- check-server-info! [info]
   (when-not (map? info)
     (throw (ex-info ":server-info must be a map created by server/server-info" {:server-info info})))
-  info)
+  (doseq [k [:name :version]
+          :let [v (get info k)]]
+    (when-not (and (string? v) (not (str/blank? v)))
+      (throw (ex-info (str ":server-info " k " must be a non-blank string") {k v}))))
+  (if-some [level (:logging info)]
+    (assoc info :logging (or (h.logging/parse-level level)
+                             (throw (ex-info ":logging must be a valid MCP log level or nil" {:logging level}))))
+    info))
 
 (defn- check-params-validator! [v]
   (when (and (some? v) (not (satisfies? schema/SchemaValidator v)))
@@ -513,7 +536,7 @@
    - `:max-subscription-uris`      — positive int (default 1024), or nil (unlimited)
    - `:on-subscribe`               — admission callback `(fn [request accepted] ...)`
    - `:can-receive-event?`         — delivery eligibility callback `(fn [listener event] ...)`
-   - `:auto-notify-list-changes?`  — boolean (default true)
+   - `:auto-notify-list-changes?`  — automatically notify modern and legacy clients of list changes (default true)
 
    Optional initial handler registrations:
    - `:tools`, `:prompts`, `:resources`, `:resource-templates`, `:completions`,
@@ -534,13 +557,13 @@
     (lazy/register-entries! server (:warm-handlers dispatch))
     (when-let [provider (:resources-provider opts)]
       (set-resources-provider server provider))
-    (doseq [[k register!] [[:tools add-tool]
-                           [:prompts add-prompt]
-                           [:resources add-resource]
-                           [:resource-templates add-resource-template]
-                           [:completions add-completion]]
-            item (check-seq-opt! k (get opts k))]
-      (register! server item))
+    (let [register-all! (fn [k register!]
+                          (run! #(register! server %) (check-seq-opt! k (get opts k))))]
+      (register-all! :tools add-tool)
+      (register-all! :prompts add-prompt)
+      (register-all! :resources add-resource)
+      (register-all! :resource-templates add-resource-template)
+      (register-all! :completions add-completion))
     (when-let [def-comp (:default-completion-handler opts)]
       (set-completion-handler server def-comp))
     (add-watch (:definition server) ::subscriptions (notify/definition-watcher server))
@@ -668,39 +691,34 @@
   "Creates server information and capabilities configuration.
 
    Parameters:
-   - name: server name string
-   - version: server version string
+   - name: non-blank server name string
+   - version: non-blank server version string
 
    Optional keyword arguments:
    - :instructions - instructions string for using the server
    - :logging      - minimum logging level for messages sent to client (nil
-                     disables; valid levels: :debug, :info, :notice, :warning,
-                     :error, :critical, :alert, :emergency)
+                     disables; accepts keywords or their string names: :debug,
+                     :info, :notice, :warning, :error, :critical, :alert, :emergency)
    - :title        - human-readable display name (MCP 2025-11-25)
    - :description  - description of the server (MCP 2025-11-25)
    - :icons        - vector of icon maps created with `icon` (MCP 2025-11-25)
    - :website-url  - URL of the server's website (MCP 2025-11-25)
-   - :cache        - map with :ttl-ms (default 0) and :scope (\"public\" or
-                     \"private\", default \"private\") for modern cache hints
    - :extensions   - map of extension identifiers to settings maps advertised in
                      modern capabilities
 
    Note: Messages are always logged by the server according to your logging
    configuration, regardless of :logging. That option only affects messages
    explicitly sent to the client."
-  [name version & {:keys [instructions title description icons website-url logging cache extensions]}]
-  (let [logging (when (some? logging)
-                  (or (h.logging/parse-level logging)
-                      (throw (ex-info "logging must be a valid MCP log level or nil" {:logging logging}))))]
-    (?assoc {:name name :version version}
-            :instructions instructions
-            :logging logging
-            :title title
-            :description description
-            :icons icons
-            :websiteUrl website-url
-            :cache cache
-            :extensions extensions)))
+  [name version & {:keys [instructions title description icons website-url logging extensions]}]
+  (check-server-info!
+   (?assoc {:name name :version version}
+           :instructions instructions
+           :logging logging
+           :title title
+           :description description
+           :icons icons
+           :websiteUrl website-url
+           :extensions extensions)))
 
 (defn icon
   "Creates an icon specification (MCP 2025-11-25) for use with tools, prompts,
@@ -735,7 +753,7 @@
   "Creates a wire-shaped Prompt specification map for `add-prompt`.
 
    Parameters:
-   - name: programmatic prompt name string
+   - name: non-empty string identifying the prompt
    - handler: 2-arity function `(fn [request arguments] ...)`
 
    Optional keyword arguments:
@@ -745,17 +763,18 @@
    - :_meta - map of arbitrary metadata preserved verbatim on the wire
    - :icons - vector of icon maps (see `icon`)"
   [name handler & {:keys [description arguments title _meta icons]}]
-  (?assoc {:name name :handler handler}
-          :description description
-          :arguments (when (some? arguments) (vec arguments))
-          :title title :_meta _meta :icons icons))
+  (validate/prompt!
+   (?assoc {:name name :handler handler}
+           :description description
+           :arguments (when (some? arguments) (vec arguments))
+           :title title :_meta _meta :icons icons)))
 
 (defn resource-spec
   "Creates a wire-shaped static resource specification map for `add-resource`.
 
    Parameters:
-   - uri: URI string identifying the resource
-   - name: programmatic name string
+   - uri: non-empty URI string identifying the resource
+   - name: non-empty programmatic name string
    - handler: 2-arity function `(fn [request {:keys [uri]}] ...)`
 
    Optional keyword arguments:
@@ -768,15 +787,15 @@
    - :size - size of the raw resource content in bytes"
   {:arglists '([uri name handler & {:keys [description mime-type annotations title _meta icons size]}])}
   [uri name handler & opts]
-  (assoc (apply c/resource-desc uri name opts) :handler handler))
+  (validate/resource! (assoc (apply c/resource-desc uri name opts) :handler handler)))
 
 (defn resource-template
   "Creates a wire-shaped resource template specification map for
    `add-resource-template`.
 
    Parameters:
-   - uri-template: URI template string with placeholders (RFC 6570)
-   - name: programmatic name string for the template
+   - uri-template: non-empty URI template string with placeholders (RFC 6570)
+   - name: non-empty programmatic name string for the template
 
    Optional keyword arguments:
    - :description - description of what the template provides
@@ -796,14 +815,14 @@
 
    Parameters:
    - ref-kind: `:prompt` or `:resource`
-   - target: prompt name (for `:prompt`) or resource/template URI (for `:resource`)
+   - target: non-empty string giving the prompt name or resource/template URI
    - handler: 2-arity function `(fn [request {:keys [ref argument context]}] ...)`"
   [ref-kind target handler]
-  (let [ref (case ref-kind
-              :prompt {:type "ref/prompt" :name target}
-              :resource {:type "ref/resource" :uri target}
-              (throw (ex-info "Completion ref-kind must be :prompt or :resource" {:ref-kind ref-kind})))]
-    {:ref ref :handler handler}))
+  (let [ref {:type (completion-ref-type ref-kind)
+             (if (= :prompt ref-kind) :name :uri) target}
+        spec {:ref ref :handler handler}]
+    (validate/completion-key! spec)
+    spec))
 
 (defalias str-schema tools/str-schema)
 (defalias num-schema tools/num-schema)

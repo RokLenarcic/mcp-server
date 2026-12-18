@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-tools
-  "Portable MCP tool specifications and JSON Schema builders for Clojure and ClojureScript.")
+  "Portable MCP tool specifications and JSON Schema builders for Clojure and ClojureScript."
+  (:require [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
 
 (defn- omit-nils [m]
   (into {} (remove (comp nil? val)) m))
@@ -65,7 +66,7 @@
               :idempotentHint idempotent-hint :openWorldHint open-world-hint}))
 
 (defn tool
-  "Creates a tool specification from a string name, object JSON Schema, and a
+  "Creates a tool specification from a non-empty string name, object JSON Schema, and a
    local (fn [request arguments] ...) handler. The request and result contracts
    depend on where the tool is registered (server or app).
 
@@ -77,6 +78,7 @@
    - :_meta - arbitrary tool metadata (wire keys are preserved)
    - :icons - vector of icon maps (supported by the JVM server)"
   [name input-schema handler & {:keys [description title annotations output-schema _meta icons]}]
-  (merge {:name name :inputSchema input-schema :handler handler}
-         (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema
-                     :_meta _meta :icons icons})))
+  (validate/tool!
+   (merge {:name name :inputSchema input-schema :handler handler}
+          (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema
+                      :_meta _meta :icons icons}))))

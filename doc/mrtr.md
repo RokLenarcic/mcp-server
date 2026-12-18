@@ -48,6 +48,11 @@ This asks both questions in **one round**. To make the second question depend
 on the first answer, use two successive `mrtr/=>` calls, as in the
 [outing planner](../examples/example/mrtr.clj).
 
+Register `booking-handler` with the server. Registering `book-flight` directly
+as a tool, prompt, or static resource throws at registration time. If an
+intermediary function returns an unencoded continuation, the server responds
+with an internal error instead of sending captured values to the client.
+
 - `mrtr/handler` calls the function on the initial request and resumes the
   saved continuation on retry. Put middleware (auth, logging, rate limiting)
   outside `(mrtr/handler ...)` so it runs on every round.
@@ -70,7 +75,7 @@ on the first answer, use two successive `mrtr/=>` calls, as in the
 
 Only the first parameter is refreshed. An alias like `(let [r request] ...)`,
 a cancellation future, or a closure created before `=>` still holds the old
-round's value and may fail portable capture validation. Read hooks and create
+round's value and may fail to serialize. Read hooks and create
 callbacks **after** `=>` if they need the retry's request.
 
 ### Client capabilities
@@ -103,11 +108,43 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
     (process data answer)))
 ```
 
-- **Helper functions:** calling an ordinary helper does not suspend its caller;
-  `=>` must appear inside the `mrtr/defn` itself. A helper's `input-required`
-  result can still be returned directly in tail position.
 - **Function `recur`:** `recur` to the function works before the first
   suspension, but not after one; use `loop`/`recur` for resumable loops.
+
+### Delegating to another function
+
+Both `defn` and `mrtr/defn` can call a suspending helper. Wrap the entry
+function once with `mrtr/handler`. If the helper suspends, return its
+`input-required` value intact. The call doesn't have to be in tail position:
+
+```clojure
+(require '[clojure.tools.logging :as log])
+
+(mrtr/defn confirm [request {:keys [flight-id]}]
+  (let [{:keys [answer]}
+        (mrtr/=> {:answer (core/elicitation-input (str "Book " flight-id "?")
+                                                  confirmation-schema)})]
+    (if (and (= "accept" (:action answer)) (true? (get-in answer [:content :confirmed])))
+      "Booking confirmed."
+      "Booking declined.")))
+
+(defn start-booking [request args]
+  (let [result (confirm request args)]
+    (log/info "Requested booking confirmation")
+    result))
+
+(def confirm-handler (mrtr/handler start-booking))
+```
+
+The log runs **when `confirm` asks for input**. On retry, `mrtr/handler`
+resumes `confirm` just after `=>` and returns its final string directly.
+It never returns to `start-booking`, even if you define `start-booking` with
+`mrtr/defn`.
+
+For example, `(str "Result: " (confirm request args))` would stringify the
+suspension immediately and could expose captured values. To format the final
+answer, put that code after `=>` inside `confirm`, or move `=>` into the
+caller and use an ordinary helper to build the input request.
 
 ## Storage and Portability
 
@@ -146,9 +183,13 @@ stateless token provider (`aes-gcm-provider`, `hmac-provider`,
 | `aes-gcm-provider` | AES-GCM encrypted value (128- or 256-bit key) | no |
 | `kv-provider` | random 256-bit handle, value kept in a `KVStore` (`memory-store` provided) | no |
 
-Any JSON `Serializer` works as `:serializer`, or use one of the built-in
-non-JSON `serialization/Serializer` adapters (which preserve Clojure types and
-are rejected if accidentally passed as wire `:serde` to `server/create-server`):
+Choose a provider and serializer that can round-trip the values your handlers
+capture. MRTR passes captures directly to the provider. For example, the EDN
+serializer realizes `(map f xs)` at suspension and reads it back as a list,
+while the default memory store keeps the original lazy sequence.
+
+Use a JSON `Serializer` as `:serializer` or one of the built-in non-JSON
+`serialization/Serializer` adapters (rejected as wire `:serde` by `server/create-server`):
 
 - `org.clojars.roklenarcic.mcp-server.serialization.edn/serde` (no extra dependency)
 - `org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde` (`io.github.tonsky/fast-edn`)
@@ -210,7 +251,7 @@ Token-size, expiry, and replay behavior:
   receive `expires-at` as an absolute timestamp in epoch milliseconds.
   On recall, the binding is checked before expiry so wrong bindings
   fail with `:binding-mismatch` rather than revealing whether a token expired.
-  Unusable tokens throw `ex-info` with the uniform message
+  For unusable tokens, `rs/recall-state` throws `ex-info` with the uniform message
   `"Invalid request state"` and `:type ::rs/invalid-state` plus a `:reason` in
   `ex-data` for server-side diagnostics (not client responses).
 - **Replayable until expiry:** Valid tokens can be recalled any number of times
@@ -254,7 +295,7 @@ With random 96-bit AES-GCM nonces, rotate well before `2^32` encryptions under a
 single key, counting all writers sharing that key. AES-128 and AES-256 keys can
 be mixed in the same ring.
 
-### Globals and Portable Captures
+### Globals and Captures
 
 With `mrtr/=>`:
 
@@ -264,24 +305,10 @@ With `mrtr/=>`:
     (str prefix (mapv inc (:items (mrtr/=> {:items (items-input)}))))))
 ```
 
-- **Direct global references** (`str`, `mapv`, `inc`, or data vars) in an
-  enclosing expression are late-bound after resumption rather than captured.
-  Use a `let` binding when you want to snapshot a var's value before suspending
-  (like `prefix` above).
-- **Portable capture validation** is controlled by `:check-portable?` on
-  `mrtr/handler`, which defaults to `(request-state/serialized? provider)` —
-  `true` for `hmac-provider`, `ed25519-provider`, and `aes-gcm-provider`, and
-  `false` for in-memory `kv-provider`.
-- When enabled, every captured value is validated at suspension time. Allowed
-  types are `nil`, booleans, strings, characters, keywords, symbols, standard
-  Clojure numbers, and maps, vectors, lists, concrete realized seqs (such as
-  variadic rest args), and sets of those values. Records, queues, lazy
-  sequences, functions, Vars, and other objects are rejected with
-  `::mrtr/non-portable-capture`.
-- Pass `{:check-portable? true}` with the default memory store to catch
-  non-portable captures in development/tests, or `{:check-portable? false}` on
-  a serialized provider when using custom EDN readers or Nippy serializable
-  types.
+**Direct global references** (`str`, `mapv`, `inc`, or data vars) in an
+enclosing expression are late-bound after resumption rather than captured.
+Use a `let` binding when you want to snapshot a var's value before suspending
+(like `prefix` above).
 
 Keep captured data focused, and note that continuations are ephemeral rather
 than durable workflows: all servers must run the same definitions, and deploying
@@ -395,22 +422,19 @@ testing notes.
 
 - **Request map keys:** Keys must be strings or keywords and unique after
   conversion to strings (`:x` and `"x"` cannot appear in the same request map).
-- **Portable check, metadata, and errors:** Collection metadata and concrete
-  collection identity are not part of the portable capture contract. Capture
-  errors carry `:capture`, `:path`, and `:class` in `ex-data`.
 - **Surrounding locals:** `mrtr/defn` inside a `let` captures referenced outer
   locals into each token; redefining the function with different outer locals
   does not alter in-flight flows.
-- **Custom serializable types across JVMs:** If you need records or custom
-  serializable objects across JVMs, pass `{:check-portable? false}` to
-  `mrtr/handler` alongside an EDN serializer with `:readers` or Nippy with its
-  allowlist configured for the captured classes. This library does not configure
-  Nippy's allowlist.
+- **Custom types across JVMs:** Configure the same EDN `:readers` or Nippy
+  allowlist for the captured classes on every server.
 
 ### Token Lifecycle & Direct Testing
 
-- Requests without `requestState` always start a new chain. Invalid, expired, or
-  unknown tokens fail without restarting.
+- An omitted or `null` `requestState` starts a new chain. Otherwise, `requestState`
+  must be a string. For a wrong type, invalid or expired token, binding mismatch,
+  or obsolete continuation, `mrtr/handler` returns `-32602` (`Invalid request state`)
+  without restarting the chain. The reason is logged at `DEBUG` and is never
+  included in the response, even with `:expose-error-messages?` enabled.
 - Tokens remain replayable until expiry (no single-use guarantee). Expired
   `memory-store` entries are evicted lazily on lookup and during throttled
   sweeps on `store!` (`:cleanup-interval-ms`, default 1000 ms); call

@@ -8,13 +8,13 @@
             [org.clojars.roklenarcic.mcp-server.mrtr.compiler :as compiler]))
 
 (defn- definition [kind n core?]
-  (let [await (if core? nil '(mrtr/=> {}))
+  (let [await (if core? nil `(mrtr/=> {}))
         body (case kind
                :statements `(do ~@(repeat n await) :done)
                :values (vec (repeat n await))
                :branches `(let [~@(mapcat (fn [i] [(symbol (str "v" i)) `(if ~'flag ~await ~i)]) (range n))]
                             :done))]
-    (list (if core? 'clojure.core/defn 'mrtr/defn) 'compiled-flow ['_ 'flag] body)))
+    (list (if core? `clojure.core/defn `mrtr/defn) 'compiled-flow ['_ 'flag] body)))
 
 (defn- sample [source mode]
   (let [hash-var (ns-resolve 'org.clojars.roklenarcic.mcp-server.mrtr.compiler 'identity-string)

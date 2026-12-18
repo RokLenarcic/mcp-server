@@ -260,7 +260,7 @@
 
    Accepts the same optional keyword arguments as tool-result (:structured, :_meta)."
   [content & opts]
-  (apply tool-result content (concat opts [:error? true])))
+  (assoc (apply tool-result content opts) :isError true))
 
 (defn- coerce-prompt-message [x]
   (cond

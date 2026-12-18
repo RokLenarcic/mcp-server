@@ -6,7 +6,7 @@ The server definition (`@server`) holds two registries with different responsibi
 
 | Context key | Purpose | Configuration API |
 |---|---|---|
-| `:dispatch` (`mcp/dispatch`) | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables in a `json-rpc/Dispatch` record that retains middleware stacks for `assoc-method` | `server/make-dispatch`, `server/assoc-method`, `json-rpc/with-middleware`; pass as `:dispatch` to `server/create-server` |
+| `:dispatch` (`mcp/dispatch`) | Routes JSON-RPC method names to protocol handlers, with separate `:legacy` and `:modern` tables and middleware stacks in a `json-rpc/Dispatch` record | `server/make-dispatch`, `server/assoc-method`, `server/assoc-notification`, `json-rpc/with-middleware`; pass as `:dispatch` to `server/create-server` |
 | `:handlers` | Holds application tools, prompts, static resources / custom resource provider, templates, and completion callbacks | `server/add-tool`, `server/add-prompt`, `server/add-resource`, `server/set-resources-provider`, `server/add-resource-template`, `server/add-completion`, `server/set-completion-handler` (or declaratively in `server/create-server`) |
 
 For example, a tool call follows this path:
@@ -49,7 +49,7 @@ adding a dispatch method defines a JSON-RPC endpoint.
 `:legacy` and a `:modern` table; middleware passed to it is applied to both and
 retained on the `Dispatch` record.
 
-Add custom methods with `server/assoc-method`, which automatically applies both
+Add custom requests with `server/assoc-method`, which automatically applies both
 the era-specific middleware (initialization check for legacy; `_meta`
 validation and result decoration for modern) and any middleware stack attached
 to the dispatch:
@@ -57,9 +57,12 @@ to the dispatch:
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.server :as server])
 
+(def last-update (atom nil))
+
 (def custom-dispatch
   (-> (server/make-dispatch)
       (server/assoc-method "x/hello" (fn [rpc-session req-meta params] {:hi true}))
+      (server/assoc-notification "x/updated" (fn [_ _ params] (reset! last-update params)))
       (server/add-async-to-dispatch bounded-executor)))
 
 (server/create-server
@@ -68,8 +71,45 @@ to the dispatch:
    :dispatch custom-dispatch})
 ```
 
+Use `server/assoc-notification` for incoming messages without an `id`. The
+handler inherits dispatch middleware and may return a `CompletableFuture`, but
+its result is never sent as a JSON-RPC response. Legacy sessions must be
+initialized. Modern notifications skip request `_meta` validation and result
+decoration. Calling a notification method with an `id` returns `-32600`
+(`Invalid Request`) without invoking the handler.
+
+Both helpers accept an optional fourth argument, `:legacy` or `:modern`, to
+register in only one table. Registering the same name again replaces its
+handler and message kind in the selected tables.
+
 A plain map dispatch (the pre-2026-07-28 API) is still accepted and used as the
 legacy table.
+
+## Cache hints for built-in methods
+
+Pass `:cache-by-method` in the second argument to `server/make-dispatch` to
+set client cache hints independently for each modern method. Use `[]` for the
+first argument if you don't need middleware.
+
+```clojure
+(server/make-dispatch
+  []
+  {:cache-by-method
+   {"server/discover" {:ttl-ms 60000 :scope "public"}
+    "tools/list"      {:ttl-ms 5000 :scope "private"}}})
+```
+
+In this example, clients can reuse discovery results for one minute and keep
+tool listings in a private cache for five seconds. Use `"public"` only for
+results that can be shared across users. The other cacheable methods
+(`prompts/list`, `resources/list`, `resources/templates/list`, and
+`resources/read`) retain the defaults: `:ttl-ms 0` and `:scope "private"`.
+The server adds these hints to completed results; it doesn't store responses.
+
+Resource handlers and providers can override either field on the result.
+For example, a `resources/read` handler can return
+`{:contents ["live data"] :ttlMs 0 :cacheScope "private"}`. Use the wire
+keys `:ttlMs` and `:cacheScope` on the result, outside `:contents`.
 
 ## Dispatch Middleware
 
@@ -78,8 +118,22 @@ arguments:
 
 - `rpc-session`: the shared server (modern) or per-client protocol session atom (legacy).
   To access the same server in either era, use `core/server` on the request returned by `handler.common/exchange`.
-- `req-meta`: transport/request metadata (Ring request map + `mcp/request-id` + `mcp/operation`)
+- `req-meta`: transport metadata (e.g. the Ring request map), `mcp/operation`, and `mcp/request-id` for requests
 - `params`: parsed JSON-RPC method params (wire-shaped)
+
+Dispatch middleware also sees legacy client replies to server requests such
+as `sampling/createMessage`, `elicitation/create`, and `roots/list`. These
+replies have no wire method. Their `mcp/operation` is `{:method :client-resp}`
+and `params` contains `:id` and either `:result` or `:error`. Guard string
+operations on method names, for example:
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server :as mcp])
+
+(defn extension-method? [req-meta]
+  (let [method (get-in req-meta [mcp/operation :method])]
+    (and (string? method) (re-find #"^x/" method))))
+```
 
 Wrap a dispatch with `json-rpc/with-middleware` (or pass middleware directly to
 `server/make-dispatch`):
@@ -118,10 +172,15 @@ request map by your authentication middleware:
 
 ### Customizing Error Handling
 
-Uncaught handler exceptions are caught by `json-rpc/wrap-error`, logged on the
-server, and returned as `-32603` (`Internal server error`). `wrap-error`
-respects `:expose-error-messages?` on the server context unless its options map
-explicitly sets `:expose-message?` for the wrapped handler.
+Dispatch automatically catches exceptions thrown by handlers or middleware
+and failures of returned `CompletableFuture`s. It logs the cause and returns
+`-32603` (`Internal server error`) for requests. Notifications, client replies
+and cancelled requests receive no response. Set `:expose-error-messages?` on
+the server to include exception messages in error responses.
+
+`json-rpc/wrap-error` is optional middleware. For example, `[rpc/wrap-error
+:warn {:expose-message? false}]` logs exceptions from the wrapped handler at
+`:warn` and hides their messages regardless of the server setting.
 
 ## Advertising Modern MCP Extensions
 

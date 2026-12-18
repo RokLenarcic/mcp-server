@@ -1,15 +1,17 @@
 (ns org.clojars.roklenarcic.mcp-server.server.cancel-test
   (:require [charred.api :as json]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [are deftest is testing]]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [ring.core.protocols :as ring])
   (:import (java.io ByteArrayOutputStream StringReader)
-           (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)))
+           (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap TimeUnit)))
 
 (deftest request-cancellation-protocol-test
   (testing "nil implements Cancellation as an uncancellable no-op"
@@ -92,6 +94,25 @@
                {:cancelled? cancelled?
                 :fut-outcome (.getNow fut ::pending)
                 :events @events}))))))
+
+(deftest integer-wire-id-test
+  (testing "Cancellation matches integer values across JSON decoders"
+    (are [id other]
+         (let [tracker (cancel/make-tracker)
+               first-fut (cancel/cancelled-future (cancel/track! tracker id))
+               callback (cancel/cancel-callback tracker other)
+               second-fut (cancel/cancelled-future (cancel/track! tracker id))
+               third-fut (cancel/cancelled-future (cancel/track! tracker id))]
+           (callback id "callback")
+           (cancel/cancel-request! tracker other second-fut "single")
+           (cancel/cancel-id! tracker other "remaining")
+           (= [["callback" "single" "remaining"] {}]
+              [(mapv #(.getNow ^CompletableFuture % ::pending) [first-fut second-fut third-fut])
+               (cancel/in-flight tracker)]))
+      (int 1) 1
+      1 (int 1)
+      1N 1
+      10000000000000000000N (biginteger 10000000000000000000N))))
 
 (deftest track-dispatch-lifecycle-and-arbitration-test
   (testing "Tracked cleanup hooks run before the cancellation future completes"
@@ -252,21 +273,50 @@
               :replies [@r1 @r2]
               :reasons (mapv #(.getNow ^CompletableFuture % ::pending) @futs)})))))
 
+(deftest delayed-cancellation-after-id-reuse-test
+  (let [deferred (atom nil)
+        capture (fn [_ req-meta {:keys [requestId reason]}]
+                  (reset! deferred #((::mcp/cancel-request req-meta) requestId reason))
+                  nil)
+        method "notifications/cancelled"
+        dispatch (-> (server/make-dispatch)
+                     (assoc-in [:modern method] [capture :notification])
+                     (assoc-in [:legacy method] [capture :notification]))
+        server (server/create-server {:server-info (server/server-info "Test" "1")
+                                      :serde (charred/serde {}) :dispatch dispatch})
+        msg {:jsonrpc "2.0" :method method :params {:requestId 7 :reason "stop"}}
+        check! (fn [tracker notify!]
+                 (reset! deferred nil)
+                 (let [original (cancel/track! tracker 7)]
+                   (notify!)
+                   (cancel/claim-finish! original))
+                 (let [replacement (cancel/track! tracker 7)]
+                   (is (= [false true] [(@deferred) (cancel/claim-finish! replacement)]))))]
+    (testing "stdio"
+      (let [tracker (cancel/make-tracker)]
+        (check! tracker #(streams/process (streams/connection server) (json/write-json-str msg) tracker))))
+    (testing "legacy HTTP"
+      (let [sessions (legacy-http/memory-sessions-store)
+            ss (legacy-http/add-session sessions (legacy-http/create-session server))
+            req {:headers {"mcp-session-id" (::mcp/id @(:session ss))}}]
+        (check! (:cancel-tracker ss) #(legacy-http/route-post req (assoc msg :item-type :notification)
+                                                              sessions server false))))))
+
 (deftest legacy-http-cancellation-and-delete-test
   (let [serde (charred/serde {})
         template (server/create-server {:server-info (server/server-info "Legacy" "1.0")
                                         :serde serde})
         sessions (legacy-http/memory-sessions-store)
         handler (http/ring-handler template {:legacy-sessions sessions})
-        pending (atom {})
+        pending {"sync" (CompletableFuture.) "async" (CompletableFuture.) "delete" (CompletableFuture.)}
         reasons (atom {})
         _ (server/add-tool template
                            (server/tool "wait" (server/obj-schema nil {:key (server/str-schema "k" nil)} [:key])
                                         (fn [exchange {:keys [key]}]
                                           (let [p (CompletableFuture.)]
-                                            (swap! pending assoc key p)
                                             (.thenAccept (c/cancelled-future exchange)
                                                          #(swap! reasons assoc key %))
+                                            (.complete ^CompletableFuture (pending key) p)
                                             p))
                                         :description "Waits"))
         post-req (fn [sid body]
@@ -285,45 +335,45 @@
         ss (legacy-http/get-session sessions sid)
         watches (atom 0)
         _ (add-watch (:session ss) ::watch (fn [_ _ _ _] (swap! watches inc)))
-        start-sse (fn [id key]
-                    (let [resp (handler (post-req sid {:id id :method "tools/call"
-                                                       :params {:name "wait" :arguments {:key key}}}))
-                          os (ByteArrayOutputStream.)
-                          fut (future (ring/write-body-to-stream (:body resp) nil os)
-                                      (.toString os "UTF-8"))]
-                      ;; Wait until tool handler has registered its pending future.
-                      (loop [n 0]
-                        (when (and (< n 100) (not (contains? @pending key)))
-                          (Thread/sleep 5)
-                          (recur (inc n))))
-                      fut))]
-    (testing "notifications/cancelled cancels legacy HTTP request without mutating session atom"
-      (let [sse-fut (start-sse 10 "k1")
-            cancel-resp (handler (post-req sid {:method "notifications/cancelled"
-                                                :params {:requestId 10 :reason "stop k1"}}))]
-        (.complete ^CompletableFuture (@pending "k1") "late result")
-        (is (= {:cancel-status 202
-                :reason "stop k1"
-                :sse-body ""
-                :in-flight {}
-                :watches 0}
-               {:cancel-status (:status cancel-resp)
-                :reason (@reasons "k1")
-                :sse-body (deref sse-fut 2000 ::timeout)
-                :in-flight (cancel/in-flight (:cancel-tracker ss))
-                :watches @watches}))))
+        start-sse (fn [id key sync?]
+                    (let [req (post-req sid {:id id :method "tools/call"
+                                             :params {:name "wait" :arguments {:key key}}})
+                          resp (if sync?
+                                 (handler req)
+                                 (let [response (CompletableFuture.)]
+                                   (handler req #(.complete response %) #(.completeExceptionally response %))
+                                   (.get response 2 TimeUnit/SECONDS)))
+                          closes (atom 0)
+                          os (proxy [ByteArrayOutputStream] [] (close [] (swap! closes inc)))
+                          writing (future (ring/write-body-to-stream (:body resp) nil os) :done)]
+                      {:writing writing :os os :closes closes
+                       :result (.get ^CompletableFuture (pending key) 2 TimeUnit/SECONDS)}))]
+    (doseq [[id key sync?] [[10 "sync" true] [11 "async" false]]]
+      (testing (str "notifications/cancelled releases the " key " POST while the handler is pending")
+        (let [{:keys [writing os closes result]} (start-sse id key sync?)
+              cancel-resp (handler (post-req sid {:method "notifications/cancelled"
+                                                  :params {:requestId id :reason "stop"}}))]
+          (try
+            (is (= {:cancel-status 202 :reason "stop" :writing :done :pending? true
+                    :closes 1 :streams {} :in-flight {} :watches 0}
+                   {:cancel-status (:status cancel-resp) :reason (@reasons key)
+                    :writing (deref writing 2000 ::timeout) :pending? (not (.isDone ^CompletableFuture result))
+                    :closes @closes :streams @(:post-streams ss)
+                    :in-flight (cancel/in-flight (:cancel-tracker ss)) :watches @watches}))
+            (finally (.complete ^CompletableFuture result "late result")))
+          (is (= ["" 1] [(str os) @closes])))))
 
     (testing "DELETE session cancels remaining in-flight legacy HTTP requests"
-      (let [sse-fut (start-sse 20 "k2")
+      (let [{:keys [writing os result]} (start-sse 20 "delete" true)
             del-resp (handler {:request-method :delete
                                :headers {"mcp-session-id" sid
                                          "mcp-protocol-version" "2025-11-25"}})]
-        (.complete ^CompletableFuture (@pending "k2") "too late")
+        (.complete ^CompletableFuture result "too late")
         (is (= {:delete-status 200
                 :reason "Session deleted"
-                :sse-body ""
+                :writing :done :sse-body ""
                 :in-flight {}}
                {:delete-status (:status del-resp)
-                :reason (@reasons "k2")
-                :sse-body (deref sse-fut 2000 ::timeout)
+                :reason (@reasons "delete")
+                :writing (deref writing 2000 ::timeout) :sse-body (str os)
                 :in-flight (cancel/in-flight (:cancel-tracker ss))}))))))

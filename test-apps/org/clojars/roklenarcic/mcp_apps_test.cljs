@@ -230,6 +230,23 @@
                    (finally (await (.close host))))))))
           done)))
 
+(deftest app-tool-without-request-signal-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (let [callback (atom nil)
+                   seen (atom nil)
+                   request #js {}
+                   app #js {:registerTool (fn [_ _ handler] (reset! callback handler))}
+                   result (content/tool-result "ok")
+                   tool (tools/tool "greet" nil (fn [context _] (reset! seen context) result))
+                   register-tool! #'apps/register-app-tool!]
+               (register-tool! app nil tool)
+               (let [response (await (@callback {} request))]
+                 (is (= [{:app app :signal nil :sdk-context request} result]
+                        [@seen (js->clj response :keywordize-keys true)]))))))
+          done)))
+
 (deftest shared-content-constructors-test
   (is (= {:text {:type "text" :text "hi" :annotations {:audience ["user"] :priority 0.5}}
           :image {:type "image" :data "AQ==" :mimeType "image/png"}
@@ -238,6 +255,7 @@
           :link {:type "resource_link" :uri "file:///a" :name "a"}
           :message {:role "assistant" :content {:type "text" :text "hi"}}
           :tool-error {:content [{:type "text" :text "boom"}] :isError true :_meta {:code "E1"}}
+          :tool-error-map {:content [{:type "text" :text "x"}] :isError true :structuredContent {:foo 1}}
           :prompt {:messages [{:role "user" :content {:type "text" :text "hi"}}] :description "d"}
           :res-result {:contents [{:text "hi" :mimeType "text/plain"}] :_meta {:k 1}}
           :completion {:completion {:values ["a" "b"] :total 2 :hasMore false} :_meta {:k 2}}}
@@ -248,6 +266,7 @@
           :link (content/resource-link "file:///a" "a")
           :message (content/message :assistant "hi")
           :tool-error (content/tool-error "boom" :_meta {:code "E1"})
+          :tool-error-map (content/tool-error "x" {:structured {:foo 1} :error? false})
           :prompt (content/prompt-result "hi" :description "d")
           :res-result (content/resource-result "hi" :_meta {:k 1})
           :completion (content/completion-result ["a" "b"] :_meta {:k 2})})))

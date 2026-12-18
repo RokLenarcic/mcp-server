@@ -279,8 +279,9 @@ supply a custom `legacy-http/Sessions` implementation:
   seconds. Accessing a session resets its idle timer.
 - `:cleanup-interval-ms` sets the minimum time in milliseconds between automatic
   sweeps when adding sessions. `nil` removes the throttle.
-- In-flight POST-SSE requests keep a session alive while passive GET-SSE
-  streams expire on inactivity.
+- In-flight POST-SSE requests keep a session alive. The idle timer restarts
+  when the last POST-SSE stream detaches. A passive GET-SSE stream does not
+  prevent expiration.
 - Use an **async (3-arity) Ring adapter** if legacy clients need live
   server-to-client messages over a long-lived GET-SSE stream. With a sync
   adapter, legacy clients must reconnect to drain queued messages.

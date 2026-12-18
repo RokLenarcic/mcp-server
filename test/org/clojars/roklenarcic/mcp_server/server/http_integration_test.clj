@@ -159,15 +159,19 @@
         "1999-01-01" 2))))
 
 (deftest http-session-management-test
-  (testing "Session lifecycle: stored, ping, delete removes from store, ping after delete returns 404"
+  (testing "Invalid DELETE leaves the session usable; valid DELETE removes it"
     (with-test-server [{:keys [base-url sessions] :as server-info} (create-test-session)]
       (let [session-id (initialize-session server-info)
+            headers {"Mcp-Session-Id" session-id}
             stored-before? (some? (legacy-http/get-session sessions session-id))
+            invalid-deletes (mapv #(:status (delete-request base-url (assoc headers "MCP-Protocol-Version" %)))
+                                  ["1999-01-01" "2026-07-28"])
             ping-before (sse-resp (post-rpc base-url session-id "ping" {} 2))
-            del-status (:status (delete-request base-url {"Mcp-Session-Id" session-id}))
+            del-status (:status (delete-request base-url headers))
             stored-after? (some? (legacy-http/get-session sessions session-id))
             ping-after-status (:status (post-rpc base-url session-id "ping" {} 3))]
         (is (match? {:stored-before? true
+                     :invalid-deletes [400 400]
                      :ping-before {:status 200
                                    :content-type "text/event-stream"
                                    :events [{"jsonrpc" "2.0" "result" {} "id" 2}]}
@@ -175,6 +179,7 @@
                      :stored-after? false
                      :ping-after-status 404}
                     {:stored-before? stored-before?
+                     :invalid-deletes invalid-deletes
                      :ping-before ping-before
                      :del-status del-status
                      :stored-after? stored-after?

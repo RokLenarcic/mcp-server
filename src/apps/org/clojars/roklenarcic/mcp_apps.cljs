@@ -3,7 +3,8 @@
   (:require ["@modelcontextprotocol/ext-apps" :refer [App]]
             [org.clojars.roklenarcic.mcp-apps.opening :as opening]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
-            [org.clojars.roklenarcic.mcp-schema :as schema]))
+            [org.clojars.roklenarcic.mcp-schema :as schema]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
 
 (def ^:private events
   {:tool-input "toolinput"
@@ -22,9 +23,10 @@
   (js/DOMException. "MCP Apps connection stopped" "AbortError"))
 
 (defn- validate-handlers! [handlers]
-  (doseq [event (keys handlers)]
-    (when-not (contains? events event)
-      (throw (ex-info "Unknown MCP Apps event" {:event event})))))
+  (run! (fn [event]
+          (when-not (contains? events event)
+            (throw (ex-info "Unknown MCP Apps event" {:event event}))))
+        (keys handlers)))
 
 (defn- build-listeners [raw-handlers opening ready? early-context ^js signal]
   (mapv (fn [[event event-name]]
@@ -55,8 +57,7 @@
                               #js {:value v})))}}))
 
 (defn- register-app-tool! [^js app validator {:keys [name inputSchema outputSchema handler] :as spec}]
-  (when-not (and (string? name) (seq name) (ifn? handler))
-    (throw (ex-info "App tool requires a name and a handler" {:name name})))
+  (validate/tool! spec)
   (let [config (->js (select-keys spec [:title :description :annotations :_meta]))]
     ;; Always supply an input schema so the SDK passes arguments (including {})
     ;; to the handler. Output schemas are advertised but not validated here.
@@ -65,7 +66,9 @@
       (aset config "outputSchema" (standard-schema outputSchema nil false)))
     (.registerTool app name config
                    (fn [args request]
-                     (let [context {:app app :signal (aget request "mcpReq" "signal") :sdk-context request}]
+                     (let [context {:app app
+                                    :signal (some-> request (aget "mcpReq") (aget "signal"))
+                                    :sdk-context request}]
                        (.then (js/Promise.resolve (handler context args)) ->js))))))
 
 (defn- make-app [info {:keys [capabilities sdk-options tools params-validator on-teardown]}]

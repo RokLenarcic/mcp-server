@@ -29,12 +29,13 @@
      POST registration/final write; `closed?` monitors stream attachment/teardown."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
            (java.util ArrayList)
-           (java.util.concurrent LinkedBlockingDeque)
+           (java.util.concurrent LinkedBlockingDeque TimeUnit)
            (java.util.concurrent.atomic AtomicLong)))
 
 (defrecord StreamableSession
@@ -44,19 +45,34 @@
             replay-buffer      ;; LinkedBlockingDeque — replay buffer for Last-Event-ID reconnects
             os                 ;; atom<OutputStream|nil> — the active GET-SSE stream
             post-streams       ;; atom — maps in-flight POST streams to close callbacks
+            last-access-ns     ;; AtomicLong — shared with the in-memory session store
             closed?            ;; boolean atom — monitor for stream attachment and teardown
             cancel-tracker])   ;; ConcurrentHashMap — in-flight request cancellation tracker
+
+(defn mono-ns ^long []
+  (System/nanoTime))
+
+(defn touch-session!
+  "Record activity without overwriting a concurrent, later access."
+  [^StreamableSession ss]
+  (let [^AtomicLong last-access (:last-access-ns ss)]
+    (loop []
+      (let [previous (.get last-access)]
+        (when-not (.compareAndSet last-access previous (mono-ns))
+          (recur))))))
 
 (defn cleanup-buffer
   "Drops events older than `expire-ms` from the head of the buffer.
 
-  The buffer is a FIFO of `[event-id timestamp message]` tuples; this
+  The buffer is a FIFO of `[event-id timestamp-ns message]` tuples; this
   prevents memory growth when a client never reconnects."
   [^LinkedBlockingDeque buf expire-ms]
   (let [iter (.iterator buf)
-        cut-off (- (System/currentTimeMillis) expire-ms)]
+        now-ns (mono-ns)
+        expire-ns (.toNanos TimeUnit/MILLISECONDS expire-ms)]
     (loop []
-      (when (and (.hasNext iter) (< (second (.next iter)) cut-off))
+      (when (and (.hasNext iter)
+                 (> (unchecked-subtract now-ns (long (second (.next iter)))) expire-ns))
         (.remove iter)
         (recur)))))
 
@@ -150,6 +166,10 @@
   [^StreamableSession ss os]
   (when-not (closed? ss)
     (locking (:send-mutex ss)
+      (let [streams @(:post-streams ss)]
+        ;; Publish the new idle baseline before a sweep can observe an empty map.
+        (when (and (= 1 (count streams)) (contains? streams os))
+          (touch-session! ss)))
       (let [[streams] (swap-vals! (:post-streams ss) dissoc os)]
         (get streams os)))))
 
@@ -167,7 +187,7 @@
   and not-yet-attempted events in `write-responses` is exact."
   [^OutputStream os [event-id _ msg]]
   (let [^String id-str (str event-id)
-        ^String msg-str (if (string? msg) msg (str msg))
+        ^String msg-str (json-common/single-line-json (str msg))
         ^bytes id-bytes (.getBytes id-str StandardCharsets/UTF_8)
         ^bytes msg-bytes (.getBytes msg-str StandardCharsets/UTF_8)
         prefix-len (alength sse-id-prefix-bytes)
@@ -201,7 +221,7 @@
     (run! #(offer-first-drop-newest q %) (reverse unsent))))
 
 (defn write-responses
-  "Drains `q`, appends `record` (a `[event-id timestamp message]` tuple, or nil)
+  "Drains `q`, appends `record` (a `[event-id timestamp-ns message]` tuple, or nil)
    when supplied, and writes the batch to `os`. Appends to `replay-buffer` on
    success; on write failure detaches/closes `os` and partitions attempted vs.
    unattempted events per namespace failure semantics."
@@ -280,7 +300,7 @@
     (locking (:send-mutex ss)
       (when (and msg (contains? @(:post-streams ss) os) (not (closed? ss)))
         (let [record [(.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-                      (System/currentTimeMillis)
+                      (mono-ns)
                       msg]]
           (try
             (write-event os record)
@@ -298,7 +318,7 @@
 (defn- route-event-locked!
   [^StreamableSession ss ^LinkedBlockingDeque q preferred-post msg failed-streams]
   (let [record [(.incrementAndGet ^AtomicLong (:sse-next-event-id ss))
-                (System/currentTimeMillis)
+                (mono-ns)
                 msg]]
     (when-not (and (contains? @(:post-streams ss) preferred-post)
                    (write-to-post-stream ss preferred-post record failed-streams))
@@ -345,6 +365,7 @@
             (if replay-cap (LinkedBlockingDeque. (int replay-cap)) (LinkedBlockingDeque.))
             (atom nil)
             (atom {})
+            (AtomicLong.)
             (atom false)
             (cancel/make-tracker))]
     (swap! session assoc ::mcp/send-to-client (send-to-client-fn ss))

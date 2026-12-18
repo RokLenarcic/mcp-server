@@ -515,5 +515,6 @@
     [] "" 0
     mailbox/idle-item ":\n\n" 1
     "{\"ok\":true}" "data: {\"ok\":true}\n\n" 1
+    "{\r\n\"text\":\"a\\nb\"\r}" "data: {  \"text\":\"a\\nb\" }\n\n" 1
     "{\"text\":\"čšž 日本語 🚀\"}" "data: {\"text\":\"čšž 日本語 🚀\"}\n\n" 1
     ["{\"n\":1}" "{\"n\":\"λ\"}"] "data: {\"n\":1}\n\ndata: {\"n\":\"λ\"}\n\n" 1))

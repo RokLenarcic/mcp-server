@@ -21,7 +21,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse :refer [mono-ns]]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header accepts? json-resp empty-resp error-resp]]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
@@ -102,6 +102,10 @@
 
 (deftype SessionEntry [ss ^AtomicLong last-access-ns])
 
+(defn- session-entry [ss]
+  (sse/touch-session! ss)
+  (SessionEntry. ss (:last-access-ns ss)))
+
 (defn- effective-timeout-ns
   [ss idle-timeout-ns init-timeout-ns]
   (if (and init-timeout-ns (false? (some-> (:session ss) deref ::mcp/initialized?)))
@@ -113,13 +117,10 @@
 (defn- expired-entry?
   [^SessionEntry entry ^long now-ns idle-timeout-ns init-timeout-ns]
   (let [ss (.-ss entry)]
-    (if (active-post-stream? ss)
-      (do (.set ^AtomicLong (.-last-access-ns entry) now-ns)
-          false)
-      (if-let [timeout-ns (effective-timeout-ns ss idle-timeout-ns init-timeout-ns)]
+    (when-not (active-post-stream? ss)
+      (when-let [timeout-ns (effective-timeout-ns ss idle-timeout-ns init-timeout-ns)]
         (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
-            (long timeout-ns))
-        false))))
+            (long timeout-ns))))))
 
 (def ^:private evict-expired-entries!
   (fn evict
@@ -145,9 +146,6 @@
     (dotimes [i n]
       (teardown-session! (.get evicted i) "Session expired"))
     n))
-
-(defn- mono-ns ^long []
-  (System/nanoTime))
 
 (defn- run-sweep-with-latch!
   [^ConcurrentHashMap storage ^AtomicReference cleanup-state ^CountDownLatch latch
@@ -190,12 +188,12 @@
 (defn- replace-existing-session!
   [^ConcurrentHashMap storage session-id ss]
   (and (.containsKey storage session-id)
-       (some? (.replace storage session-id (SessionEntry. ss (AtomicLong. (mono-ns)))))))
+       (some? (.replace storage session-id (session-entry ss)))))
 
 (defn- try-insert-session!
   [^ConcurrentHashMap storage ^ReentrantLock insert-lock max-sessions session-id ss]
   (if-not max-sessions
-    (do (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns))))
+    (do (.put storage session-id (session-entry ss))
         true)
     (do (.lock insert-lock)
         (try
@@ -203,7 +201,7 @@
                 full? (and (not replacing?) (>= (.size storage) (long max-sessions)))]
             (if full?
               false
-              (do (.put storage session-id (SessionEntry. ss (AtomicLong. (mono-ns))))
+              (do (.put storage session-id (session-entry ss))
                   true)))
           (finally
             (.unlock insert-lock))))))
@@ -230,14 +228,12 @@
   Sessions
   (get-session [_ session-id]
     (when-let [^SessionEntry entry (.get storage session-id)]
-      (let [now-ns (mono-ns)]
-        (if (and (or idle-timeout-ns init-timeout-ns)
-                 (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns))
-          (do (when (.remove storage session-id entry)
-                (teardown-session! (.-ss entry) "Session expired"))
-              nil)
-          (do (.set ^AtomicLong (.-last-access-ns entry) now-ns)
-              (.-ss entry))))))
+      (if (and (or idle-timeout-ns init-timeout-ns)
+               (expired-entry? entry (mono-ns) idle-timeout-ns init-timeout-ns))
+        (do (when (.remove storage session-id entry)
+              (teardown-session! (.-ss entry) "Session expired"))
+            nil)
+        (doto (.-ss entry) (sse/touch-session!)))))
   (delete-session [_ session-id]
     (log/trace "Deleting session:" session-id)
     (when-let [^SessionEntry entry (.remove storage session-id)]
@@ -279,9 +275,9 @@
 (defn memory-sessions-store
   "Creates an in-memory Sessions store backed by ConcurrentHashMap.
 
-   Sessions with an active in-flight POST-SSE request will not expire while that
-   request is running; passive GET-SSE streams are subject to `:idle-timeout`
-   because Ring does not signal silent client disconnects on GET streams. Idle
+   In-flight POST-SSE requests keep a session alive. The idle timeout restarts
+   when the last POST-SSE stream detaches. Passive GET-SSE streams are subject to
+   `:idle-timeout` because Ring does not signal silent client disconnects. Idle
    expired sessions are evicted lazily on lookup/listing and during automatic
    sweeps on `add-session`. No background thread is started; call
    `cleanup-sessions!` explicitly to reclaim an idle store.
@@ -377,17 +373,20 @@
     :else
     (json-resp 200 resp serde)))
 
-(defn- dispatch-post-sse [ss os dispatch id close-stream]
-  (let [tracker (:cancel-tracker ss)]
-    (cancel/track-dispatch
-     tracker id
-     (fn [cancelled]
-       (let [close-post (fn [reason]
-                          (try
-                            (when reason (cancel/cancel-request! tracker id cancelled reason))
-                            (finally (close-stream))))]
-         (when (and (sse/register-post-stream ss os close-post)
-                    (not (sse/closed? ss)))
+(defn- dispatch-post-sse [ss ^OutputStream os dispatch tracked close-stream]
+  (let [close-post (fn [reason]
+                     (try
+                       (when reason (cancel/cancel! tracked reason))
+                       (finally (close-stream))))]
+    (cancel/run-cancellable
+     tracked
+     (fn []
+       ;; Keep the initial flush inside run-cancellable so failure releases tracking.
+       (.flush os)
+       (when (and (cancel/cancelled-future tracked) (sse/register-post-stream ss os close-post))
+         ;; A cancellation during registration runs this hook immediately.
+         (cancel/on-cancel! tracked close-stream)
+         (when-let [cancelled (and (not (sse/closed? ss)) (cancel/cancelled-future tracked))]
            (dispatch {::mcp/cancelled-future cancelled
                       ::mcp/send-to-client (sse/send-to-client-fn ss os)})))))))
 
@@ -399,9 +398,13 @@
    CompletableFuture results, attaches `.whenComplete` and waits for stream
    closure only when `sync?` is true."
   [^StreamableSession ss dispatch serde sync? id]
-  ;; Ring can attach the stream after request middleware has unwound, and a
-  ;; future can complete on another thread. Convey bindings to dispatch and serde.
-  (let [dispatch! (bound-fn [os close!] (dispatch-post-sse ss os dispatch id close!))
+  ;; Track before Ring attaches the stream. Share the teardown lock so a
+  ;; request cannot enter the tracker after the session's cancellation sweep.
+  (let [tracked (locking (:closed? ss)
+                  (when-not (sse/closed? ss)
+                    (cancel/track! (:cancel-tracker ss) id)))
+        ;; Stream attachment and future completion may run on other threads.
+        dispatch! (bound-fn [os close!] (dispatch-post-sse ss os dispatch tracked close!))
         serialize! (bound-fn [resp] (http-util/serialize-response serde resp id))]
     (reify ring/StreamableResponseBody
       (write-body-to-stream [_ _ os]
@@ -410,6 +413,7 @@
               close-stream (fn []
                              (when (.compareAndSet closed? false true)
                                (try
+                                 (sse/deregister-post-stream ss os)
                                  (try (.close ^OutputStream os)
                                       (catch Throwable e (log/debug e "POST-SSE OS close failed")))
                                  (finally
@@ -422,13 +426,10 @@
                                 ss os (when resp (serialize! resp)))))
                            (catch Throwable e
                              (log/error e "POST-SSE write failed"))
-                           (finally
-                             (sse/deregister-post-stream ss os)
-                             (close-stream))))]
-          (if (sse/closed? ss)
+                           (finally (close-stream))))]
+          (if (or (sse/closed? ss) (nil? (cancel/cancelled-future tracked)))
             (close-stream)
             (try
-              (.flush ^OutputStream os)
               (let [result (dispatch! os close-stream)]
                 (if (instance? CompletableFuture result)
                   (do (.whenComplete ^CompletableFuture result complete)
@@ -512,15 +513,15 @@
         tracker (:cancel-tracker ss)
         {:keys [dispatch serde]} (runtime/definition session)
         table (rpc/dispatch-for dispatch false)
-        item-type (:item-type parsed)]
+        {:keys [item-type method params]} parsed]
     (if (= :request item-type)
       (let [dispatch (fn [req-meta]
                        (rpc/handle-parsed parsed table session (merge req req-meta)))]
         {:status 200
          :headers http-util/sse-headers
          :body (post-sse-resp ss dispatch serde sync? (:id parsed))})
-      (let [req-meta (if (and (= :notification item-type) (= "notifications/cancelled" (:method parsed)))
-                       (assoc req ::mcp/cancel-request #(cancel/cancel-id! tracker %1 %2))
+      (let [req-meta (if (and (= :notification item-type) (= "notifications/cancelled" method))
+                       (assoc req ::mcp/cancel-request (cancel/cancel-callback tracker (:requestId params)))
                        req)]
         (if (sse/closed? ss)
           (session-not-found serde)
@@ -589,9 +590,16 @@
 
 (defn route-delete
   [req sessions {:keys [serde]}]
-  (if-let [session-id (header req "mcp-session-id")]
-    (if-let [^StreamableSession ss (delete-session sessions session-id)]
-      (do (teardown-session! ss "Session deleted")
-          (empty-resp 200))
-      (session-not-found serde))
-    (missing-session-id-resp serde)))
+  (let [session-id (header req "mcp-session-id")]
+    (cond
+      (nil? session-id)
+      (missing-session-id-resp serde)
+
+      (not (protocol-version-ok? req))
+      (unsupported-protocol-version-resp req serde)
+
+      :else
+      (if-let [^StreamableSession ss (delete-session sessions session-id)]
+        (do (teardown-session! ss "Session deleted")
+            (empty-resp 200))
+        (session-not-found serde)))))

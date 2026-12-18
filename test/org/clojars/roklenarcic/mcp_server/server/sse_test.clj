@@ -5,7 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.core.protocols :as ring])
   (:import (java.io ByteArrayOutputStream IOException)
-           (java.util.concurrent LinkedBlockingDeque)
+           (java.util.concurrent LinkedBlockingDeque TimeUnit)
            (java.util.concurrent.atomic AtomicLong)))
 
 ;; --- helpers ---------------------------------------------------------------
@@ -56,6 +56,12 @@
        :out "id: 7\ndata: only\n\n"
        :q []
        :replay [[7 "only"]]}
+
+      [] [8 "{\r\n\"text\":\"a\\nb\"\n}"] (fn [_] (ByteArrayOutputStream.))
+      {:attached? true
+       :out "id: 8\ndata: {  \"text\":\"a\\nb\" }\n\n"
+       :q []
+       :replay [[8 "{\r\n\"text\":\"a\\nb\"\n}"]]}
 
       [[1 "queued-msg"]] [2 "new-msg"] (fn [_] (test-in/failing-os))
       {:attached? false
@@ -152,6 +158,32 @@
       (is (= {:q [] :counter 0}
              {:q (events (::mcp/q @(:session ss)))
               :counter (.get ^AtomicLong (:sse-next-event-id ss))})))))
+
+(deftest event-retention-uses-elapsed-time-test
+  (let [ss (streamable-session)
+        q (::mcp/q @(:session ss))
+        replay (:replay-buffer ss)
+        send! (sse/send-to-client-fn ss)
+        initial-stream (ByteArrayOutputStream.)
+        reconnect-stream (ByteArrayOutputStream.)
+        now-ns (atom 0)
+        retention-ns (.toNanos TimeUnit/SECONDS 60)]
+    (with-redefs [sse/mono-ns (fn ^long [] @now-ns)]
+      (sse/set-os! ss initial-stream)
+      (send! "replay")
+      (sse/close-os ss initial-stream)
+      (send! "queued")
+      (reset! now-ns retention-ns)
+      (send! "fresh")
+      (let [at-boundary [(events q) (events replay)]]
+        (swap! now-ns inc)
+        (ring/write-body-to-stream (sse/get-resp ss true 0) nil reconnect-stream)
+        (is (= {:at-boundary [[[2 "queued"] [3 "fresh"]] [[1 "replay"]]]
+                :out "id: 3\ndata: fresh\n\n"
+                :replay [[3 "fresh"]]}
+               {:at-boundary at-boundary
+                :out (os-text reconnect-stream)
+                :replay (events replay)}))))))
 
 ;; --- post-stream registration ---------------------------------------------
 

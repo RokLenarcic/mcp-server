@@ -266,6 +266,12 @@
       {:content [{:type "text" :text "Error occurred"}] :isError true}
 
       (c/tool-error [c1 c2] :structured {:code "E1"} :_meta {:trace "err"})
+      {:content [c1 c2] :isError true :structuredContent {:code "E1"} :_meta {:trace "err"}}
+
+      (c/tool-error "x" {:structured {:foo 1}})
+      {:content [{:type "text" :text "x"}] :isError true :structuredContent {:foo 1}}
+
+      (c/tool-error [c1 c2] :structured {:code "E1"} {:_meta {:trace "err"} :error? false})
       {:content [c1 c2] :isError true :structuredContent {:code "E1"} :_meta {:trace "err"}})))
 
 (deftest resource-result-test
@@ -300,6 +306,7 @@
     (let [progress-calls (atom [])
           mock-request (reify c/Request
                          (server [_] (atom {}))
+                         (context [_] nil)
                          (transport-meta [_] {})
                          (notification-sender [_] nil)
                          (request-meta [_] nil)
@@ -325,6 +332,7 @@
     (let [cancelled-future (atom (CompletableFuture/completedFuture nil))
           mock-request (reify c/Request
                          (server [_] (atom {}))
+                         (context [_] nil)
                          (transport-meta [_] {})
                          (notification-sender [_] nil)
                          (request-meta [_] nil)

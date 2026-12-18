@@ -1,14 +1,14 @@
 # MCP Server
 
-Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with ordinary Clojure functions and plain data. Start with a local tool over stdio or use the same handlers in an existing Ring application.
+Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with ordinary Clojure functions and plain data. Simple enough for a 20-line local `stdio` tool; hardened like a multi-tenant network service when exposed over HTTP or WebSocket.
 
-- **[Minimal dependencies](doc/handlers.md#json-serializers)** — choose your JSON parser and web server. Stdio needs no HTTP dependencies.
-- **[Synchronous by default](doc/async.md)** — return plain values or a `CompletableFuture` when you need async.
-- **[Multiple transports](#transports)** — serve clients over stdio, Streamable HTTP (Ring), or [WebSocket (beta)](doc/websocket.md).
-- **[Protocol compatibility](doc/legacy.md)** — serve modern and legacy MCP clients on the same endpoint.
-- **[Interactive workflows](#ask-the-user-for-input)** — ask users for input and resume where you left off, all in one Clojure function.
-- **[MCP Apps](#mcp-apps)** — build interactive tool UIs with the companion [ClojureScript library](doc/apps-cljs.md).
-- **[Dynamic registration](doc/subscriptions.md#automatic--manual-notifications)** — add or remove tools, prompts, and resources at runtime and automatically notify subscribed clients.
+- **[Plain data, zero lock-in](doc/handlers.md)** — handlers are `(fn [request params] ...)` returning strings or plain Clojure maps. Bring your own [JSON parser](doc/handlers.md#json-serializers), [JSON Schema validator](doc/tools.md#tool-parameter-validation), and Ring server—stdio needs no HTTP dependencies.
+- **[Hardened against misbehaving clients](#multi-tenant--dos-isolation)** — bounded single-flight mailboxes, conflated lock-free subscriptions, non-interning JSON key decoding, and strict byte/queue/session caps keep one slow or abusive client from degrading the server for others.
+- **[Sequential multi-step workflows](#ask-the-user-for-input)** — pause inside `let`, `if`, `case`, and `loop`/`recur` with `mrtr/=>` to ask for user input and resume across stateless HTTP retries, with optional [encrypted/signed tokens](doc/mrtr.md#serialized-tokens--multiple-servers) that hold zero state in server RAM.
+- **[Fast startup & live REPL updates](doc/lazy-handlers.md)** — beat `stdio` startup timeouts with background `lazy-handler` warmup or a [GraalVM native binary](examples/README.md#building-weather-as-a-graalvm-native-binary), and add or remove tools live at the REPL with automatic `list_changed` notifications.
+- **[Synchronous by default, async on demand](doc/async.md)** — return plain values, return a `CompletableFuture` from individual slow tools, or run dispatch on a bounded `Executor`—no reactive wrapper types.
+- **[Dual-era protocol compatibility](doc/legacy.md)** — serve stateless `2026-07-28` and session-based `2025-11-25` / `2025-06-18` clients side by side on the same stdio, Streamable HTTP, or [WebSocket (beta)](doc/websocket.md) endpoint.
+- **[Full-stack ClojureScript MCP Apps](#mcp-apps)** — pair server tools with interactive browser UIs using the zero-JVM-dependency [`mcp-apps`](doc/apps-cljs.md) ClojureScript library and shared `.cljc` specs.
 
 [![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 
@@ -18,7 +18,7 @@ This checkout uses the **1.0 beta** API and requires Clojure 1.12+ and Java 15+.
 ## Table of Contents
 
 - [Quick Start](#quick-start) · [Try it at the REPL](#try-it-at-the-repl)
-- [Transports](#transports) · [Run over HTTP](#streamable-http)
+- [Transports](#transports) · [Run over HTTP](#streamable-http) · [Multi-tenant & DoS isolation](#multi-tenant--dos-isolation)
 - [Building Your Server](#building-your-server) · [Tools](#tools) · [Prompts](#prompts) · [Resources & Completions](#resources--completions)
 - [Interactive Features](#interactive-features) · [Ask the user for input](#ask-the-user-for-input) · [MCP Apps](#mcp-apps)
 - [Runnable Examples](#runnable-examples)
@@ -117,10 +117,7 @@ without starting the stdio loop. Call the handler like any other function:
 ;; => "Oslo: sunny, 18°C"
 ```
 
-All application handlers take `[request params]`. This one ignores `request`,
-so `nil` works for a direct call. Use `core` for [request data, progress,
-cancellation and errors](doc/handlers.md), and `server` to register handlers
-and configure the server.
+All application handlers take `[request params]` and return plain values or maps—no server harness or mocks needed to unit-test them. Use `core` for [request data, progress, cancellation, and errors](doc/handlers.md), and `server` (`add-tool`, `remove-tool`, `configure!`) to mutate a running server live and automatically push `list_changed` notifications to connected clients.
 
 ## Transports
 
@@ -168,6 +165,17 @@ The example accepts local hostnames and rejects requests with an `Origin`
 header. By default, `ring-handler` checks neither. See [mounting in an existing
 Ring app](doc/http.md#mount-in-an-existing-ring-app), [host and origin checks](doc/http.md#host-and-origin-checks),
 and [authentication](doc/http.md#authentication) for other deployments.
+
+### Multi-tenant & DoS isolation
+
+Exposing an MCP server over HTTP or WebSocket means untrusted inputs, stalled sockets, and noisy neighbors. Instead of assuming a friendly local pipe, the server bounds work and memory per client:
+
+- **Single-flight mailboxes & conflated subscriptions:** Outbound SSE and WebSocket writes drain through bounded FIFO mailboxes that yield between batches, coalesce idle keep-alives, and drop stalled streams on overflow without claiming extra threads. Subscription bursts coalesce per listener in O(1) space and pull on write with round-robin fairness.
+- **Non-blocking backpressure:** WebSocket `:max-in-flight` pauses inbound draining without parking a worker thread, while cancellations and client replies take a separate fast-path mailbox so saturated clients can still cancel stuck calls.
+- **Safe JSON & schema boundaries:** Built-in JSON adapters decode keys through a bounded 4-way set-associative cache (`[A-Za-z_][A-Za-z0-9_-]*` ≤ 256 chars, leaving arbitrary keys as strings so untrusted JSON cannot exhaust the keyword table), turn deeply nested `StackOverflowError`s into parse errors, and validate schemas offline directly over Clojure maps (no external `$ref` SSRF).
+- **Explicit caps everywhere:** Request bodies (`:max-request-body-bytes`), WebSocket frames (`:max-message-bytes`), binary `InputStream` results (`:max-content-stream-bytes`, closing unconsumed streams on error), subscription listeners/URIs, legacy session counts and half-open `initialize` handshakes (`:init-timeout`), MRTR token sizes (`:max-token-bytes`), and list pagination (`:page-size`).
+
+See [Denial of Service Mitigation & Choosing Sync vs. Async](doc/dos-mitigation.md) for tuning by deployment profile.
 
 ## Building Your Server
 
@@ -244,9 +252,7 @@ input and resume on the next request. `mrtr/=>` preserves local values like
   (server/tool "confirm_forecast" location-schema (mrtr/handler confirm-forecast)))
 ```
 
-[Try the two-step outing planner](examples/README.md#mrtr-ask-for-input-and-retry)
-or read about [Multi Round-Trip Requests (MRTR)](doc/mrtr.md) and
-[supporting older clients](doc/legacy.md#writing-dual-era-handlers).
+For multi-tenant or multi-server deployments, pass an encrypted or signed [stateless token provider](doc/mrtr.md#serialized-tokens--multiple-servers) (`aes-gcm-provider`, `hmac-provider`, `ed25519-provider`) so pending flows consume **zero server RAM** and survive across horizontally scaled instances. [Try the two-step outing planner](examples/README.md#mrtr-ask-for-input-and-retry) or read about [Multi Round-Trip Requests (MRTR)](doc/mrtr.md) and [supporting older clients](doc/legacy.md#writing-dual-era-handlers).
 
 ### MCP Apps
 

@@ -72,6 +72,21 @@
                      :else (recur (unchecked-inc off)))))))
            s))))))
 
+(defn single-line-json
+  "Replace literal CR and LF whitespace for stdio and SSE framing. Escaped
+   line breaks in JSON strings are preserved. Copy only on the first change."
+  ^String [^String s]
+  (let [n (.length s)]
+    (loop [i 0 ^chars buffer nil]
+      (if (== i n)
+        (if buffer (String. buffer) s)
+        (let [c (int (.charAt s i))]
+          (if (or (== c (int \return)) (== c (int \newline)))
+            (let [^chars out (or buffer (.toCharArray s))]
+              (aset out i \space)
+              (recur (unchecked-inc i) out))
+            (recur (unchecked-inc i) buffer)))))))
+
 (defn read-json [parse s]
   (when (or (nil? s) (and (instance? CharSequence s) (str/blank? s)))
     (throw (EOFException. "Expected a JSON value")))

@@ -1,7 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.json-rpc-test
-  (:require [clojure.test :refer :all]
+  (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging.test :as log-test]
-            [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
@@ -321,7 +320,9 @@
     (let [error (ex-info "failed" {:at failure-point})
           serde (reify ser/Serializer
                   (serialize [_ value]
-                    (if (= :serialize failure-point) (throw error) (ser/serialize test-serde value))))
+                    (if (= :serialize failure-point) (throw error) (ser/serialize test-serde value)))
+                  (deserialize [_ text]
+                    (ser/deserialize test-serde text)))
           session (atom {:serde serde ::mcp/send-to-client (fn [_] (throw error))})
           pending-before (set (.keySet l.rpc/client-req-pending))]
       (is (= {:error error :pending pending-before}
@@ -445,6 +446,8 @@
       (are [resp] (nil? (l.rpc/handle-client-response session nil resp))
         {:result {:success true} :id 9999}
         {:error {:code -1 :message "oops"} :id 9999}
+        {:result {} :id 10000000000000000000N}
+        {:error {:code -1 :message "oops"} :id (biginteger -10000000000000000000N)}
         {:result {:success true}}
         nil)))
 
@@ -469,12 +472,12 @@
       (.put l.rpc/client-req-pending key-a fut)
       (let [hijack-ret (l.rpc/handle-client-response session-b nil {:result {:hijacked true} :id 7777})
             after-hijack {:ret hijack-ret :done? (.isDone fut) :pending? (some? (.get l.rpc/client-req-pending key-a))}
-            _ (l.rpc/handle-client-response session-a nil {:result {:legit true} :id 7777})]
+            _ (l.rpc/handle-client-response session-a nil {:result {:legit true} :id 7777N})]
         (is (= {:after-hijack {:ret nil :done? false :pending? true}
                 :done? true :value {:legit true} :pending? false}
                {:after-hijack after-hijack
                 :done? (.isDone fut)
-                :value (.get fut)
+                :value (.getNow fut ::pending)
                 :pending? (some? (.get l.rpc/client-req-pending key-a))}))))))
 
 (deftest base-session-test

@@ -89,7 +89,7 @@ library accepts a handler function:
 - Static resources (`server/resource-spec`)
 - Completions (`server/completion`, `server/set-completion-handler`)
 - Legacy roots-changed callbacks (`legacy/set-roots-changed-callback`)
-- Custom dispatch methods (`server/assoc-method`)
+- Custom dispatch methods (`server/assoc-method`, `server/assoc-notification`)
 
 Both synchronous handlers and asynchronous handlers returning
 `CompletableFuture` work unchanged.

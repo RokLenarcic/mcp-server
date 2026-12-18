@@ -7,7 +7,7 @@
   (:import (java.lang ReflectiveOperationException)
            (java.util.concurrent CompletableFuture Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory)
            (java.util.concurrent.atomic AtomicLong AtomicReference)
-           (java.util.function Function)))
+           (java.util.function BiConsumer Function)))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/def} defalias
   "Defines `sym` in the current namespace as an alias of the var `target`,
@@ -37,6 +37,14 @@
   `(once-fn (fn ~@sigs)))
 
 (defalias ?assoc mc/?assoc)
+
+(defn ^:no-doc wire-id-key
+  "Canonicalize integer IDs for Java maps, where equal numbers of different
+   classes are distinct keys. Keep large IDs exact and string IDs separate."
+  [id]
+  (if (integer? id)
+    (if (<= Long/MIN_VALUE id Long/MAX_VALUE) (long id) (bigint id))
+    id))
 
 (defn get-key
   "Reads key k from map m, trying the exact key first, then its string or
@@ -115,10 +123,10 @@
        (throw (ex-info (str label " expects an options map" (when nilable? " or nil")) {:opts opts})))
      (let [unknown (into [] (remove allowed) (keys opts))]
        (when (seq unknown)
-         (doseq [old-key unknown
-                 :let [k (renamed-durations old-key)]
-                 :when (allowed k)]
-           (throw (ex-info (str "Replace " old-key " with " k " in seconds") {old-key (get opts old-key)})))
+         (run! (fn [old-key]
+                 (when-let [k (allowed (renamed-durations old-key))]
+                   (throw (ex-info (str "Replace " old-key " with " k " in seconds") {old-key (get opts old-key)}))))
+               unknown)
          (throw (ex-info (str "Unknown " label " option(s): " (pr-str unknown))
                          {:unknown unknown})))))))
 
@@ -129,6 +137,13 @@
   (let [callback (bound-fn* f)]
     (reify Function
       (apply [_ value] (callback value)))))
+
+(defn ^:no-doc bound-bi-consumer
+  "Like bound-fn* for java.util.function.BiConsumer."
+  ^BiConsumer [f]
+  (let [callback (bound-fn* f)]
+    (reify BiConsumer
+      (accept [_ a b] (callback a b)))))
 
 (defmacro ^:private cf-op
   [fn-name cf-method apply-sync?]

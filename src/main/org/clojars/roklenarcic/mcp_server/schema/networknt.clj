@@ -65,8 +65,7 @@
                  obj x))
     (common/array-like? x)
     (let [^ArrayNode arr (.arrayNode node-factory)]
-      (doseq [item x]
-        (.add arr (clj->json-node item)))
+      (run! #(.add arr (clj->json-node %)) x)
       arr)
     :else (common/unsupported-value! x)))
 

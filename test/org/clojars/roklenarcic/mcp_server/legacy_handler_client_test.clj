@@ -4,7 +4,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
@@ -21,6 +20,7 @@
   (let [attempted (atom [])
         observed (atom nil)
         session (atom {::mcp/initialized? true
+                       :auto-notify-list-changes? true
                        :serde serde
                        ::mcp/send-to-client (fn [message]
                                               (let [method (:method (ser/deserialize serde message))]
@@ -48,6 +48,7 @@
                      (list-resources [_ _ _] {:resources []})
                      (supports-list-changed? [_] supports?)))
              session (atom {::mcp/initialized? true
+                            :auto-notify-list-changes? true
                             :serde serde
                             :handlers (cond-> {} res (assoc :resources-provider res))
                             ::mcp/send-to-client (fn [msg]
@@ -294,21 +295,24 @@
 
 (deftest cached-list-roots-caller-cancellation-test
   (let [sent (atom [])
-        session (atom {:serde serde
+        progress (atom [])
+        session (atom {:serde serde ::mcp/initialized? true
                        ::mcp/client-capabilities {:roots {:listChanged true}}
                        ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
         roots [{:uri "file:///ok" :name "ok"}]
         ex (legacy/create-req-session session nil nil)
         ^CompletableFuture first-caller (legacy/list-roots ex)
-        ^CompletableFuture second-caller (legacy/list-roots ex)]
+        token (get-in (first @sent) [:params :_meta :progressToken])
+        ^CompletableFuture second-caller (legacy/list-roots ex {:progress-callback #(swap! progress conj (:progress %))})]
     (try
       (is (.cancel first-caller true))
       (is (thrown? CancellationException (.get first-caller 1 TimeUnit/SECONDS)))
+      (client/handle-progress session nil {:progressToken token :progress 1})
       (l.rpc/handle-client-response session nil {:id (:id (first @sent)) :result {:roots roots}})
-      (is (= {:second roots :later roots :methods ["roots/list"]}
+      (is (= {:second roots :later roots :methods ["roots/list"] :progress [1]}
              {:second (.get second-caller 1 TimeUnit/SECONDS)
               :later (.get ^CompletableFuture (legacy/list-roots ex) 1 TimeUnit/SECONDS)
-              :methods (mapv :method @sent)}))
+              :methods (mapv :method @sent) :progress @progress}))
       (finally (l.rpc/fail-session-requests! session)))))
 
 (deftest cached-list-roots-independent-timeouts-test

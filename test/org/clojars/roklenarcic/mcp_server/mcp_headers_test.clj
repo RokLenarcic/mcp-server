@@ -1,6 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.mcp-headers-test
   (:require [clojure.test :refer [are deftest is testing]]
-            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -73,7 +72,8 @@
 
 (deftest tool-registration-caches-header-annotations-test
   (let [session (atom {})
-        tool {:name "weather" :inputSchema {:properties {:city {:type "string" :x-mcp-header "City"}}}}
+        tool {:name "weather" :handler (constantly "Sunny")
+              :inputSchema {:properties {:city {:type "string" :x-mcp-header "City"}}}}
         validate (fn [header-name]
                    (mcp-headers/validate
                     {:headers {"mcp-protocol-version" era/latest-modern-version "mcp-method" "tools/call"

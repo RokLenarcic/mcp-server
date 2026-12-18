@@ -10,7 +10,8 @@
      session watchers.
    - `run-cancellable` to arbitrate sync/async dispatch completion against
      cancellation uniformly across all transports."
-  (:require [clojure.tools.logging :as log])
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.util :refer [wire-id-key]])
   (:import (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)
            (java.util.function BiFunction)))
 
@@ -137,7 +138,7 @@
 
 (defn- add-tracked!
   [^ConcurrentHashMap tracker id tracked]
-  (.compute tracker id
+  (.compute tracker (wire-id-key id)
             (reify BiFunction
               (apply [_ _ existing]
                 (cond
@@ -150,7 +151,7 @@
   [^ConcurrentHashMap tracker id ^CompletableFuture fut]
   (let [removed (volatile! nil)
         matching (fn [tracked] (when (identical? (:fut tracked) fut) tracked))]
-    (.computeIfPresent tracker id
+    (.computeIfPresent tracker (wire-id-key id)
                        (reify BiFunction
                          (apply [_ _ existing]
                            (let [duplicate? (vector? existing)
@@ -170,7 +171,7 @@
   ([^ConcurrentHashMap tracker id] (cancel-id! tracker id nil))
   ([^ConcurrentHashMap tracker id reason]
    (if-let [entry (when (and tracker (some? id))
-                    (.remove tracker id))]
+                    (.remove tracker (wire-id-key id)))]
      (do
        (if (vector? entry)
          (run! #(cancel! (:cancellation %) reason) entry)
@@ -222,7 +223,7 @@
   "Captures the requests matching id now. A delayed cancellation notification
    must not cancel a later request that reuses the same wire ID."
   [^ConcurrentHashMap tracker id]
-  (let [entry (when (or (string? id) (integer? id)) (.get tracker id))]
+  (let [entry (when (or (string? id) (integer? id)) (.get tracker (wire-id-key id)))]
     (fn [request-id reason]
       (boolean
        (when (and entry (= request-id id))
