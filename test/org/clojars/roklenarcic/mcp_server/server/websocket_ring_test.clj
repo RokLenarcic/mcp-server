@@ -13,7 +13,8 @@
             [ring.websocket.protocols :as wsp])
   (:import (java.net URI)
            (java.net.http HttpClient WebSocket WebSocket$Listener)
-           (java.util.concurrent Executors LinkedBlockingQueue TimeUnit)))
+           (java.nio ByteBuffer)
+           (java.util.concurrent CancellationException Executors LinkedBlockingQueue ScheduledExecutorService TimeUnit)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -36,15 +37,14 @@
                                       :description "Greet"))
     ctx))
 
-(defn- upgrade-req
-  ([] (upgrade-req {}))
-  ([overrides]
-   (merge {:request-method :get
-           :server-name "localhost"
-           :headers {"connection" "Upgrade"
-                     "upgrade" "websocket"
-                     "origin" "http://localhost"}}
-          overrides)))
+(defn- upgrade-req []
+  {:request-method :get
+   :protocol "HTTP/1.1"
+   :server-name "localhost"
+   :headers {"host" "localhost:8080"
+             "connection" "Upgrade"
+             "upgrade" "websocket"
+             "origin" "http://localhost"}})
 
 (deftest ring-upgrade-validation-and-subprotocol-test
   (let [ctx (make-template)
@@ -58,22 +58,27 @@
                                [:ws (::rws/protocol resp)]
                                [:http (:status resp)])))
       ;; Host mismatch -> 403
-      (upgrade-req {:server-name "evil.example"}) [:http 403]
+      (assoc (upgrade-req) :server-name "evil.example") [:http 403]
+      (assoc-in (upgrade-req) [:headers "host"] "other.example") [:http 403]
+      (update (upgrade-req) :headers dissoc "host") [:http 403]
       ;; Origin mismatch (CSWSH) -> 403
-      (upgrade-req {:headers {"connection" "Upgrade" "upgrade" "websocket" "origin" "https://evil.example"}}) [:http 403]
+      (assoc-in (upgrade-req) [:headers "origin"] "https://evil.example") [:http 403]
       ;; Non-upgrade HTTP request -> 426
-      {:request-method :get :server-name "localhost" :headers {}} [:http 426]
+      (assoc (upgrade-req) :headers {"host" "localhost"}) [:http 426]
       ;; Missing required subprotocol -> 400
       (upgrade-req) [:http 400]
       ;; Valid upgrade with matching subprotocol
-      (upgrade-req {:headers {"connection" "Upgrade" "upgrade" "websocket"
-                              "origin" "http://localhost" "sec-websocket-protocol" "other, mcp"}})
+      (assoc-in (upgrade-req) [:headers "sec-websocket-protocol"] "other, mcp")
       [:ws "mcp"])
+
+    (testing "upgrade headers cannot turn a POST into a WebSocket handshake"
+      (let [req (assoc-in (upgrade-req) [:headers "sec-websocket-protocol"] "mcp")
+            resp (handler (assoc req :request-method :post))]
+        (is (= [405 "GET" nil] [(:status resp) (get-in resp [:headers "Allow"]) (::rws/listener resp)]))))
 
     (testing "3-arity async Ring invocation"
       (let [resp (promise)]
-        (handler (upgrade-req {:headers {"connection" "Upgrade" "upgrade" "websocket"
-                                         "origin" "http://localhost" "sec-websocket-protocol" "mcp"}})
+        (handler (assoc-in (upgrade-req) [:headers "sec-websocket-protocol"] "mcp")
                  #(deliver resp %)
                  #(deliver resp %))
         (let [r (deref resp 2000 ::timeout)]
@@ -95,7 +100,67 @@
       {:subprotocols "mcp"}
       {:subprotocols [:mcp]}
       {:subprotocols ["mcp,other"]}
-      {:require-subprotocol? "true"})))
+      {:require-subprotocol? "true"})
+    (testing "opening a socket uses the options validated at handler creation"
+      (let [conns (ws/connections)
+            handler (ws-ring/ring-handler ctx {:connections conns :ping-interval nil})
+            listener (::rws/listener (handler (upgrade-req)))
+            socket (Object.)]
+        (with-redefs [ws/validate-opts (fn [_] (throw (AssertionError. "Unexpected WebSocket option validation")))]
+          (try
+            (wsp/on-open listener socket)
+            (is (= 1 (count conns)))
+            (finally
+              (wsp/on-close listener socket 1000 "done"))))))))
+
+(defn- blocking-socket [events]
+  (reify wsp/Socket
+    (-send [_ text] (swap! events conj [:send (ser/deserialize serde text)]))
+    (-ping [_ data] (swap! events conj [:ping (.remaining ^ByteBuffer data)]))
+    (-close [_ code reason] (swap! events conj [:close code reason]))))
+
+(deftest ring-blocking-socket-and-keep-alive-test
+  (let [events (atom [])
+        socket (blocking-socket events)
+        handler (ws-ring/ring-handler (make-template) {:ping-interval 1 :ping-timeout 2})
+        listener (::rws/listener (handler (upgrade-req)))
+        now (atom 0)
+        tick (atom nil)
+        scheduler (reify ScheduledExecutorService
+                    (scheduleAtFixedRate [_ task _ _ _]
+                      (reset! tick task)
+                      nil))]
+    (with-redefs [ws/scheduler (delay scheduler)
+                  ws/mono-ns (fn ^long [] (.toNanos TimeUnit/SECONDS @now))]
+      (wsp/on-open listener socket)
+      (try
+        (wsp/on-message listener socket (ser/serialize serde {:jsonrpc "2.0" :id 1 :method "ping"}))
+        (.run ^Runnable @tick)
+        (wsp/on-pong listener socket (ByteBuffer/allocate 0))
+        ;; The pong clears the first deadline. Only the next unanswered ping expires.
+        (reset! now 2)
+        (.run ^Runnable @tick)
+        (reset! now 4)
+        (is (thrown? CancellationException (.run ^Runnable @tick)))
+        (is (= [[:send {:jsonrpc "2.0" :id 1 :result {}}]
+                [:ping 0] [:ping 0]
+                [:close ws/close-internal-error "WebSocket ping timeout"]]
+               @events))
+        (finally
+          (wsp/on-close listener socket 1000 "done"))))))
+
+(deftest ring-binary-and-error-teardown-test
+  (doseq [[callback data code reason]
+          [[wsp/on-message (ByteBuffer/allocate 1) ws/close-unsupported-data "Binary WebSocket frames are not supported"]
+           [wsp/on-error (Exception. "broken transport") ws/close-internal-error "WebSocket transport error"]]]
+    (let [events (atom [])
+          socket (blocking-socket events)
+          conns (ws/connections)
+          handler (ws-ring/ring-handler (make-template) {:connections conns :ping-interval nil})
+          listener (::rws/listener (handler (upgrade-req)))]
+      (wsp/on-open listener socket)
+      (callback listener socket data)
+      (is (= [[[:close code reason]] 0] [@events (count conns)])))))
 
 (deftest ring-websocket-close-reason-utf8-limit-test
   (let [ctx (make-template)

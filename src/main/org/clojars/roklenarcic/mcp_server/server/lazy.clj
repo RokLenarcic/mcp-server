@@ -48,12 +48,12 @@
   (validate-target! target)
   (let [lock (Object.)
         cached (volatile! nil)]
-    (fn resolve! []
+    (fn resolve! [kind]
       (or @cached
           (locking lock
             (or @cached
                 (let [handler (resolve-target target)]
-                  (mrtr-validation/check-handler! handler)
+                  (mrtr-validation/check-handler! handler kind)
                   (vreset! cached handler)
                   handler)))))))
 
@@ -67,6 +67,19 @@
     ([a b c d] ((resolve!) a b c d))
     ([a b c d e] ((resolve!) a b c d e))
     ([a b c d e & more] (apply (resolve!) a b c d e more))))
+
+(defn- handler-for-kind [{:keys [resolve!] :as entry} kind]
+  (let [resolve-handler! #(resolve! kind)]
+    (with-meta (wrap-resolver resolve-handler!)
+      {::entry (assoc entry :resolve-handler! resolve-handler!)})))
+
+(defn for-completion
+  "Use completion-specific validation without changing the resolver or cache
+   shared with other registrations of the same lazy handler."
+  [handler]
+  (if-let [entry (::entry (meta handler))]
+    (handler-for-kind entry :completion)
+    handler))
 
 (defn lazy-handler
   "Wraps `target` in a lazy handler function that defers resolution until
@@ -91,21 +104,34 @@
   ([target opts]
    (let [warm? (validate-opts! opts)
          resolve! (make-resolver target)]
-     (with-meta (wrap-resolver resolve!)
-       {::entry {:target target :resolve! resolve! :warm? warm?}}))))
+     (handler-for-kind {:target target :resolve! resolve! :warm? warm?} nil))))
 
 (defn warm-entry
   "Returns `{:target ... :resolve! ...}` if `handler` is a lazy handler with
    `:warm? true`, or nil otherwise."
   [handler]
-  (when-let [{:keys [warm? target resolve!]} (::entry (meta handler))]
+  (when-let [{:keys [warm? target resolve-handler!]} (::entry (meta handler))]
     (when warm?
-      {:target target :resolve! resolve!})))
+      {:target target :resolve! resolve-handler!})))
+
+(defn assoc-method
+  "Replace warmup only for the eras being overwritten. A method registered
+   for both eras still has just one warmup entry."
+  [entries method eras handler]
+  (let [keep-entry (fn [entry]
+                     (if (= method (:method entry))
+                       (let [remaining (reduce disj (:eras entry) eras)]
+                         (when (seq remaining) (assoc entry :eras remaining)))
+                       entry))
+        retained (into [] (keep keep-entry) entries)]
+    (if-let [entry (warm-entry handler)]
+      (conj retained (assoc entry :method method :eras (set eras)))
+      retained)))
 
 (defn make-warmup
   "Creates a per-server warmup state atom."
   []
-  (atom {:started? false :entries [] :future nil}))
+  (atom {:started? false :entries {} :next-order 0 :future nil}))
 
 (defn- take-warm-batch!
   [warmup]
@@ -113,29 +139,30 @@
   (let [[{:keys [entries]}] (swap-vals! warmup
                                         (fn [{:keys [entries] :as state}]
                                           (if (seq entries)
-                                            (assoc state :entries [])
-                                            (assoc state :entries [] :future nil))))]
-    entries))
+                                            (assoc state :entries {})
+                                            (assoc state :future nil))))]
+    (sort-by :order (vals entries))))
 
 (defn- warm-handler! [{:keys [target resolve!]}]
   (try
     (resolve!)
-    (catch Throwable t
+    (catch Exception t
       (log/error t "Failed to warm up handler:" target))))
 
+(defn- warm-registration! [server {:keys [path source entries]}]
+  ;; A registration can change while an earlier factory in this batch runs.
+  (doseq [entry entries :while (identical? source (get-in @server path))]
+    (warm-handler! entry)))
+
 (defn- drain-warm-queue!
-  [warmup entries ^CompletableFuture fut]
+  [{:keys [warmup] :as server} ^CompletableFuture fut]
   (try
     (let [start-ns (System/nanoTime)]
-      (log/debug "Warming up" (count entries) "queued handler(s)")
-      (loop [batch entries
-             warmed 0]
-        (if (seq batch)
-          (do
-            (run! warm-handler! batch)
-            (recur (take-warm-batch! warmup) (+ warmed (count batch))))
-          (let [elapsed-ms (/ (- (System/nanoTime) start-ns) 1e6)]
-            (log/debugf "Finished warming up %d handler(s) in %.1f ms" warmed elapsed-ms)))))
+      (loop []
+        (when-let [batch (seq (take-warm-batch! warmup))]
+          (run! #(warm-registration! server %) batch)
+          (recur)))
+      (log/debugf "Finished warmup in %.1f ms" (/ (- (System/nanoTime) start-ns) 1e6)))
     (finally
       (swap! warmup (fn [state]
                       (if (identical? (:future state) fut)
@@ -144,16 +171,14 @@
       (.complete fut nil))))
 
 (defn- launch-drain!
-  [warmup entries ^CompletableFuture fut]
+  [{:keys [warmup] :as server} ^CompletableFuture fut]
   (try
-    (let [runner (bound-fn [] (drain-warm-queue! warmup entries fut))]
+    (let [runner (bound-fn [] (drain-warm-queue! server fut))]
       (doto (Thread. ^Runnable runner "mcp-server-warmup")
         (.setDaemon true)
         (.start)))
     (catch Throwable t
-      (swap! warmup (fn [state]
-                      (cond-> (update state :entries #(into entries %))
-                        (identical? (:future state) fut) (assoc :future nil))))
+      (swap! warmup assoc :future nil)
       (.completeExceptionally fut t)
       (throw t)))
   (.copy fut))
@@ -162,34 +187,37 @@
   [server prepare-state return-existing?]
   (when-let [warmup (:warmup server)]
     (let [fut (CompletableFuture.)
-          [old new] (swap-vals! warmup
-                                (fn [state]
-                                  (let [{:keys [started? entries future] :as s} (prepare-state state)]
-                                    (if (and started? (seq entries) (nil? future))
-                                      (assoc s :entries [] :future fut)
-                                      s))))]
+          new (swap! warmup
+                     (fn [state]
+                       (let [{:keys [started? entries future] :as s} (prepare-state state)]
+                         (if (and started? (seq entries) (nil? future))
+                           (assoc s :future fut)
+                           s))))]
       (cond
         (identical? (:future new) fut)
-        (launch-drain! warmup (:entries (prepare-state old)) fut)
+        (launch-drain! server fut)
 
         (and return-existing? (:future new))
         (.copy ^CompletableFuture (:future new))))))
 
-(defn register-entries!
-  "Registers warm lazy-handler entries on `server`. If warmup has already
-   started for this server, immediately triggers/continues background draining."
-  [server entries]
-  (when (seq entries)
-    (let [entries-vec (vec entries)]
-      (try-start-drain! server #(update % :entries into entries-vec) false)))
-  nil)
-
-(defn register!
-  "Registers `handler` for per-server background warmup if it is a warm
-   `lazy-handler`."
-  [server handler]
-  (when-let [entry (warm-entry handler)]
-    (register-entries! server [entry])))
+(defn sync-registration!
+  "Reconcile a handler slot with the current definition, even when concurrent
+   registrations finish out of order. Dispatch supplies a group of entries."
+  ([server path]
+   (sync-registration! server path #(when-let [entry (warm-entry %)] [entry])))
+  ([server path entries-fn]
+   (try-start-drain!
+    server
+    (fn [{:keys [next-order] :as state}]
+      (let [source (get-in @server path)
+            entries (entries-fn source)]
+        (if (seq entries)
+          (-> state
+              (assoc-in [:entries path] {:path path :source source :entries entries :order next-order})
+              (update :next-order inc))
+          (update state :entries dissoc path))))
+    false)
+   nil))
 
 (defn start-warmup!
   "Marks `server`'s warmup as started and drains any queued warm handlers

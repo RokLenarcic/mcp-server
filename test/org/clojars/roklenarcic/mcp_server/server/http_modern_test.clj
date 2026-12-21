@@ -15,6 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.core.protocols :as ring])
   (:import (java.io BufferedReader StringReader)
@@ -110,14 +111,36 @@
                                                  :clientInfo {:name "c" :version "1"}} {}))
         legacy (setup #{older} (legacy-http/memory-sessions-store))
         modern (setup #{version} nil)
+        dual (setup #{older newer version} (legacy-http/memory-sessions-store))
         accepted (initialize legacy older)
         session-id (get-in accepted [:headers "Mcp-Session-Id"])
         legacy-disc (discover legacy)
-        legacy-post-on-modern (modern (ring-post "ping" {} {"accept" "text/plain"}))]
+        legacy-post-on-modern (modern (ring-post "ping" {} {"accept" "text/plain"}))
+        notif-post (fn [h headers]
+                     (h {:request-method :post
+                         :headers (merge {"content-type" "application/json"
+                                          "accept" "application/json, text/event-stream"}
+                                         headers)
+                         :body (StringReader. (json/write-json-str {:jsonrpc "2.0" :method "notifications/initialized"}))}))
+        client-resp-post (fn [h headers]
+                           (h {:request-method :post
+                               :headers (merge {"content-type" "application/json"
+                                                "accept" "application/json, text/event-stream"}
+                                               headers)
+                               :body (StringReader. (json/write-json-str {:jsonrpc "2.0" :id 1 :result {}}))}))
+        init-with-hdr (fn [h hdr]
+                        (h (ring-post "initialize" {:protocolVersion older :capabilities {}
+                                                    :clientInfo {:name "c" :version "1"}}
+                                      {"mcp-protocol-version" hdr})))
+        modern-init (init-with-hdr dual version)]
     (is (match? {:accepted older :negotiated older :disabled-header 400
                  :legacy-discover {:status 400 :error {:code -32022 :data {:supported [older] :requested version}}}
                  :advertised [version] :modern-only-init 400
-                 :legacy-post-on-modern [400 "Legacy protocol versions are disabled"]}
+                 :legacy-post-on-modern [400 "Legacy protocol versions are disabled"]
+                 :init-bogus-hdr 400 :init-modern-hdr [400 #"initialize requires a legacy protocol version"]
+                 :modern-notif-rejected 400 :modern-client-resp-rejected 400
+                 :disabled-version-notif-rejected 400
+                 :legacy-only-modern-get 400 :legacy-only-modern-delete 400}
                 {:accepted (get-in (body accepted) [:result :protocolVersion])
                  :negotiated (get-in (body (initialize legacy newer)) [:result :protocolVersion])
                  :disabled-header (:status (legacy (ring-post "ping" {} {"mcp-session-id" session-id
@@ -126,7 +149,18 @@
                  :advertised (get-in (body (discover modern)) [:result :supportedVersions])
                  :modern-only-init (:status (initialize modern older))
                  :legacy-post-on-modern [(:status legacy-post-on-modern)
-                                         (get-in (body legacy-post-on-modern) [:error :message])]}))
+                                         (get-in (body legacy-post-on-modern) [:error :message])]
+                 :init-bogus-hdr (:status (init-with-hdr dual "bogus"))
+                 :init-modern-hdr [(:status modern-init) (get-in (body modern-init) [:error :message])]
+                 :modern-notif-rejected (:status (notif-post modern {}))
+                 :modern-client-resp-rejected (:status (client-resp-post modern {}))
+                 :disabled-version-notif-rejected (:status (notif-post legacy {"mcp-session-id" session-id
+                                                                               "mcp-protocol-version" newer}))
+                 :legacy-only-modern-get (:status (legacy {:request-method :get
+                                                           :headers {"mcp-protocol-version" version
+                                                                     "accept" "text/event-stream"}}))
+                 :legacy-only-modern-delete (:status (legacy {:request-method :delete
+                                                              :headers {"mcp-protocol-version" version}}))}))
     (testing "A modern-only endpoint allows only POST"
       (are [method] (match? {:status 405 :headers {"Allow" "POST"}}
                             (modern {:request-method method}))
@@ -180,6 +214,43 @@
         {:allowed-hosts ["mcp.example"]} request 403
         {:allowed-hosts ["mcp.example"]} (assoc-in request [:headers "x-forwarded-host"] "mcp.example") 403))))
 
+(deftest ring-handler-host-header-test
+  (let [handler (http/ring-handler (atom {:supported-versions #{version}})
+                                   {:allowed-hosts ["localhost" "::1" "mcp_server"]})
+        status (fn [protocol server-name headers]
+                 (:status (handler {:request-method :get :protocol protocol
+                                    :server-name server-name :headers headers})))]
+    (testing "a listener address cannot substitute for a missing or invalid HTTP/1.x Host"
+      (are [protocol headers] (= 403 (status protocol "localhost" headers))
+        "HTTP/1.0" {}
+        "HTTP/1.1" {"x-forwarded-host" "localhost"}
+        nil {}
+        "HTTP/1.1" {"host" ""}
+        "HTTP/1.1" {"host" "other.example"}
+        "HTTP/1.1" {"host" "localhost,localhost"}
+        "HTTP/1.1" {"host" "user@localhost"}
+        "HTTP/1.1" {"host" "localhost/path"}
+        "HTTP/1.1" {"host" "localhost:"}
+        "HTTP/1.1" {"host" "localhost:65536"}))
+    (testing "405 means the host checks passed and the method router ran"
+      (are [protocol server-name headers expected] (= expected (status protocol server-name headers))
+        "HTTP/1.0" "localhost" {"host" "LOCALHOST:8080"} 405
+        "HTTP/1.1" "::1" {"host" "[::1]:8080"} 405
+        "HTTP/1.1" "[::1]" {"host" "[::1]"} 405
+        "HTTP/2.0" "localhost" {} 405
+        "HTTP/3" "localhost" {} 405
+        "HTTP/2" "localhost" {"host" "other.example"} 403
+        "HTTP/2" "other.example" {"host" "localhost"} 403))
+    (testing "underscore hostnames use the original name and require a valid authority"
+      (are [server-name host expected] (= expected (status "HTTP/1.1" server-name {"host" host}))
+        "mcp_server" "mcp_server" 405
+        "MCP_SERVER" "MCP_SERVER:8080" 405
+        "mcp_server" "other_server" 403
+        "mcp_server" "mcpaserver" 403
+        "other_server" "mcp_server" 403
+        "mcp_server" "mcp_server:65536" 403
+        "mcp_server" "mcp_server:abc" 403))))
+
 (deftest ring-handler-validates-options-at-creation-test
   (let [template (create-template)]
     (are [opts] (= opts (try (http/ring-handler template opts)
@@ -192,7 +263,8 @@
       {:sse-keep-alive-ms 15000}
       {:sse-executor :not-an-executor}
       {:sse-buffer-size 0} {:sse-buffer-size -5} {:sse-buffer-size "64"}
-      {:prefer-sse? "true"} {:register-cancel true})
+      {:prefer-sse? "true"} {:register-cancel true}
+      {:legacy-sessions :not-a-store})
     (are [opts] (fn? (http/ring-handler template opts))
       {:sse-retention nil :sse-queue-capacity nil :sse-replay-capacity nil}
       {:sse-keep-alive nil}
@@ -226,10 +298,12 @@
         ordinary "application/json" [200 "application/json"]
         ordinary "application/*, text/event-stream;q=0" [200 "application/json"]
         ordinary "application/json, text/event-stream" [200 "application/json"]
+        ordinary "application/json;q=0.1, text/event-stream" [200 "application/json"]
         ordinary "text/*" [200 "text/event-stream"]
         ordinary "*/*, application/json;q=0" [200 "text/event-stream"]
         ordinary "text/plain" [406 "application/json"]
         prefer-sse "application/json, text/event-stream" [200 "text/event-stream"]
+        prefer-sse "application/json, text/event-stream;q=0.1" [200 "text/event-stream"]
         prefer-sse "application/json" [200 "application/json"]
         prefer-sse "*/*, TEXT/EVENT-STREAM;Q=0" [200 "application/json"]))
     (testing "requests that need a stream are rejected when SSE is not acceptable"
@@ -345,9 +419,9 @@
         ;; Mcp-Param missing / mismatch
         paris (std-headers "tools/call" "weather") 400 {:code -32020 :message #"Mcp-Param-City"}
         paris (weather-hdrs {"Mcp-Param-City" "Rome"}) 400 {:code -32020 :message #"Mcp-Param-City"}
-        ;; integer header must be canonical text; string body never matches; extra header rejected
+         ;; integer header must match numerically; string body never matches; extra header rejected
         (call-tool-req {:city "Paris" :days 3}) (weather-hdrs {"Mcp-Param-Days" "4"}) 400 {:code -32020 :message #"Mcp-Param-Days"}
-        (call-tool-req {:city "Paris" :days 3}) (weather-hdrs {"Mcp-Param-Days" "3.0"}) 400 {:code -32020 :message #"Mcp-Param-Days"}
+        (call-tool-req {:city "Paris" :days 3.5}) (weather-hdrs {"Mcp-Param-Days" "3.5"}) 400 {:code -32020 :message #"Mcp-Param-Days"}
         (call-tool-req {:city "Paris" :days "3"}) (weather-hdrs {"Mcp-Param-Days" "3"}) 400 {:code -32020 :message #"Mcp-Param-Days"}
         paris (weather-hdrs {"Mcp-Param-Days" "3"}) 400 {:code -32020 :message #"Mcp-Param-Days"}
         ;; missing required _meta
@@ -357,20 +431,31 @@
         {:jsonrpc "2.0" :id 1 :method "nope/nope" :params {:_meta (meta*)}} (std-headers "nope/nope") 404 {:code -32601}
         {:jsonrpc "2.0" :id 1 :method "ping" :params {:_meta (meta*)}} (std-headers "ping") 404 {:code -32601})
 
+      (testing "equivalent integer and decimal spellings match in either direction"
+        (are [days header] (match? {:result {:content [{:text "sunny in Paris"}]}}
+                                   (body (post (call-tool-req {:city "Paris" :days days})
+                                               (weather-hdrs {"Mcp-Param-Days" header}))))
+          3 "3.0"
+          3.0 "3"))
+
       (testing "base64 encoded Mcp-Name and Mcp-Param values"
         (is (match? {:result {:content [{:text "sunny in Zürich"}]}}
                     (body (post (call-tool-req {:city "Zürich"})
                                 (merge (std-headers "tools/call" (b64 "weather")) {"Mcp-Param-City" (b64 "Zürich")}))))))
 
-      (testing "notification Mcp-Method header validation"
+      (testing "notification header validation"
         (let [method "notifications/example"
               req {:jsonrpc "2.0" :method method :params {:_meta (meta*)}}
-              mismatch (post req (std-headers "notifications/other"))]
-          (is (= [202 202 400 -32020]
+              mismatch (post req (std-headers "notifications/other"))
+              bad-version (post (assoc-in req [:params :_meta "io.modelcontextprotocol/protocolVersion"] false)
+                                (std-headers method))]
+          (is (= [202 202 400 -32020 400 -32020]
                  [(:status (post req {"MCP-Protocol-Version" version}))
                   (:status (post req (std-headers method)))
                   (:status mismatch)
-                  (when (seq (:body mismatch)) (get-in (body mismatch) [:error :code]))]))))
+                  (get-in (body mismatch) [:error :code])
+                  (:status bad-version)
+                  (get-in (body bad-version) [:error :code])]))))
 
       (testing "GET and DELETE return 405 on modern requests"
         (are [f] (= 405 (:status (f *base-url* {:headers {"MCP-Protocol-Version" version "Accept" "text/event-stream"}
@@ -378,13 +463,32 @@
           client/get client/delete)))))
 
 (deftest modern-array-params-test
-  (let [handler (http/ring-handler (create-template))
-        headers {"mcp-protocol-version" version "mcp-method" "server/discover"}]
-    (are [params] (= [200 {:jsonrpc "2.0" :id 1 :error {:code -32602 :message "Params must be an object"}}]
-                     (let [resp (handler (ring-post "server/discover" params headers))]
-                       [(:status resp) (body resp)]))
-      []
-      [1 2])))
+  (let [modern (http/ring-handler (create-template))
+        legacy-only (http/ring-handler
+                     (server/create-server {:server-info (server/server-info "Legacy" "1")
+                                            :serde (charred/serde {})
+                                            :supported-versions #{"2025-11-25"}})
+                     {:legacy-sessions (legacy-http/memory-sessions-store)})]
+    (testing "valid envelope headers with array params return -32602"
+      (are [method headers params]
+           (= [200 {:jsonrpc "2.0" :id 1 :error {:code -32602 :message "Params must be an object"}}]
+              (let [resp (modern (ring-post method params headers))]
+                [(:status resp) (body resp)]))
+        "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"} []
+        "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"} [1 2]
+        "tools/call" {"mcp-protocol-version" version "mcp-method" "tools/call" "mcp-name" "weather"} []
+        "tools/call" {"mcp-protocol-version" version "mcp-method" "tools/call" "mcp-name" "weather"} [1 2]))
+
+    (testing "array params still validate protocol-version and method headers first"
+      (are [handler method headers params expected-status expected-code]
+           (= [expected-status expected-code]
+              (let [resp (handler (ring-post method params headers))]
+                [(:status resp) (get-in (body resp) [:error :code])]))
+        legacy-only "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"} {} 400 -32022
+        legacy-only "server/discover" {"mcp-protocol-version" version "mcp-method" "server/discover"} [] 400 -32022
+        legacy-only "tools/call" {"mcp-protocol-version" version "mcp-method" "tools/call"} [] 400 -32022
+        modern "tools/call" {"mcp-protocol-version" version} [] 400 -32020
+        modern "tools/call" {"mcp-protocol-version" version "mcp-method" "tools/list"} [] 400 -32020))))
 
 (deftest modern-invalid-params-status-test
   (let [template (create-template)
@@ -540,9 +644,9 @@
              {:json-status (:status json-resp) :sse-status (:status sse-resp) :has-cancel-future @seen})))))
 
 (deftest modern-sse-keep-alive-test
-  (let [start! @#'http/start-keep-alive!
+  (let [start! @#'sse/start-keep-alive!
         interval (atom nil)]
-    (with-redefs [http/start-keep-alive! (fn [mb ms] (reset! interval ms) (start! mb 20))]
+    (with-redefs [sse/start-keep-alive! (fn [mb ms] (reset! interval ms) (start! mb 20))]
       (with-server [template {:sse-keep-alive 2 :async? true}]
         (let [result (CompletableFuture.)
               req (-> slow-req (assoc-in [:params :name] "nap") (assoc-in [:params :_meta :progressToken] "t"))]

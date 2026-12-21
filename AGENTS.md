@@ -1,8 +1,12 @@
 # MCP Server
 
-## Formatting
+## **IMPORTANT**
 
-Try to use REPL if available.
+To speed up development you **MUST** use a REPL, if one is not available, request that it is started!
+
+If you cannot connect to MCP Server clojure-mcp notify the user.
+
+## Formatting
 
 Run `bb cljfmt fix` after editing Clojure or EDN files, then use
 `bb cljfmt check` to verify formatting before finishing.
@@ -49,7 +53,14 @@ against the current configuration.
 
 The only era branching is at dispatch: `:dispatch` is a `json-rpc/Dispatch` record with `:legacy` and `:modern` tables (built by `legacy.handler.dispatch/legacy-table` and `handler.modern/modern-table` from the shared handlers in `server/shared-functions`), retaining per-era middleware stacks so `server/assoc-method` applies them automatically. Transports decide the era per message (`server.streams/modern?`, `server.http/legacy-request?`) and pick the table with `rpc/dispatch-for`.
 
-Shared handlers stay era neutral: they create requests via `handler.common/exchange` and call user handlers via `handler.common/invoke`; era middleware puts the request constructor under `::mcp/exchange-fn` into req-meta (absent = legacy). `common/invoke` constructs the request, calls the application callback, and rejects input-required results when the request is a legacy exchange, including asynchronous results. Dispatch receives the shared server for modern requests and a protocol session atom for legacy requests. Read the current definition via `server.runtime/definition` for either target. Cancellation is transport-owned and passed uniformly via `::mcp/cancelled-future` in `req-meta` (absent/`nil` when unavailable): stdio (`server.streams`) and legacy HTTP (`legacy.server.http` via `StreamableSession`) track in-flight wire IDs in a per-connection/per-session `server.cancel` tracker and supply `::mcp/cancel-request` on `notifications/cancelled`; modern HTTP manages a per-request future directly on its response stream/disconnect callback.
+Shared handlers stay era neutral: they create requests via `handler.common/exchange` and call user handlers via `handler.common/invoke`. `common/exchange` selects the constructor from the dispatch target (the shared server for modern messages or a protocol session atom for legacy messages). `common/invoke` constructs the request, calls the application callback, and rejects input-required results when the request is a legacy exchange, including asynchronous results. Read the current definition via `server.runtime/definition` for either target. Cancellation is transport-owned and passed uniformly via `::mcp/cancelled-future` in `req-meta` (absent/`nil` when unavailable): stdio and WebSocket track in-flight wire IDs per connection, and legacy HTTP tracks them per session. These transports supply `::mcp/cancel-request` on `notifications/cancelled`. Modern HTTP manages a per-request future directly on its response stream/disconnect callback.
+
+On stdio and WebSocket, `initialize` is deliberately untracked and
+`notifications/initialized` has no request ID. Cancellation follows ordinary era
+routing so it still runs dispatch middleware and custom handlers. Its legacy
+entry skips the initialization check: a WebSocket cancellation can overtake
+the queued handshake acknowledgment, and a modern request can already be in
+flight while the legacy handshake is pending.
 
 User handlers always receive a `core/Request` for era-neutral operations. Legacy exchanges additionally implement `legacy/LegacyExchange` (server-to-client requests: `sampling`, `elicitation`, `elicitation-url`, `list-roots`), while modern requests use MRTR via `core/input-required`. Handlers calling legacy client RPC branch on `legacy/legacy-exchange?`. There is no legacy MRTR emulation: legacy handlers returning `input-required` get an internal error. Progress reporting is implemented by each era's request object: legacy uses `legacy.handler.client/notify-progress`, modern uses its captured request-local sender.
 
@@ -79,7 +90,6 @@ clj -M:test -m cognitect.test-runner -n org.clojars.roklenarcic.mcp-server.core-
 clj -M:test -m cognitect.test-runner -v org.clojars.roklenarcic.mcp-server.core-test/request-exchange-test
 
 # Tests are located in test/ directory
-# Uses test-check for property-based testing
 # Uses matcher-combinators for test assertions
 
 # ClojureScript MCP Apps helpers (src/apps), tested separately
@@ -87,13 +97,18 @@ npm run test:apps
 ```
 
 ### Building
-The build system uses tools.build:
+This project does not use CI workflows of any kind. Run tests and build checks
+locally using tools.build and npm. The `ci` target is a local aggregate command.
+
 ```bash
 clojure -T:build test       # run the JVM test suite
+clojure -T:build native-test # build and smoke-test native stdio (requires GraalVM with native-image)
 clojure -T:build jar        # build the JVM server JAR
 clojure -T:build apps-jar   # build the CLJS Apps source JAR
-npm ci                      # install the Apps test dependencies
-clojure -T:build ci         # run JVM and Apps tests, then build both JARs
+npm ci                                            # install the Apps test dependencies
+npm --prefix examples/apps/melody ci               # install the Melody example dependencies
+clojure -T:build check-examples                    # build Melody and test AOT examples without tools.analyzer.jvm at runtime
+clojure -T:build ci                                # run tests, check examples, and build both JARs
 ```
 
 The artifacts share a version. Use `install` / `apps-install` for local Maven
@@ -123,6 +138,16 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 
 - The library uses pluggable JSON serialization - supports Charred, Cheshire, Jsonista, Babashka JSON, and clj-data
 - JSON parsing strictness is delegated to the selected `:serde`. Some parsers accept the first JSON value and ignore trailing garbage or additional values. This is an accepted limitation: transports already frame each message, so avoid a second scan just to enforce complete input consumption.
+- HTTP byte-stream request bodies use Java's UTF-8 replacement behavior: malformed sequences become `U+FFFD` rather than being rejected. This is an accepted trade-off; strict validation adds cost to the request-body path for limited practical benefit.
+- For decoded Ring `Reader` bodies, `:max-request-body-bytes` intentionally counts
+  UTF-16 code units. `bounded-io/read-utf8-reader` probes one extra unit for
+  overflow. Keep this single-pass bound: re-encoding adds work and cannot
+  recover the original wire size. The HTTP server must enforce the wire-byte
+  limit. The library checks declared `Content-Length`, counts `InputStream`
+  bytes, and checks the UTF-8 size of `String` bodies.
+  `resource-limits-test/http-body-limit-test` covers these body representations
+  with non-ASCII input.
+- Legacy server-to-client request futures (`legacy/sampling`, `elicitation`, `elicitation-url`, `list-roots`) claim completion once via an `AtomicBoolean`-guarded callback paired with a consumer-facing `CompletableFuture` proxy (overriding only `cancel`). Protocol replies, `:timeout`, session teardown, and `.cancel` run cleanup and any `notifications/cancelled` send on the claiming thread before completing the consumer future. Manually completing the returned future (`.complete`, `.completeExceptionally`, `.orTimeout`, `.completeAsync`) is outside the consumer contract: a fallback `.whenComplete` still performs best-effort cleanup, without pre-callback ordering guarantees.
 - Handlers can return plain values or CompletableFuture instances for async operations
 - Middleware pattern is used for customizing the RPC dispatch table
 - Error handling uses JSON-RPC error objects with specific error codes
@@ -134,6 +159,10 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
 
 - Function arguments are kebab-case; MCP data maps use protocol field names
   (camelCase) unconverted in both directions. There is no key conversion layer.
+
+- Validate user-supplied inputs at public API and transport boundaries.
+  Internal data structures can trust their callers and keep parameter checks
+  limited to invariants they need for correctness.
 
 - Use `server/create-server` to create shared servers
 - Register tools, prompts, static resources, resource templates, and completions using spec builders (`server/tool`, `server/prompt`, `server/prompt-arg`, `server/resource-spec`, `server/resource-template`, `server/completion`) and `server/add-*`

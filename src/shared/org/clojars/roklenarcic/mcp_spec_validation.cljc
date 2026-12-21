@@ -1,10 +1,30 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-spec-validation
-  "Checks shared by spec builders and registration entry points.")
+  "Checks shared by MCP builders and registration entry points."
+  (:require [clojure.string :as str]))
 
-(defn- identifier! [label spec k]
+(defn unknown-option-keys
+  "Returns all unknown option keys in map iteration order, or nil."
+  [opts allowed]
+  (when (and (pos? (count opts))
+             (reduce-kv (fn [_ k _] (when-not (allowed k) (reduced true))) nil opts))
+    (into [] (remove allowed) (keys opts))))
+
+(defn check-unknown-keys! [opts allowed label]
+  (cond
+    (nil? opts) nil
+    (not (map? opts)) (throw (ex-info (str label " expects an options map or nil") {:opts opts}))
+    :else (when-let [unknown (unknown-option-keys opts allowed)]
+            (throw (ex-info (str "Unknown " label " option(s): " (pr-str unknown))
+                            {:unknown unknown})))))
+
+(defn- spec-map! [label spec]
+  (when-not (map? spec)
+    (throw (ex-info (str label " must be a map") {:spec spec}))))
+
+(defn identifier! [label spec k]
   (let [value (get spec k)]
-    (when-not (and (string? value) (seq value))
-      (throw (ex-info (str label " must have a non-empty string " k)
+    (when-not (and (string? value) (not (str/blank? value)))
+      (throw (ex-info (str label " must have a non-blank string " k)
                       {:field k :value value})))
     value))
 
@@ -15,25 +35,53 @@
   spec)
 
 (defn tool! [spec]
+  (spec-map! "Tool" spec)
   (identifier! "Tool" spec :name)
+  (when-not (map? (:inputSchema spec))
+    (throw (ex-info "Tool must have a JSON Schema map for :inputSchema"
+                    {:field :inputSchema :value (:inputSchema spec)})))
   (handler! "Tool" spec))
 
+(defn- prompt-argument! [argument]
+  (spec-map! "Prompt argument" argument)
+  (identifier! "Prompt argument" argument :name)
+  (doseq [[k valid?] [[:description string?] [:title string?] [:required boolean?]]
+          :when (contains? argument k)]
+    (let [value (get argument k)]
+      (when-not (valid? value)
+        (throw (ex-info (str "Invalid prompt argument " k)
+                        {:field k :value value :name (:name argument)}))))))
+
 (defn prompt! [spec]
+  (spec-map! "Prompt" spec)
   (identifier! "Prompt" spec :name)
-  (handler! "Prompt" spec))
+  (handler! "Prompt" spec)
+  (if-some [arguments (:arguments spec)]
+    (do
+      (when-not (sequential? arguments)
+        (throw (ex-info "Prompt :arguments must be a sequential collection or nil"
+                        {:field :arguments :value arguments})))
+      (let [arguments (vec arguments)]
+        (run! prompt-argument! arguments)
+        (assoc spec :arguments arguments)))
+    (dissoc spec :arguments)))
 
 (defn resource! [spec]
+  (spec-map! "Resource" spec)
   (identifier! "Resource" spec :uri)
   (identifier! "Resource" spec :name)
   (handler! "Resource" spec))
 
 (defn resource-template! [spec]
+  (spec-map! "Resource template" spec)
   (identifier! "Resource template" spec :name)
   (identifier! "Resource template" spec :uriTemplate)
   spec)
 
-(defn completion-key! [{:keys [ref] :as spec}]
-  (let [type (:type ref)
+(defn completion-key! [spec]
+  (spec-map! "Completion spec" spec)
+  (let [ref (:ref spec)
+        type (:type ref)
         k (case type
             "ref/prompt" :name
             "ref/resource" :uri

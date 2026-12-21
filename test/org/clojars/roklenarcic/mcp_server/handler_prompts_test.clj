@@ -1,10 +1,10 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-prompts-test
   (:require [clojure.test :refer [are deftest is testing]]
             [matcher-combinators.test]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.prompts :as prompts]
-            [org.clojars.roklenarcic.mcp-server.server :as server]))
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]))
 
 (def sample-prompt
   (server/prompt "weather-prompt"
@@ -26,13 +26,11 @@
                                                 :required false)]))
 
 (defn- init-ctx [& prompt-specs]
-  (let [ctx (atom {::mcp/initialized? true})]
-    (run! #(server/add-prompt ctx %) prompt-specs)
-    ctx))
+  (test-in/test-server {:prompts prompt-specs}))
 
 (deftest prompts-list-test
   (let [empty-ctx (atom {:handlers {:prompts {}}})
-        one-ctx (doto (atom {}) (server/add-prompt sample-prompt))
+        one-ctx (init-ctx sample-prompt)
         two-ctx (atom {:handlers {:prompts {"prompt1" sample-prompt "prompt2" sample-prompt}}})]
     (is (= {:empty {:prompts []}
             :one {:prompts [{:name "weather-prompt"
@@ -52,7 +50,7 @@
 (deftest prompts-list-pagination-test
   (testing "prompts sorted and paginated when :page-size is set"
     (let [make-prompt (fn [n] (server/prompt n (fn [_ _] (c/prompt-result n :description n)) :description n))
-          ctx (atom {:page-size 1})]
+          ctx (test-in/test-server {:page-size 1})]
       (doseq [n ["zebra" "ant" "monkey"]]
         (server/add-prompt ctx (make-prompt n)))
       (let [p1 (prompts/prompts-list ctx {} {})

@@ -10,13 +10,16 @@
 
   With a non-default schema draft:
     (server/create-server {... :params-validator (nnt/validator {:draft :draft-07})})"
-  (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common])
+  (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang BigInt)
-           (com.networknt.schema Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
+           (com.networknt.schema AbsoluteIri Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
                                  SchemaRegistryConfig Specification SpecificationVersion)
            (com.networknt.schema.path PathType)
+           (com.networknt.schema.resource MetaSchemaIdResolver SchemaLoader$Builder)
            (java.math BigDecimal BigInteger)
-           (java.util.function Consumer)
+           (java.util.concurrent.atomic AtomicInteger AtomicLong)
+           (java.util.function Consumer Predicate)
            (tools.jackson.databind JsonNode)
            (tools.jackson.databind.node ArrayNode JsonNodeFactory ObjectNode)))
 
@@ -34,6 +37,21 @@
     (.pathType builder PathType/JSON_POINTER)
     (.build builder)))
 
+(def ^:private bundled-metaschema-re
+  #"^classpath:draft(?:-0[467]|/20(?:19-09|20-12))/(?:schema|meta/[a-z-]+)#?$")
+
+(def ^:private ^Predicate allow-bundled-metaschema
+  (reify Predicate
+    (test [_ iri]
+      (boolean
+       (when-let [resolved (.resolve (MetaSchemaIdResolver/getInstance) ^AbsoluteIri iri)]
+         (re-matches bundled-metaschema-re (str resolved)))))))
+
+(def ^:private ^Consumer configure-offline-loader
+  (reify Consumer
+    (accept [_ sl-builder]
+      (.allow ^SchemaLoader$Builder sl-builder allow-bundled-metaschema))))
+
 (defn- error-message [^com.networknt.schema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getMessage error)))
 
@@ -48,7 +66,9 @@
     (instance? Float x) (.numberNode node-factory ^Float (common/check-finite! x))
     (instance? Short x) (.numberNode node-factory ^Short x)
     (instance? Byte x) (.numberNode node-factory ^Byte x)
-    :else (.numberNode node-factory (double x))))
+    (instance? AtomicLong x) (.numberNode node-factory (.get ^AtomicLong x))
+    (instance? AtomicInteger x) (.numberNode node-factory (.get ^AtomicInteger x))
+    :else (.numberNode node-factory (common/finite-double x))))
 
 (defn- clj->json-node ^JsonNode [x]
   (cond
@@ -60,8 +80,10 @@
     (map? x)
     (let [^ObjectNode obj (.objectNode node-factory)]
       (reduce-kv (fn [^ObjectNode acc k v]
-                   (.set acc (common/key->string k) (clj->json-node v))
-                   acc)
+                   (let [ks (common/key->string k)]
+                     (when (some? (.replace acc ks (clj->json-node v)))
+                       (common/duplicate-key! ks))
+                     acc))
                  obj x))
     (common/array-like? x)
     (let [^ArrayNode arr (.arrayNode node-factory)]
@@ -76,10 +98,14 @@
    - :draft  JSON Schema draft to use when the schema omits $schema. Default: :draft-2020-12.
             Supported: :draft-04 :draft-06 :draft-07 :draft-2019-09 :draft-2020-12
 
-  Converts Clojure schema and argument data directly to Jackson JsonNodes."
+  Only in-document references and bundled metaschemas are allowed; external and
+  classpath references are rejected. Converts Clojure schema and argument data
+  directly to Jackson JsonNodes."
   ([] (validator {}))
-  ([{:keys [draft] :or {draft :draft-2020-12}}]
-   (let [^SpecificationVersion version-flag (or (get draft-map draft)
+  ([opts]
+   (util/check-unknown-keys! opts #{:draft} "networknt/validator")
+   (let [draft (get opts :draft :draft-2020-12)
+         ^SpecificationVersion version-flag (or (get draft-map draft)
                                                 (throw (ex-info "Unknown JSON Schema draft"
                                                                 {:draft draft
                                                                  :supported (keys draft-map)})))
@@ -87,7 +113,9 @@
                         (cons version-flag (remove #{version-flag} (vals draft-map))))
          configure (reify Consumer
                      (accept [_ builder]
-                       (.schemaRegistryConfig ^SchemaRegistry$Builder builder pointer-config)))]
+                       (doto ^SchemaRegistry$Builder builder
+                         (.schemaRegistryConfig pointer-config)
+                         (.schemaLoader configure-offline-loader))))]
      (common/validator
       (fn [schema]
         ;; Keep NetworkNT's reference caches scoped to the prepared schema.
@@ -99,7 +127,8 @@
                            (.getDialectId version-flag))
               meta-schema (.getSchema registry (SchemaLocation/of (.getId (.getDialect registry dialect-id))))]
           (common/check-schema! (mapv error-message (.validate meta-schema schema-node)))
-          (.getSchema registry schema-node)))
+          (doto (.getSchema registry schema-node)
+            (.initializeValidators))))
       (fn [^Schema compiled data]
         (let [errors (.validate compiled (clj->json-node data))]
           (when (seq errors)

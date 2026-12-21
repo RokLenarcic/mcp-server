@@ -75,8 +75,9 @@ and origins for the environment where the application runs.
 
 By default, the endpoint accepts both modern (`2026-07-28`) and legacy
 (`2025-11-25`, `2025-06-18`) clients. Set `:supported-versions #{"2026-07-28"}`
-on `server/create-server` before constructing `ring-handler` to skip the
-legacy session store.
+with `server/create-server` or `server/configure!` to accept only modern
+clients. `ring-handler` creates its default session store on the first request
+of either era received while legacy versions are enabled.
 
 - **Modern:** Each request carries its own metadata. A request can return
   JSON or open its own SSE stream. The protocol version, method and, for
@@ -92,10 +93,14 @@ legacy session store.
 
 By default, `ring-handler` does not filter destination hosts or origins.
 
-- **Loopback, private-network, or IP-restricted endpoints:** Reject unexpected
-  hostnames with `:allowed-hosts` to prevent browser DNS rebinding. This
-  requires your adapter to put the requested hostname in Ring's `:server-name`;
-  otherwise enforce the check at the HTTP server or reverse proxy.
+- **Loopback, private-network, or IP-restricted endpoints:** Set `:allowed-hosts`
+  to prevent browser DNS rebinding. Both Ring's `:server-name` and the hostname
+  in `Host` must be on the list. Matching ignores case and the port. HTTP/1.x
+  requests without `Host` get `403`, even if the adapter supplies a local
+  `:server-name`. HTTP/2 and HTTP/3 may omit `Host`; the adapter must then
+  expose the validated `:authority` hostname in `:server-name`. The handler
+  ignores `X-Forwarded-Host`. If a proxy rewrites the host, validate the
+  original hostname at the proxy.
 - **Browser clients:** Set `:allowed-origins` to your web frontends. The
   example uses `[]` to reject requests with an `Origin` header while allowing
   non-browser clients that omit it.
@@ -145,13 +150,13 @@ limit or interval, or supply a positive integer.
 
 | Option | Default | Effect |
 |---|---|---|
-| `:allowed-hosts` | `nil` | Case-insensitive match against Ring's `:server-name`, without ports. When configured, missing or unlisted hosts return `403`. |
+| `:allowed-hosts` | `nil` | [Allowed hostnames](#host-and-origin-checks) without ports. Checks `:server-name` and `Host`; failures return `403`. |
 | `:allowed-origins` | `nil` | Exact match against `Origin` when present. `[]` rejects any present origin. |
 | `:max-request-body-bytes` | 4 MiB | Excess POST bodies return `413`. A decoded Ring `Reader` counts UTF-16 code units; enforce wire bytes at the HTTP server. |
-| `:prefer-sse?` | `false` | Prefer SSE over JSON for modern requests when the client accepts both. |
+| `:prefer-sse?` | `false` | Choose SSE over JSON for ordinary modern requests when both have positive `Accept` quality, regardless of relative weights. Requests requiring a stream always need an acceptable SSE type. |
 | `:sse-keep-alive` | `15` | Seconds between keep-alive comments on modern SSE streams. |
-| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern SSE writes asynchronously. Recommended for remote deployments. |
-| `:sse-buffer-size` | `256` | Queued events per modern stream with `:sse-executor`. Overflow cancels and closes the stream. |
+| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern SSE writes asynchronously. Recommended for remote deployments: a slow inline write on the shared keep-alive timer can delay keep-alives for all other modern SSE streams. |
+| `:sse-buffer-size` | `256` | Maximum queued events per modern stream, for both inline writes and writes on `:sse-executor`. `nil` removes the limit. Overflow cancels and closes the stream. |
 | `:register-cancel` | `nil` | `(fn [ring-request cancel] ...)` lets your adapter register a disconnect callback for modern JSON and SSE requests before the handler runs. |
 
 For `:legacy-sessions`, `:sse-retention`, `:sse-queue-capacity` and

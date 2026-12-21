@@ -9,12 +9,31 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [ring.adapter.jetty :as jetty])
-  (:import (clojure.lang IFn)
-           (java.io BufferedReader IOException InputStream OutputStream PipedInputStream PipedOutputStream)
-           (java.util.concurrent LinkedBlockingQueue TimeUnit)
+  (:import (java.io BufferedReader IOException OutputStream PipedInputStream PipedOutputStream)
+           (java.util.concurrent TimeUnit)
            (org.eclipse.jetty.server Server ServerConnector)))
 
 (def ^:dynamic *request-tag* nil)
+
+(defn await-waiting?
+  "Wait up to two seconds for a thread to park without busy-spinning."
+  [^Thread thread]
+  (let [start (System/nanoTime)]
+    (loop []
+      (cond
+        (or (nil? thread) (not (.isAlive thread))) false
+        (= Thread$State/WAITING (.getState thread)) true
+        (>= (unchecked-subtract (System/nanoTime) start) (.toNanos TimeUnit/SECONDS 2)) false
+        :else (do (Thread/sleep 1) (recur))))))
+
+(defn await-waiting-writer! [write-fn]
+  (let [started (promise)
+        writer (future
+                 (deliver started (Thread/currentThread))
+                 (write-fn))]
+    {:future writer
+     ;; A completed future's pool thread could already be waiting for another task.
+     :waiting? (and (await-waiting? (deref started 2000 nil)) (not (realized? writer)))}))
 
 (defn local-port [^Server server]
   (.getLocalPort ^ServerConnector (first (.getConnectors server))))
@@ -117,28 +136,6 @@
        (close []
          (when on-close (on-close)))))))
 
-(defn read-bytes [q arr off len]
-  (if @q
-    (loop [i 0]
-      (if-let [q (and (not= i len) @q)]
-        (if-let [c (.poll q 50 TimeUnit/MILLISECONDS)]
-          (do (aset arr (+ off i) c)
-              (recur (inc i)))
-          (if (zero? i) (recur i) i))
-        i))
-    -1))
-
-(defn input-seq []
-  (let [q (atom (LinkedBlockingQueue.))]
-    (proxy [InputStream IFn] []
-      (read
-        ([] (if-let [q @q] (.take q) -1))
-        ([^bytes bytes]
-         (read-bytes q bytes 0 (alength bytes)))
-        ([^bytes bytes off len] (read-bytes q bytes off len)))
-      (close [] (reset! q nil))
-      (invoke [x] (when-let [q @q] (run! #(.put q %) (.getBytes x)))))))
-
 (defonce ids (atom 0))
 
 (defn print-notif [w method params]
@@ -156,12 +153,18 @@
      (.write "\n")
      (.flush))))
 
+(defn test-server
+  ([] (test-server {}))
+  ([opts]
+   (server/create-server
+    (merge {:server-info (server/server-info "Test MCP Server" "1.0.0"
+                                             :instructions "Instructions on how to use this server"
+                                             :logging :debug)
+            :serde (cheshire/serde {})}
+           opts))))
+
 (defn create-server
-  ([] (create-server (server/create-server
-                      {:server-info (server/server-info "Test MCP Server" "1.0.0"
-                                                        :instructions "Instructions on how to use this server"
-                                                        :logging :debug)
-                       :serde (cheshire/serde {})}) {}))
+  ([] (create-server (test-server) {}))
   ([server opts]
    (let [is (PipedInputStream.)
          os (PipedOutputStream. is)

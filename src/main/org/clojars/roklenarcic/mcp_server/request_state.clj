@@ -57,7 +57,7 @@
            (java.security InvalidKeyException KeyPair KeyPairGenerator MessageDigest PrivateKey PublicKey SecureRandom Signature SignatureException)
            (java.util Arrays Base64 Base64$Decoder Base64$Encoder Iterator Map$Entry)
            (java.util.concurrent ConcurrentHashMap CountDownLatch)
-           (javax.crypto Cipher Mac SecretKey)
+           (javax.crypto BadPaddingException Cipher Mac SecretKey)
            (javax.crypto.spec GCMParameterSpec SecretKeySpec)))
 
 (defprotocol StateProvider
@@ -121,25 +121,28 @@
 
 (defn- mono-ns [] (System/nanoTime))
 
-(defn- expires-at [ttl-ms] (+ (now) ttl-ms))
+(defn- expires-at [ttl-ms]
+  (try
+    (Math/addExact (long (now)) (long ttl-ms))
+    (catch ArithmeticException e
+      (throw (ex-info ":ttl exceeds the timestamp range" {:ttl (quot ttl-ms 1000)} e)))))
 
 (defn- check!
   ([ok? msg] (check! ok? msg {}))
   ([ok? msg data]
    (when-not ok? (throw (ex-info msg data)))))
 
-(defn- check-required [v what]
-  (check! (some? v) (str what " is required")))
-
 (defn- provider-ttl-ms [opts]
   ;; Tokens and KV stores use absolute epoch milliseconds, even for whole-second TTLs.
   (let [ttl (or (util/seconds-opt opts :ttl nil) default-ttl)]
-    (check! (<= ttl (quot (- Long/MAX_VALUE (now)) 1000)) ":ttl exceeds the timestamp range" {:ttl ttl})
-    (* ttl 1000)))
+    (check! (<= ttl (quot Long/MAX_VALUE 1000)) ":ttl exceeds the timestamp range" {:ttl ttl})
+    (let [ttl-ms (* ttl 1000)]
+      (expires-at ttl-ms)
+      ttl-ms)))
 
 (defn- validate-serialized-opts [{:keys [serializer] :as opts}]
   (util/check-unknown-keys! opts #{:serializer :ttl :max-token-bytes} "serialized state provider")
-  (check-required serializer ":serializer option")
+  (check! (satisfies? ser/Serializer serializer) ":serializer must satisfy serialization/Serializer")
   {:serializer serializer
    :ttl-ms (provider-ttl-ms opts)
    :max-token-bytes (bounded/validate-limit :max-token-bytes (get opts :max-token-bytes default-max-token-bytes))})
@@ -181,12 +184,14 @@
           b (envelope-field m :b "b")
           d (envelope-field m :d "d")]
       (when-not (and (= 1 v)
-                     (int? e)
+                     (integer? e)
+                     (<= Long/MIN_VALUE e Long/MAX_VALUE)
                      (not (identical? b missing))
                      (not (identical? d missing)))
         (invalid :malformed))
       (when-not (or (= b binding)
-                    (= b (normalize serializer binding)))
+                    (= b (try (normalize serializer binding)
+                              (catch Exception _ (invalid :binding-mismatch)))))
         (invalid :binding-mismatch))
       (when-not (< (now) e)
         (invalid :expired))
@@ -223,7 +228,8 @@
                (assoc acc k v))
              {} m))
 
-(defn- validate-key-ring [ring keys-opt key-pred key-desc]
+(defn- validate-key-ring [ring allowed keys-opt key-pred key-desc]
+  (util/check-unknown-keys! ring allowed "key ring")
   (let [opt-name (str keys-opt)
         keys (validate-key-map (get ring keys-opt) key-pred key-desc opt-name)
         kid (:kid ring)]
@@ -235,7 +241,7 @@
   (cond
     (= :auto key-or-config) {:kid default-kid :keys {default-kid (auto-fn)}}
     (key-pred key-or-config) {:kid default-kid :keys {default-kid key-or-config}}
-    (map? key-or-config) (validate-key-ring key-or-config :keys key-pred key-desc)
+    (map? key-or-config) (validate-key-ring key-or-config #{:kid :keys} :keys key-pred key-desc)
     :else (throw (ex-info (str key-desc ", :auto, or key-ring map is required") {}))))
 
 (defn- secret-key? [key ^String algorithm valid-size?]
@@ -417,7 +423,8 @@
                             :verify verify-ed25519-sig))))
 
 (defn- resolve-ed25519-ring [{:keys [private-key] :as ring} opts]
-  (let [{:keys [kid keys]} (validate-key-ring ring :public-keys ed25519-public-key? "Ed25519 public key")]
+  (let [{:keys [kid keys]} (validate-key-ring ring #{:kid :private-key :public-keys}
+                                              :public-keys ed25519-public-key? "Ed25519 public key")]
     (check! (instance? PrivateKey private-key) ":private-key must be a PrivateKey")
     (ed25519-provider* kid private-key keys opts)))
 
@@ -553,7 +560,7 @@
             (if-let [^AesKeyEntry entry (get key-entries token-kid)]
               (let [pt (try (.doFinal (aes-cipher (.-key entry) Cipher/DECRYPT_MODE (.-aad entry) b)
                                       b 12 (- (alength b) 12))
-                            (catch javax.crypto.AEADBadTagException _ (invalid :verification-failed)))]
+                            (catch BadPaddingException _ (invalid :verification-failed)))]
                 (open-envelope serializer binding (String. ^bytes pt StandardCharsets/UTF_8)))
               (invalid :verification-failed))))))))
 
@@ -580,7 +587,7 @@
   ([store] (kv-provider store nil))
   ([store opts]
    (util/check-unknown-keys! opts #{:ttl} "kv-provider" true)
-   (check-required store "KVStore")
+   (check! (satisfies? KVStore store) "store must satisfy KVStore")
    (let [ttl-ms (provider-ttl-ms opts)]
      (reify StateProvider
        (emit-state [_ binding value]
@@ -688,7 +695,9 @@
    integer = active bound/interval):
    - :max-entries - soft maximum number of entries, default 10000 (nil disables
      the cap); store! throws ex-info with :type ::store-full when inserting a
-     new key at or above the limit (concurrent inserts may briefly exceed it)
+      new key at or above the limit (concurrent inserts may briefly exceed it).
+      Expired entries count toward the limit until lookup or cleanup removes
+      them, so writes may fail even when there are expired entries.
    - :cleanup-interval-ms - minimum milliseconds between automatic cleanup!
      scans on store!, default 1000 (nil disables the interval throttle)"
   ([] (memory-store nil))

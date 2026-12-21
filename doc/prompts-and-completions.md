@@ -56,8 +56,9 @@ vector of strings or blocks. These default to the `:user` role.
 ## Completions
 
 Register a handler for the prompt by name. `:argument` holds the field name
-and partial value. `:context` can contain previously entered values, for
-example `(get-in context [:arguments :country])` in a multi-field prompt.
+and partial value. `:context` can contain a map of previously entered string
+values under `:arguments`. For example, use `(get-in context [:arguments :country])`
+in a multi-field prompt.
 
 ```clojure
 (require '[clojure.string :as str])
@@ -74,7 +75,11 @@ example `(get-in context [:arguments :country])` in a multi-field prompt.
 ```
 
 Return a sequence of strings or use `core/completion-result` for result
-metadata. For a resource template, use `:resource` and the template URI
+metadata. Handlers can also return `{:values [...]}` or a full
+`{:completion {:values [...]} :_meta {...}}` envelope. The server sends
+at most 100 suggestions and sets `:hasMore` to `true` when it truncates a page.
+
+For a resource template, use `:resource` and the template URI
 instead of `:prompt` and the prompt name:
 
 ```clojure

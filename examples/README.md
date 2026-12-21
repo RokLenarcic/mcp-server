@@ -35,25 +35,36 @@ always returns `Oslo: sunny, 18°C`.
 
 ### Building `weather` as a GraalVM native binary
 
-With `GRAALVM_HOME` pointing to a GraalVM JDK (with `native-image`), AOT-compile
-`example.weather` using the same JDK and build a standalone stdio executable:
+Set `GRAALVM_HOME` to a GraalVM JDK with `native-image`, or run Clojure with
+that JDK. From the repository root, build and test the standalone stdio server:
 
 ```sh
+clojure -T:build native-test
+```
+
+The target AOT-compiles `example.weather` and builds a native executable with
+the same JDK. It tests tool discovery, a weather call for Oslo, and clean
+shutdown in separate modern and legacy sessions, including the legacy
+`initialize` handshake. Point an MCP client directly at `./target/graal/weather`.
+
+To adapt the build to another server, the equivalent manual steps are:
+
+```sh
+rm -rf target/graal/classes
 mkdir -p target/graal/classes
-JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" \
-  clojure -J-Dclojure.compiler.direct-linking=true \
-    -J-Dclojure.compile.path=target/graal/classes \
-    -M:native-example -e "(compile 'example.weather)"
+cp="target/graal/classes:$(clojure -A:native-example -Spath)"
+"$GRAALVM_HOME/bin/java" -cp "$cp" \
+  -Dclojure.compiler.direct-linking=true \
+  -Dclojure.compile.path=target/graal/classes \
+  clojure.main -e "(compile 'example.weather)"
 
 "$GRAALVM_HOME/bin/native-image" \
-  -cp "$(JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" clojure -A:native-example -Spath)" \
+  -cp "$cp" \
   --initialize-at-build-time \
   --no-fallback \
   -o target/graal/weather \
   example.weather
 ```
-
-Point an MCP client's stdio configuration directly at `./target/graal/weather`.
 
 ## MCP Apps: Build and open Melody Practice
 

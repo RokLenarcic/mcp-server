@@ -7,10 +7,10 @@
 (alter-var-root #'logging/*logger-factory*
                 (fn [_] (log-impl/jul-factory)))
 
-(doto (Logger/getLogger "")
-  (.setLevel Level/FINEST)
-  (-> .getHandlers first
-      (doto (.setFormatter (SimpleFormatter.))
-        (.setLevel Level/FINEST))))
+(let [root (Logger/getLogger "")]
+  (.setLevel root Level/FINEST)
+  (when-let [handler (first (.getHandlers root))]
+    (.setFormatter handler (SimpleFormatter.))
+    (.setLevel handler Level/FINEST)))
 
 (println "Dev loaded")

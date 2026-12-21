@@ -40,7 +40,7 @@
                                 :transport-meta transport-meta}
                                (if async? :send-async-fn :send-fn)
                                (if async? #(ws/send socket %1 %2 %3) #(ws/send socket %)))]
-          (reset! conn (ws-conn/connect session-template transport ws-opts))))
+          (reset! conn (ws-conn/connect-validated session-template transport ws-opts))))
       (on-message [_ _ message]
         (when-let [c @conn]
           (if (string? message)
@@ -61,6 +61,9 @@
   (cond
     (not (allowed-request? req))
     (http-util/text-resp 403 "Forbidden")
+
+    (not= :get (:request-method req))
+    (http-util/text-resp 405 "Method Not Allowed" {"Allow" "GET"})
 
     (not (ws/upgrade-request? req))
     (http-util/text-resp 426 "Upgrade Required" {"Upgrade" "websocket" "Connection" "Upgrade"})

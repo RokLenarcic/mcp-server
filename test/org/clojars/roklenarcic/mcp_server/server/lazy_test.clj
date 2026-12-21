@@ -5,6 +5,7 @@
             [clojure.tools.logging.test :as log-test]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
@@ -176,6 +177,62 @@
                                               (fn [] (.countDown late-ran) (fn [_ _] :late)))))
       (is (.await late-ran 5 TimeUnit/SECONDS)))))
 
+(defn- recording-handler [builds id]
+  (server/lazy-handler (fn [] (swap! builds conj id) (constantly id))))
+
+(deftest removed-and-replaced-registrations-test
+  (let [builds (atom [])
+        record #(recording-handler builds %)
+        srv (make-test-server
+             {:tools [(tool-spec "t" (record :tool))]
+              :prompts [(server/prompt "p" (record :prompt))]
+              :resources [(server/resource-spec "test://r" "r" (record :resource))]
+              :completions [(server/completion :prompt "p" (record :completion))]
+              :default-completion-handler (record :default)
+              :dispatch (server/assoc-method (server/make-dispatch) "x/old" (record :dispatch))})]
+    (legacy/set-roots-changed-callback srv (record :roots))
+    (server/remove-tool srv "t")
+    (server/add-prompt srv (server/prompt "p" (constantly nil)))
+    (server/remove-resource srv "test://r")
+    (server/remove-completion srv :prompt "p")
+    (server/set-completion-handler srv nil)
+    (legacy/set-roots-changed-callback srv nil)
+    (server/configure! srv {:dispatch nil})
+    (is (nil? (lazy/start-warmup! srv)))
+    (is (empty? @builds))))
+
+(deftest warmup-follows-live-registrations-test
+  (let [builds (atom [])
+        record #(recording-handler builds %)
+        shared (record :shared)
+        srv (make-test-server)]
+    (server/add-tool srv (tool-spec "first" (server/lazy-handler
+                                             (fn []
+                                               (server/remove-tool srv "removed")
+                                               (server/add-prompt srv (server/prompt "p" (record :replacement)))
+                                               identity))))
+    (server/add-tool srv (tool-spec "removed" (record :removed)))
+    (server/add-prompt srv (server/prompt "p" (record :replaced)))
+    (server/add-tool srv (tool-spec "shared" shared))
+    (server/add-prompt srv (server/prompt "shared" shared))
+    (server/remove-tool srv "shared")
+    (.get ^CompletableFuture (lazy/start-warmup! srv) 5 TimeUnit/SECONDS)
+    (is (= [:shared :replacement] @builds))))
+
+(deftest dispatch-warmup-follows-method-and-era-test
+  (let [builds (atom [])
+        record #(recording-handler builds %)
+        dispatch (-> (server/make-dispatch)
+                     (server/assoc-method "x/first" (record :overwritten))
+                     (server/assoc-notification "x/first" identity :legacy)
+                     (server/assoc-method "x/first" identity :modern)
+                     (server/assoc-notification "x/second" (record :legacy))
+                     (server/assoc-method "x/second" (record :modern) :modern))
+        srv (make-test-server {:dispatch (server/assoc-method dispatch "x/old" (record :old))})]
+    (server/configure! srv {:dispatch dispatch})
+    (.get ^CompletableFuture (lazy/start-warmup! srv) 5 TimeUnit/SECONDS)
+    (is (= [:legacy :modern] @builds))))
+
 (deftest warm-up-drains-transitive-registrations-test
   (let [srv (make-test-server)
         builds (atom [])
@@ -231,7 +288,7 @@
         (finally
           (.countDown release))))))
 
-(deftest warm-handler-concurrent-call-resolves-once-test
+(deftest lazy-handler-warmup-and-concurrent-call-resolve-once-test
   (let [started (CountDownLatch. 1)
         release (CountDownLatch. 1)
         builds (atom 0)

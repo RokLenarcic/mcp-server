@@ -6,7 +6,8 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
-  (:import (java.io Closeable InputStream Reader)
+  (:import (java.io Closeable IOException InputStream OutputStream Reader)
+           (java.net URI URISyntaxException)
            (java.nio.charset StandardCharsets)
            (java.util Collection Locale)
            (java.util.concurrent CompletableFuture)))
@@ -16,6 +17,47 @@
   {"Content-Type" "text/event-stream"
    "Cache-Control" "no-cache"
    "X-Accel-Buffering" "no"})
+
+(defmacro stream-io
+  "Some servlet adapters throw IllegalStateException after async completion.
+   Wrap only OutputStream operations, never dispatch or serialization."
+  [& body]
+  `(try
+     ~@body
+     (catch IllegalStateException e#
+       (throw (IOException. "SSE output stream unavailable" e#)))))
+
+(defn flush-initial-sse!
+  "Commits the SSE headers. Returns false if the stream failed before dispatch."
+  [^OutputStream os]
+  (try
+    (stream-io (.flush os))
+    true
+    (catch IOException e
+      (log/debug e "Initial SSE flush failed")
+      false)))
+
+(defn close-stream-quietly!
+  "Closes a stream or reader, logging and suppressing exceptions."
+  [^Closeable stream msg]
+  (when stream
+    (try (.close stream)
+         (catch Exception e
+           (log/debug e msg)))))
+
+(defn dispatch-sse!
+  "Deliver an immediate or deferred result to finish!. If dispatch cannot
+   hand over stream ownership, release it before propagating the failure."
+  [dispatch! finish! close!]
+  (let [[result error] (try
+                         [(dispatch!) nil]
+                         (catch Exception e [nil e])
+                         (catch Throwable t
+                           (close!)
+                           (throw t)))]
+    (if (instance? CompletableFuture result)
+      (.whenComplete ^CompletableFuture result #(finish! %1 %2))
+      (finish! result error))))
 
 (defn respond-async
   "Runs a Ring response producer returning a response or CompletableFuture.
@@ -68,13 +110,43 @@
                       {option values})))
     values))
 
-(defn- normalize-host [hostname]
-  (when (and (string? hostname) (not (.isBlank ^String hostname)))
-    (.toLowerCase ^String hostname Locale/ROOT)))
+(defn- normalize-host [^String hostname]
+  (when (and (string? hostname) (not (.isBlank hostname)))
+    ;; Adapters differ on whether :server-name retains IPv6 brackets.
+    (let [name (if (and (.startsWith hostname "[") (.endsWith hostname "]") (.contains hostname ":"))
+                 (.substring hostname 1 (dec (.length hostname)))
+                 hostname)]
+      (.toLowerCase name Locale/ROOT))))
+
+(defn- host-header-name [^String value]
+  (when (string? value)
+    (try
+      ;; URI rejects underscores in names. Use letters for syntax validation,
+      ;; leaving bracketed IPv6 literals (including zone IDs) untouched.
+      (let [authority (if (.startsWith value "[") value (.replace value \_ \a))
+            uri (URI. (str "http://" authority))
+            host (.getHost uri)]
+        ;; Host is only a hostname and optional port, never a full URI.
+        (when (and host
+                   (= authority (.getRawAuthority uri))
+                   (nil? (.getRawUserInfo uri))
+                   (not (.endsWith value ":"))
+                   (<= (.getPort uri) 65535))
+          (normalize-host (.substring value 0 (.length host)))))
+      (catch URISyntaxException _ nil))))
+
+(defn- allowed-host? [hosts req]
+  (and (contains? hosts (normalize-host (:server-name req)))
+       (if (contains? (:headers req) "host")
+         (contains? hosts (host-header-name (header req "host")))
+         ;; Only these protocols can carry :authority instead of Host. For
+         ;; HTTP/1.x the adapter may have defaulted :server-name to the listener.
+         (contains? #{"HTTP/2" "HTTP/2.0" "HTTP/3" "HTTP/3.0"} (:protocol req)))))
 
 (defn host-origin-check
   "Builds a Ring request predicate from optional hostname and Origin allowlists.
-   A configured host list requires a match; an absent Origin always passes."
+   A configured host list checks :server-name and Host (optional on HTTP/2
+   and HTTP/3). An absent Origin always passes."
   [allowed-hosts allowed-origins]
   (let [hosts (when-let [hosts (validate-collection :allowed-hosts allowed-hosts normalize-host "nonblank hostname strings")]
                 (into #{} (map normalize-host) hosts))
@@ -82,7 +154,7 @@
     (if (and (nil? hosts) (nil? origins))
       (constantly true)
       (fn [req]
-        (and (or (nil? hosts) (contains? hosts (normalize-host (:server-name req))))
+        (and (or (nil? hosts) (allowed-host? hosts req))
              (let [origin (header req "origin")]
                (or (nil? origins) (nil? origin) (contains? origins origin))))))))
 
@@ -105,8 +177,9 @@
             :else (recur (inc i) start quoted? parts)))))))
 
 (defn- quality [params]
-  (if-let [q (some #(second (re-matches #"(?i)\s*q\s*=\s*(.*?)\s*" %)) params)]
-    (if (re-matches #"0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?" q)
+  ;; Capture the entire first q value, then allow whitespace only around a number.
+  (if-let [value (some #(second (re-matches #"(?is)\s*q\s*=(.*)" %)) params)]
+    (if-let [[_ q] (re-matches #"\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\s*" value)]
       (parse-double q)
       0.0)
     1.0))
@@ -199,8 +272,9 @@
 (defn internal-error-response
   "Builds a minimal internal-error response without retaining exception data."
   [id error]
-  (log/error (rpc/unwrap-exception error) "Failed to produce JSON-RPC response")
-  (rpc/internal-error-response id))
+  (let [cause (rpc/recoverable-cause error)]
+    (log/error cause "Failed to produce JSON-RPC response")
+    (rpc/internal-error-response id)))
 
 (defn serialize-response
   "Serializes a response, falling back to a minimal internal error if result
@@ -237,10 +311,11 @@
 
 (defn parse-body
   ([req serde] (parse-body req serde nil))
-  ([{:keys [body] :as req} serde limit]
+  ([req serde limit] (parse-body req serde limit false))
+  ([{:keys [body] :as req} serde limit expose-message?]
    (when (and limit (when-let [cl (declared-content-length req)] (> (long cl) (long limit))))
      (when (instance? Closeable body)
-       (try (.close ^Closeable body) (catch Exception _)))
+       (close-stream-quietly! body "Error closing oversized request body"))
      (throw (ex-info "Input exceeds :max-request-body-bytes"
                      {::bounded/limit-exceeded :max-request-body-bytes :limit limit})))
    (let [msg (cond
@@ -261,7 +336,7 @@
 
                :else (throw (ex-info "Expected a Ring request body stream, reader, or string" {})))]
      (log/debug "Received message length:" (count msg))
-     (rpc/parse-string msg serde))))
+     (rpc/parse-string msg serde expose-message?))))
 
 (defn post-content-type-error [req serde]
   (when-not (json-content-type? req)

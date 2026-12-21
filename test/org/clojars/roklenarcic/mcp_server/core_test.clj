@@ -8,6 +8,24 @@
   (:import (java.io ByteArrayInputStream)
            (java.util.concurrent CompletableFuture)))
 
+(deftest input-required-test
+  (let [input (c/elicitation-input "Confirm" {:type "object"})]
+    (are [requests] (thrown-with-msg? clojure.lang.ExceptionInfo #":input-requests must be a map or nil"
+                                      (c/input-required requests "state"))
+      [input]
+      []
+      "request"
+      false)
+    (are [requests] (thrown-with-msg? clojure.lang.ExceptionInfo #"needs at least one"
+                                      (c/input-required requests))
+      nil
+      {})
+    (are [requests state] (= {:input-requests requests :request-state state}
+                             (into {} (c/input-required requests state)))
+      {"confirm" input} nil
+      nil "state"
+      {} "state")))
+
 (deftest resource-desc-test
   (are [args expected] (= expected (apply c/resource-desc args))
     ["file:///test.txt" "Test File" :description "A test file" :mime-type "text/plain"]
@@ -39,6 +57,63 @@
     {:audience ["user" "assistant"] :priority 0 :lastModified "2026-08-01T00:00:00Z"})
   (is (= {"user" 1 "assistant" 1}
          (frequencies (:audience (c/content-annotations :audience #{:user "assistant"}))))))
+
+(deftest content-builders-reject-unknown-options-test
+  (are [options form] (= {:unknown options}
+                         (try form (catch clojure.lang.ExceptionInfo e (ex-data e))))
+    [:lastModified] (c/content-annotations :lastModified "2026-08-01T00:00:00Z")
+    [:metadata] (c/text-content "hi" {:metadata {}})
+    [:mimeType] (c/image-content "AQ==" "image/png" {:mimeType "image/png"})
+    [:audience] (c/audio-content "AQ==" "audio/wav" {:audience :user})
+    [:uri] (c/embedded-content {:text "hi" :uri "file:///a"} {:uri "file:///b"})
+    [:mimeType] (c/resource "hi" nil "file:///a" :mimeType "text/plain")
+    [:mimeType] (c/resource-desc "file:///a" "a" :mimeType "text/plain")
+    [:mimeType] (c/resource-link "file:///a" "a" {:mimeType "text/plain"})
+    [:structuredContent :isError] (c/tool-result "hi" :structuredContent {} :isError false)
+    [:isError] (c/tool-error "oops" {:isError true})
+    [:metadata] (c/prompt-result "hi" :metadata {})
+    [:metadata] (c/resource-result "hi" :metadata {})
+    [:hasMore] (c/completion-result ["a"] :hasMore nil)))
+
+(deftest content-block-validation-test
+  (testing "options and annotations must be maps or nil"
+    (is (= {:type "text" :text "hi"} (c/text-content "hi" nil)))
+    (are [opts] (= {:opts opts}
+                   (try (c/text-content "hi" opts) (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      false [] 42 '(:annotations {}))
+    (are [form] (thrown-with-msg? clojure.lang.ExceptionInfo #":annotations must be a map" form)
+      (c/text-content "hi" {:annotations false})
+      (c/image-content "AQ==" "image/png" {:annotations []})
+      (c/message :assistant {:type "text" :text "hi" :annotations "user"})))
+  (testing "media, links and embedded resources require their wire fields"
+    (are [form] (thrown? clojure.lang.ExceptionInfo form)
+      (c/image-content nil "image/png")
+      (c/audio-content [1 2] "audio/wav")
+      (c/image-content "AQ==" nil)
+      (c/audio-content "AQ==" " ")
+      (c/resource-link {:name "missing-uri"})
+      (c/resource-link "file:///a" "")
+      (c/embedded-content {:text "hi"})
+      (c/tool-result {:text "hi"})
+      (c/prompt-result {:type "resource" :resource {:blob "AQ==" :uri ""}})))
+  (testing "resources/read can supply the URI later"
+    (is (= {:contents [{:text "hi"}]} (c/resource-result {:text "hi"})))))
+
+(deftest result-content-coercion-test
+  (is (= {:content [] :isError false} (c/tool-result nil)))
+  (is (= #{{:type "text" :text "a"} {:type "text" :text "b"}}
+         (set (:content (c/tool-result #{"a" "b"})))))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Content items must not be nil"
+                        (c/tool-result ["a" nil])))
+  (doseq [invalid [{:text nil} {:blob nil} {:text false} {:blob 1} {:text "" :blob nil}]]
+    (are [build] (thrown? clojure.lang.ExceptionInfo (build invalid))
+      #(c/resource % nil nil)
+      c/embedded-content
+      c/tool-result
+      c/prompt-result
+      c/resource-result))
+  (is (= {:type "text" :text "hi" :annotations {:priority 0.5}}
+         (c/text-content "hi" {:annotations {:audience nil :priority 0.5}}))))
 
 (deftest virtual-thread-detection-observes-compile-binding-test
   (let [available? (try

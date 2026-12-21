@@ -19,7 +19,7 @@
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]])
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (java.util.concurrent CompletableFuture)))
 
 (defprotocol LegacyExchange
@@ -47,6 +47,7 @@
   (^CompletableFuture sampling [this sampling-request] [this sampling-request opts]
     "Requests the client to perform LLM sampling/completion.
      Returns CompletableFuture with result, or nil if client doesn't support sampling.
+     Closes message InputStreams even when sampling is unsupported or options are invalid.
 
      Options: :timeout (default 300 seconds; nil disables), :progress-callback.
 
@@ -117,10 +118,6 @@
   [x]
   (satisfies? LegacyExchange x))
 
-(defn- when-client-capability [rpc-session cap-path f]
-  (when (era/has-capability? (::mcp/client-capabilities @rpc-session) cap-path)
-    (f)))
-
 (defn ^:no-doc create-req-session
   "Creates a legacy exchange object implementing `core/Request`, `core/SessionScoped` and
    `LegacyExchange` from a session atom.
@@ -166,17 +163,14 @@
       (list-roots [_ opts] (l.client/list-roots rpc-session sender opts))
       (sampling [this req] (sampling this req nil))
       (sampling [_ req opts]
-        (when (-> @rpc-session ::mcp/client-capabilities :sampling)
-          (l.client/do-sampling rpc-session sender req opts)))
+        (l.client/do-sampling rpc-session sender req opts))
       (elicitation [this message json-schema] (elicitation this message json-schema nil))
       (elicitation [_ message json-schema opts]
-        (when-client-capability rpc-session [:elicitation :form]
-                                #(l.client/do-elicitation rpc-session sender message json-schema opts)))
+        (l.client/do-elicitation rpc-session sender message json-schema opts))
       (elicitation-url [this message url elicitation-id]
         (elicitation-url this message url elicitation-id nil))
       (elicitation-url [_ message url elicitation-id opts]
-        (when-client-capability rpc-session [:elicitation :url]
-                                #(l.client/do-elicitation-url rpc-session sender message url elicitation-id opts)))
+        (l.client/do-elicitation-url rpc-session sender message url elicitation-id opts))
       (notify-elicitation-complete [_ elicitation-id]
         (rpc/send-notification rpc-session sender "notifications/elicitation/complete"
                                {:elicitationId elicitation-id})))))
@@ -200,21 +194,22 @@
     (create-req-session session nil nil)))
 
 (defn set-roots-changed-callback
-  "Sets (or unsets if nil) a callback that is called whenever a legacy client's
+  "Sets (or unsets if nil or false) a callback that is called whenever a legacy client's
    roots change.
 
    Parameters:
    - server: the shared server
-   - callback: function (fn [exchange] ...) to call on root changes, or nil to unset
+   - callback: function (fn [exchange] ...) to call on root changes, or nil or false to unset
 
    Returns the server."
   [server callback]
   (if callback
-    (do (log/info "Setting roots changed callback")
-        (swap! (runtime/definition-atom server) update :handlers assoc :roots-changed-callback callback)
-        (lazy/register! server callback))
+    (do (util/check-optional-fn! :roots-changed-callback callback)
+        (log/info "Setting roots changed callback")
+        (swap! (runtime/definition-atom server) update :handlers assoc :roots-changed-callback callback))
     (do (log/info "Unsetting roots changed callback")
         (swap! (runtime/definition-atom server) update :handlers dissoc :roots-changed-callback)))
+  (lazy/sync-registration! server [:handlers :roots-changed-callback])
   server)
 
 (def handle-changed-root

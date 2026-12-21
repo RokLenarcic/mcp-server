@@ -1,8 +1,10 @@
 (ns org.clojars.roklenarcic.mcp-server.server.cancel-test
   (:require [charred.api :as json]
             [clojure.test :refer [are deftest is testing]]
+            [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -95,6 +97,28 @@
                 :fut-outcome (.getNow fut ::pending)
                 :events @events}))))))
 
+(deftest cancellation-notification-logging-test
+  (let [tracker (cancel/make-tracker)
+        id "request\nid"
+        reason "client\nreason"
+        params {:requestId id :reason reason}
+        notify! (fn []
+                  (common/handle-request-cancelled
+                   nil {::mcp/cancel-request (cancel/cancel-callback tracker id)} params))]
+    (testing "unknown cancellations do not log"
+      (log-test/with-log
+        (is (= [nil []] [(notify!) (log-test/the-log)]))))
+    (testing "successful cancellations log a fixed message and preserve the reason"
+      (let [cancellation (cancel/track! tracker id)
+            fut (cancel/cancelled-future cancellation)]
+        (log-test/with-log
+          (is (= {:response nil
+                  :reason reason
+                  :logs [[:debug "Request cancelled"]]}
+                 {:response (notify!)
+                  :reason (.getNow fut ::pending)
+                  :logs (mapv (juxt :level :message) (log-test/the-log))})))))))
+
 (deftest integer-wire-id-test
   (testing "Cancellation matches integer values across JSON decoders"
     (are [id other]
@@ -115,6 +139,17 @@
       10000000000000000000N (biginteger 10000000000000000000N))))
 
 (deftest track-dispatch-lifecycle-and-arbitration-test
+  (testing "repeated finish claims preserve the outcome even after wire ID reuse"
+    (let [tracker (cancel/make-tracker)
+          finished (cancel/track! tracker 1)
+          won? (cancel/claim-finish! finished)
+          replacement (cancel/track! tracker 1)
+          still-won? (cancel/claim-finish! finished)
+          cancelled? (cancel/cancel-id! tracker 1)]
+      (is (= {:original [true true] :cancelled? true :replacement [false false]}
+             {:original [won? still-won?] :cancelled? cancelled?
+              :replacement [(cancel/claim-finish! replacement) (cancel/claim-finish! replacement)]}))))
+
   (testing "Tracked cleanup hooks run before the cancellation future completes"
     (let [^ConcurrentHashMap tracker (cancel/make-tracker)
           pending (CompletableFuture.)

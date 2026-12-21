@@ -9,6 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
@@ -35,25 +36,23 @@
 (defn- manual-mailbox
   ([] (manual-mailbox 16))
   ([buffer-size]
-   (let [offered (atom [])
-         written (atom [])
-         in-flight-cb (atom nil)
+   (let [written (atom [])
+         in-flight (atom nil)
+         take-write! #(first (reset-vals! in-flight nil))
          step! (fn []
-                 (when-let [cb (first (reset-vals! in-flight-cb nil))]
-                   (cb)
+                 (when-let [{:keys [succeed]} (take-write!)]
+                   (succeed)
                    true))
-         mb (mailbox/create {:write-async-fn (fn [item succeed _]
-                                               (swap! offered conj item)
-                                               (let [payload (if (fn? item) (item) item)]
-                                                 (if (some? payload)
-                                                   (do (swap! written conj payload)
-                                                       (reset! in-flight-cb succeed))
-                                                   (succeed))))
+         mb (mailbox/create {:write-async-fn (fn [payload succeed fail]
+                                               (if (some? payload)
+                                                 (do (swap! written conj payload)
+                                                     (reset! in-flight {:succeed succeed :fail fail}))
+                                                 (succeed)))
                              :buffer-size buffer-size})]
      {:mb mb
-      :offered offered
       :written written
       :step! step!
+      :fail! (fn [error] ((:fail (take-write!)) error))
       :drain-all! (fn [] (while (step!)))})))
 
 (defn- listen
@@ -70,17 +69,15 @@
     reg))
 
 (deftest failed-delivery-test
-  (doseq [fail [#(throw (ex-info "Disconnected" {}))]
-          fail-ack? [true false]]
-    (testing (str "failure during " (if fail-ack? "acknowledgement" "notification"))
+  (doseq [[stage fail-at] [[:acknowledgement 1] [:notification 2]]]
+    (testing (str "failure during " (name stage))
       (let [ctx (context)
             reg (:subscriptions ctx)
             calls (atom 0)
             done (listen ctx (fn [_]
-                               (if (or fail-ack? (> (swap! calls inc) 1))
-                                 (fail)
-                                 nil)))]
-        (when-not fail-ack? (subscriptions/notify-list-changed reg :tools))
+                               (when (= fail-at (swap! calls inc))
+                                 (throw (ex-info "Disconnected" {})))))]
+        (when (= stage :notification) (subscriptions/notify-list-changed reg :tools))
         (is (= {:result (c/internal-error "Failed to deliver subscription notification")
                 :listeners []}
                {:result (deref done 1000 ::timeout) :listeners (subscriptions/listeners reg)}))))))
@@ -428,6 +425,40 @@
             :alice-events (decode-methods ctx @alice-sent)
             :listeners (subscriptions/listeners (:subscriptions ctx))}))))
 
+(deftest invalid-subscription-hook-results-do-not-register-test
+  (let [attempt (fn [filter-uris on-subscribe]
+                  (let [provider (reify
+                                   resources/Resources
+                                   (read-resource [_ _ _] nil)
+                                   resources/ResourceSubscriptions
+                                   (supports-subscriptions? [_] true)
+                                   (filter-subscriptions [_ _ uris] (filter-uris uris)))
+                        ctx (context {:resources-provider provider :on-subscribe on-subscribe})
+                        sent (atom [])]
+                    (try
+                      [(modern-listen ctx {::mcp/request-id 1 ::mcp/send-to-client #(swap! sent conj %)}
+                                      {:resourceSubscriptions ["file:///public" "file:///private"]})
+                       @sent
+                       (server/subscription-listeners ctx)]
+                      (finally (server/stop-subscriptions ctx)))))
+        unexpected-admission (fn [_ _] (throw (AssertionError. "Admission should not run after provider rejection")))
+        public-only (constantly ["file:///public"])
+        provider-error "filter-subscriptions must return a sequential subset of the requested URI strings or a JSONRPCError"
+        admission-type-error ":on-subscribe must return a map or a JSONRPCError"
+        admission-uri-error ":on-subscribe must return a sequential subset of the accepted resource URI strings"]
+    (are [filter-uris on-subscribe message]
+         (= [(c/internal-error message) [] []] (attempt filter-uris on-subscribe))
+      (constantly nil) unexpected-admission provider-error
+      (constantly #{"file:///public"}) unexpected-admission provider-error
+      (constantly [42]) unexpected-admission provider-error
+      (constantly ["file:///unrequested"]) unexpected-admission provider-error
+      public-only (constantly nil) admission-type-error
+      public-only (constantly false) admission-type-error
+      public-only (constantly {:resourceSubscriptions #{"file:///public"}}) admission-uri-error
+      public-only (constantly {:resourceSubscriptions ["file:///private"]}) admission-uri-error
+      public-only (fn [_ accepted] (assoc accepted "toolsListChanged" true))
+      ":on-subscribe must return a subset of the accepted notifications")))
+
 (deftest delivery-time-eligibility-and-revocation-actions-test
   (let [decisions (atom {:alice :allow :bob :skip :carol :unsubscribe :dave :close})
         {:keys [ctx]} (resource-context
@@ -561,6 +592,19 @@
       "tools"
       nil)))
 
+(deftest subscription-api-validation-test
+  (let [ctx (context)]
+    (doseq [uri [nil " " 1]]
+      (are [call] (thrown? clojure.lang.ExceptionInfo call)
+        (server/notify-resource-changed ctx uri)
+        (server/unsubscribe-resource ctx identity uri)))
+    (are [call field] (thrown-with-msg? clojure.lang.ExceptionInfo field call)
+      (server/notify-resource-changed ctx "file:///a" {:metadata {}}) #":metadata"
+      (server/notify-list-changed ctx :tools {:fan-out-executor nil}) #":fan-out-executor"
+      (server/notify-list-changed ctx :tools {:fanout-executor false}) #":fanout-executor"
+      (server/close-subscriptions ctx identity {:drop-pending false}) #":drop-pending"
+      (server/close-subscriptions ctx identity {:drop-pending? "false"}) #":drop-pending\?")))
+
 (deftest fanout-executor-test
   (let [fanout-exec (Executors/newSingleThreadExecutor)]
     (try
@@ -592,7 +636,7 @@
 
 (deftest multiplexed-outbound-mailbox-test
   (let [{:keys [ctx reg]} (resource-context)
-        {:keys [mb written drain-all!]} (manual-mailbox 16)
+        {:keys [mb written drain-all!]} (manual-mailbox)
         open (fn [id cancel]
                (subscriptions/listen ctx {::mcp/request-id id
                                           ::mcp/outbound-mailbox mb
@@ -793,7 +837,7 @@
             :after-stop (server/subscription-listeners ctx)
             :no-reg (server/subscription-listeners (atom {}))}))))
 
-(deftest unsubscribe-before-queued-fanout-test
+(deftest unsubscribe-only-affects-future-matches-test
   (let [queued (atom [])
         opts {:fanout-executor (reify Executor (execute [_ task] (swap! queued conj task)))}
         {:keys [ctx]} (resource-context
@@ -806,27 +850,31 @@
       (server/notify-resource-changed ctx "file:///a" opts)
       (server/notify-list-changed ctx :tools opts)
       (server/notify-resource-changed ctx "file:///b" opts)
-      ;; Revoke both matches while the executor still holds the original listener.
+      ;; The executor holds the original matches. Only new publications miss.
       (server/unsubscribe-resource ctx (constantly true) "file:///a")
       (server/notify-list-changed ctx :tools {:meta {:revoke? true}})
+      (server/notify-resource-changed ctx "file:///a" opts)
+      (server/notify-list-changed ctx :tools opts)
       (doseq [^Runnable task @queued] (.run task))
       (is (= {:queued 3
               :accepted [{"resourceSubscriptions" ["file:///b"]}]
               :events [{:method "notifications/subscriptions/acknowledged" :notifications notifications}
+                       {:method "notifications/resources/updated" :uri "file:///a"}
+                       {:method "notifications/tools/list_changed"}
                        {:method "notifications/resources/updated" :uri "file:///b"}]}
              {:queued (count @queued)
               :accepted (mapv :accepted (server/subscription-listeners ctx))
               :events (decode-methods ctx @sent)}))
       (finally (server/stop-subscriptions ctx)))))
 
-(deftest unsubscribe-evicts-queued-pending-events-test
+(deftest unsubscribe-preserves-pending-events-test
   (let [{:keys [ctx]} (resource-context)
-        {:keys [mb written drain-all!]} (manual-mailbox 16)
-        done (subscriptions/listen ctx {::mcp/request-id "evict"
+        {:keys [mb written drain-all!]} (manual-mailbox)
+        done (subscriptions/listen ctx {::mcp/request-id "pending"
                                         ::mcp/outbound-mailbox mb}
                                    {:notifications {:toolsListChanged true
                                                     :resourceSubscriptions ["file:///secret" "file:///public"]}})]
-    ;; Ack is held in flight; queue events then revoke before they are pulled.
+    ;; An in-flight ack delays writes but does not change subscription semantics.
     (server/notify-resource-changed ctx "file:///secret")
     (server/notify-resource-changed ctx "file:///public")
     (server/unsubscribe-resource ctx (constantly true) "file:///secret")
@@ -836,13 +884,14 @@
     (let [accepted (mapv :accepted (server/subscription-listeners ctx))]
       (drain-all!)
       (server/stop-subscriptions ctx)
-      (is (= {:done {:_meta {era/meta-subscription-id "evict"}}
+      (is (= {:done {:_meta {era/meta-subscription-id "pending"}}
               :accepted [{"resourceSubscriptions" ["file:///public"]}]
               :events [{:method "notifications/subscriptions/acknowledged"
                         :notifications {:toolsListChanged true
                                         :resourceSubscriptions ["file:///secret" "file:///public"]}}
-                       {:method "notifications/resources/updated"
-                        :uri "file:///public"}]}
+                       {:method "notifications/resources/updated" :uri "file:///secret"}
+                       {:method "notifications/resources/updated" :uri "file:///public"}
+                       {:method "notifications/tools/list_changed"}]}
              {:done (deref done 1000 ::timeout)
               :accepted accepted
               :events (decode-methods ctx @written)})))))
@@ -975,32 +1024,137 @@
             :remaining-after-close-all {:entries (.size ^ConcurrentHashMap (:entries reg))
                                         :by-uri (.size ^ConcurrentHashMap (:by-uri reg))}}))))
 
-(deftest pull-fn-reused-across-notifications-and-reschedules-test
+(deftest pull-ticket-reused-across-notifications-and-reschedules-test
   (let [{:keys [ctx reg]} (resource-context)
-        {:keys [mb offered written drain-all!]} (manual-mailbox 16)
-        done (subscriptions/listen ctx {::mcp/request-id "reuse"
-                                        ::mcp/outbound-mailbox mb}
-                                   {:notifications {:toolsListChanged true
-                                                    :resourceSubscriptions ["file:///a" "file:///b"]}})
-        pull-fn (:pull-fn (first (subscriptions/listeners reg)))]
-    ;; Queue multiple distinct events while ack is in flight so :batch? false self-reschedules.
-    (subscriptions/notify-resource-updated reg "file:///a")
-    (subscriptions/notify-resource-updated reg "file:///b")
-    (subscriptions/notify-list-changed reg :tools)
-    (drain-all!)
-    ;; Trigger another notification after going idle.
-    (subscriptions/notify-resource-updated reg "file:///a")
-    (drain-all!)
-    (subscriptions/close-all reg)
+        {:keys [mb written drain-all!]} (manual-mailbox)
+        offered (atom [])
+        orig-offer! mailbox/offer!
+        done (with-redefs [mailbox/offer! (fn [m item]
+                                            (swap! offered conj item)
+                                            (orig-offer! m item))]
+               (let [done (subscriptions/listen ctx {::mcp/request-id "reuse"
+                                                     ::mcp/outbound-mailbox mb}
+                                                {:notifications {:toolsListChanged true
+                                                                 :resourceSubscriptions ["file:///a" "file:///b"]}})
+                     ticket (:pull-ticket (first (subscriptions/listeners reg)))]
+                 ;; Queue multiple distinct events while ack is in flight so :batch? false self-reschedules.
+                 (subscriptions/notify-resource-updated reg "file:///a")
+                 (subscriptions/notify-resource-updated reg "file:///b")
+                 (subscriptions/notify-list-changed reg :tools)
+                 (drain-all!)
+                 ;; Trigger another notification after going idle.
+                 (subscriptions/notify-resource-updated reg "file:///a")
+                 (drain-all!)
+                 (subscriptions/close-all reg)
+                 {:done done :ticket ticket}))]
     (is (= {:done {:_meta {era/meta-subscription-id "reuse"}}
             :ticket-count 5
-            :all-identical-pull-fn? true
+            :all-identical-ticket? true
             :methods ["notifications/subscriptions/acknowledged"
                       "notifications/resources/updated"
                       "notifications/resources/updated"
                       "notifications/tools/list_changed"
                       "notifications/resources/updated"]}
-           {:done (deref done 1000 ::timeout)
+           {:done (deref (:done done) 1000 ::timeout)
             :ticket-count (count @offered)
-            :all-identical-pull-fn? (every? #(identical? pull-fn %) @offered)
+            :all-identical-ticket? (every? #(identical? (:ticket done) %) @offered)
             :methods (mapv :method (decode-methods ctx @written))}))))
+
+(deftest shared-mailbox-draining-completes-done-after-final-write-test
+  (testing "async shared mailbox completes done only after the final drained payload succeeds"
+    (let [{:keys [ctx reg]} (resource-context)
+          events (atom [])
+          {:keys [mb written step!]} (manual-mailbox 1)
+          done (subscriptions/listen ctx {::mcp/request-id "drain-order"
+                                          ::mcp/outbound-mailbox mb}
+                                     {:notifications {:toolsListChanged true}})]
+      (.thenAccept ^CompletableFuture done
+                   (fn [res]
+                     (swap! events conj [:done res (count @written)])
+                     ;; Re-entrant offer on completion (e.g. final RPC response) must not overflow.
+                     (swap! events conj [:final-offer (mailbox/offer! mb "{\"final\":true}")])
+                     nil))
+      ;; Ack is now in flight on the async mailbox.
+      (subscriptions/notify-list-changed reg :tools)
+      (subscriptions/close-listener! reg (first (subscriptions/listeners reg)) {:drop-pending? false})
+      ;; Complete ack -> pulls final notification into the async writer, but write has not finished yet.
+      (step!)
+      (let [mid-write {:done-mid-write? (.isDone ^CompletableFuture done)
+                       :written-mid-write (count @written)
+                       :events-mid-write @events}]
+        ;; Finish the final notification write -> now done completes and final RPC response is queued.
+        (step!)
+        ;; Drain the final RPC response.
+        (step!)
+        (is (= {:mid-write {:done-mid-write? false :written-mid-write 2 :events-mid-write []}
+                :done {:_meta {era/meta-subscription-id "drain-order"}}
+                :events [[:done {:_meta {era/meta-subscription-id "drain-order"}} 2]
+                         [:final-offer :ok]]
+                :written-count 3
+                :last-written "{\"final\":true}"}
+               {:mid-write mid-write
+                :done (deref done 1000 ::timeout)
+                :events @events
+                :written-count (count @written)
+                :last-written (last @written)})))))
+
+  ;; Without transport cancellation a failed final write must leave done pending.
+  (doseq [final-write [:ack :notification]]
+    (testing (str "graceful close with a failed " (name final-write))
+      (let [{:keys [ctx reg]} (resource-context)
+            {:keys [mb step! fail!]} (manual-mailbox 2)
+            ^CompletableFuture done (subscriptions/listen ctx {::mcp/request-id "drain-fail"
+                                                               ::mcp/outbound-mailbox mb}
+                                                          {:notifications {:toolsListChanged true}})]
+        (when (= final-write :notification) (subscriptions/notify-list-changed reg :tools))
+        (subscriptions/close-listener! reg (first (subscriptions/listeners reg)) {:drop-pending? false})
+        (when (= final-write :notification) (step!))
+        (is (not (.isDone done)))
+        (fail! (IOException. "Disconnected"))
+        (is (= {:done? false :mailbox-open? false}
+               {:done? (.isDone done) :mailbox-open? (mailbox/open? mb)})))))
+
+  (testing "graceful close initiated after pull while final write is in flight waits for write acknowledgement"
+    (let [{:keys [ctx reg]} (resource-context)
+          {:keys [mb written step!]} (manual-mailbox 2)
+          done (subscriptions/listen ctx {::mcp/request-id "close-mid-write"
+                                          ::mcp/outbound-mailbox mb}
+                                     {:notifications {:toolsListChanged true}})]
+      ;; The initial ack is already pulled into the async writer and pending is now empty.
+      (subscriptions/close-listener! reg (first (subscriptions/listeners reg)) {:drop-pending? false})
+      (let [done-while-in-flight? (.isDone ^CompletableFuture done)]
+        (step!)
+        (is (= {:done-while-in-flight? false
+                :written-count 1
+                :done {:_meta {era/meta-subscription-id "close-mid-write"}}}
+               {:done-while-in-flight? done-while-in-flight?
+                :written-count (count @written)
+                :done (deref done 1000 ::timeout)})))))
+
+  (testing "graceful close drains a matched update even when unsubscribe overlaps close"
+    (let [{:keys [ctx reg]} (resource-context)
+          {:keys [mb written step!]} (manual-mailbox 4)
+          done (subscriptions/listen ctx {::mcp/request-id "unsubscribe-drain"
+                                          ::mcp/outbound-mailbox mb}
+                                     {:notifications {:resourceSubscriptions ["file:///secret"]}})]
+      ;; Drain initial ack so the listener is idle.
+      (step!)
+      ;; Start draining between the unsubscribe lookup and removal, before the pull.
+      (mailbox/offer! mb "{\"rpc\":\"blocker\"}")
+      (subscriptions/notify-resource-updated reg "file:///secret")
+      (server/unsubscribe-resource ctx (fn [_]
+                                         (server/close-subscriptions ctx (constantly true) {:drop-pending? false})
+                                         true)
+                                   "file:///secret")
+      (let [done-before-pull? (.isDone ^CompletableFuture done)]
+        (step!)
+        (let [done-before-write? (.isDone ^CompletableFuture done)]
+          (step!)
+          (is (= {:done-before-pull? false
+                  :done-before-write? false
+                  :updates [{:method "notifications/resources/updated" :uri "file:///secret"}]
+                  :done {:_meta {era/meta-subscription-id "unsubscribe-drain"}}}
+                 {:done-before-pull? done-before-pull?
+                  :done-before-write? done-before-write?
+                  :updates (decode-methods ctx (drop 2 @written))
+                  :done (deref done 1000 ::timeout)})))))))

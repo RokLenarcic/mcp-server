@@ -88,9 +88,15 @@ Returning `input-required` to a legacy client produces an internal error.
 
 ## Control Flow & Boundaries
 
-Suspensions work inside `let`, `do`, `if`, `case`, `loop`/`recur`, function
-arguments, collection literals, and macros that expand to them (`when`, `cond`,
-threading macros, etc.).
+Suspensions work inside `let`, `letfn` bodies, `do`, `if`, `case`, `loop`/`recur`,
+function arguments, collection literals, and macros that expand to them (`when`,
+`cond`, threading macros, etc.).
+
+On retry, MRTR rebuilds the `letfn` helpers the step uses, including mutually
+recursive helpers. The provider only needs to store their closed-over values.
+If a helper needs the retry's request, pass it as an argument after `=>`;
+closing over it would save the original request. A function copied into a
+`let` binding or stored in a collection is still an ordinary closure capture.
 
 Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 
@@ -110,6 +116,16 @@ Like `core.async/go`, the transformation is lexical to the `mrtr/defn` body:
 
 - **Function `recur`:** `recur` to the function works before the first
   suspension, but not after one; use `loop`/`recur` for resumable loops.
+
+With `tools.analyzer.jvm` 1.3.4, Clojure 1.12 qualified Java method and constructor
+values such as `String/.length`, `Integer/parseInt`, and `String/new` fail to
+compile inside `mrtr/defn` when passed as functions. Wrap the call in an
+ordinary function instead:
+
+```clojure
+(mrtr/defn string-lengths [_ strings]
+  (mapv (fn [^String s] (.length s)) strings))
+```
 
 ### Delegating to another function
 
@@ -155,9 +171,11 @@ in-memory store behind a random 256-bit token (15-minute TTL, ~10,000 entries).
 Arbitrary Clojure/JVM values and closures can be captured with `=>`.
 
 Expired entries are evicted lazily on lookup and during periodic automatic
-sweeps on writes (`:cleanup-interval-ms`, default 1000 ms). No background thread
-is started; pass your own `memory-store` via `request-state/kv-provider` when
-you want to configure capacity/TTL or call `request-state/cleanup!` explicitly:
+sweeps on writes (`:cleanup-interval-ms`, default 1000 ms). Expired entries count
+toward capacity until removed, so a full store can reject writes while automatic
+cleanup is throttled. No background thread is started; pass your own
+`memory-store` via `request-state/kv-provider` when you want to configure
+capacity/TTL or call `request-state/cleanup!` explicitly:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.request-state :as rs])
@@ -188,8 +206,34 @@ capture. MRTR passes captures directly to the provider. For example, the EDN
 serializer realizes `(map f xs)` at suspension and reads it back as a list,
 while the default memory store keeps the original lazy sequence.
 
-Use a JSON `Serializer` as `:serializer` or one of the built-in non-JSON
-`serialization/Serializer` adapters (rejected as wire `:serde` by `server/create-server`):
+When `=>` suspends inside `doseq` over a vector, the continuation can capture
+an internal `clojure.lang.ArrayChunk`. The EDN and fast-EDN serializers cannot
+read it back, so the retry fails with `Invalid request state`. Use an explicit
+`loop` over `(seq items)` with `(next xs)` so the remaining items and accumulated
+answers can round-trip as ordinary EDN data:
+
+```clojure
+(mrtr/defn review-items [_ {:keys [items schema]}]
+  (loop [xs (seq items) answers []]
+    (if (seq xs)
+      (let [item (first xs)
+            {:keys [answer]}
+            (mrtr/=> {:answer (core/elicitation-input (str "Review " (pr-str item)) schema)})]
+        (recur (next xs) (conj answers answer)))
+      answers)))
+```
+
+Use JSON as the state provider's `:serializer` only if you know every captured
+local, intermediate value, and `:additional-binding` will round-trip as intended.
+With all built-in JSON adapters, captured keyword values resume as strings:
+if `status` was `:open` before `=>`, `(= status :open)` is false after resuming.
+Symbols also become strings and sets become arrays. With `json.clj-data`
+(including `json.babashka` backed by data.json), `:order/open` and `:ticket/open`
+both become `"open"`. Use distinct strings for identities in JSON bindings.
+
+The server's wire `:serde` is independent of the state provider's `:serializer`.
+To preserve Clojure keywords across suspensions, use the default memory store
+or one of these state serializers:
 
 - `org.clojars.roklenarcic.mcp-server.serialization.edn/serde` (no extra dependency)
 - `org.clojars.roklenarcic.mcp-server.serialization.fast-edn/serde` (`io.github.tonsky/fast-edn`)
@@ -197,10 +241,14 @@ Use a JSON `Serializer` as `:serializer` or one of the built-in non-JSON
 
 > [!NOTE]
 > The EDN adapters round-trip EDN data (not arbitrary JVM objects) and do not
-> preserve metadata. Only thaw trusted or authenticated Nippy data: base64url
-> is not authentication, and a permissive `:serializable-allowlist` in
-> `thaw-opts` is unsafe. Passing Clojure `nil` directly to any built-in
-> deserializer throws `EOFException`; serialize `nil` first to round-trip it.
+> preserve metadata. `serialization.nippy/serde` applies `:serializable-allowlist`
+> from `thaw-opts` (or `taoensso.nippy/*thaw-serializable-allowlist*` by default)
+> to both freezing and thawing; allowlisted Java `Serializable` objects that
+> contain disallowed nested classes can still thaw as `{:nippy/unthawable ...}`
+> maps. Only thaw trusted or authenticated Nippy data: base64url is not
+> authentication, and a permissive `:serializable-allowlist` in `thaw-opts` is
+> unsafe. Passing Clojure `nil` directly to any built-in deserializer throws
+> `EOFException`; serialize `nil` first to round-trip it.
 
 For a single process where restarting may reset in-flight flows, start with
 `:auto` instead of managing key material:
@@ -236,8 +284,7 @@ them. `rs/aes-key` accepts 16 or 32 bytes (or `:auto` for a random AES-128 key),
 for a random 256-bit key), and `rs/ed25519-provider` accepts `:auto`, a
 `java.security.KeyPair` (e.g. from `rs/ed25519-key-pair`), or a key-ring map.
 `rs/generate-aes-key` defaults to 128 bits; use `(rs/generate-aes-key 256)` to
-opt in to AES-256. EDN and Nippy preserve more Clojure types than JSON (which
-is lossy for keywords, symbols, sets, etc.).
+opt in to AES-256.
 
 Token-size, expiry, and replay behavior:
 
@@ -414,9 +461,15 @@ testing notes.
   Primitive parameter hints are supported; return type hints are rejected
   because a suspending call returns an `input-required` value.
 - Continuation steps register at namespace load time (including AOT loading), so
-  another JVM can resume a token without having executed the initial call. Step
-  IDs hash the macroexpanded step body (up to local renaming), capture layout,
-  and type hints.
+  another JVM can resume a token without having executed the initial call.
+- All step IDs in one `mrtr/defn` share a digest of the macroexpanded step
+  bodies, capture layouts, type hints, and references between steps. The
+  digest distinguishes lists from vectors and preserves the evaluation order
+  of expressions in map and set literals after macroexpansion. Changing
+  any step, even one the caller has already passed, invalidates outstanding
+  tokens for the whole definition across all arities. Renaming locals or
+  editing code before the first suspension preserves tokens as long as the
+  generated steps stay the same.
 
 ### Captures & Edge Cases
 

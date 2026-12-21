@@ -3,6 +3,7 @@
    mrtr/handler round by round, as a client would, with several state providers."
   (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.analyzer.ast :as ast]
+            [clojure.walk :as walk]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as handler]
@@ -14,6 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.request-state :as state]
             [org.clojars.roklenarcic.mcp-server.request-state-test :refer [flip-char]]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
+            [org.clojars.roklenarcic.mcp-server.serialization.fast-edn :as fast-edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server-modern-test :as stream-test]
@@ -151,6 +153,9 @@
 (mrtr/defn portable-higher-order [_ _]
   (mapv inc (:xs (mrtr/=> {:xs (input)}))))
 
+(mrtr/defn portable-class-receiver [_ _]
+  (.isInstance String (:x (mrtr/=> {:x (input)}))))
+
 (mrtr/defn portable-order [_ _]
   (str (event! "before-") (:x (mrtr/=> {:x (input)})) (event! "-after")))
 
@@ -195,6 +200,8 @@
            {:rounds [#{:x}] :result "answer: yes"})
     (check providers portable-higher-order nil [{:xs [1 2 3]}]
            {:rounds [#{:xs}] :result [2 3 4]})
+    (check (assoc providers :fast-edn #(state/hmac-provider hmac-key {:serializer (fast-edn/serde)}))
+           portable-class-receiver nil [{:x "yes"}] {:rounds [#{:x}] :result true})
     (check providers portable-loop 2 [{:x 3} {:x 4}]
            {:rounds [#{:x} #{:x}] :result "answers: [3 4]"})
     (check providers portable-join true [{:x "yes"}]
@@ -987,6 +994,10 @@
       '(mrtr/defn bad [_] ^{:m 1} (fn [] (mrtr/=> {:a (input)})))
       '(mrtr/defn bad [_] ^{:m 1} (reify Object (toString [_] (str (mrtr/=> {:a (input)})))))
       '(mrtr/defn bad [_ lock] (monitor-enter lock) (mrtr/=> {:a (input)}) (monitor-exit lock))
+      '(mrtr/defn bad [_ lock] (when true (monitor-enter lock)) (mrtr/=> {}) (when true (monitor-exit lock)))
+      '(mrtr/defn bad [_ lock] (mrtr/=> {}) (when true (monitor-exit lock)))
+      '(mrtr/defn bad [_ lock] (locking events (monitor-enter lock)) (mrtr/=> {}))
+      '(mrtr/defn bad [_ lock] (do (monitor-enter lock) (try :ok (finally (monitor-exit events)))) (mrtr/=> {}))
       '(mrtr/defn bad [_ lock] (mrtr/=> {:a (input)}) (monitor-exit lock))
       '(mrtr/defn bad [_] (monitor-enter (mrtr/=> {:a (input)})))
       '(mrtr/defn bad [_] (monitor-exit (mrtr/=> {:a (input)})))
@@ -1010,7 +1021,7 @@
       '(mrtr/defn bad {:custom (mrtr/=> {:a (input)})} [_] :ok)
       '(mrtr/defn bad ([_] :ok) {:custom (mrtr/=> {:a (input)})}))))
 
-(deftest failed-definition-preserves-namespace-test
+(deftest definition-expansion-preserves-namespace-test
   (let [test-ns (create-ns (gensym "mrtr-compile-test-"))]
     (try
       (binding [*ns* test-ns *err* (StringWriter.)]
@@ -1021,16 +1032,21 @@
               mappings #(select-keys (ns-map test-ns) names)
               before (mappings)
               metadata #(mapv (comp meta (mappings)) '[existing declared])
-              before-meta (metadata)]
+              expected [before (metadata) :original]]
           (doseq [name names]
             (testing (str name)
+              (macroexpand-1 `(mrtr/defn ~(with-meta name {:doc "Replacement doc"}) [_#] :ok))
               (is (thrown? Compiler$CompilerException
                            (macroexpand-1 `(mrtr/defn ~(with-meta name {:doc "Replacement doc"})
                                              [r# n#] (mrtr/=> {}) (recur r# (dec n#))))))))
-          (is (= [before before-meta :original]
-                 [(mappings) (metadata) ((get (mappings) 'existing))])))
-        (let [f (eval `(mrtr/defn ~'fresh [r# n#] (if (pos? n#) (~'fresh r# (dec n#)) :done)))]
-          (is (= :done (f (request) 2)))))
+          (is (= expected [(mappings) (metadata) ((get (mappings) 'existing))])))
+        (let [expanded (macroexpand-1 `(mrtr/defn ~'fresh [r# n#]
+                                         (if (pos? n#)
+                                           (do (mrtr/=> {}) (~'fresh r# (dec n#)))
+                                           :done)))]
+          (is (= [nil {:rounds [#{} #{}] :result :done}]
+                 [(ns-resolve test-ns 'fresh)
+                  (drive (mrtr/handler (eval expanded)) 2 [{} {}])]))))
       (finally (remove-ns (ns-name test-ns))))))
 
 (mrtr/defn supported-boundaries [_ x]
@@ -1396,6 +1412,20 @@
                      (mapv deref))]
     (is (= (mapv (fn [i] (mapv #(vector i %) (range 3))) (range 50)) results))))
 
+(deftest continuation-capture-count-test
+  (let [p (kv-provider)
+        wrapped (mrtr/handler collect {:provider p})
+        binding {:operation default-operation :additional nil}
+        token (:request-state (wrapped (request) 1))
+        {:keys [captures] :as descriptor} (state/recall-state p binding token)
+        resume (fn [xs]
+                 (let [token (state/emit-state p binding (assoc descriptor :captures xs))]
+                   (wrapped (request token {:x :answer}) nil)))]
+    (are [xs expected] (= expected (resume xs))
+      (pop captures) invalid-state-error
+      (conj captures :extra) invalid-state-error
+      (apply list captures) [:answer])))
+
 (deftest invalid-tokens-test
   (let [p (edn-provider)
         wrapped (mrtr/handler collect {:provider p})
@@ -1550,6 +1580,36 @@
                               [(.toString x) (.length s) (.toString env-u) (.length env-cs)])))]]
          (eval-in-ns source)))))
 
+(defmacro ordered-events [a b]
+  (array-map a `(event! ~a) b `(event! ~b)))
+
+(deftest continuation-map-order-test
+  (let [define! (fn [a b]
+                  (eval-in-ns `(mrtr/defn ~'ordered-flow [~'_ ~'_]
+                                 (mrtr/=> {})
+                                 (ordered-events ~a ~b))))
+        resume (fn [a b]
+                 (reset! events [])
+                 (let [r (reload-and-resume 'ordered-flow #(define! :a :b) #(define! a b) nil [{}])]
+                   [(:result r) @events]))]
+    (is (= [[{:a :a :b :b} [:a :b]]
+            [invalid-state-error []]]
+           [(resume :a :b) (resume :b :a)]))))
+
+(deftest continuation-form-identity-test
+  (let [define! #(eval-in-ns `(mrtr/defn ~'form-identity [~'_ ~'x] (mrtr/=> {}) ~%))]
+    (are [before after]
+         (= invalid-state-error
+            (:result (reload-and-resume 'form-identity #(define! before) #(define! after) "abc" [{}])))
+      '(identity x) '[identity x]
+      ''(a b) ''[a b]
+      '{:k (identity x)} '[:k (identity x)]
+      '#{(identity x)} '[(identity x)]
+      '^{:key (identity x)} {:k (identity x)} '^{:key (identity x)} [:k (identity x)]
+      1 1N
+      '(String/valueOf ^Object (identity (char-array x)))
+      '(String/valueOf ^chars (identity (char-array x))))))
+
 (deftest continuation-printer-bindings-test
   (let [source "(mrtr/defn printer-stable [_ xs]
                   (let [ys (mapv #(+ % 1) xs)]
@@ -1604,6 +1664,28 @@
     (is (= {:shared-ids #{} :old-token invalid-state-error}
            {:shared-ids (set (filter ids (analysis/registered-ids owner)))
             :old-token (wrapped (request token {}) nil)}))))
+
+(deftest continuation-graph-reload-test
+  (let [resume (fn [body answers]
+                 (let [define! #(eval-in-ns `(mrtr/defn ~'graph-reload [~'_ ~'flag] ~%))
+                       _ (define! body)
+                       handler (mrtr/handler @(ns-resolve test-ns 'graph-reload) {:provider (edn-provider)})
+                       pending (resume-rounds handler (handler (request) true) answers)]
+                   (define! (walk/postwalk-replace {:old :new} body))
+                   (reset! events [])
+                   [(resume-rounds (edn-resumer) pending [{}]) @events]))]
+    (testing "a changed step invalidates the token before resumed side effects"
+      (are [body answers] (= [invalid-state-error []] (resume body answers))
+        '(let [v (if flag (do (mrtr/=> {}) (event! :resumed)) :skip)]
+           [:old v]) []
+        '(loop [i 0]
+           (if (zero? i)
+             (do (mrtr/=> {}) (event! :resumed) (recur (inc i)))
+             :old)) []
+        '(do (mrtr/=> {}) (event! :old) (mrtr/=> {}) (event! :resumed)) [{}]))
+    (testing "changes outside the continuation graph leave tokens valid"
+      (is (= [:resumed [:resumed]]
+             (resume '(do (event! :old) (mrtr/=> {}) (event! :resumed)) []))))))
 
 (deftest reload-test
   (let [source "(mrtr/defn reloadable [_ xs]
@@ -1724,8 +1806,55 @@
 (mrtr/defn shadowing-let [_ x]
   [x (let [x (:a (mrtr/=> {:a (input)}))] x) x])
 
+(mrtr/defn shadowing-global [_ _]
+  (identity (let [identity (:a (mrtr/=> {:a (input)}))] identity)))
+
+(defmacro read-outer-x [] 'x)
+
+(mrtr/defn shadowing-macro [_ x]
+  [(let [x :inner] (mrtr/=> {}) x) (identity (read-outer-x))])
+
+(mrtr/defn shadowing-deferred-fn [_ x]
+  ((fn [v] [v (read-outer-x)]) (letfn [(x [] :inner)] (mrtr/=> {}) (x))))
+
 (mrtr/defn letfn-body [_ x]
   (str (letfn [(g [v] (str "g" v x))] (g (:a (mrtr/=> {:a (input)})))) "!"))
+
+(mrtr/defn letfn-rounds [req prefix]
+  (letfn [(left [n] (if (zero? n) (str prefix "L") (right (dec n))))
+          (right [n] (if (zero? n) (str prefix "R") (left (dec n))))
+          (unused [] req)]
+    (let [prefix "inner"
+          right "shadow"
+          a (left (:a (mrtr/=> {:a (input)})))
+          b (if (= a "xL") (:b (mrtr/=> {:b (input)})) 0)]
+      [prefix right a (left b)])))
+
+(mrtr/defn letfn-loop [_ x]
+  (letfn [(add [n] (+ x n))]
+    (loop [acc []]
+      (if (< (count acc) 2)
+        (recur (conj acc (add (:n (mrtr/=> {:n (input)})))))
+        (add (reduce + acc))))))
+
+(deftest portable-letfn-test
+  (let [providers (assoc portable :json json-provider)]
+    (check providers letfn-body "x" [{:a 1}] {:rounds [#{:a}] :result "g1x!"})
+    (testing "mutual recursion, shadowed locals and a join; the unused request stays out of state"
+      (check providers letfn-rounds "x" [{:a 2} {:b 3}]
+             {:rounds [#{:a} #{:b}] :result ["inner" "shadow" "xL" "xR"]}))
+    (testing "the loop step and its suspension both use the helper"
+      (check providers letfn-loop 10 [{:n 1} {:n 2}] {:rounds [#{:n} #{:n}] :result 33})))
+  (testing "helper definitions participate in step identity up to local renaming"
+    (let [define! #(eval-in-ns '(mrtr/defn reload-helper [_ x]
+                                  (letfn [(f [v] (+ v x))] (f (:a (mrtr/=> {:a (input)}))))))
+          resume #(select-keys (reload-and-resume 'reload-helper define! % 2 [{:a 3}])
+                               [:same-ids? :result])]
+      (is (= [{:same-ids? true :result 5} {:same-ids? false :result invalid-state-error}]
+             [(resume #(eval-in-ns '(mrtr/defn reload-helper [_ y]
+                                      (letfn [(g [n] (+ n y))] (g (:a (mrtr/=> {:a (input)})))))))
+              (resume #(eval-in-ns '(mrtr/defn reload-helper [_ x]
+                                      (letfn [(f [v] (- v x))] (f (:a (mrtr/=> {:a (input)})))))))])))))
 
 (mrtr/defn shadow-let-in-meta [_ _]
   (let [x :outer]
@@ -1749,15 +1878,18 @@
 (deftest let-scopes-test
   (check inline-let "z" [{:a "y"}] {:rounds [#{:a}] :result ["a" "y" "z"]})
   (check shadowing-let "o" [{:a "i"}] {:rounds [#{:a}] :result ["o" "i" "o"]})
-  (check {:kv kv-provider} letfn-body "x" [{:a 1}] {:rounds [#{:a}] :result "g1x!"})
+  (check shadowing-global nil [{:a "i"}] {:rounds [#{:a}] :result "i"})
+  (testing "a macro can reference an outer local without naming it in the source"
+    (doseq [f [shadowing-macro shadowing-deferred-fn]]
+      (check f :outer [{}] {:rounds [#{}] :result [:inner :outer]})))
   (check shadow-let-in-meta nil [{:a 1}]
          {:rounds [#{:a}] :result [:inner {:k :outer} {:deep :outer}]})
-  (check {:kv kv-provider} shadow-letfn-in-meta nil [{:a 1}]
+  (check shadow-letfn-in-meta nil [{:a 1}]
          {:rounds [#{:a}] :result [:inner {:k :outer} {:k :outer} :ok]})
   (testing "a non-tail let joins only when its bindings shadow the rest"
-    (is (= [1 2]
+    (is (= [1 2 1]
            (mapv #(count (analysis/registered-ids (owner-id %)))
-                 ['inline-let 'shadowing-let])))))
+                 ['inline-let 'shadowing-let 'shadowing-global])))))
 
 ;; --- request parameter ------------------------------------------------------------------
 
@@ -1785,10 +1917,19 @@
   [(let [request value] (mrtr/=> {}) request)
    (:round (c/transport-meta request))])
 
+(mrtr/defn letfn-request [req _]
+  (letfn [(original [] (:round (c/transport-meta req)))]
+    (mrtr/=> {})
+    [(original) (:round (c/transport-meta req))]))
+
 (defn- round-request [token responses round]
   (request token responses {::mcp/operation default-operation :round round}))
 
 (deftest request-parameter-test
+  (testing "a reconstructed letfn still closes over the original request"
+    (let [h (mrtr/handler letfn-request {:provider (kv-provider)})
+          r (h (round-request nil nil 1) nil)]
+      (is (= [1 2] (h (round-request (:request-state r) {} 2) nil)))))
   (testing "a renamed request resumes the same step, but a saved local does not"
     (let [define! (fn [source]
                     (eval-in-ns source)
@@ -1835,15 +1976,17 @@
     secret))
 
 (deftest unwrapped-handler-registration-test
-  (let [{:keys [session]} (stream-test/make-session)
+  (let [{:keys [session]} (stream-test/make-stream-fixture)
         before @session
         tool (server/tool "test" schema unwrapped-tool)]
     (are [registration]
          (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*mrtr/handler" registration)
-      (stream-test/make-session {:tools [tool]})
+      (stream-test/make-stream-fixture {:tools [tool]})
       (server/add-tool session tool)
       (server/add-prompt session (server/prompt "test" #'unwrapped-tool))
-      (server/add-resource session (server/resource-spec "test://resource" "test" unwrapped-tool)))
+      (server/add-resource session (server/resource-spec "test://resource" "test" unwrapped-tool))
+      (server/assoc-method (server/make-dispatch) "x/method" unwrapped-tool)
+      (server/assoc-notification (server/make-dispatch) "x/updated" #'unwrapped-tool :legacy))
     (are [registration]
          (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*completion/complete does not support" registration)
       (server/add-completion session (server/completion :prompt "test" unwrapped-tool))
@@ -1872,6 +2015,22 @@
                             (handler :first)))
       (is (= :second (handler :second))))))
 
+(deftest lazy-unwrapped-completion-test
+  (let [warm (server/lazy-handler `unwrapped-tool)
+        cold (server/lazy-handler (constantly unwrapped-tool) {:warm? false})
+        {:keys [session]} (stream-test/make-stream-fixture
+                           {:completions [(server/completion :prompt "test" warm)]
+                            :default-completion-handler cold})
+        specific (get-in @session [:handlers :completions ["ref/prompt" "test"]])
+        default (get-in @session [:handlers :def-completion])]
+    (are [resolve-handler]
+         (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*completion/complete does not support" resolve-handler)
+      ((:resolve! (lazy/warm-entry specific)))
+      (specific nil {})
+      (default nil {}))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unwrapped-tool.*mrtr/handler"
+                          (warm nil {})))))
+
 (deftest lazy-handler-cold-retry-test
   (let [builds (atom 0)
         factory (fn []
@@ -1885,7 +2044,7 @@
 
 (deftest non-string-request-state-test
   (let [call (fn [handler]
-               (let [session (stream-test/make-session
+               (let [session (stream-test/make-stream-fixture
                               {:context "server-only" :tools [(server/tool "test" schema handler)]})]
                  (stream-test/call session {:id 1 :method "tools/call"
                                             :params {:name "test" :_meta (stream-test/meta*)}})))]
@@ -1901,7 +2060,7 @@
 (deftest rejected-suspensions-preserve-store-capacity-test
   (let [provider (state/kv-provider (state/memory-store {:max-entries 1}))
         wrapped (mrtr/handler tool-flow {:provider provider})
-        session (stream-test/make-session {:tools [(server/tool "confirm" schema wrapped)]})
+        session (stream-test/make-stream-fixture {:tools [(server/tool "confirm" schema wrapped)]})
         call #(stream-test/call session {:id %1 :method "tools/call"
                                          :params (cond-> {:name "confirm"} %2 (assoc :_meta (stream-test/meta* %2)))})]
     (stream-test/call session {:id 1 :method "initialize"

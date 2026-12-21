@@ -4,12 +4,14 @@
             [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
+            [org.clojars.roklenarcic.mcp-server.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
             [ring.core.protocols :as ring])
   (:import (java.io ByteArrayOutputStream IOException StringReader)
@@ -52,15 +54,15 @@
                                   {:resolved handler
                                    :register-cancel (fn [_ cancel] (deliver registered cancel))})]
     {:registered registered :cancelled cancelled
-     :response (#'http/streaming-response dispatch cancel cancelled 7 (json/serde {})
-                                          (boolean sync?) 0 executor buffer-size)}))
+     :response (sse/streaming-response dispatch cancel cancelled 7 (json/serde {})
+                                       (boolean sync?) 0 executor buffer-size)}))
 
 (deftest sender-failure-closes-stream-test
   (let [attempts (atom 0)
         cancellations (atom [])
         failure (IOException. "Write failed")
         os (test-in/failing-os {:write-error nil :flush-error failure :on-flush #(swap! attempts inc)})
-        {:keys [mailbox send!]} (#'http/make-sse-stream os #(swap! cancellations conj %) nil nil)
+        {:keys [mailbox send!]} (#'sse/make-sse-stream os #(swap! cancellations conj %) nil nil)
         caught (try (send! "first") (catch IOException e e))]
     (is (= {:original-error? true :after-failure nil :keep-alive-after false
             :attempts 1 :cancellations ["Response stream closed"]}
@@ -68,11 +70,27 @@
             :keep-alive-after (mailbox/offer-if-idle! mailbox)
             :attempts @attempts :cancellations @cancellations}))))
 
+(deftest sse-output-vs-pull-failure-test
+  (doseq [source [:write :flush :pull]]
+    (testing (name source)
+      (let [failure (IllegalStateException. "Unavailable")
+            fail! (fn [& _] (throw failure))
+            os (baos (case source :write {:on-write fail!} :flush {:on-flush fail!} :pull {}))
+            {:keys [mailbox]} (#'sse/make-sse-stream os (fn [_]) nil nil)
+            item (if (= source :pull) (mailbox/pull-ticket fail!) "{}")]
+        (log-test/with-log
+          (let [caught (try (mailbox/offer! mailbox item) (catch Exception e e))]
+            (is (= (if (= source :pull)
+                     [IllegalStateException failure [failure]]
+                     [IOException failure []])
+                   [(class caught) (or (ex-cause caught) caught)
+                    (mapv :throwable (filter #(= :error (:level %)) (log-test/the-log)))]))))))))
+
 (deftest sync-sse-finish-blocks-late-writes-test
   (let [os (ByteArrayOutputStream.)
-        {:keys [mailbox send! closed]} (#'http/make-sse-stream os (fn [_]) nil nil)]
+        {:keys [mailbox send! closed]} (#'sse/make-sse-stream os (fn [_]) nil nil)]
     (send! "{\"event\":1}")
-    (#'http/finish-sse! mailbox (json/serde {}) 3 {:jsonrpc "2.0" :id 3 :result {:ok true}} nil)
+    (#'sse/finish-sse! mailbox (json/serde {}) 3 {:jsonrpc "2.0" :id 3 :result {:ok true}} nil)
     @closed
     (send! "{\"event\":2}")
     (is (= {:keep-alive-after false :events [{:event 1} {:jsonrpc "2.0" :id 3 :result {:ok true}}]}
@@ -82,7 +100,7 @@
   (let [reentered? (promise)
         stream-atom (atom nil)
         os (test-in/failing-os {:write-error nil :flush-error #(IOException. "Broken pipe")})
-        stream (#'http/make-sse-stream
+        stream (#'sse/make-sse-stream
                 os
                 (fn [_]
                   ;; Another thread can acquire the mailbox lock and wait for closure.
@@ -98,10 +116,10 @@
 (deftest async-sse-stream-ordering-and-late-writes-test
   (with-executor [executor 2]
     (let [os (ByteArrayOutputStream.)
-          {:keys [mailbox send! closed]} (#'http/make-sse-stream os (fn [_]) executor 4)]
+          {:keys [mailbox send! closed]} (#'sse/make-sse-stream os (fn [_]) executor 4)]
       (send! "{\"n\":1}")
       (send! "{\"n\":2}")
-      (#'http/finish-sse! mailbox (json/serde {}) 7 {:jsonrpc "2.0" :id 7 :result {:done true}} nil)
+      (#'sse/finish-sse! mailbox (json/serde {}) 7 {:jsonrpc "2.0" :id 7 :result {:done true}} nil)
       ;; Late writes after finish-sse! must be ignored.
       (send! "{\"n\":3}")
       (.get ^CompletableFuture closed 2 TimeUnit/SECONDS)
@@ -116,8 +134,8 @@
                        (charred/write-json-str (assoc response :tag test-in/*request-tag*)))
                      (deserialize [_ text] (ser/deserialize (json/serde {}) text)))
         response (binding [test-in/*request-tag* "request"]
-                   (#'http/streaming-response (fn [_ _] pending) (fn [_]) nil
-                                              7 serializer false nil nil nil))]
+                   (sse/streaming-response (fn [_ _] pending) (fn [_]) nil
+                                           7 serializer false nil nil nil))]
     (binding [test-in/*request-tag* "attachment"]
       (ring/write-body-to-stream (:body response) nil os))
     (binding [test-in/*request-tag* "worker"]
@@ -136,13 +154,13 @@
               os (baos {:on-write (fn [_] (.countDown write-entered) (.await release-write 5 TimeUnit/SECONDS))
                         :on-close #(deliver closed true)})]
           (try
-            (let [{:keys [mailbox send!]} (#'http/make-sse-stream os #(deliver cancelled %) executor 2)
+            (let [{:keys [mailbox send!]} (#'sse/make-sse-stream os #(deliver cancelled %) executor 2)
                   ;; The first write is active, the next two fill the buffer, and the fourth overflows it.
                   _ (send! "{\"n\":1}")
                   entered? (.await write-entered 2 TimeUnit/SECONDS)]
               (send! "{\"n\":2}")
               (send! "{\"n\":3}")
-              (if direct-offer? (mailbox/offer! mailbox (fn [] "{\"n\":4}")) (send! "{\"n\":4}"))
+              (if direct-offer? (mailbox/offer! mailbox (mailbox/pull-ticket (fn [] "{\"n\":4}"))) (send! "{\"n\":4}"))
               (let [reason (deref cancelled 2000 ::timeout)
                     closed-during-write? (realized? closed)]
                 (.countDown release-write)
@@ -159,10 +177,10 @@
           healthy-pinged (CountDownLatch. 2)
           stalled-os (baos {:on-write (fn [_] (.countDown stalled-entered) (.await release-stalled 5 TimeUnit/SECONDS))})
           healthy-os (baos {:on-flush (fn [_] (.countDown healthy-pinged))})
-          stalled (#'http/make-sse-stream stalled-os (fn [_]) executor 4)
-          healthy (#'http/make-sse-stream healthy-os (fn [_]) executor 4)]
-      ((:set-keep-alive! stalled) (#'http/start-keep-alive! (:mailbox stalled) 10))
-      ((:set-keep-alive! healthy) (#'http/start-keep-alive! (:mailbox healthy) 10))
+          stalled (#'sse/make-sse-stream stalled-os (fn [_]) executor 4)
+          healthy (#'sse/make-sse-stream healthy-os (fn [_]) executor 4)]
+      ((:set-keep-alive! stalled) (#'sse/start-keep-alive! (:mailbox stalled) 10))
+      ((:set-keep-alive! healthy) (#'sse/start-keep-alive! (:mailbox healthy) 10))
       (try
         (is (= {:stalled-entered? true :healthy-pinged? true}
                {:stalled-entered? (.await stalled-entered 2 TimeUnit/SECONDS)
@@ -289,7 +307,7 @@
   (let [calls (atom [])
         os (ByteArrayOutputStream.)
         thread (Thread/currentThread)
-        response (#'http/streaming-response
+        response (sse/streaming-response
                   (fn [send! _]
                     (swap! calls conj (identical? thread (Thread/currentThread)))
                     (send! "{\"notification\":true}")
@@ -305,9 +323,9 @@
         cancellations (atom [])
         failure (IOException. "Keep-alive write failed")
         os (test-in/failing-os {:write-error nil :flush-error failure :on-flush #(swap! attempts inc)})
-        {:keys [mailbox]} (#'http/make-sse-stream os #(swap! cancellations conj %) nil nil)
+        {:keys [mailbox]} (#'sse/make-sse-stream os #(swap! cancellations conj %) nil nil)
         ;; Leave the timer unregistered so its thrown error is observable through get.
-        task (#'http/start-keep-alive! mailbox 1)]
+        task (#'sse/start-keep-alive! mailbox 1)]
     (try
       (let [caught (try (.get ^ScheduledFuture task 2 TimeUnit/SECONDS)
                         (catch ExecutionException e (.getCause e)))]
@@ -321,11 +339,23 @@
         closed (atom false)
         os (test-in/failing-os {:write-error #(IOException. "Write failed") :flush-error nil
                                 :on-write #(swap! writes inc) :on-close #(reset! closed true)})
-        body (#'http/sse-resp-body
+        body (sse/sse-resp-body
               {:dispatch (fn [_ _] (throw (ex-info "Processing failed" {})))
                :cancel (fn [_]) :id 9 :serde (json/serde {}) :sync? false})]
     (ring/write-body-to-stream body nil os)
     (is (= {:writes 1 :closed true} {:writes @writes :closed @closed}))))
+
+(deftest sse-handler-error-closes-without-rpc-response-test
+  (let [failure (AssertionError. "Handler invariant")]
+    (are [dispatch expected]
+         (let [closes (atom 0)
+               os (baos {:on-close #(swap! closes inc)})
+               body (sse/sse-resp-body {:dispatch dispatch :serde (json/serde {}) :id 7})
+               thrown (try (ring/write-body-to-stream body nil os)
+                           (catch AssertionError e e))]
+           (= [expected 1 []] [thrown @closes (sse-events os)]))
+      (fn [_ _] (throw failure)) failure
+      (fn [_ _] (CompletableFuture/failedFuture failure)) nil)))
 
 (deftest sse-cancel-before-dispatch-test
   (are [timing expected]
@@ -336,11 +366,11 @@
                                    (.complete cancelled "Disconnected")
                                    (swap! events conj :flush-finished))
                        :on-close #(swap! events conj :closed)})
-             body (#'http/sse-resp-body
+             body (sse/sse-resp-body
                    {:dispatch (fn [_ _] (swap! events conj :dispatched))
                     :cancelled cancelled :id 7 :sync? true :keep-alive-ms 10})]
          (when (= timing :before-attachment) (.complete cancelled "Disconnected"))
-         (with-redefs-fn {#'http/start-keep-alive! (fn [_ _] (swap! events conj :timer-started) nil)}
+         (with-redefs-fn {#'sse/start-keep-alive! (fn [_ _] (swap! events conj :timer-started) nil)}
            #(ring/write-body-to-stream body nil os))
          (= expected @events))
     :before-attachment [:closed]
@@ -362,7 +392,7 @@
 
 (deftest sse-completion-cleanup-test
   (doseq [sync? [false true]
-          outcome [:success :failed-future :throw :serialization :initial-flush]]
+          outcome [:success :failed-future :throw :throw-io :serialization :initial-flush]]
     (testing (str {:sync sync? :outcome outcome})
       (let [closed (promise)
             stopped (atom 0)
@@ -372,10 +402,13 @@
             timer (reify ScheduledFuture (cancel [_ _] (swap! stopped inc) true))
             os (baos {:on-flush (fn [_] (when (= outcome :initial-flush) (throw (IOException. "Disconnected"))))
                       :on-close #(deliver closed true)})
-            body (#'http/sse-resp-body
+            body (sse/sse-resp-body
                   {:dispatch (fn [_ _]
                                (swap! dispatched inc)
-                               (if (= outcome :throw) (throw (ex-info "Dispatch failed" {})) result))
+                               (case outcome
+                                 :throw (throw (IllegalStateException. "Dispatch failed"))
+                                 :throw-io (throw (IOException. "Dispatch failed"))
+                                 result))
                    :id 7 :cancel (fn [_] (swap! cancelled inc))
                    :serde (if (= outcome :serialization)
                             (reify ser/Serializer
@@ -386,7 +419,7 @@
                               (deserialize [_ _]))
                             (json/serde {}))
                    :sync? sync? :keep-alive-ms 10})]
-        (with-redefs-fn {#'http/start-keep-alive! (fn [_ _] timer)}
+        (with-redefs-fn {#'sse/start-keep-alive! (fn [_ _] timer)}
           (fn []
             (let [writing (future (ring/write-body-to-stream body nil os) nil)]
               (case outcome
@@ -398,11 +431,11 @@
                       :timer-stopped (if (= outcome :initial-flush) 0 1)
                       :dispatched (if (= outcome :initial-flush) 0 1)
                       :cancelled (if (= :initial-flush outcome) 1 0)
-                      :error-response (when (#{:throw :failed-future :serialization} outcome)
+                      :error-response (when (#{:throw :throw-io :failed-future :serialization} outcome)
                                         {:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}})}
                      {:closed (deref closed 2000 ::timeout) :finished (deref writing 2000 ::timeout)
                       :timer-stopped @stopped :dispatched @dispatched :cancelled @cancelled
-                      :error-response (when (#{:throw :failed-future :serialization} outcome)
+                      :error-response (when (#{:throw :throw-io :failed-future :serialization} outcome)
                                         (first (sse-events os)))})))))))))
 
 (deftest sync-sse-returns-after-write-failure-with-dispatch-pending-test
@@ -412,7 +445,7 @@
         cancelled (promise)
         failure (IOException. "Disconnected")
         os (test-in/failing-os {:write-error failure :flush-error nil :on-close #(deliver closed true)})
-        body (#'http/sse-resp-body
+        body (sse/sse-resp-body
               {:dispatch (fn [send! _] (deliver sender send!) pending)
                :cancel #(deliver cancelled %) :id 7 :serde (json/serde {}) :sync? true})
         writing (future (ring/write-body-to-stream body nil os) :returned)]
@@ -424,6 +457,49 @@
                 :reason (deref cancelled 2000 ::timeout) :body (deref writing 2000 ::timeout)
                 :dispatch-done? (.isDone pending)})))
       (finally (.complete pending nil)))))
+
+(deftest sync-sse-interrupted-test
+  (let [srv (server/create-server {:server-info (server/server-info "Test" "1")
+                                   :serde (json/serde {})})
+        handler (http/ring-handler srv {:sse-keep-alive 60})
+        response (handler (sub-listen-req 7 {:toolsListChanged true}))
+        ack-written (promise)
+        finished (promise)
+        stream-mailbox (atom nil)
+        timer-stops (atom 0)
+        closes (atom 0)
+        timer (reify ScheduledFuture (cancel [_ _] (swap! timer-stops inc) true))
+        os (baos {:on-flush (fn [^ByteArrayOutputStream os]
+                              (when (pos? (.size os)) (deliver ack-written true)))
+                  :on-close #(swap! closes inc)})
+        worker (Thread. (fn []
+                          (try
+                            (ring/write-body-to-stream (:body response) nil os)
+                            (deliver finished (.isInterrupted (Thread/currentThread)))
+                            (catch InterruptedException _
+                              (deliver finished :threw)))))]
+    (with-redefs-fn {#'sse/start-keep-alive! (fn [mb _] (reset! stream-mailbox mb) timer)}
+      (fn []
+        (.start worker)
+        (try
+          (let [ack? (deref ack-written 2000 ::timeout)
+                listeners (server/subscription-listeners srv)
+                ^CompletableFuture cancelled (some-> listeners first :request c/cancelled-future)]
+            (.interrupt worker)
+            (is (= {:ack? true :listeners-before 1 :interrupted? true
+                    :reason "SSE stream interrupted" :listeners-after []
+                    :mailbox-open? false :timer-stops 1 :closes 1
+                    :events ["notifications/subscriptions/acknowledged"]}
+                   {:ack? ack? :listeners-before (count listeners)
+                    :interrupted? (deref finished 2000 ::timeout)
+                    :reason (some-> cancelled (.getNow nil))
+                    :listeners-after (server/subscription-listeners srv)
+                    :mailbox-open? (some-> @stream-mailbox mailbox/open?)
+                    :timer-stops @timer-stops :closes @closes
+                    :events (mapv :method (sse-events os))})))
+          (finally
+            (server/stop-subscriptions srv)
+            (.join worker 2000)))))))
 
 (deftest registered-cancel-aborts-sse-with-dispatch-pending-test
   (with-executor [executor 1]
@@ -480,11 +556,11 @@
             os (baos {:on-close #(swap! closes inc)})
             response {:jsonrpc "2.0" :id 7 :result {:ok true}}
             pending (when-not sync? (CompletableFuture.))
-            body (#'http/sse-resp-body
+            body (sse/sse-resp-body
                   {:dispatch (fn [_ _] (or pending response))
                    :id 7 :cancel (fn [_]) :serde (json/serde {}) :sync? sync? :keep-alive-ms 10})]
         (log-test/with-log
-          (let [result (with-redefs-fn {#'http/start-keep-alive! (fn [_ _] timer)}
+          (let [result (with-redefs-fn {#'sse/start-keep-alive! (fn [_ _] timer)}
                          #(ring/write-body-to-stream body nil os))]
             (when pending (.complete pending response))
             (is (= {:result nil :closes 1 :events [response] :logged [:error]}
@@ -493,9 +569,9 @@
                                   (log-test/the-log))}))))))))
 
 (deftest keep-alive-scheduler-removes-cancelled-tasks-test
-  (let [^ScheduledThreadPoolExecutor exec @@#'http/scheduler
+  (let [^ScheduledThreadPoolExecutor exec @@#'sse/scheduler
         before (.size (.getQueue exec))
-        body (#'http/sse-resp-body
+        body (sse/sse-resp-body
               {:dispatch (fn [_ _] {:jsonrpc "2.0" :id 1 :result {:ok true}})
                :id 1 :cancel (fn [_]) :serde (json/serde {}) :sync? true :keep-alive-ms 60000})]
     (dotimes [_ 5]
@@ -508,7 +584,7 @@
   (are [msg expected-str expected-flushes]
        (let [flushes (atom 0)
              os (baos {:on-flush (fn [_] (swap! flushes inc))})]
-         (#'http/write-sse-frame! os msg)
+         (#'sse/write-sse-frame! os msg)
          (= {:body expected-str :flushes expected-flushes}
             {:body (.toString ^ByteArrayOutputStream os "UTF-8") :flushes @flushes}))
     nil "" 0
@@ -518,3 +594,136 @@
     "{\r\n\"text\":\"a\\nb\"\r}" "data: {  \"text\":\"a\\nb\" }\n\n" 1
     "{\"text\":\"čšž 日本語 🚀\"}" "data: {\"text\":\"čšž 日本語 🚀\"}\n\n" 1
     ["{\"n\":1}" "{\"n\":\"λ\"}"] "data: {\"n\":1}\n\ndata: {\"n\":\"λ\"}\n\n" 1))
+
+(deftest modern-sse-treats-illegal-state-as-expected-disconnect-test
+  (doseq [phase [:initial-flush :write]]
+    (testing (str "phase " phase)
+      (let [dispatched (atom 0)
+            cancelled (promise)
+            srv (server/create-server
+                 {:server-info (server/server-info "Test" "1")
+                  :serde (json/serde {})
+                  :tools [(server/tool "work" (server/obj-schema nil {} [])
+                                       (fn [req _]
+                                         (swap! dispatched inc)
+                                         (.thenAccept (c/cancelled-future req) #(deliver cancelled %))
+                                         (c/report-progress req {:progress 1})
+                                         "done"))]})
+            handler (http/ring-handler srv {:sse-keep-alive nil})
+            req {:request-method :post
+                 :headers {"content-type" "application/json" "accept" "text/event-stream"
+                           "mcp-protocol-version" "2026-07-28"
+                           "mcp-method" "tools/call" "mcp-name" "work"}
+                 :body (StringReader.
+                        (charred/write-json-str {:jsonrpc "2.0" :id 9 :method "tools/call"
+                                                 :params {:_meta (assoc (test-in/modern-meta) :progressToken "p1")
+                                                          :name "work" :arguments {}}}))}
+            resp (handler req)
+            os (case phase
+                 :initial-flush (baos {:on-flush (fn [_] (throw (IllegalStateException. "AsyncContext closed")))})
+                 :write (baos {:on-write (fn [_] (throw (IllegalStateException. "AsyncContext closed")))}))]
+        (log-test/with-log
+          (ring/write-body-to-stream (:body resp) nil os)
+          (is (= {:status 200
+                  :dispatched (if (= phase :initial-flush) 0 1)
+                  :cancelled (if (= phase :write) "Response stream closed" nil)
+                  :error-logs 0}
+                 {:status (:status resp)
+                  :dispatched @dispatched
+                  :cancelled (when (= phase :write) (deref cancelled 1000 ::timeout))
+                  :error-logs (count (filter #(= :error (:level %)) (log-test/the-log)))})))))))
+
+(deftest http-strips-request-body-from-transport-meta-test
+  (let [register-saw-body? (atom nil)
+        handler-saw-body? (atom nil)
+        legacy-saw-body? (atom nil)
+        srv (server/create-server
+             {:server-info (server/server-info "Test" "1")
+              :serde (json/serde {})
+              :tools [(server/tool "probe" (server/obj-schema nil {} [])
+                                   (fn [req _]
+                                     (let [has-body? (contains? (c/transport-meta req) :body)]
+                                       (if (contains? (c/transport-meta req) :legacy-flag)
+                                         (reset! legacy-saw-body? has-body?)
+                                         (reset! handler-saw-body? has-body?)))
+                                     "ok"))]})
+        handler (http/ring-handler srv {:register-cancel (fn [req _] (reset! register-saw-body? (contains? req :body)))
+                                        :sse-keep-alive nil})
+        ;; Modern subscription listener
+        sub-os (ByteArrayOutputStream.)
+        _ (attach-sse! handler (sub-listen-req 1 {:toolsListChanged true}) sub-os)
+        listener-has-body? (contains? (c/transport-meta (:request (first (server/subscription-listeners srv)))) :body)
+        _ (server/stop-subscriptions srv)
+        ;; Modern JSON tool call with register-cancel
+        _ (handler {:request-method :post
+                    :headers {"content-type" "application/json" "accept" "application/json"
+                              "mcp-protocol-version" "2026-07-28"
+                              "mcp-method" "tools/call" "mcp-name" "probe"}
+                    :body (StringReader.
+                           (charred/write-json-str {:jsonrpc "2.0" :id 2 :method "tools/call"
+                                                    :params {:_meta (test-in/modern-meta)
+                                                             :name "probe" :arguments {}}}))})
+        ;; Legacy initialize + tool call
+        init-resp (handler {:request-method :post
+                            :headers {"content-type" "application/json"
+                                      "accept" "application/json, text/event-stream"}
+                            :body (StringReader.
+                                   (charred/write-json-str {:jsonrpc "2.0" :id 3 :method "initialize"
+                                                            :params {:protocolVersion "2025-11-25"
+                                                                     :capabilities {}
+                                                                     :clientInfo {:name "c" :version "1"}}}))})
+        sid (get-in init-resp [:headers "Mcp-Session-Id"])
+        _ (handler {:request-method :post
+                    :headers {"content-type" "application/json"
+                              "accept" "application/json, text/event-stream"
+                              "mcp-session-id" sid}
+                    :body (StringReader. (charred/write-json-str {:jsonrpc "2.0" :method "notifications/initialized"}))})
+        legacy-resp (handler {:request-method :post
+                              :legacy-flag true
+                              :headers {"content-type" "application/json"
+                                        "accept" "application/json, text/event-stream"
+                                        "mcp-session-id" sid}
+                              :body (StringReader.
+                                     (charred/write-json-str {:jsonrpc "2.0" :id 4 :method "tools/call"
+                                                              :params {:name "probe" :arguments {}}}))})]
+    (ring/write-body-to-stream (:body legacy-resp) nil (ByteArrayOutputStream.))
+    (is (= {:listener-has-body? false
+            :handler-saw-body? false
+            :legacy-saw-body? false
+            :register-saw-body? true}
+           {:listener-has-body? listener-has-body?
+            :handler-saw-body? @handler-saw-body?
+            :legacy-saw-body? @legacy-saw-body?
+            :register-saw-body? @register-saw-body?}))))
+
+(deftest modern-sse-subscription-drain-completes-after-final-notification-test
+  (doseq [pending? [false true]]
+    (testing (if pending? "ack in flight with a queued notification" "only the ack in flight")
+      (with-executor [executor 1]
+        (let [srv (server/create-server
+                   (cond-> {:server-info (server/server-info "Test" "1") :serde (json/serde {})}
+                     pending? (assoc :tools [(server/tool "t" (server/obj-schema nil {} []) (constantly "ok"))])))
+              handler (http/ring-handler srv {:sse-executor executor :sse-buffer-size 1 :sse-keep-alive nil})
+              ack-started (CountDownLatch. 1)
+              release-ack (CountDownLatch. 1)
+              closed (promise)
+              os (baos {:on-write (fn [_]
+                                    (.countDown ack-started)
+                                    (.await release-ack 5 TimeUnit/SECONDS))
+                        :on-close #(deliver closed true)})]
+          (try
+            (attach-sse! handler (sub-listen-req 77 {:toolsListChanged true}) os)
+            (is (.await ack-started 2 TimeUnit/SECONDS))
+            (when pending? (server/notify-list-changed srv :tools))
+            (server/close-subscriptions srv (constantly true) {:drop-pending? false})
+            (is (not (realized? closed)))
+            (finally (.countDown release-ack)))
+          (is (= true (deref closed 2000 ::timeout)))
+          (let [events (sse-events os)]
+            (is (= {:event-kinds (if pending?
+                                   ["notifications/subscriptions/acknowledged" "notifications/tools/list_changed" :response]
+                                   ["notifications/subscriptions/acknowledged" :response])
+                    :final-id 77 :result-type "complete"}
+                   {:event-kinds (mapv #(or (:method %) :response) events)
+                    :final-id (:id (last events))
+                    :result-type (get-in (last events) [:result :resultType])}))))))))

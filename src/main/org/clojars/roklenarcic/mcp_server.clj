@@ -63,7 +63,7 @@
 
 (def on-subscribe
   "Admission callback `(fn [request accepted] ...)` for modern `subscriptions/listen`;
-   return filtered `accepted` map or `JSONRPCError`."
+   return `accepted` unchanged or narrowed, or a `JSONRPCError` to reject."
   :on-subscribe)
 
 (def can-receive-event?
@@ -82,7 +82,7 @@
   :max-content-stream-bytes)
 
 (def expose-error-messages?
-  "Boolean sending uncaught handler exception messages to clients (default false; dev use only)."
+  "Send parser and uncaught handler exception messages to clients (default false; dev use only)."
   :expose-error-messages?)
 
 ;; Initial registrations (create-server only)

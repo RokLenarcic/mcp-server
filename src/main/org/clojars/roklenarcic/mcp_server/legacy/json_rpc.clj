@@ -7,88 +7,48 @@
   Requests, so this machinery is only reachable from legacy sessions."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc wire-id-key]])
   (:import (java.util Map$Entry)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)))
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)
+           (java.util.concurrent.atomic AtomicBoolean AtomicLong)
+           (java.util.function BiConsumer)))
 
-(def client-req-cnt
+(def ^:private ^AtomicLong client-req-cnt
   "Atomic counter for generating unique request IDs."
-  (atom 0))
+  (AtomicLong. 0))
 
-(def ^ConcurrentHashMap client-req-pending
-  "Map of pending client requests, keyed by [request-id session-key], where
-  session-key is the session ID across all transports.
+(defn- pending-map
+  "Returns the session's pending client-request map, or nil if none has been
+   allocated yet."
+  ^ConcurrentHashMap [rpc-session]
+  (when rpc-session
+    (::mcp/client-pending @rpc-session)))
 
-  Values are the response CompletableFutures.
-
-  Composite keys prevent a response delivered on session B from completing a
-  pending request that originated on session A."
-  (ConcurrentHashMap.))
-
-(def ^:private ^ConcurrentHashMap session-pending-counts
-  "Per-session count of pending server-to-client requests in `client-req-pending`."
-  (ConcurrentHashMap.))
-
-(defn- inc-session-pending! [sk]
-  (.compute session-pending-counts sk (fn [_ v] (inc (long (or v 0))))))
-
-(defn- dec-session-pending! [sk]
-  (.compute session-pending-counts sk
-            (fn [_ v] (when (and v (> (long v) 1)) (dec (long v))))))
-
-(defn- put-pending! [k entry]
-  ;; Count before publishing so teardown cannot miss a visible entry.
-  (inc-session-pending! (second k))
-  (when (some? (.put client-req-pending k entry))
-    (dec-session-pending! (second k))))
-
-(defn- remove-pending!
-  ([k]
-   (when-let [removed (.remove client-req-pending k)]
-     (dec-session-pending! (second k))
-     removed))
-  ([k entry]
-   (when (.remove client-req-pending k entry)
-     (dec-session-pending! (second k))
-     true)))
-
-(defn session-key
-  "Returns the stable per-session key used for tracking pending client requests."
-  [rpc-session]
-  (or (::mcp/id @rpc-session) rpc-session))
+(defn- ensure-pending-map
+  "Returns the session's pending client-request map, allocating it lazily so
+   each session atom owns its own pending requests."
+  ^ConcurrentHashMap [rpc-session]
+  (or (::mcp/client-pending @rpc-session)
+      (::mcp/client-pending
+       (swap! rpc-session
+              (fn [s]
+                (if (::mcp/client-pending s)
+                  s
+                  (assoc s ::mcp/client-pending (ConcurrentHashMap.))))))))
 
 (defn has-pending-requests?
   "Returns true when `rpc-session` has at least one pending server-to-client request."
   [rpc-session]
   (boolean
-   (when (and rpc-session (not (.isEmpty client-req-pending)))
-     (when-let [n (.get session-pending-counts (session-key rpc-session))]
-       (pos? (long n))))))
+   (when-let [^ConcurrentHashMap pending (pending-map rpc-session)]
+     (not (.isEmpty pending)))))
 
-(defn client-req-key
-  "Builds the composite key used by `client-req-pending` for a request.
-
-  Uses the session ID (`::mcp/id`), falling back to atom identity for
-  manually constructed sessions without an ID."
-  [rpc-session id]
-  [(wire-id-key id) (session-key rpc-session)])
-
-(defn- fail-request! [key ^CompletableFuture fut error]
-  (when (remove-pending! key fut)
-    (.completeExceptionally fut error)))
-
-(defn- cancel-pending! [key ^CompletableFuture fut error cancel!]
-  ;; Claim the request before notifying the peer. Completing the future can
-  ;; synchronously finish the enclosing HTTP POST and close its SSE stream.
-  (boolean
-   (when (remove-pending! key fut)
-     (try
-       (when cancel! (cancel! (first key)))
-       (catch Exception e (log/debug e "Failed to notify client of cancellation"))
-       (finally (.completeExceptionally fut error)))
-     true)))
+(defn- fail-request! [^ConcurrentHashMap pending req-key finish! error]
+  (when (.remove pending req-key finish!)
+    (finish! :error error nil)))
 
 (defn schedule-timeout!
   "Runs expire! with a TimeoutException after timeout seconds unless fut completes first."
@@ -106,69 +66,105 @@
    (e.g. when a legacy HTTP session is deleted or a stream server shuts down)."
   ([rpc-session] (fail-session-requests! rpc-session "Session closed"))
   ([rpc-session message]
-   (when (has-pending-requests? rpc-session)
-     (let [sk (session-key rpc-session)]
+   (when-let [^ConcurrentHashMap pending (pending-map rpc-session)]
+     (when-not (.isEmpty pending)
        (run! (fn [^Map$Entry e]
-               (let [k (.getKey e)]
-                 (when (= sk (second k))
-                   (fail-request! k (.getValue e) (ex-info message {:type :session-closed})))))
-             (.entrySet client-req-pending))))))
+               (fail-request! pending (.getKey e) (.getValue e) (ex-info message {:type :session-closed})))
+             (.entrySet pending))))))
 
-(defn- complete-client-response! [^CompletableFuture cb {:keys [id error result] :as params}]
-  (let [error-response? (contains? params :error)]
-    (log/debug "Handling client response for id:" id "error:" error-response?)
-    (if error-response?
-      (let [{:keys [code message data]} (when (map? error) error)
-            message (if (string? message) message "Malformed client error response")]
-        (.completeExceptionally cb (ex-info message {:code code :type :jsonrpc-client-error :data data})))
-      (.complete cb result))
-    nil))
+(defn- client-response-error [{:keys [error]}]
+  (let [{:keys [code message data]} (when (map? error) error)
+        message (if (string? message) message "Malformed client error response")]
+    (ex-info message {:code code :type :jsonrpc-client-error :data data})))
 
 (defn handle-client-response
   "Handles responses from the client to our requests.
 
    Parameters:
-   - context: the session atom — used to derive the composite pending-key
+   - context: the session atom owning the pending client-request map
    - _req-meta: unused
    - params: response parameters containing :error, :result, and :id
 
-   The pending future is looked up by `[id session-key]`. The following cases
-   are tolerated and ignored (returning nil, which the HTTP transport maps to
-   202 No Content):
+   The pending future is looked up in this session's map by normalized `:id`.
+   The following cases are tolerated and ignored (returning nil, which the HTTP
+   transport maps to 202 No Content):
    - missing or non-integer `:id` (server-issued IDs are integers)
    - `:id` that does not correspond to any pending server-initiated request
-   - `:id` that corresponds to a request issued on a different session
+     on this session
 
    Returns nil (this is a notification-shaped handler)."
   [context _ {:keys [id] :as params}]
   (if-not (integer? id)
     (log/debug "Ignoring client response with missing or non-integer id")
-    (if-let [entry (remove-pending! (client-req-key context id))]
-      (complete-client-response! entry params)
+    (if-let [finish! (when-let [^ConcurrentHashMap pending (pending-map context)]
+                       (.remove pending (wire-id-key id)))]
+      (do (finish! :response params nil)
+          nil)
       (log/debug "Ignoring client response for unknown or wrong-session id:" id
                  "(no pending request for this session)"))))
 
-(defn- make-cancellable-future [pending-key cancel-handler]
-  (let [callback (volatile! cancel-handler)
-        fut (proxy [CompletableFuture] []
-              (cancel [interrupt-if-running]
-                (cancel-pending! pending-key this (CancellationException.)
-                                 (when interrupt-if-running @callback))))]
-    ;; A caller may also complete the returned future directly (e.g. orTimeout).
-    ;; Drop its pending entry and any captured request bindings in that case too.
-    (.whenComplete ^CompletableFuture fut
-                   (fn [_ _]
-                     (vreset! callback nil)
-                     (remove-pending! pending-key fut)))
-    fut))
+(defn- resolve-response [transform {:keys [id result] :as params}]
+  (let [error-response? (contains? params :error)]
+    (log/debug "Handling client response for id:" id "error:" error-response?)
+    (cond
+      error-response? [false (client-response-error params)]
+      transform (try [true (transform result)]
+                     (catch Throwable t [false t]))
+      :else [true result])))
 
-(defn- dispatch-pending-request! [send-to-client encoded pending-key fut timeout cancel!]
+(defn- make-request-future [^ConcurrentHashMap pending req-key notify-cancel! cleanup! transform]
+  (let [claimed? (AtomicBoolean. false)
+        callback (volatile! notify-cancel!)
+        finish-ref (volatile! nil)
+        ^CompletableFuture app
+        (proxy [CompletableFuture] []
+          (cancel [interrupt-if-running]
+            (let [^CompletableFuture this this]
+              (if (and (not (.isDone this))
+                       (@finish-ref :cancel (boolean interrupt-if-running) (CancellationException.)))
+                (.isCancelled this)
+                false))))
+        ;; Run cleanup and any cancellation notification on the thread that claims
+        ;; completion before completing `app`, because completing `app` can synchronously
+        ;; finish the enclosing HTTP POST SSE stream.
+        finish! (fn self [kind a b]
+                  (if (.compareAndSet claimed? false true)
+                    (let [cancel! (when (and (= :cancel kind) a) @callback)]
+                      (try
+                        (vreset! callback nil)
+                        (.remove pending req-key self)
+                        (when cleanup! (cleanup!))
+                        (when cancel!
+                          (try (cancel!)
+                               (catch Exception e
+                                 (log/debug e "Failed to notify client of cancellation"))))
+                        (finally
+                          (case kind
+                            :response (let [[ok? out] (resolve-response transform a)]
+                                        (if ok?
+                                          (.complete app out)
+                                          (.completeExceptionally app out)))
+                            :error (.completeExceptionally app a)
+                            :cancel (.completeExceptionally app b)
+                            :external nil)))
+                      true)
+                    false))]
+    (vreset! finish-ref finish!)
+    ;; Best-effort cleanup if a caller manually completes the consumer-facing future.
+    (.whenComplete app
+                   (reify BiConsumer
+                     (accept [_ _ _]
+                       (finish! :external nil nil))))
+    [finish! app]))
+
+(defn- dispatch-pending-request!
+  [send-to-client encoded ^ConcurrentHashMap pending req-key finish! ^CompletableFuture app timeout]
   (try
-    (schedule-timeout! fut timeout #(cancel-pending! pending-key fut % cancel!))
+    (schedule-timeout! app timeout #(finish! :cancel true %))
     (send-to-client encoded)
-    (log/debug "Request" (first pending-key) "queued, pending responses:" (.size client-req-pending))
+    (log/debug "Request" req-key "queued, pending responses:" (.size pending))
     (catch Throwable e
-      (fail-request! pending-key fut e)
+      (fail-request! pending req-key finish! e)
       (throw e))))
 
 (defn send-request
@@ -179,25 +175,32 @@
    - sender: optional exchange-specific sender for a legacy HTTP POST
    - method: request method name
    - params: (optional) request parameters
-   - cancel-handler: called with the request ID on cancel(true) or timeout
    - timeout: timeout in seconds, or nil to disable
+   - opts: optional map of {:on-done fn :transform fn} where :on-done runs once
+     before completion and :transform maps a successful client result before
+     completing the future
 
-   The timeout applies even if no more messages arrive."
-  ([rpc-session method params cancel-handler timeout]
-   (send-request rpc-session nil method params cancel-handler timeout))
-  ([rpc-session sender method params cancel-handler timeout]
+   `cancel(true)` and request timeout attempt to send `notifications/cancelled`
+   before completing the future. The timeout applies even if no more messages arrive."
+  ([rpc-session method params timeout]
+   (send-request rpc-session nil method params timeout nil))
+  ([rpc-session sender method params timeout]
+   (send-request rpc-session sender method params timeout nil))
+  ([rpc-session sender method params timeout {:keys [on-done transform]}]
    (let [serde (:serde (runtime/definition rpc-session))
          send-to-client (::mcp/send-to-client @rpc-session)
-         id (swap! client-req-cnt inc)
-         pending-key (client-req-key rpc-session id)
+         id (.incrementAndGet client-req-cnt)
+         req-key (wire-id-key id)
          encoded (ser/serialize serde (?assoc {:jsonrpc "2.0" :id id :method method} :params params))
-         cancel! (some-> cancel-handler bound-fn*)
-         fut (make-cancellable-future pending-key cancel!)]
+         notify-cancel! (bound-fn []
+                          (rpc/send-notification rpc-session sender "notifications/cancelled" {:requestId id}))
+         pending (ensure-pending-map rpc-session)
+         [finish! app] (make-request-future pending req-key notify-cancel! on-done transform)]
      (log/debug "Sending request:" method "with id:" id "params:" (some? params))
-     (put-pending! pending-key fut)
+     (.put pending req-key finish!)
      ;; Teardown can clear the session transport during serialization, even
      ;; when a request-specific sender is available.
      (if (and send-to-client (identical? send-to-client (::mcp/send-to-client @rpc-session)))
-       (dispatch-pending-request! (or sender send-to-client) encoded pending-key fut timeout cancel!)
-       (fail-request! pending-key fut (ex-info "Session closed" {:type :session-closed})))
-     fut)))
+       (dispatch-pending-request! (or sender send-to-client) encoded pending req-key finish! app timeout)
+       (fail-request! pending req-key finish! (ex-info "Session closed" {:type :session-closed})))
+     app)))

@@ -15,7 +15,7 @@
    FIFO mailboxes (`mailbox.clj`):
    - An outbound mailbox serializing all socket writes (blocking `:send-fn` or
      non-blocking `:send-async-fn`), pulling conflated subscription frames one
-     at a time for round-robin fairness, and coalescing idle keep-alive pings.
+     at a time for round-robin fairness, and coalescing keep-alive pings.
    - An inbound mailbox bounding queued messages and isolating shared worker
      pools from flooding clients.
    - When an inbound executor is configured, a separate mailbox dispatches
@@ -57,7 +57,7 @@
   (delay (util/new-daemon-scheduler "mcp-ws-keepalive")))
 
 (def ^:private fast-path-executor
-  (delay (util/new-daemon-task-executor "mcp-ws-fast-path-")))
+  (delay (util/new-daemon-task-executor "mcp-ws-fast-path-" 16 256)))
 
 ;; --- connection set for server shutdown ------------------------------------
 
@@ -161,43 +161,40 @@
                    (resume))))}))
 
 (defn- send-async-ping!
-  [{:keys [ping-async-fn ping-fn]} on-ping succeed fail]
-  (on-ping)
+  [{:keys [ping-async-fn ping-fn]} succeed fail]
   (cond
     ping-async-fn (ping-async-fn succeed fail)
-    ping-fn (try (ping-fn) (succeed) (catch Throwable t (fail t)))
+    ping-fn (do (ping-fn) (succeed))
     :else (succeed)))
 
 (defn- send-async-text!
   [{:keys [send-async-fn send-fn]} item succeed fail]
-  (let [text (if (fn? item) (item) item)]
-    (cond
-      (nil? text) (succeed)
-      send-async-fn (send-async-fn text succeed fail)
-      :else (do (send-fn text) (succeed)))))
+  (cond
+    (nil? item) (succeed)
+    send-async-fn (send-async-fn item succeed fail)
+    :else (do (send-fn item) (succeed))))
 
-(defn- async-outbound-writer [transport on-ping]
+(defn- async-outbound-writer [transport]
   (fn [item succeed fail]
-    (if (identical? mailbox/idle-item item)
-      (send-async-ping! transport on-ping succeed fail)
+    (if (identical? ::ping item)
+      (send-async-ping! transport succeed fail)
       (send-async-text! transport item succeed fail))))
 
-(defn- sync-outbound-writer [{:keys [send-fn ping-fn]} on-ping]
+(defn- sync-outbound-writer [{:keys [send-fn ping-fn]}]
   (fn [item]
-    (if (identical? mailbox/idle-item item)
-      (do (on-ping)
-          (when ping-fn (ping-fn)))
-      (when-some [text (if (fn? item) (item) item)]
+    (if (identical? ::ping item)
+      (ping-fn)
+      (when-some [text item]
         (send-fn text)))))
 
 (defn- make-outbound-mailbox
   [{:keys [send-async-fn ping-fn ping-async-fn] :as transport}
    {:keys [outbound-executor outbound-buffer-size]}
-   on-ping on-overflow]
+   on-overflow]
   (let [async-write? (or send-async-fn (and ping-async-fn (not ping-fn)))
         writer-opt (if async-write?
-                     {:write-async-fn (async-outbound-writer transport on-ping)}
-                     {:write-fn (sync-outbound-writer transport on-ping)})]
+                     {:write-async-fn (async-outbound-writer transport)}
+                     {:write-fn (sync-outbound-writer transport)})]
     (mailbox/create
      (merge {:executor outbound-executor
              :buffer-size outbound-buffer-size
@@ -255,18 +252,23 @@
   closed-fut)
 
 (defn- watch-mailbox-failure!
-  [ctx mb fail->close]
+  [{:keys [^AtomicBoolean closed?] :as ctx} mb fail->close]
   (.thenAccept ^CompletableFuture (:closed-fut mb)
                (fn [failure]
-                 (when failure
-                   (let [[code reason] (fail->close (:cause failure))]
-                     (teardown! ctx code reason true))))))
+                 (when-let [{:keys [cause error]} failure]
+                   (let [[code reason] (fail->close cause)]
+                     (try
+                       ;; A fatal outbound write can also unwind the inbound drain.
+                       (when (and (= :write-error cause) (not (.get closed?)))
+                         (log/error error "WebSocket:" reason))
+                       (finally
+                         (teardown! ctx code reason true))))))))
 
 (defn- parse-inbound-frame [ctx item]
-  (let [serde (mcp/serde @(:session-template ctx))]
+  (let [{:keys [serde expose-error-messages?]} @(:session-template ctx)]
     (try
-      (rpc/parse-string item serde)
-      (catch Throwable t
+      (rpc/parse-string item serde expose-error-messages?)
+      (catch Exception t
         (dispatch/recover-error! ctx serde {:item-type :pre-parse :id nil} t)
         nil))))
 
@@ -295,32 +297,40 @@
 
 (defn- mono-ns ^long [] (System/nanoTime))
 
-(defn- ping-timed-out? [timeout-ns sent-at]
-  (and timeout-ns
-       (some? sent-at)
-       (>= (unchecked-subtract (mono-ns) (long sent-at)) (long timeout-ns))))
+(defn- check-ping-timeout! [^AtomicReference ping-since-ns timeout-ns]
+  ;; Arm on the first tick after inbound activity, even if a previous ping
+  ;; is still queued. Later ticks must not extend the deadline.
+  (when timeout-ns
+    (let [now (mono-ns)]
+      (when-some [since (.compareAndExchange ping-since-ns nil now)]
+        (>= (unchecked-subtract now (long since)) (long timeout-ns))))))
 
-(defn- keep-alive-tick!
-  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-sent-ns out-mb] :as ctx} timeout-ns]
-  (cond
-    (.get closed?)
-    (throw (CancellationException. "WebSocket closed"))
+(defn- make-keep-alive-tick
+  [{:keys [^AtomicBoolean closed? ping-since-ns out-mb ping-timeout] :as ctx}]
+  (let [timeout-ns (when ping-timeout (.toNanos TimeUnit/SECONDS (long ping-timeout)))
+        ;; Inbound activity clears the timeout, not the queued or active write.
+        pending? (AtomicBoolean.)
+        ticket (mailbox/pull-ticket (constantly ::ping) #(.set pending? false))]
+    (fn []
+      (cond
+        (.get closed?)
+        (throw (CancellationException. "WebSocket closed"))
 
-    (ping-timed-out? timeout-ns (.get ping-sent-ns))
-    (do (teardown! ctx close-internal-error "WebSocket ping timeout" true)
-        (throw (CancellationException. "WebSocket ping timeout")))
+        (check-ping-timeout! ping-since-ns timeout-ns)
+        (do (teardown! ctx close-internal-error "WebSocket ping timeout" true)
+            (throw (CancellationException. "WebSocket ping timeout")))
 
-    (false? (mailbox/offer-if-idle! out-mb))
-    (throw (CancellationException. "WebSocket closed"))))
+        (.compareAndSet pending? false true)
+        (when-not (= :ok (mailbox/offer! out-mb ticket))
+          (throw (CancellationException. "WebSocket closed")))))))
 
 (defn- start-keep-alive!
-  [{:keys [ping-interval ping-timeout ping-capable? ^AtomicBoolean closed?
+  [{:keys [ping-interval ping-capable? ^AtomicBoolean closed?
            keep-alive] :as ctx}]
   (when (and ping-interval ping-capable?)
-    (let [timeout-ns (when ping-timeout (.toNanos TimeUnit/SECONDS (long ping-timeout)))
-          sf (.scheduleAtFixedRate
+    (let [sf (.scheduleAtFixedRate
               ^ScheduledExecutorService @scheduler
-              #(keep-alive-tick! ctx timeout-ns)
+              (make-keep-alive-tick ctx)
               (long ping-interval)
               (long ping-interval)
               TimeUnit/SECONDS)]
@@ -329,10 +339,10 @@
         (util/cancel-timer-atom! keep-alive "WebSocket keep-alive")))))
 
 (defn- handle-text-frame!
-  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-sent-ns max-message-bytes] :as ctx}
+  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-since-ns max-message-bytes] :as ctx}
    ^String msg]
   (when (and (string? msg) (not (.get closed?)))
-    (.set ping-sent-ns nil)
+    (.set ping-since-ns nil)
     (if (and max-message-bytes (bounded/exceeds-utf8-limit? msg max-message-bytes))
       (teardown! ctx close-message-too-big "Message exceeds max-message-bytes" true)
       (when-let [parsed (parse-inbound-frame ctx msg)]
@@ -340,21 +350,21 @@
   nil)
 
 (defn- make-conn-handle
-  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-sent-ns closed-fut] :as ctx}]
+  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-since-ns closed-fut] :as ctx}]
   {:on-text #(handle-text-frame! ctx %)
    :on-binary (fn [_data]
                 (teardown! ctx close-unsupported-data "Binary WebSocket frames are not supported" true)
                 nil)
    :on-pong (fn
-              ([] (.set ping-sent-ns nil) nil)
-              ([_data] (.set ping-sent-ns nil) nil))
+              ([] (.set ping-since-ns nil) nil)
+              ([_data] (.set ping-since-ns nil) nil))
    :on-error (fn [err]
                (log/debug err "WebSocket transport error")
                (teardown! ctx close-internal-error "WebSocket transport error" true)
                nil)
    :on-close (fn
                ([] (teardown! ctx close-normal "Peer closed" false) nil)
-               ([code reason] (teardown! ctx (or code close-normal) (or reason "Peer closed") false) nil))
+               ([code reason] (teardown! ctx (or code close-normal) (or (not-empty reason) "Peer closed") false) nil))
    :close! (fn
              ([] (teardown! ctx close-normal "Normal closure" true))
              ([code reason] (teardown! ctx code reason true)))
@@ -368,7 +378,7 @@
     (fn-once [code reason]
              (try
                (close-fn code reason)
-               (catch Throwable e
+               (catch Exception e
                  (log/debug e "WebSocket close callback failed"))))))
 
 (defn- make-base-ctx
@@ -389,15 +399,13 @@
            :active-legacy-session #(active-legacy-session legacy-session)
            :keep-alive (atom nil)
            ;; nanoTime can be zero or negative, so nil means no unanswered ping.
-           :ping-sent-ns (AtomicReference.)
+           :ping-since-ns (AtomicReference.)
            :runtime (atom nil))))
 
 (defn- attach-mailboxes!
-  [{:keys [^AtomicBoolean closed? ^AtomicReference ping-sent-ns] :as base-ctx} transport opts]
-  (let [record-ping-sent! #(when (:ping-timeout opts)
-                             (.compareAndSet ping-sent-ns nil (mono-ns)))
-        out-mb (make-outbound-mailbox
-                transport opts record-ping-sent!
+  [{:keys [^AtomicBoolean closed?] :as base-ctx} transport opts]
+  (let [out-mb (make-outbound-mailbox
+                transport opts
                 #(teardown! base-ctx close-policy-violation "Outbound buffer overflow" true))
         send-text! (fn [msg]
                      (when-not (.get closed?)
@@ -412,6 +420,19 @@
     (watch-mailbox-failure! ctx in-mb inbound-fail-close)
     (when fast-mb (watch-mailbox-failure! ctx fast-mb inbound-fail-close))
     ctx))
+
+(defn ^:no-doc connect-validated
+  "Opens a connection using transport callbacks and prevalidated options."
+  [session-template transport opts]
+  (let [base-ctx (make-base-ctx session-template transport opts)
+        {:keys [out-mb in-mb fast-mb] :as ctx} (attach-mailboxes! base-ctx transport opts)
+        conn (make-conn-handle ctx)]
+    (reset! (:runtime ctx) {:out-mb out-mb :in-mb in-mb :fast-mb fast-mb :conn conn})
+    (when-let [^Set conns (:connections opts)]
+      (.add conns conn))
+    (start-keep-alive! ctx)
+    (lazy/start-warmup! session-template)
+    conn))
 
 (defn connect
   "Creates a live WebSocket MCP connection bound to `session-template`.
@@ -430,19 +451,10 @@
      :max-message-bytes (4 MiB), :outbound-buffer-size / :inbound-buffer-size (256),
      :max-in-flight (8), :max-subscriptions (16),
      :inbound-executor / :outbound-executor, :ping-interval (15 seconds),
-     :ping-timeout (45 seconds; pass nil when pings are wired without :on-pong),
+     :ping-timeout (45 seconds including queue time; pass nil without :on-pong),
      :connections (`(connections)`)"
   ([session-template transport] (connect session-template transport {}))
   ([session-template {:keys [send-fn send-async-fn] :as transport} opts]
    (when-not (or send-fn send-async-fn)
      (throw (ex-info "WebSocket transport requires :send-fn or :send-async-fn" {})))
-   (let [opts (validate-opts opts)
-         base-ctx (make-base-ctx session-template transport opts)
-         {:keys [out-mb in-mb fast-mb] :as ctx} (attach-mailboxes! base-ctx transport opts)
-         conn (make-conn-handle ctx)]
-     (reset! (:runtime ctx) {:out-mb out-mb :in-mb in-mb :fast-mb fast-mb :conn conn})
-     (when-let [^Set conns (:connections opts)]
-       (.add conns conn))
-     (start-keep-alive! ctx)
-     (lazy/start-warmup! session-template)
-     conn)))
+   (connect-validated session-template transport (validate-opts opts))))

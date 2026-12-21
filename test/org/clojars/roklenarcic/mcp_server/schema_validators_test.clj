@@ -7,7 +7,12 @@
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]
-            [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]))
+            [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
+  (:import (com.networknt.schema InvalidSchemaException SchemaException)
+           (dev.harrel.jsonschema MetaSchemaResolvingException)
+           (java.io File)
+           (java.math BigInteger)
+           (java.util.concurrent.atomic AtomicInteger AtomicLong)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -56,30 +61,97 @@
       (is (= [nil true]
              [(schema/-validate v prepared "ok")
               (boolean (seq (schema/-validate v prepared 0)))]))))
-  (testing "unknown draft throws"
-    (is (thrown? clojure.lang.ExceptionInfo
-                 (nnt/validator {:draft :draft-99}))))
+  (testing "invalid options throw"
+    (are [opts] (thrown? clojure.lang.ExceptionInfo (nnt/validator opts))
+      {:draft :draft-99}
+      {:draf :draft-07}
+      :not-a-map))
   (testing "unknown dialect throws"
     (is (thrown-with-msg? Exception #"Unknown dialect"
-                          (validate (nnt/validator) {:$schema "urn:example:unknown-dialect"} {})))))
+                          (schema/-prepare (nnt/validator) {:$schema "urn:example:unknown-dialect"})))))
 
-(deftest harrel-requires-json-serializer-test
-  (are [bad-serde] (thrown? clojure.lang.ExceptionInfo (harrel/validator bad-serde))
-    nil
-    (edn/serde)))
+(deftest harrel-serde-validation-test
+  (let [kebab #(str/lower-case (str/replace % #"([a-z])([A-Z])" "$1-$2"))]
+    (are [bad-serde] (thrown? clojure.lang.ExceptionInfo (harrel/validator bad-serde))
+      nil
+      (edn/serde)
+      (charred/serde {:key-fn kebab})
+      (charred/serde {:key-fn str/lower-case})
+      (charred/serde {:key-fn #(keyword "custom.ns" %)}))))
+
+(deftest harrel-scalar-errors-test
+  (let [h (harrel/validator serde)]
+    (are [constraint valid invalid] (let [p (schema/-prepare h {:$defs {:value constraint}
+                                                                :$ref "#/$defs/value"})]
+                                      (= [nil true]
+                                         [(schema/-validate h p valid)
+                                          (errors-are-strings? (schema/-validate h p invalid))]))
+      {:const false} false true
+      {:const 1.5} 1.50M 1.6M
+      {:enum [true 1.50M 1/4 nil]} 1.5 "other")))
+
+(deftest canonical-number-test
+  (doseq [[adapter v] (select-keys (validators) [:harrel :json-skema])]
+    (testing (name adapter)
+      (let [unique (schema/-prepare v {:uniqueItems true})
+            integers (schema/-prepare v {:type "integer"})]
+        (are [items] (errors-are-strings? (schema/-validate v unique items))
+          [1 1.0]
+          [1.50M 1.5M]
+          [1.0e-5 0.00001M]
+          [1.0e-8 0.000000010M]
+          [0.00M -0.0]
+          [{:n 1e20} {:n 100000000000000000000N}])
+        (is (nil? (schema/-validate v unique [1.5M 1.5000000000000001M
+                                              9007199254740992 9007199254740993])))
+        (are [n valid?] (= valid? (nil? (schema/-validate v integers n)))
+          1230 true
+          1e20 true
+          1.23e20 true
+          1e-8 false
+          1.23e-8 false)
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"JSON integer expansion exceeds limit"
+                              (schema/-validate v unique [1E10001M 1])))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"JSON integer expansion exceeds limit"
+                              (schema/-prepare v {:const 1E10001M})))))))
 
 (deftest number-and-integer-types-test
-  (let [int-schema {:type "integer"}]
+  (let [int-schema {:type "integer"}
+        big-long 9007199254740993
+        big-atomic (AtomicLong. big-long)
+        overflow-ratio (/ (.pow BigInteger/TEN 400) 3)]
     (doseq [[adapter v] (validators)]
       (testing (name adapter)
-        (is (= [nil nil nil nil nil true true]
+        (is (= [nil nil nil nil nil nil nil nil true true]
                [(validate v int-schema 42)
+                (validate v int-schema (AtomicInteger. 42))
+                (validate v int-schema big-atomic)
+                (validate v {:const big-long} big-atomic)
                 (validate v int-schema 1.0)
                 (validate v int-schema 10N)
                 (validate v number-schema 1.5M)
                 (validate v number-schema 1/2)
                 (errors-are-strings? (validate v int-schema 1.5))
-                (errors-are-strings? (validate v int-schema "42"))]))))))
+                (errors-are-strings? (validate v int-schema "42"))]))
+        (when-not (= :json-skema adapter)
+          (is (errors-are-strings? (validate v {:maximum (dec big-long)} big-atomic))))
+        (are [bad-num] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Non-finite number"
+                                         (validate v number-schema bad-num))
+          Double/NaN
+          Double/POSITIVE_INFINITY
+          Float/NEGATIVE_INFINITY
+          overflow-ratio)))))
+
+(deftest conversion-errors-test
+  (doseq [[adapter v] (validators)]
+    (testing (name adapter)
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Duplicate JSON object key: "
+                            (schema/-prepare v {:type "integer" "type" "string"})))
+      (let [prepared (schema/-prepare v {:type "object"})]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Duplicate JSON object key: "
+                              (schema/-validate v prepared {:a 1 "a" 2})))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Unsupported JSON value: "
+                              (schema/-validate v prepared {:a {:b (Object.)}})))))))
 
 (deftest instance-path-test
   (let [nested-schema {:properties {:items {:items {:properties {"a~b/c" number-schema}}}}}]
@@ -94,9 +166,124 @@
   (doseq [[adapter v] (validators)]
     (testing (name adapter)
       (are [schema-map] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
-                                          (validate v schema-map {}))
+                                          (schema/-prepare v schema-map))
         nil [] {:type "strng"} {:required "name"} {:properties {:nested {:minLength -1}}})
-      (is (= [nil nil true] [(validate v {} {}) (validate v true {}) (errors-are-strings? (validate v false {}))])))))
+      (are [schema-map] (thrown? Exception (schema/-prepare v schema-map))
+        {:pattern "["}
+        {:properties {:x {:pattern "["}}}
+        {:patternProperties {"[" {}}}
+        {:$ref "#/$defs/missing"}
+        {:properties {:a {:$ref "#/$defs/missing"}}}
+        {:not {:$ref "#/$defs/missing"}}
+        {:anyOf [{:$ref "#/$defs/missing"} {:type "object"}]})
+      (is (= [nil nil true nil nil nil nil]
+             [(validate v {} {})
+              (validate v true {})
+              (errors-are-strings? (validate v false {}))
+              (validate v {:format "email"} "not-an-email")
+              (validate v {:const {:pattern "["}} {:pattern "["})
+              (validate v {:properties {:pattern {:type "string"}}} {:pattern "["})
+              (validate v {:const {:$ref "http://[bad"}} {:$ref "http://[bad"})])))))
+
+(deftest json-skema-pointer-errors-test
+  (let [v (skema/validator)]
+    (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
+                               (schema/-prepare v s))
+      {:$ref "#missing"}
+      {:$defs {:a false} :$ref "#/$defs/a/b"})))
+
+(deftest harrel-schema-locations-test
+  (let [h (harrel/validator serde)
+        draft7 {:$schema "http://json-schema.org/draft-07/schema#"}
+        draft2019 {:$schema "https://json-schema.org/draft/2019-09/schema"}
+        missing {:$ref "#/missing"}]
+    (testing "a metaschema reference at the same pointer cannot mask a bad URI"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"#/allOf/0/\$ref: Invalid \$ref URI"
+                            (schema/-prepare h {:allOf [{:$ref "http://[bad"}]}))))
+    (testing "only applicable schema keywords are checked, including in nested resources"
+      (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
+                                 (schema/-prepare h s))
+        (assoc draft7 :dependencies {:a missing})
+        (assoc draft7 :items [missing])
+        {:$defs {:old (assoc draft7 :$id "old" :dependencies {:a missing})}}
+        {:prefixItems [missing]}
+        {:dependentSchemas {:a missing}}
+        {:$dynamicRef "http://[bad"}
+        (assoc draft2019 :$recursiveRef "http://[bad")))
+    (testing "inactive keywords, property dependencies and literal data are not schemas"
+      (are [s] (nil? (validate h s {}))
+        (assoc draft7 :dependencies {:a ["b"]} :prefixItems [missing] :$dynamicRef "#unknown")
+        (assoc draft2019 :$dynamicRef "#unknown")
+        {:additionalItems missing :dependencies {:a missing} :$recursiveRef "#"}
+        {:examples [missing] :default {:pattern "["} :properties {"$ref" string-schema}}))
+    (testing "2019-09 recursive references validate the nested instance"
+      (let [p (schema/-prepare h (assoc draft2019 :$recursiveAnchor true :type "object"
+                                        :properties {:child {:$recursiveRef "#"}}))]
+        (is (= [nil true]
+               [(schema/-validate h p {:child {}})
+                (errors-are-strings? (schema/-validate h p {:child {:child 1}}))]))))))
+
+(deftest harrel-encoded-ref-test
+  (let [h (harrel/validator serde)
+        defs {"a" {:type "integer"} "a#b" string-schema "a%23b" {:type "boolean"}
+              "a b" string-schema "a/b~c" string-schema}]
+    (testing "decode exactly once and keep distinct pointer targets"
+      (are [ref valid invalid] (let [p (schema/-prepare h {:$defs defs :$ref ref})]
+                                 (= [nil true]
+                                    [(schema/-validate h p valid)
+                                     (errors-are-strings? (schema/-validate h p invalid))]))
+        "#/$defs/a%23b" "ok" 1
+        "#/$defs/a%2523b" true "wrong"
+        "#/$defs/a%20b" "ok" 1
+        "#/$defs/%61~1b~0c" "ok" 1))
+    (testing "instance error paths retain the original key"
+      (let [s {:$defs defs :properties {"a#b" {:$ref "#/$defs/a%23b"}}}]
+        (is (str/starts-with? (first (validate h s {"a#b" 1})) "#/a#b: "))))
+    (testing "encoded fragments cannot skip preparation"
+      (are [ref] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: .*Resolution of \$ref "
+                                   (schema/-prepare h {:$defs defs :$ref ref}))
+        "#/$defs/a%23missing"
+        "#/$defs/missing%20def"
+        "https://schemas.example.invalid/external.json#a%20b"))))
+
+(deftest harrel-dynamic-ref-and-concurrency-test
+  (let [h (harrel/validator serde)]
+    (testing "unresolved $dynamicRef inside not throws instead of validating"
+      (let [prepared (schema/-prepare h {:not {:$dynamicRef "#missing"}})]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: .*: Resolution of \$dynamicRef "
+                              (schema/-validate h prepared {})))))
+    (testing "valid $dynamicAnchor/$dynamicRef and cyclic $ref prepare cleanly"
+      (let [dyn-schema {:$id "https://schemas.example.invalid/dyn"
+                        :$dynamicAnchor "node"
+                        :type "object"
+                        :$defs {:sub {:$dynamicRef "#node"}}
+                        :properties {:child {:$ref "#/$defs/sub"}}}]
+        (is (= [nil true]
+               [(validate h dyn-schema {:child {}})
+                (some? (schema/-prepare h {:$ref "#"}))]))))
+    (testing "concurrent validation on a shared prepared schema is thread-safe"
+      (let [prepared (schema/-prepare
+                      h
+                      {:$defs {:item {:type "object"
+                                      :properties {:name {:type "string" :minLength 1}
+                                                   :meta {:$ref "https://json-schema.org/draft/2020-12/meta/validation"}}
+                                      :required ["name"]}}
+                       :type "object"
+                       :properties {:items {:type "array" :items {:$ref "#/$defs/item"}}}
+                       :required ["items"]})
+            futs (mapv (fn [tid]
+                         (future
+                           (every?
+                            (fn [i]
+                              (let [valid? (even? i)
+                                    data (if valid?
+                                           {:items [{:name (str "t" tid "-" i) :meta {:minLength 1}}]}
+                                           {:items [{:name "" :meta {:minLength -1}}]})
+                                    errs (schema/-validate h prepared data)]
+                                (if valid? (nil? errs) (errors-are-strings? errs))))
+                            (range 100))))
+                       (range 8))]
+        (is (every? true? (map deref futs)))))))
 
 (deftest schema-draft-defaults-test
   (let [prefix-schema {:prefixItems [{:type "string"}]}
@@ -108,18 +295,42 @@
             (errors-are-strings? (validate (harrel/validator serde) prefix-schema [42]))
             (errors-are-strings? (validate (skema/validator) prefix-schema [42]))]))))
 
-(deftest skema-offline-resolution-test
-  (let [v (skema/validator)]
-    (testing "local references and bundled metaschemas still resolve"
+(deftest offline-resolution-test
+  (doseq [[adapter v] (validators)]
+    (testing (str (name adapter) " resolves local references and bundled metaschemas")
       (are [schema-map data] (nil? (validate v schema-map data))
         {:$id "https://schemas.example.invalid/tool"
          :$defs {:name string-schema}
          :$ref "#/$defs/name"} "local"
+        {:$defs {:node {:type "object" :properties {:next {:$ref "#/$defs/node"}}}}
+         :$ref "#/$defs/node"} {:next {}}
         {:$schema "https://json-schema.org/draft/2020-12/schema#" :type "string"} "bundled"
-        {:$ref "https://json-schema.org/draft/2020-12/meta/validation"} {:minLength 1}))
-    (testing "no fallback to network or file access"
-      (are [schema-map] (thrown-with-msg? clojure.lang.ExceptionInfo #"External JSON Schema URI is not allowed"
-                                          (validate v schema-map {}))
-        {:$ref "http://127.0.0.1:0/external.json"}
-        {:$schema "https://127.0.0.1:0/meta.json"}
-        {:$ref "file:///not-a-bundled-schema.json"}))))
+        {:$ref "https://json-schema.org/draft/2020-12/meta/validation"} {:minLength 1})))
+  (let [{:keys [harrel json-skema networknt]} (validators)
+        file (File/createTempFile "mcp-external-schema-" ".json")
+        file-uri (str (.toUri (.toPath file)))]
+    (try
+      (spit file "{\"type\":\"object\"}")
+      (doseq [uri ["http://schemas.example.invalid/external.json"
+                   "https://schemas.example.invalid/external.json"
+                   "classpath:draft/2020-12/schema"
+                   "https://json-schema.org/../draft/2020-12/schema"
+                   file-uri]]
+        (testing (str "external reference " uri)
+          (let [schema-map {:$ref uri}]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: #/\$ref: Resolution of \$ref "
+                                  (schema/-prepare harrel schema-map)))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^External JSON Schema URI is not allowed: "
+                                  (schema/-prepare json-skema schema-map)))
+            (is (thrown-with-msg? InvalidSchemaException #"is not allowed to be loaded"
+                                  (schema/-prepare networknt schema-map))))))
+      (finally (.delete file))))
+  (testing "unknown external metaschemas are rejected"
+    (let [{:keys [harrel json-skema networknt]} (validators)
+          schema-map {:$schema "https://schemas.example.invalid/meta.json"}]
+      (is (thrown-with-msg? MetaSchemaResolvingException #"^Cannot resolve meta-schema"
+                            (schema/-prepare harrel schema-map)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^External JSON Schema URI is not allowed: "
+                            (schema/-prepare json-skema schema-map)))
+      (is (thrown-with-msg? SchemaException #"^Unknown dialect"
+                            (schema/-prepare networknt schema-map))))))

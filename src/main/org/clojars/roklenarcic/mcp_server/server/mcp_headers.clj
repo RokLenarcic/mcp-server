@@ -7,21 +7,11 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.server.http-util :refer [header]]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
-  (:import (java.nio ByteBuffer)
-           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
+  (:import (java.math BigDecimal)
+           (java.nio.charset StandardCharsets)
            (java.util Base64 Locale)))
 
 ;; --- value encoding ------------------------------------------------------------
-
-(defn- strict-utf8
-  "Decodes UTF-8 bytes, throwing CharacterCodingException on malformed input
-   instead of substituting U+FFFD."
-  [^bytes bs]
-  (-> (.newDecoder StandardCharsets/UTF_8)
-      (.onMalformedInput CodingErrorAction/REPORT)
-      (.onUnmappableCharacter CodingErrorAction/REPORT)
-      (.decode (ByteBuffer/wrap bs))
-      str))
 
 (defn- valid-raw-header-value? [^String v]
   (let [n (.length v)]
@@ -35,13 +25,13 @@
 
 (defn decode-value
   "Decodes a header value that may use the =?base64?...?= sentinel encoding.
-   Returns the decoded string, or ::invalid if the value is malformed."
+   Malformed UTF-8 bytes become U+FFFD. Invalid Base64 or raw header syntax
+   returns ::invalid."
   [^String v]
   (if (and (str/starts-with? v "=?base64?") (str/ends-with? v "?=") (>= (.length v) 11))
     (try
-      (strict-utf8 (.decode (Base64/getDecoder) (subs v 9 (- (.length v) 2))))
-      (catch IllegalArgumentException _ ::invalid)
-      (catch CharacterCodingException _ ::invalid))
+      (String. (.decode (Base64/getDecoder) (subs v 9 (- (.length v) 2))) StandardCharsets/UTF_8)
+      (catch IllegalArgumentException _ ::invalid))
     (if (valid-raw-header-value? v)
       v
       ::invalid)))
@@ -151,14 +141,25 @@
 
 ;; --- request validation ---------------------------------------------------------
 
+(defn- integer-matches? [value header-value]
+  (let [body-value (cond
+                     (or (integer? value) (decimal? value)) (bigdec value)
+                     (and (float? value) (Double/isFinite (double value))) (BigDecimal. (double value)))
+        [_ integer-text] (re-matches #"(-?(?:0|[1-9][0-9]{0,15}))(?:\.0+)?" header-value)]
+    ;; Compare exactly within the range of JavaScript safe integers. An
+    ;; optional zero fractional part does not change the header's value.
+    (and (some? integer-text)
+         (some? body-value)
+         (<= -9007199254740991M body-value 9007199254740991M)
+         (== body-value (bigdec integer-text)))))
+
 (defn- value-matches?
-  "Whether the header value is the canonical text form of the body value.
-   The body value must have the JSON type of the schema property, so a string
-   body never matches an integer or boolean header and \"1.0\"/\"1e2\" never
-   match an integer."
+  "Whether the header matches the body value according to the schema type.
+   Compare integers numerically, so a string body still never matches an
+   integer header."
   [type value header-value]
   (case type
-    "integer" (and (integer? value) (= (str value) header-value))
+    "integer" (integer-matches? value header-value)
     "boolean" (and (boolean? value) (= (str value) header-value))
     "string" (and (string? value) (= value header-value))
     false))
@@ -201,9 +202,9 @@
   (c/header-mismatch (format "Header mismatch: %s header value '%s' does not match body value '%s'"
                              hdr-name hdr-val body-val)))
 
-(defn validate
-  "Validates the standard request headers of a modern POST against the parsed
-   body. Returns a JSONRPCError, or nil when valid."
+(defn validate-envelope
+  "Validates the protocol-version and method headers of a modern POST before
+   parameter-shape checks. Returns a JSONRPCError, or nil when valid."
   [req {:keys [method params item-type]} session-map]
   (let [hdr-version (header req "mcp-protocol-version")
         meta-version (era/meta-get (get-key params :_meta) era/meta-protocol-version)
@@ -213,7 +214,7 @@
       (nil? hdr-version)
       (c/header-mismatch "Missing MCP-Protocol-Version header")
 
-      (and meta-version (not= hdr-version meta-version))
+      (and (some? meta-version) (not= hdr-version meta-version))
       (value-mismatch "MCP-Protocol-Version" hdr-version meta-version)
 
       (not (and (era/modern-versions hdr-version) (era/version-enabled? session-map hdr-version)))
@@ -223,19 +224,27 @@
       (c/header-mismatch "Missing Mcp-Method header")
 
       (and (some? hdr-method) (not= hdr-method method))
-      (value-mismatch "Mcp-Method" hdr-method method)
+      (value-mismatch "Mcp-Method" hdr-method method))))
 
-      notification?
-      nil
+(defn validate-params
+  "Validates parameter-dependent headers (`Mcp-Name`, `Mcp-Param-*`) of a modern
+   POST after parameter shape has been checked. Returns a JSONRPCError, or nil."
+  [req {:keys [method params item-type]} session-map]
+  (when (and (not= :notification item-type) (name-source method))
+    (let [body-name (get-key params (name-source method))
+          hdr-name (header req "mcp-name")
+          decoded (some-> hdr-name decode-value)]
+      (cond
+        (nil? hdr-name) (c/header-mismatch "Missing Mcp-Name header")
+        (= ::invalid decoded) (c/header-mismatch "Invalid Mcp-Name header value")
+        (not= decoded body-name) (value-mismatch "Mcp-Name" decoded body-name)
+        (= "tools/call" method)
+        (when-let [tool (get-in session-map [:handlers :tools body-name])]
+          (param-errors req tool (get-key params :arguments)))))))
 
-      (name-source method)
-      (let [body-name (get-key params (name-source method))
-            hdr-name (header req "mcp-name")
-            decoded (some-> hdr-name decode-value)]
-        (cond
-          (nil? hdr-name) (c/header-mismatch "Missing Mcp-Name header")
-          (= ::invalid decoded) (c/header-mismatch "Invalid Mcp-Name header value")
-          (not= decoded body-name) (value-mismatch "Mcp-Name" decoded body-name)
-          (= "tools/call" method)
-          (when-let [tool (get-in session-map [:handlers :tools body-name])]
-            (param-errors req tool (get-key params :arguments))))))))
+(defn validate
+  "Validates the standard request headers of a modern POST against the parsed
+   body. Returns a JSONRPCError, or nil when valid."
+  [req parsed session-map]
+  (or (validate-envelope req parsed session-map)
+      (validate-params req parsed session-map)))

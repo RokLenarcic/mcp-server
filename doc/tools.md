@@ -36,7 +36,7 @@ Changes apply to [existing and future sessions](session.md#live-configuration-an
 |---|---|
 | `:description` | Explain what the tool does and when to use it. |
 | `:title` | Human-readable display name, preferred over `name`. |
-| `:annotations` | Advisory hints from `server/tool-annotations`: `:read-only-hint`, `:destructive-hint`, `:idempotent-hint`, `:open-world-hint`. |
+| `:annotations` | Optional display `:title` and advisory hints from `server/tool-annotations`: `:read-only-hint`, `:destructive-hint`, `:idempotent-hint`, `:open-world-hint`. |
 | `:output-schema` | Describe the `:structuredContent` in a [structured result](#structured-tool-output). |
 | `:_meta` | Attach [metadata](handlers.md#titles-and-metadata) to the tool definition. |
 | `:icons` | Vector of icon maps built with `server/icon`. |
@@ -47,8 +47,9 @@ omits those keys and preserves nested schema and metadata maps.
 
 ## Tool schemas
 
-Input schemas are plain JSON Schema maps. For example, a tool that takes
-coordinates instead of a city could use:
+`server/tool` and `server/add-tool` require a JSON Schema map for `:inputSchema`,
+even when argument validation is disabled. For a tool with no arguments, use
+`(server/obj-schema nil {} [])`. A tool that takes coordinates could use:
 
 ```clojure
 {:type "object"
@@ -110,10 +111,17 @@ Calling `get-weather` directly at the REPL bypasses this check.
 | Harrel (no Jackson) | `dev.harrel/json-schema {:mvn/version "1.9.1"}` | `schema.harrel/validator` takes your JSON serializer as its argument. |
 
 The namespaces above are relative to `org.clojars.roklenarcic.mcp-server`.
-These adapters convert maps directly to native validator nodes. The server
+These adapters convert maps directly to native validator nodes, treat `format`
+as annotation-only per Draft 2020-12, and only resolve in-document references
+and bundled metaschemas (no network, file, or classpath fetches). The server
 prepares a schema on the first call and reuses it while the tool and validator
 remain registered. The adapters report invalid arguments with JSON Pointer
-details; schema or validator failures return `-32603`.
+details; schema or validator failures return `-32603`. Note that `json-sKema`
+compares `minimum`/`maximum` bounds via `double`, which loses precision for
+integers above 2^53. Harrel and json-sKema normalize equal numbers for
+`uniqueItems`, `const` and `enum`. To bound memory use, they reject decimal
+exponents that would require appending more than 10,000 zeros to a nonzero
+integer.
 
 ### Custom validators
 
@@ -136,7 +144,8 @@ error strings. This example only checks for missing required keys:
 
 ## Tool return values
 
-For a text response, return a string. Numbers are converted to text. To
+For a text response, return a string. A bare number is converted to text, but
+`core/text-content` and explicit text blocks require a string `:text`. To
 return several items, use a vector of strings or content blocks. The `core`
 constructors return plain maps that you can inspect, compare with `=`, or
 update with `assoc` at the REPL.

@@ -52,7 +52,7 @@
 
      Returns a map, `JSONRPCError`, or `CompletableFuture` of either. A result
      map contains:
-     - :resources - vector of resource description maps (see `core/resource-desc`)
+      - :resources - sequential collection of resource description maps (see `core/resource-desc`)
      - :nextCursor - optional string cursor for the next page
      - :_meta - optional result metadata
      - :ttlMs and :cacheScope - optional cache settings for modern clients")
@@ -84,9 +84,8 @@
        without request middleware)
      - uris: deduplicated vector of requested URI strings
 
-     Returns a sequential collection of accepted URI strings (e.g. `uris`
-     unchanged or filtered by existence/authorization), or a `JSONRPCError` to
-     reject the subscription."))
+     Returns a sequential subset of `uris` (e.g. `uris` unchanged, a filtered
+     sequence, or `[]`), or a `JSONRPCError` to reject the subscription."))
 
 (defn listable?
   "True if `provider` implements `ResourceListing`."
@@ -109,8 +108,7 @@
 
 (defn ^:no-doc list-changed?
   "Detects static resource and template changes when list notifications are
-   enabled. A provider change invalidates the list if either provider supports
-   notifications."
+   enabled. A change in provider identity always invalidates the list."
   [old-handlers new-handlers]
   (let [old-provider (:resources-provider old-handlers)
         new-provider (:resources-provider new-handlers)]
@@ -118,5 +116,4 @@
       (and (or (not= (:resources old-handlers) (:resources new-handlers))
                (not= (:resource-templates old-handlers) (:resource-templates new-handlers)))
            (or (nil? new-provider) (list-changed-supported? new-provider)))
-      (or (list-changed-supported? new-provider)
-          (list-changed-supported? old-provider)))))
+      true)))

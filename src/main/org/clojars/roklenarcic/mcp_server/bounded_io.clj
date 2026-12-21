@@ -1,17 +1,15 @@
 (ns org.clojars.roklenarcic.mcp-server.bounded-io
   "Bounds for inputs that are buffered before parsing or encoding."
   (:import (java.io InputStream Reader)
-           (java.nio.charset StandardCharsets)))
+           (java.nio ByteBuffer CharBuffer)
+           (java.nio.charset CodingErrorAction StandardCharsets)))
 
-(defn validate-limit
-  ([option limit] (validate-limit option limit 1))
-  ([option limit min-val]
-   (when (some? limit)
-     (when-not (and (integer? limit) (<= min-val limit Integer/MAX_VALUE))
-       (let [kind (if (zero? min-val) "a non-negative" "a positive")]
-         (throw (ex-info (str option " must be nil or " kind " integer up to " Integer/MAX_VALUE)
-                         {option limit})))))
-   (some-> limit int)))
+(defn validate-limit [option limit]
+  (when (some? limit)
+    (when-not (and (integer? limit) (<= 1 limit Integer/MAX_VALUE))
+      (throw (ex-info (str option " must be nil or a positive integer up to " Integer/MAX_VALUE)
+                      {option limit})))
+    (int limit)))
 
 (defn validate-limit-opt
   "Validates an optional integer limit key `k` from `opts`, defaulting to `default`."
@@ -32,6 +30,30 @@
         (too-large! option limit))
       data)))
 
+(defn- exceeds-utf8-budget?
+  "Count in bounded chunks using the JDK's fast array encoder. Reserve one
+   byte per UTF-16 unit up front, charging only the extra bytes per chunk."
+  [^String s ^long extra]
+  (let [length (.length s)
+        size (min 4096 length)
+        input (CharBuffer/allocate size)
+        output (ByteBuffer/allocate (* 3 size))
+        ;; Match String.getBytes(UTF_8) for unpaired surrogates.
+        encoder (doto (.newEncoder StandardCharsets/UTF_8)
+                  (.onMalformedInput CodingErrorAction/REPLACE))]
+    (loop [i 0 remaining extra]
+      (let [end (min length (+ i size))]
+        (.getChars s i end (.array input) 0)
+        (.clear input)
+        (.limit input (- end i))
+        (.clear output)
+        (.encode encoder input output (== end length))
+        ;; A high surrogate at a chunk boundary is left for the next chunk.
+        (let [consumed (.position input)
+              left (- remaining (- (.position output) consumed))]
+          (or (neg? left)
+              (and (< end length) (recur (+ i consumed) left))))))))
+
 (defn exceeds-utf8-limit?
   "True if `s` exceeds `limit` UTF-8 bytes."
   [^String s limit]
@@ -39,7 +61,7 @@
         length (.length s)]
     (or (> length limit)
         (and (> (* 3 (long length)) limit)
-             (> (alength (.getBytes s StandardCharsets/UTF_8)) limit)))))
+             (exceeds-utf8-budget? s (- limit length))))))
 
 (defn check-utf8-size!
   "Returns the string if it fits within limit UTF-8 bytes; otherwise throws."

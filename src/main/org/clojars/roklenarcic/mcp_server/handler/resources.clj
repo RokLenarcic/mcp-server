@@ -18,15 +18,20 @@
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-(defn- provider-list-result [result]
+(defn- provider-list-result
+  [{:keys [resources nextCursor _meta ttlMs cacheScope] :as result} cache-hints?]
   (cond
     (instance? JSONRPCError result) result
     (c/input-required? result) (c/internal-error "resources/list does not support input-required")
-    :else (?assoc {:resources (:resources result)}
-                  :nextCursor (:nextCursor result)
-                  :_meta (:_meta result)
-                  :ttlMs (:ttlMs result)
-                  :cacheScope (:cacheScope result))))
+
+    (not (and (sequential? resources)
+              (every? map? resources)
+              (or (nil? nextCursor) (string? nextCursor))))
+    (c/internal-error "Resource listing provider returned an invalid result")
+
+    :else
+    (cond-> (?assoc {:resources resources} :nextCursor nextCursor :_meta _meta)
+      cache-hints? (?assoc :ttlMs ttlMs :cacheScope cacheScope))))
 
 (defn- empty-resources-page [ctx cursor]
   (let [res (pagination/paginate [] :uri cursor (mcp/page-size ctx))]
@@ -46,15 +51,18 @@
   (let [ctx (runtime/definition server-context)
         {:keys [resources-provider resources resource-templates]} (:handlers ctx)]
     (cond
-      resources-provider
-      (if (res/listable? resources-provider)
+      (and resources-provider (res/listable? resources-provider))
+      (if (and (some? cursor) (not (string? cursor)))
+        (c/invalid-params "Invalid cursor")
         (do
           (log/trace "Delegating to resources provider for listing")
           (papply (res/list-resources resources-provider
                                       (common/exchange server-context req-meta params)
                                       cursor)
-                  provider-list-result))
-        (empty-resources-page ctx cursor))
+                  provider-list-result (runtime/server? server-context))))
+
+      resources-provider
+      (empty-resources-page ctx cursor)
 
       (or (seq resources) (seq resource-templates))
       (common/paginated-handler-list ctx :resources cursor :resources)
@@ -73,10 +81,11 @@
      contents map, a String/byte[]/InputStream, or a collection of them.
    - req-uri: the URI that was requested
 
-   Returns a map in MCP resource response format with :contents and
-   optional :_meta keys."
+   Returns a map in MCP resource response format with :contents and optional
+   :_meta keys. Pass false for cache-hints? to omit modern cache fields."
   ([resp req-uri] (get-resource-result resp req-uri nil))
-  ([resp req-uri stream-limit]
+  ([resp req-uri stream-limit] (get-resource-result resp req-uri stream-limit true))
+  ([resp req-uri stream-limit cache-hints?]
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
      (let [envelope? (and (map? resp) (contains? resp :contents))
@@ -84,14 +93,15 @@
            normalized (mapv #(content/normalize-resource req-uri % stream-limit) items)]
        (if envelope?
          (cond-> (assoc resp :contents normalized)
-           (nil? (:_meta resp)) (dissoc :_meta))
+           (nil? (:_meta resp)) (dissoc :_meta)
+           (not cache-hints?) (dissoc :ttlMs :cacheScope))
          {:contents normalized})))))
 
-(defn- provider-read-result [resp req-uri stream-limit]
+(defn- provider-read-result [resp req-uri stream-limit cache-hints?]
   (if (nil? resp)
     (do (log/warn "Resource not found:" req-uri)
         (c/resource-not-found req-uri))
-    (get-resource-result resp req-uri stream-limit)))
+    (get-resource-result resp req-uri stream-limit cache-hints?)))
 
 (defn resources-read
   "Handles resources/read requests from the client.
@@ -105,7 +115,8 @@
   (log/trace "Processing resource read for URI:" uri)
   (let [ctx (runtime/definition server-context)
         {:keys [resources-provider resources resource-templates]} (:handlers ctx)
-        limit (mcp/max-content-stream-bytes ctx)]
+        limit (mcp/max-content-stream-bytes ctx)
+        cache-hints? (runtime/server? server-context)]
     (cond
       (and (nil? resources-provider) (empty? resources) (empty? resource-templates))
       (do
@@ -121,14 +132,14 @@
       (do
         (log/info "Reading resource via provider:" uri)
         (-> (common/invoke server-context req-meta params #(res/read-resource resources-provider % uri))
-            (content/convert-result provider-read-result uri limit)))
+            (content/convert-result provider-read-result uri limit cache-hints?)))
 
       :else
       (if-let [spec (get resources uri)]
         (do
           (log/info "Reading static resource:" uri)
           (-> (common/invoke server-context req-meta params #((:handler spec) % {:uri uri}))
-              (content/convert-result get-resource-result uri limit)))
+              (content/convert-result get-resource-result uri limit cache-hints?)))
         (do
           (log/warn "Resource not found:" uri)
           (c/resource-not-found uri))))))
@@ -141,14 +152,8 @@
   "Validates and normalizes a resource template spec to wire format. :annotations,
    when present, must be an MCP Annotations map (:audience, :priority,
    :lastModified); nil is omitted."
-  [all]
-  (validate/resource-template! all)
-  (let [annotations (:annotations all)]
-    (when (and (some? annotations) (not (map? annotations)))
-      (throw (ex-info "Resource template :annotations must be a map or nil"
-                      {:annotations annotations})))
-    (cond-> (dissoc all :annotations)
-      (some? annotations) (assoc :annotations (mc/annotations->wire annotations)))))
+  [spec]
+  (mc/normalize-resource-annotations "Resource template" (validate/resource-template! spec)))
 
 (defn add-resources-handlers
   "Adds resource-related handlers to the dispatch table.

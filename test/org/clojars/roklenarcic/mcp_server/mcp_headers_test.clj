@@ -3,7 +3,8 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers])
+            [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.util Base64 Locale Locale$Category)))
 
 (defn- b64-header [^bytes bs]
@@ -19,7 +20,8 @@
       (str (char 0x7F)) ::mcp-headers/invalid
       "Zürich" ::mcp-headers/invalid
       (b64-header (.getBytes "Zürich" "UTF-8")) "Zürich"
-      (b64-header (byte-array [-1])) ::mcp-headers/invalid)))
+      (b64-header (byte-array [65 -1 66])) "A\uFFFDB"
+      "=?base64?%%%?=" ::mcp-headers/invalid)))
 
 (deftest annotation-errors-test
   (testing "property names are not annotations"
@@ -71,7 +73,7 @@
       (assoc-in parsed [:params "_meta" era/meta-protocol-version] "2099-01-01"))))
 
 (deftest tool-registration-caches-header-annotations-test
-  (let [session (atom {})
+  (let [srv (test-in/test-server)
         tool {:name "weather" :handler (constantly "Sunny")
               :inputSchema {:properties {:city {:type "string" :x-mcp-header "City"}}}}
         validate (fn [header-name]
@@ -80,21 +82,34 @@
                                "mcp-name" "weather" header-name "Paris"}}
                     {:method "tools/call" :item-type :request
                      :params {:name "weather" :arguments {:city "Paris"}}}
-                    @session))]
-    (server/add-tool session tool)
+                    @srv))]
+    (server/add-tool srv tool)
     (with-redefs [mcp-headers/header-annotations (fn [& _] (throw (AssertionError. "Unexpected schema walk")))]
       (is (nil? (validate "mcp-param-city"))))
-    (swap! session assoc-in [:handlers :tools "weather" :inputSchema :properties :city :x-mcp-header] "Location")
+    (swap! (:definition srv) assoc-in [:handlers :tools "weather" :inputSchema :properties :city :x-mcp-header] "Location")
     (is (= [nil (c/header-mismatch "Missing Mcp-Param-Location header")]
            [(validate "mcp-param-location") (validate "mcp-param-city")]))))
 
 (deftest value-matches-test
   (are [type value header expected] (= expected (#'mcp-headers/value-matches? type value header))
     "integer" 3 "3" true
-    "integer" 3 "3.0" false
+    "integer" 3 "3.0" true
     "integer" 3 "+3" false
     "integer" 100 "1e2" false
-    "integer" 3.0 "3" false
+    "integer" 3.0 "3" true
+    "integer" (float 1234567936) "1234567936" true
+    "integer" (biginteger 3) "3.000" true
+    "integer" 3N "3" true
+    "integer" -3.00M "-3" true
+    "integer" 3.5 "3.5" false
+    "integer" 3.00000000000000000001M "3" false
+    "integer" 3 "3.00000000000000000001" false
+    "integer" ##NaN "3" false
+    "integer" ##Inf "3" false
+    "integer" -9007199254740991 "-9007199254740991.0" true
+    "integer" 9007199254740991.0 "9007199254740991" true
+    "integer" -9007199254740992 "-9007199254740992" false
+    "integer" 9007199254740992.0 "9007199254740992" false
     "integer" "3" "3" false
     "boolean" true "true" true
     "boolean" false "false" true

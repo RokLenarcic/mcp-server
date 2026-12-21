@@ -76,6 +76,10 @@ mailbox serializes writes, takes turns serving subscriptions, and coalesces
 keep-alive pings. With `:inbound-executor` configured, a separate mailbox
 handles cancellations and legacy client replies on an internal executor.
 Both incoming queues are independently bounded by `:inbound-buffer-size`.
+When virtual threads are unavailable, the internal executor uses a shared
+daemon pool with up to 16 workers and 256 queued mailbox drains. If it rejects
+a drain because the pool is saturated, the affected connection closes with
+`1011`.
 
 Each WebSocket connection enforces four independent **per-connection** limits
 (total open connections are left to your HTTP server, proxy, or Ring
@@ -119,8 +123,8 @@ A few interactions worth knowing:
 - `:max-in-flight` — max concurrent non-subscription requests and async notifications per connection (default: 8, `nil` disables); when reached, inbound draining pauses and further frames wait in the inbound mailbox up to `:inbound-buffer-size`.
 - `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `nil` removes the cap; excess gets `-32000`).
 - `:inbound-executor` / `:outbound-executor` — optional `java.util.concurrent.Executor`s for draining inbound and outbound mailboxes (`nil` by default, drains inline). Set `:outbound-executor` for Ring keep-alive as described above. Use separate pools if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
-- `:ping-interval` — seconds between idle keep-alive pings (default: `15`; `nil` disables pings and timeout checks).
-- `:ping-timeout` — seconds to wait after an unanswered ping (default: `45`; `nil` disables the timeout). The server checks on each ping tick and closes unresponsive connections with `1011`. Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout nil`.
+- `:ping-interval` — seconds between keep-alive ticks (default: `15`; `nil` disables pings and timeout checks). Each tick queues a ping in FIFO order unless one is already queued or being written. Pings count toward `:outbound-buffer-size`; queuing one on a full buffer closes the connection with `1008`.
+- `:ping-timeout` — seconds to wait for a pong or inbound text frame (default: `45`; `nil` disables the timeout). The timer starts on the first ping tick after connection or inbound activity, so time spent waiting in the outbound queue counts. Subsequent ticks check the deadline and close unresponsive connections with `1011`. Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout nil`.
 - `:connections` — optional set from `(ws/connections)` for tracking connections and graceful `ws/close-all!`.
 
 Set `:subscriptions? false` on `server/create-server` to disable modern subscriptions across all transports.
@@ -128,7 +132,7 @@ Set `:timeout` in seconds on each [legacy client request](legacy.md#legacy-serve
 
 `ws-ring/ring-handler` additionally accepts:
 
-- `:allowed-hosts` / `:allowed-origins` — Host and Origin checks (returning `403`, strongly recommended to prevent Cross-Site WebSocket Hijacking).
+- `:allowed-hosts` / `:allowed-origins` — the same [host and origin checks](http.md#host-and-origin-checks) as HTTP, applied before upgrade (returning `403`, strongly recommended to prevent Cross-Site WebSocket Hijacking).
 - `:subprotocols` / `:require-subprotocol?` — optional `Sec-WebSocket-Protocol` negotiation (`400` when required and unmatched).
 
 See [Denial of Service Mitigation](dos-mitigation.md) for deployment hardening.

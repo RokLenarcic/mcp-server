@@ -106,7 +106,7 @@
 (defn- start-app! [state]
   (let [app (apps/connect! {:name "Melody Practice" :version "1.0.0"}
                            {:on-state-change (fn [_ _] (render! state))
-                            :on-teardown (fn [_] (close-audio! state) {})
+                            :on-teardown (fn [_] (p/then (close-audio! state) (constantly {})))
                             :tools [(practice-state-tool state)]
                             :params-validator (cfworker/validator)})]
     (update! state :app app)

@@ -26,8 +26,8 @@
      already finished.")
   (claim-finish! [this]
     "Atomically marks dispatch finished and releases active references.
-     Returns true if dispatch won (response should be sent), false if already
-     cancelled (response should be suppressed).")
+     Returns true if dispatch won, including on subsequent calls during error
+     recovery, or false if cancellation won (suppress the response).")
   (cancel! [this] [this reason]
     "Atomically cancels the request, running any registered `on-cancel!` hooks
      and completing the cancellation future with `reason`. Returns true if this
@@ -43,11 +43,11 @@
     ([_ _] false)))
 
 (defn- run-cancel-hook!
-  [id f]
+  [f]
   (try
     (f)
-    (catch Throwable t
-      (log/warn t "Error in cancellation hook for request" id)))
+    (catch Exception t
+      (log/warn t "Error in request cancellation hook")))
   nil)
 
 ;; Holds {:fut CompletableFuture :on-cancel [fn ...]} while active, then :cancelled or :finished.
@@ -60,7 +60,7 @@
     (when f
       (let [s (swap! state #(if (map? %) (update % :on-cancel (fnil conj []) f) %))]
         (when (= :cancelled s)
-          (run-cancel-hook! id f))))
+          (run-cancel-hook! f))))
     nil)
   (claim-finish! [_]
     (= :finished (swap! state #(if (map? %) :finished %))))
@@ -70,9 +70,9 @@
       (if (map? previous)
         (let [{:keys [^CompletableFuture fut on-cancel]} previous
               reason (or reason default-reason "Client cancelled")]
-          (log/debugf "Request %s cancelled: %s" id reason)
+          (log/debug "Request cancelled")
           (try
-            (run! #(run-cancel-hook! id %) on-cancel)
+            (run! run-cancel-hook! on-cancel)
             (finally
               (.complete fut reason)))
           true)
@@ -204,7 +204,9 @@
   (claim-finish! [_]
     (if (remove-tracked! tracker id fut)
       (claim-finish! cancellation)
-      false))
+      ;; A synchronous throw may have already claimed completion. Only :finished
+      ;; proves it won: cancellation removes the entry before updating state.
+      (= :finished @(:state cancellation))))
   (cancel! [this] (cancel! this nil))
   (cancel! [_ reason]
     (cancel-request! tracker id fut reason)))

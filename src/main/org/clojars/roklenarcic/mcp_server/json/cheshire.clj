@@ -3,11 +3,14 @@
             [org.clojars.roklenarcic.mcp-server.json.common :as common]))
 
 (defn serde
-  "Creates a Serializer backed by Cheshire. options are passed to
-   cheshire.core/generate-string only: parse-string-strict takes no options, so
-   simple identifier keys are parsed as keywords and other keys remain strings."
+  "Creates a Serializer backed by Cheshire. :decode-key-fn overrides the
+   default safe key decoder. All other options, including :key-fn for writing,
+   are passed to cheshire.core/generate-string."
   [options]
-  (let [key-fn (common/safe-key-fn)]
+  (let [key-fn (if (contains? options :decode-key-fn)
+                 (:decode-key-fn options)
+                 (common/safe-key-fn))
+        write-opts (dissoc options :decode-key-fn)]
     (common/json-serializer
-     #(json/generate-string % options)
+     #(json/generate-string % write-opts)
      #(json/parse-string-strict % key-fn))))

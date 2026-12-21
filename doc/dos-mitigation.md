@@ -42,22 +42,22 @@ With `:sse-executor nil`:
 - **Single shared keep-alive timer thread (`mcp-sse-keepalive`).** One daemon thread services keep-alives for *every* modern SSE stream in the JVM (`:sse-keep-alive`, default 15 s). When an idle stream (such as a subscription or a tool running longer than 15 s) belongs to a client that stopped reading its TCP socket, the keep-alive write runs inline on that single thread—blocking keep-alives and disconnect detection for **all** other SSE streams until the container write timeout fires.
 - **Inline subscription fan-out and revocation.** `server/notify-resource-changed`, `server/notify-list-changed`, automatic list-change notifications (on `server/add-tool`, `remove-tool`, `server/add-resource`), `server/close-subscriptions`, and `server/stop-subscriptions` write inline on the caller's thread. One stalled subscriber stalls delivery to every subsequent listener, your event-bus consumer, or your revocation loop.
 
-**Mitigation:** For remote or unreliable clients, pass an `:sse-executor` (such as `(Executors/newVirtualThreadPerTaskExecutor)` on JDK 21+ or a sized thread pool) to `http/ring-handler` and tune `:sse-buffer-size` (default `256`; overflow cancels and closes the stalled stream). If `mcp/can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
+**Mitigation:** For remote or unreliable clients, pass an `:sse-executor` (such as `(Executors/newVirtualThreadPerTaskExecutor)` on JDK 21+ or a sized thread pool) to `http/ring-handler` and tune `:sse-buffer-size` (default `256`; overflow cancels and closes the stalled stream). If `:can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
 
 ### 3. WebSocket with `:outbound-executor nil` or `:inbound-executor nil` (Defaults)
 
 - **`:outbound-executor nil` + keep-alive enabled (`:ping-interval 15` default):** In Ring WebSockets, `ring.websocket/ping` is **always synchronous** even when text sends use `AsyncSocket`. One stalled peer blocks the single shared `mcp-ws-keepalive` timer thread, halting pings and `:ping-timeout` dead-peer checks for every WebSocket connection in the JVM. Pass `:outbound-executor` (or set `:ping-interval nil` if you rely on container/proxy timeouts).
 - **`:inbound-executor nil`:** Synchronous handlers execute inline on the container's `on-message` I/O thread. Slow handlers starve container I/O and block `notifications/cancelled` fast-path delivery on containers that serialize per-connection callbacks. Pass `:inbound-executor` for remote WebSocket deployments, using a **separate** pool from `:outbound-executor` if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
 
-### 4. Stdio (`server/streams`)
+### 4. Stdio (`server.streams`)
 
 - **Head-of-line blocking:** `streams/run` reads one line at a time. While a handler runs on the read loop, `notifications/cancelled` cannot be read. [Return a future from individual tools or use a single dispatch worker](async.md#cancellation-over-stdio) to keep the loop free.
 - **Self-deadlock on legacy client requests:** Never deref `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or `@(legacy/list-roots ...)` on the stdio read loop—the loop is the only thread reading the client's reply, so it will deadlock until the request times out (indefinitely with `:timeout nil`). Compose on the returned `CompletableFuture` with `.thenApply` instead.
 - **Trusted local peer only (intentionally no line-size limit):** `streams/run` is designed for local stdio pipes owned by a trusted parent process and intentionally does not enforce an input line-size limit (lines are read directly via `BufferedReader/readLine`). Do not expose `streams/run` directly to untrusted network sockets or pipes: a line-size cap alone would not mitigate missing authentication, missing read/idle timeouts, missing in-flight caps, or head-of-line blocking. Use HTTP (`:max-request-body-bytes`) or WebSocket (`:max-message-bytes`) for remote or untrusted peers instead.
 
-### 5. Legacy HTTP SSE (`legacy/server/sse`)
+### 5. Legacy HTTP SSE (`legacy.server.sse`)
 
-- Each legacy session holds its `send-mutex` across blocking `OutputStream.write`/`.flush`. Broadcasting across all sessions (for example, iterating `legacy.server.http/all-sessions` to add a tool) blocks on any stalled client's socket write.
+- Each legacy session holds its `send-mutex` across blocking `OutputStream.write`/`.flush`. Updating the shared server with `server/add-tool` (when automatic list-change notifications are enabled) or calling `server/notify-list-changed` or `server/notify-resource-changed` can send notifications to legacy sessions inline. A stalled client's socket write blocks the caller and delays delivery to the remaining sessions.
 
 ---
 
@@ -81,7 +81,7 @@ Switching to async without bounding concurrency trades thread-pool exhaustion fo
 Apply these regardless of whether you run sync or async:
 
 1. **Disable legacy versions if you only serve modern clients.**
-   - `server/create-server` enables both modern and legacy versions by default. Pass `{mcp/supported-versions #{"2026-07-28"}}` to eliminate stateful legacy sessions entirely (`http/ring-handler` skips creating a legacy session store automatically).
+   - `server/create-server` enables both modern and legacy versions by default. Pass `{:supported-versions #{"2026-07-28"}}` to eliminate stateful legacy sessions entirely (`http/ring-handler` skips creating a legacy session store automatically).
    - If you must serve legacy HTTP clients, configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout`, default 1800 seconds; `:init-timeout`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
 2. **Tighten payload and output size limits.**
    - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).
@@ -89,7 +89,7 @@ Apply these regardless of whether you run sync or async:
    - Set `:max-content-stream-bytes` if tools, prompts, or resources return `InputStream`s (defaults to `nil`, unbounded, and base64 encoding expands raw bytes by ~33%).
    - Enable cursor pagination with `:page-size` in `server/create-server` (or `server/configure!`) when exposing large tool, prompt, or resource catalogs to prevent response amplification.
 3. **Guard global caps against single-tenant exhaustion.**
-   - `mcp/max-subscription-listeners` (default `1024`) is a hard limit shared by all clients. To reduce the risk of one user taking every slot, apply a [soft per-user limit in `:on-subscribe`](subscriptions.md#2-admission-control-on-subscribe). Concurrent requests can exceed it because the hook counts a snapshot before registration.
+   - `:max-subscription-listeners` (default `1024`) is a hard limit shared by all clients. To reduce the risk of one user taking every slot, apply a [soft per-user limit in `:on-subscribe`](subscriptions.md#2-admission-control-on-subscribe). Concurrent requests can exceed it because the hook counts a snapshot before registration.
    - `mrtr/handler`'s default 1-arity `memory-store` holds 10,000 entries for 15 minutes shared across all callers of that handler; one client repeatedly triggering step 1 can fill it and cause `::rs/store-full` for other users. For multi-tenant HTTP, prefer stateless encrypted/signed tokens (`rs/aes-gcm-provider` or `rs/hmac-provider`)—zero server state per pending flow—or implement a custom `rs/KVStore` enforcing per-user limits using `(:binding entry)` populated by `:additional-binding`. Remember that MRTR tokens are replayable until `:ttl` expires—make expensive resumed steps idempotent or enforce single-use in your application store.
 4. **Prevent browser-mediated DoS on local and private servers.**
    - `:allowed-hosts` and `:allowed-origins` default to `nil`. On loopback or private-network endpoints, always configure both so a malicious webpage cannot use DNS rebinding or Cross-Site WebSocket Hijacking (CSWSH) to exhaust a local synchronous server.
@@ -121,23 +121,28 @@ Apply these regardless of whether you run sync or async:
 
 ## Resource Limits Reference
 
-All limit, buffer-size, and interval options across `server/create-server`,
+Limit, buffer-size, and interval options across `server/create-server`,
 `http/ring-handler`, `ws/connect`, `ws-ring/ring-handler`,
-`server/start-server-on-streams`, and `request-state/memory-store` follow one
-universal rule:
+`legacy.server.http/memory-sessions-store`, and `request-state/memory-store`
+use these conventions:
 
-> **Key omitted = library default; `nil` = disabled / unlimited; positive integer = active bound/interval** (`0` or negative throws).
+> **Key omitted = library default; `nil` = disabled / unlimited where supported; positive integer = active bound/interval.**
 
-| Option | Where | Default | Behavior when exceeded |
+| Option | Where | Default | Behavior |
 |---|---|---|---|
 | `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Checks declared `Content-Length`, bytes from an `InputStream`, and UTF-8 size of a `String`. For a `Reader`, the read limit is in UTF-16 code units. Returns HTTP `413` without dispatch on overflow. |
-| `:sse-buffer-size` | `http/ring-handler` (with `:sse-executor`) | `256` events | Cancels and closes the stalled modern SSE stream. |
+| `:sse-buffer-size` | `http/ring-handler` | `256` events | Bounds the queue for inline and asynchronous modern SSE writes. Overflow cancels and closes the stream. |
 | `:max-message-bytes` | `ws/connect` / `ws-ring/ring-handler` | `4 MiB` | Closes connection with WebSocket `1009` (binary frames close with `1003`). |
 | `:max-in-flight` | `ws/connect` / `ws-ring/ring-handler` | `8` | Pauses inbound draining (no thread blocked); extra frames queue in `:inbound-buffer-size`. |
 | `:inbound-buffer-size` / `:outbound-buffer-size` | `ws/connect` / `ws-ring/ring-handler` | `256` | Closes connection with WebSocket `1008`. |
 | `:max-subscriptions` | `ws/connect` / `ws-ring/ring-handler` | `16` | Rejects excess `subscriptions/listen` on that connection with JSON-RPC `-32000`. |
 | `:subscriptions?` | `server/create-server` | `true` | Boolean; `false` disables modern `subscriptions/listen` across all transports (`-32000`). |
-| `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP & WS; excess gets JSON-RPC `-32000`. |
+| `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP, WebSocket, and stdio; excess gets JSON-RPC `-32000`. |
 | `:max-subscription-uris` | `server/create-server` | `1024` | Max URI entries per listen request (including duplicates); excess gets `-32602`. Also bounds coalesced pending updates per listener. |
 | `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Bounds raw bytes read from each binary `InputStream` returned as tool/prompt/resource content before base64 encoding; closes oversized stream and returns `-32603`. |
 | `:page-size` | `server/create-server` | `nil` (opt-in) | Enables cursor pagination on built-in `*/list` responses. |
+| `:max-sessions` | `legacy.server.http/memory-sessions-store` | `50000` | Hard cap on concurrent sessions. `initialize` returns HTTP `503` if the store remains full after any due cleanup. |
+| `:idle-timeout` | `legacy.server.http/memory-sessions-store` | `1800` seconds | Expires idle sessions. In-flight POST-SSE requests keep their session alive. |
+| `:init-timeout` | `legacy.server.http/memory-sessions-store` | `30` seconds | Additional idle limit between `initialize` and `notifications/initialized`. `nil` leaves only `:idle-timeout` in effect. |
+| `:max-entries` | `request-state/memory-store` | `10000` | Soft cap. Inserting a new key at capacity throws a store-full exception. Concurrent inserts can exceed the cap, and expired entries count until removed. |
+| `:cleanup-interval-ms` | Both in-memory stores | `1000` milliseconds | Minimum time between automatic cleanup scans on insertion. `nil` removes the throttle. |

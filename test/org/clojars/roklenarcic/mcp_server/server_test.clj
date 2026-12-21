@@ -19,9 +19,11 @@
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.io BufferedReader ByteArrayInputStream ByteArrayOutputStream IOException InputStream)
+  (:import (java.io BufferedReader ByteArrayInputStream ByteArrayOutputStream IOException InputStream PipedInputStream PipedOutputStream)
+           (java.net SocketTimeoutException)
            (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)))
 
 (defn read-responses
@@ -401,7 +403,34 @@
             :icons icons}
            (server/tool "ids" schema handler
                         :annotations (server/tool-annotations :read-only-hint false)
-                        :icons icons)))))
+                        {:icons icons})))))
+
+(deftest spec-builders-reject-unknown-options-test
+  (let [handler (fn [_ _] nil)]
+    (are [option form] (= {:unknown [option]}
+                          (try form (catch clojure.lang.ExceptionInfo e (ex-data e))))
+      :websiteUrl (server/server-info "test" "1" :websiteUrl "https://example.com")
+      :mimeType (server/icon "https://example.com/icon.png" {:mimeType "image/png"})
+      :required? (server/prompt-arg "arg" :required? false)
+      :argument (server/prompt "prompt" handler :argument nil)
+      :mimeType (server/resource-spec "file:///a" "a" handler {:mimeType "text/plain"})
+      :mimeType (server/resource-template "file:///{path}" "file" :mimeType "text/plain")
+      :readOnlyHint (server/tool-annotations :readOnlyHint false)
+      :outputSchema (server/tool "tool" {:type "object"} handler :outputSchema {:type "object"}))))
+
+(deftest server-mutations-require-shared-server-test
+  (let [srv (test-in/test-server)
+        session (runtime/new-session srv {})
+        request (legacy/create-req-session session nil nil)
+        tool (server/tool "tool" {:type "object"} (constantly "ok"))]
+    (doseq [target [nil {} (atom {}) session request]]
+      (are [mutate!] (= {:target-type (type target)}
+                        (try (mutate! target)
+                             (catch clojure.lang.ExceptionInfo e (ex-data e))))
+        #(server/add-tool % tool)
+        #(server/configure! % {})
+        #(server/configure! % {:page-size 2})))
+    (is (identical? srv (server/add-tool (c/server request) tool)))))
 
 (deftest tools-test
   (let [sum-tool (server/tool "Sum tool"
@@ -435,7 +464,7 @@
         err-ret-tool (server/tool "Error return tool" (server/obj-schema "Params for tool" {} [])
                                   (fn [_ _] (c/tool-error "An error happened")))
         bad-embed-tool (server/tool "bad-embed" (server/obj-schema nil {} [])
-                                    (fn [_ _] (c/embedded-content "missing-uri"))
+                                    (fn [_ _] (c/embedded-content (c/resource "missing-uri" nil nil)))
                                     :description "Bad")]
     (with-stdio-server [{:keys [server stdin stdout] :as s}
                         {:setup #(server/add-tool % sum-tool)}]
@@ -842,6 +871,22 @@
              {:roots-cb (deref seen 5000 ::timeout)
               :sent (vec (read-responses stdout))})))))
 
+(deftest plain-dispatch-middleware-test
+  (let [handler (fn [_ _ params] params)
+        table {"custom" handler "notifications/cancelled" handler "request" [handler :request]}
+        middleware (fn [h] (fn [ctx meta params] (h ctx meta (assoc params :wrapped true))))
+        executor (reify Executor (execute [_ task] (.run task)))
+        wrapped (rpc/with-middleware table [middleware])
+        async (server/add-async-to-dispatch table executor)]
+    (are [kind] (= [{:wrapped true} {:async true}]
+                   [((rpc/resolve-method wrapped kind "custom") nil nil {})
+                    @((rpc/resolve-method async kind "custom") nil nil {:async true})])
+      :request :notification)
+    (is (= [:inline nil nil]
+           [((rpc/resolve-method async :notification "notifications/cancelled") nil nil :inline)
+            (rpc/resolve-method async :notification "request")
+            (rpc/resolve-method wrapped :notification "request")]))))
+
 (deftest add-async-to-dispatch-validation-test
   (let [executor (Executors/newSingleThreadExecutor)
         handled-on (promise)
@@ -931,11 +976,36 @@
                   :progress-off-caller? (not= caller (deref progress-thread 5000 caller))})))
         (finally (.shutdownNow executor))))))
 
+(deftest stream-read-interrupt-test
+  (let [srv (server/create-server {:server-info (server/server-info "Interrupt" "1")
+                                   :serde (cheshire/serde {})
+                                   :dispatch {"ping" (fn [_ _ _]
+                                                       (.interrupt (Thread/currentThread))
+                                                       {})}})]
+    (testing "An interrupted pipe read stops normally"
+      (with-open [pipe (PipedInputStream.)
+                  writer (PipedOutputStream. pipe)]
+        (let [input (proxy [InputStream] []
+                      (read [buf off len]
+                        (.interrupt (Thread/currentThread))
+                        (.read pipe buf off len)))]
+          (is (nil? (streams/run srv input (ByteArrayOutputStream.)))))))
+    (testing "An I/O timeout is not a shutdown request"
+      (let [input (proxy [InputStream] []
+                    (read [_ _ _] (throw (SocketTimeoutException.))))]
+        (is (thrown? SocketTimeoutException (streams/run srv input (ByteArrayOutputStream.))))))
+    (testing "An interrupt between buffered lines stops dispatch after the current response"
+      (try
+        (is (= [{"jsonrpc" "2.0" "id" 1 "result" {}}]
+               (run-lines srv [{:jsonrpc "2.0" :id 1 :method "ping"}
+                               {:jsonrpc "2.0" :id 2 :method "ping"}])))
+        (finally (Thread/interrupted))))))
+
 (defn- with-draining-stream
   "Starts `streams/run` on a daemon thread with one in-flight request,
   triggers shutdown via EOF or interrupt, waits for draining, and passes
   {:thread :result :output :stopped :cancel-reason} to `f`."
-  [initial-interrupt? f]
+  [initial-interrupt? serde f]
   (let [read-blocked (CountDownLatch. 1)
         release-read (CountDownLatch. 1)
         stopped (promise)
@@ -959,7 +1029,7 @@
                              (.thenAccept cf #(deliver cancel-reason %)))
                            result)}
         session (server/create-server {:server-info (server/server-info "Drain" "1")
-                                       :serde (cheshire/serde {})
+                                       :serde serde
                                        :dispatch dispatch})
         thread (doto (Thread. (fn []
                                 (try (streams/run session input output {})
@@ -981,7 +1051,7 @@
 (deftest stream-shutdown-drain-test
   (testing "Shutdown drains in-flight response on EOF and interruption"
     (doseq [interrupt? [false true]]
-      (with-draining-stream interrupt?
+      (with-draining-stream interrupt? (cheshire/serde {})
         (fn [{:keys [result stopped]}]
           (let [stopped-before? (realized? stopped)]
             (.complete result {})
@@ -993,27 +1063,52 @@
 
   (testing "Interrupt during drain cancels in-flight request and suppresses late completion"
     (doseq [initial-interrupt? [false true]]
-      (with-draining-stream initial-interrupt?
+      (with-draining-stream initial-interrupt? (cheshire/serde {})
         (fn [{:keys [^Thread thread result ^ByteArrayOutputStream output stopped cancel-reason]}]
-          (loop [n 0]
-            (when (and (< n 50) (not (#{Thread$State/WAITING Thread$State/TIMED_WAITING} (.getState thread))))
-              (Thread/sleep 10)
-              (recur (inc n))))
-          (.interrupt thread)
-          (let [outcome (deref stopped 5000 ::timeout)]
-            (.complete result {:late true})
-            (is (= {:outcome {:interrupted? true :output ""}
-                    :cancel-reason "Stream server stopped"
-                    :output-after-late-complete ""}
-                   {:outcome outcome
-                    :cancel-reason (deref cancel-reason 5000 ::timeout)
-                    :output-after-late-complete (.toString output "UTF-8")}))))))))
+          (when (is (test-in/await-waiting? thread) "Stream thread did not park for drain")
+            (.interrupt thread)
+            (let [outcome (deref stopped 5000 ::timeout)]
+              (.complete result {:late true})
+              (is (= {:outcome {:interrupted? true :output ""}
+                      :cancel-reason "Stream server stopped"
+                      :output-after-late-complete ""}
+                     {:outcome outcome
+                      :cancel-reason (deref cancel-reason 5000 ::timeout)
+                      :output-after-late-complete (.toString output "UTF-8")})))))))))
+
+(deftest stream-interrupt-during-serialization-test
+  (let [serializing (promise)
+        resume (promise)
+        delegate (cheshire/serde {})
+        serde (reify ser/Serializer
+                (serialize [_ response]
+                  (deliver serializing true)
+                  (deref resume 10000 ::timeout)
+                  (ser/serialize delegate response))
+                (deserialize [_ text] (ser/deserialize delegate text)))]
+    (with-draining-stream false serde
+      (fn [{:keys [^Thread thread ^CompletableFuture result ^ByteArrayOutputStream output stopped]}]
+        ;; Dispatch has claimed completion before serialization, so cancellation
+        ;; alone can no longer prevent this response from reaching the stream.
+        (let [finishing (future (.complete result {}))]
+          (try
+            (is (= true (deref serializing 5000 ::timeout)))
+            (.interrupt thread)
+            (let [outcome (deref stopped 5000 ::timeout)]
+              (deliver resume true)
+              (is (= {:outcome {:interrupted? true :output ""}
+                      :finished? true
+                      :output-after-serialization ""}
+                     {:outcome outcome
+                      :finished? (deref finishing 5000 ::timeout)
+                      :output-after-serialization (.toString output "UTF-8")})))
+            (finally (deliver resume true))))))))
 
 ;; =============================================================================
 ;; MCP 2025-11-25 Protocol Tests
 ;; =============================================================================
 
-(deftest server-info-ext-test
+(deftest initialize-server-info-metadata-test
   (testing "Extended server-info metadata appears in initialize response"
     (let [session (server/create-server
                    {:server-info (server/server-info "MyServer" "2.0.0"
@@ -1062,15 +1157,19 @@
                                    :serde (cheshire/serde {})
                                    :tools [(server/tool "existing" schema handler)]})
         before @srv]
-    (testing "Builders reject invalid identifiers and handlers at construction"
+    (testing "Builders reject invalid identifiers, input schemas and handlers at construction"
       (are [form field] (thrown-with-msg? clojure.lang.ExceptionInfo field form)
         (server/tool :kw-tool schema handler) #":name"
+        (server/tool " \t" schema handler) #":name"
+        (server/tool "tool" nil handler) #":inputSchema"
+        (server/tool "tool" "object" handler) #":inputSchema"
         (server/tool "tool" schema nil) #":handler"
         (server/prompt "" handler) #":name"
         (server/prompt "prompt" 42) #":handler"
         (server/resource-spec "file:///a" nil handler) #":name"
         (server/resource-spec :uri "resource" handler) #":uri"
         (server/resource-spec "file:///a" "resource" false) #":handler"
+        (server/resource-spec "file:///a" "resource" handler :annotations []) #":annotations"
         (server/resource-template "file:///{x}" :template) #":name"
         (server/resource-template "" "template") #":uriTemplate"
         (server/completion :prompt :packing handler) #":name"
@@ -1080,16 +1179,74 @@
     (testing "Hand-written maps cannot introduce uncallable entries or replace a valid handler"
       (are [add! spec field] (thrown-with-msg? clojure.lang.ExceptionInfo field (add! srv spec))
         server/add-tool {:name :kw-tool :handler handler} #":name"
+        server/add-tool {:name "existing" :handler handler} #":inputSchema"
+        server/add-tool {:name "existing" :inputSchema nil :handler handler} #":inputSchema"
+        server/add-tool {:name "existing" :inputSchema [] :handler handler} #":inputSchema"
         server/add-tool {:name "existing" :inputSchema schema} #":handler"
         server/add-prompt {:name :packing :handler handler} #":name"
         server/add-prompt {:name "packing" :handler false} #":handler"
         server/add-resource {:uri "file:///a" :handler handler} #":name"
         server/add-resource-template {:name "" :uriTemplate "file:///{x}"} #":name"
         server/add-resource-template {:name "template" :uriTemplate :uri} #":uriTemplate"
+        server/add-resource-template {:name "template" :uriTemplate " \n"} #":uriTemplate"
         server/add-completion {:ref {:type "ref/prompt" :name :packing} :handler handler} #":name"
         server/add-completion {:ref {:type "ref/resource" :uri ""} :handler handler} #":uri"
         server/add-completion {:ref {:type "ref/prompt" :name "packing"}} #":handler")
-      (is (identical? before @srv)))))
+      (is (identical? before @srv)))
+
+    (testing "Every registration rejects non-map specs before destructuring"
+      (doseq [add! [server/add-tool server/add-prompt server/add-resource
+                    server/add-resource-template server/add-completion]]
+        (are [spec] (thrown-with-msg? clojure.lang.ExceptionInfo #"must be a map" (add! srv spec))
+          nil
+          [:name "packing"]
+          (list :name "packing" :ref {:type "ref/prompt" :name "packing"} :handler handler)))
+      (is (identical? before @srv)))
+
+    (testing "Prompt builders and registration validate argument declarations"
+      (doseq [register! [#(server/prompt "packing" handler :arguments %)
+                         #(server/add-prompt srv {:name "packing" :handler handler :arguments %})]]
+        (are [arguments field] (thrown-with-msg? clojure.lang.ExceptionInfo field (register! arguments))
+          false #":arguments"
+          {:name "item"} #":arguments"
+          [[:name "item"]] #"Prompt argument must be a map"
+          [{}] #":name"
+          [{:name :item}] #":name"
+          [{:name "  "}] #":name"
+          [{:name "item" :required "false"}] #":required"
+          [{:name "item" :description []}] #":description"
+          [{:name "item" :title 1}] #":title"))
+      (is (identical? before @srv))
+      (let [argument {:name "item" :required false}
+            expected {:name "packing" :handler handler :arguments [argument]}]
+        (server/add-prompt srv (assoc expected :arguments (list argument)))
+        (is (= expected
+               (server/prompt "packing" handler :arguments (list (server/prompt-arg :item :required false)))
+               (get-in @srv [:handlers :prompts "packing"])))))))
+
+(deftest remove-handler-watch-test
+  (let [srv (test-in/test-server {:prompts [(server/prompt "p" (constantly "ok"))]})
+        changes (atom [])]
+    (add-watch (:definition srv) ::removed
+               (fn [_ _ _ new]
+                 (swap! changes conj [(get-in new [:handlers :prompts])
+                                      (get-in new [::mcp/wire-lists :prompts])])))
+    (server/remove-prompt srv "p")
+    (server/remove-prompt srv "p")
+    (server/remove-tool srv "missing")
+    (server/remove-resource srv "file:///missing")
+    (server/remove-resource-template srv "missing")
+    (is (= [[{} nil]] @changes))))
+
+(deftest icon-validation-test
+  (are [src opts field] (thrown-with-msg? clojure.lang.ExceptionInfo field (server/icon src opts))
+    " " {} #":src"
+    "icon" {:mime-type 1} #":mimeType"
+    "icon" {:sizes "32x32"} #":sizes"
+    "icon" {:sizes [32]} #":sizes"
+    "icon" {:theme "grey"} #":theme")
+  (is (= {:src "icon" :sizes ["any"] :theme "dark"}
+         (server/icon "icon" :sizes ["any"] :theme "dark"))))
 
 (deftest server-info-validation-test
   (let [serde (cheshire/serde {})
@@ -1100,7 +1257,7 @@
       (is (= {:server-info (assoc info :logging :debug) ::mcp/logging-level :debug}
              (select-keys before [:server-info ::mcp/logging-level]))))
     (testing "the builder and both configuration paths reject invalid server info"
-      (doseq [[label validate] [["server-info" #(server/server-info (:name %) (:version %) %)]
+      (doseq [[label validate] [["server-info" #(server/server-info (:name %) (:version %) (dissoc % :name :version))]
                                 ["create-server" #(server/create-server {:server-info % :serde serde})]
                                 ["configure!" #(server/configure! srv {:server-info % :page-size 5})]]]
         (testing label
@@ -1109,7 +1266,15 @@
             (assoc info :name "  ") #":name"
             (assoc info :version "") #":version"
             (assoc info :version 1) #":version"
-            (assoc info :logging false) #":logging"))))
+            (assoc info :logging false) #":logging"
+            (assoc info :instructions []) #":instructions"
+            (assoc info :title false) #":title"
+            (assoc info :description 1) #":description"
+            (assoc info :icons {}) #":icons"
+            (assoc info :icons [42]) #":icons"
+            (assoc info :icons [{}]) #":src"
+            (assoc info :icons [{:src "icon" :theme :dark}]) #":theme"
+            (assoc info :extensions {"example" true}) #":extensions"))))
     (is (identical? before @srv))
     (testing "live configuration normalizes logging"
       (let [updated (assoc info :logging "warning")]
@@ -1149,7 +1314,22 @@
         (assoc base :auto-notify-list-changes? nil)
         (assoc base :subscriptions? nil)
         (assoc base :session-context-fn 123)
+        (assoc base :default-completion-handler false)
+        (assoc base :resources-provider false)
         (assoc base :state {})))
+
+    (testing "Only nil unsets the default completion handler or resources provider"
+      (let [provider (reify resources/Resources (read-resource [_ _ _] nil))
+            handler (constantly [])
+            srv (server/create-server (assoc base :default-completion-handler handler :resources-provider provider))
+            before @srv]
+        (are [setter field] (thrown-with-msg? clojure.lang.ExceptionInfo field (setter srv false))
+          server/set-completion-handler #"Default completion handler"
+          server/set-resources-provider #"Resources provider")
+        (is (identical? before @srv))
+        (server/set-completion-handler srv nil)
+        (server/set-resources-provider srv nil)
+        (is (= {} (select-keys (:handlers @srv) [:def-completion :resources-provider])))))
 
     (testing "declarative registrations populate all handler categories and mcp/* vars match plain keywords"
       (let [t (server/tool "t1" (server/obj-schema nil {} []) (fn [_ _] "ok"))
@@ -1253,17 +1433,19 @@
                                    :context context
                                    :session-context-fn #(atom (swap! created inc))})
         open! (fn []
-                (let [session (:session (l.http/create-session srv))]
+                (let [ss (l.http/create-session srv)
+                      session (:session ss)]
                   (init/initialize-handler session {} init-params)
                   (is (nil? (legacy/session-exchange srv (::mcp/id @session))))
                   (init/init-notify-handler session {} {})
-                  session))
+                  ss))
         a (open!)
         b (open!)
-        requests (mapv #(legacy/session-exchange srv (::mcp/id @%)) [a a b])]
-    (init/initialize-handler a {} init-params)
+        sessions [(:session a) (:session b)]
+        requests (mapv #(legacy/session-exchange srv (::mcp/id @%)) [(:session a) (:session a) (:session b)])]
+    (init/initialize-handler (:session a) {} init-params)
     (swap! (c/session-context (first requests)) + 10)
-    (is (thrown? clojure.lang.ExceptionInfo (server/configure! a {:page-size 1})))
+    (is (thrown? clojure.lang.ExceptionInfo (server/configure! (:session a) {:page-size 1})))
     (server/add-tool srv (server/tool "new" {:type "object"} (constantly "ok")))
     (let [list-tools #(rpc/handle-parsed {:item-type :request :id 1 :method "tools/list"}
                                          (rpc/dispatch-for (:dispatch @srv) false) % {})]
@@ -1273,8 +1455,8 @@
               :session-values (mapv #(deref (c/session-context %)) requests)
               :shared (every? #(and (identical? srv (c/server %))
                                     (identical? context (c/context %))) requests)
-              :listed (mapv #(mapv :name (get-in (list-tools %) [:result :tools])) [a b])
-              :queued (mapv #(count (::mcp/q @%)) [a b])})))))
+              :listed (mapv #(mapv :name (get-in (list-tools %) [:result :tools])) sessions)
+              :queued (mapv #(count (:q %)) [a b])})))))
 
 (deftest initialized-precedes-queued-requests-test
   (let [tasks (atom [])
@@ -1355,6 +1537,31 @@
       {:unknown true}
       {:page-size 0}
       {:subscriptions? "no"})))
+
+(deftest custom-dispatch-registration-validation-test
+  (let [dispatch (server/make-dispatch)
+        handler (constantly nil)]
+    (doseq [register [server/assoc-method server/assoc-notification]]
+      (are [method] (thrown-with-msg? clojure.lang.ExceptionInfo #"Method must be a string or :client-resp"
+                                      (register dispatch method handler))
+        nil :custom/method 42)
+      (are [invalid-handler] (thrown-with-msg? clojure.lang.ExceptionInfo #"Handler must be callable"
+                                               (register dispatch "x/method" invalid-handler :modern))
+        nil false "handler"))
+    (testing ":client-resp is a legacy notification only"
+      (are [register args] (thrown-with-msg? clojure.lang.ExceptionInfo #":client-resp"
+                                             (apply register dispatch :client-resp handler args))
+        server/assoc-method []
+        server/assoc-method [:legacy]
+        server/assoc-method [:modern]
+        server/assoc-notification [:modern])
+      (doseq [args [[] [:legacy]]]
+        (let [{:keys [legacy modern]} (apply server/assoc-notification dispatch :client-resp handler args)]
+          (is (not (contains? modern :client-resp)))
+          (are [reply] (let [{:keys [item-type method]} (parse/parse-request reply)]
+                         (= handler (rpc/resolve-method legacy item-type method)))
+            {:jsonrpc "2.0" :id 1 :result {}}
+            {:jsonrpc "2.0" :id 2 :error {:code -32603 :message "Internal error"}}))))))
 
 (deftest custom-notification-test
   (let [calls (atom [])

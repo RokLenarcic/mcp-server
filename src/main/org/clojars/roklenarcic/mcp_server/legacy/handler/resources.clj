@@ -6,6 +6,7 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
@@ -46,7 +47,7 @@
 
       (= :provider mode)
       (do (log/debug method "via provider:" uri)
-          (papply (provider-fn target (legacy/create-req-session rpc-session req-meta params) uri)
+          (papply (common/invoke rpc-session req-meta params #(provider-fn target % uri))
                   subscription-result))
 
       :else
@@ -107,12 +108,11 @@
    initialized and the resource provider (or built-in static resources) supports
    list change notifications."
   [rpc-session]
-  (let [{:keys [resources-provider resources resource-templates] :as handlers}
-        (:handlers (runtime/definition rpc-session))]
+  (let [{:keys [resources-provider] :as handlers} (:handlers (runtime/definition rpc-session))]
     (when (and (::mcp/initialized? @rpc-session)
                (if resources-provider
                  (res/list-changed-supported? resources-provider)
-                 (boolean (or (seq resources) (seq resource-templates) (contains? handlers :resources)))))
+                 (or (contains? handlers :resources) (contains? handlers :resource-templates))))
       (rpc/send-notification rpc-session "notifications/resources/list_changed" nil))))
 
 (defn add-subscription-handlers [m]

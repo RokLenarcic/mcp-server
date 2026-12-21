@@ -1,19 +1,19 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.common
   "Functionality shared by handlers of both protocol eras.
 
-  Shared handlers (tools, prompts, resources, completions) don't know which
-  protocol era they're serving. The era's dispatch middleware installs the
-  request constructor in req-meta under ::mcp/exchange-fn, a function of
-  [rpc-session req-meta params]. When absent, the legacy constructor is used.
+  Shared handlers (tools, prompts, resources, completions) get the right request
+  type for their dispatch target: the shared server in the modern era or a
+  protocol session in the legacy era.
 
   User handlers always receive a `core/Request`. Under the legacy era the
   request object also implements `legacy/LegacyExchange`; check
   `legacy/legacy-exchange?` when calling legacy server-to-client RPC."
-  (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as mcp]
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.modern.request :as modern-request]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -22,7 +22,9 @@
   "Creates the `core/Request` for the incoming request, appropriate for its
    protocol era (also implementing `legacy/LegacyExchange` under legacy eras)."
   [rpc-session req-meta params]
-  ((or (::mcp/exchange-fn req-meta) legacy/create-req-session) rpc-session req-meta params))
+  (if (runtime/server? rpc-session)
+    (modern-request/create-exchange rpc-session req-meta params)
+    (legacy/create-req-session rpc-session req-meta params)))
 
 (defn- strip-handler [m]
   (dissoc m :handler))
@@ -97,8 +99,6 @@
   "Handles notifications/cancelled from the client by delegating to the
    transport's `::mcp/cancel-request` callback in `req-meta`."
   [_rpc-session req-meta {:keys [requestId reason]}]
-  (let [reason (or reason "Client cancelled")]
-    (log/infof "Request %s cancelled: %s" requestId reason)
-    (when-let [cancel! (::mcp/cancel-request req-meta)]
-      (cancel! requestId reason)))
+  (when-let [cancel! (::mcp/cancel-request req-meta)]
+    (cancel! requestId (or reason "Client cancelled")))
   nil)

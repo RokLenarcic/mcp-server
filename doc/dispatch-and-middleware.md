@@ -71,6 +71,12 @@ to the dispatch:
    :dispatch custom-dispatch})
 ```
 
+Return a result map to get automatic modern result decoration. A custom
+request handler can instead return a complete JSON-RPC response map with
+`:jsonrpc "2.0"` and either `:result` or `:error`. The server sets `:id` to
+the incoming request ID and passes the rest through without adding MCP
+metadata or cache hints.
+
 Use `server/assoc-notification` for incoming messages without an `id`. The
 handler inherits dispatch middleware and may return a `CompletableFuture`, but
 its result is never sent as a JSON-RPC response. Legacy sessions must be
@@ -81,6 +87,11 @@ decoration. Calling a notification method with an `id` returns `-32600`
 Both helpers accept an optional fourth argument, `:legacy` or `:modern`, to
 register in only one table. Registering the same name again replaces its
 handler and message kind in the selected tables.
+
+The special key `:client-resp` represents replies to legacy server-to-client
+requests. Only `server/assoc-notification` accepts it, with the era omitted
+or set to `:legacy`. This replaces the built-in handler that completes pending
+requests. To observe replies while keeping that behavior, use middleware.
 
 A plain map dispatch (the pre-2026-07-28 API) is still accepted and used as the
 legacy table.
@@ -109,7 +120,9 @@ The server adds these hints to completed results; it doesn't store responses.
 Resource handlers and providers can override either field on the result.
 For example, a `resources/read` handler can return
 `{:contents ["live data"] :ttlMs 0 :cacheScope "private"}`. Use the wire
-keys `:ttlMs` and `:cacheScope` on the result, outside `:contents`.
+keys `:ttlMs` and `:cacheScope` on the result, outside `:contents`. An omitted
+or `nil` field uses the configured default. Legacy resource responses omit
+both fields.
 
 ## Dispatch Middleware
 
@@ -117,7 +130,9 @@ Dispatch handlers and dispatch middleware follow a Ring-like pattern with three
 arguments:
 
 - `rpc-session`: the shared server (modern) or per-client protocol session atom (legacy).
-  To access the same server in either era, use `core/server` on the request returned by `handler.common/exchange`.
+  Use `handler.common/exchange` with the three dispatch arguments to get a
+  `core/Request` in middleware or notification handlers, then use `core/server`
+  on that request to access the shared server in either era.
 - `req-meta`: transport metadata (e.g. the Ring request map), `mcp/operation`, and `mcp/request-id` for requests
 - `params`: parsed JSON-RPC method params (wire-shaped)
 
@@ -176,11 +191,13 @@ Dispatch automatically catches exceptions thrown by handlers or middleware
 and failures of returned `CompletableFuture`s. It logs the cause and returns
 `-32603` (`Internal server error`) for requests. Notifications, client replies
 and cancelled requests receive no response. Set `:expose-error-messages?` on
-the server to include exception messages in error responses.
+the server to include exception messages in error responses. This also
+includes the parser's exception message in `error.data` for JSON parse errors.
 
 `json-rpc/wrap-error` is optional middleware. For example, `[rpc/wrap-error
 :warn {:expose-message? false}]` logs exceptions from the wrapped handler at
-`:warn` and hides their messages regardless of the server setting.
+`:warn` and hides their messages regardless of the server setting. Both
+dispatch and `wrap-error` log failures after cancellation at `:debug`.
 
 ## Advertising Modern MCP Extensions
 

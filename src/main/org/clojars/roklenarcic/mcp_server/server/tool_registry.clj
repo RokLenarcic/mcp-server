@@ -32,7 +32,7 @@
     (assoc tool ::mcp/prepared-input-schema
            {:validator validator
             :schema inputSchema
-            :pending (atom (delay (schema/-prepare validator inputSchema)))})
+            :prepared (delay (schema/-prepare validator inputSchema))})
     (dissoc tool ::mcp/prepared-input-schema)))
 
 (defn refresh-preparations [{:keys [params-validator] :as server}]
@@ -40,17 +40,11 @@
     (assoc-in server [:handlers :tools] (update-vals tools (partial with-preparation params-validator)))
     server))
 
-(defn- prepare-input [validator input-schema {:keys [pending] :as preparation}]
-  (if (and pending
+(defn- prepare-input [validator input-schema {:keys [prepared] :as preparation}]
+  (if (and prepared
            (identical? validator (:validator preparation))
            (identical? input-schema (:schema preparation)))
-    (let [attempt @pending]
-      (try
-        @attempt
-        (catch Exception e
-          ;; Only replace the failed attempt; another call may already be retrying it.
-          (compare-and-set! pending attempt (delay (schema/-prepare validator input-schema)))
-          (throw e))))
+    @prepared
     (schema/-prepare validator input-schema)))
 
 (defn validate-arguments

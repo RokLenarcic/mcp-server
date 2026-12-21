@@ -22,7 +22,8 @@
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
-  (:import (java.io BufferedReader InputStream OutputStream)
+  (:import (java.io BufferedReader InputStream InterruptedIOException OutputStream Writer)
+           (java.net SocketTimeoutException)
            (java.nio.channels ClosedByInterruptException)
            (java.util.concurrent CompletableFuture Phaser)))
 
@@ -38,9 +39,10 @@
   (era/modern-connection-message? (some? (::mcp/initialized? session-map)) parsed))
 
 (defn- recover-process-error [e item-type id]
-  (log/error (rpc/unwrap-exception e) "Error during message processing")
-  (when (or (= :request item-type) (= :pre-parse item-type))
-    (rpc/internal-error-response id)))
+  (let [cause (rpc/recoverable-cause e)]
+    (log/error cause "Error during message processing")
+    (when (or (= :request item-type) (= :pre-parse item-type))
+      (rpc/internal-error-response id))))
 
 (defn- dispatch-parsed [target parsed table tracker metadata]
   (let [{:keys [item-type method id params]} parsed
@@ -91,8 +93,8 @@
   ([conn str-msg] (process conn str-msg nil))
   ([conn str-msg tracker]
    (try
-     (let [{:keys [serde] :as definition} (runtime/definition conn)
-           parsed (rpc/parse-string str-msg serde)
+     (let [{:keys [serde expose-error-messages?] :as definition} (runtime/definition conn)
+           parsed (rpc/parse-string str-msg serde expose-error-messages?)
            {:keys [item-type id]} parsed]
        (log/trace "Processing message of length:" (count str-msg))
        (try
@@ -108,16 +110,17 @@
       nil)))
 
 (defn- make-line-writer [^OutputStream os]
-  (let [mutex (Object.)
-        writer (io/writer os :encoding "UTF-8")]
-    (fn [json-str]
-      (log/trace "Writing response to stream:" json-str)
-      (locking mutex
-        (doto writer
-          (.write (json-common/single-line-json json-str))
-          (.write (int \newline))
-          (.flush))
-        nil))))
+  ;; Detach under the write lock so even a response still being serialized
+  ;; when the drain is interrupted cannot write after run returns.
+  (let [writer (volatile! (io/writer os :encoding "UTF-8"))]
+    {:write-string-fn (fn [json-str]
+                        (locking writer
+                          (when-let [^Writer w @writer]
+                            (log/trace "Writing response to stream:" json-str)
+                            (.write w (json-common/single-line-json json-str))
+                            (.write w (int \newline))
+                            (.flush w))))
+     :detach-writer! #(locking writer (vreset! writer nil))}))
 
 (defn- write-response! [response server write-string-fn]
   (when-let [json-response (when response
@@ -138,12 +141,17 @@
 
 (defn- read-loop! [{:keys [conn server read-line! write-string-fn phaser tracker]}]
   (loop []
-    (if-let [msg (read-line!)]
-      (do (track-async-write! phaser
-                              (papply (process conn msg tracker)
-                                      write-response! server write-string-fn))
-          (recur))
-      (log/info "EOF reached, stopping server"))))
+    ;; A buffered or non-interruptible read can return with the flag set.
+    ;; Consume the first interrupt here so only a further one aborts draining.
+    (let [msg (when-not (.isInterrupted (Thread/currentThread)) (read-line!))]
+      (cond
+        (Thread/interrupted) (log/info "Stream server interrupted, stopping...")
+        (nil? msg) (log/info "EOF reached, stopping server")
+        :else
+        (do (track-async-write! phaser
+                                (papply (process conn msg tracker)
+                                        write-response! server write-string-fn))
+            (recur))))))
 
 (defn close-connection!
   "Detaches one stream's sender, subscriptions and pending client requests."
@@ -166,15 +174,17 @@
     (finally
       (cancel/cancel-all! tracker "Stream server stopped"))))
 
-(defn- shutdown-stream-server! [{:keys [conn phaser tracker]}]
-  (close-connection! conn)
-  (await-drain! phaser tracker))
+(defn- shutdown-stream-server! [{:keys [conn phaser tracker detach-writer!]}]
+  (try
+    (close-connection! conn)
+    (await-drain! phaser tracker)
+    (finally (detach-writer!))))
 
 (defn- make-run-context [server ^InputStream is ^OutputStream os opts]
   (let [conn (connection server nil opts)
         ^BufferedReader reader (io/reader is :encoding "UTF-8")
-        send! (make-line-writer os)]
-    (swap! conn assoc ::mcp/send-to-client send!)
+        {:keys [write-string-fn detach-writer!]} (make-line-writer os)]
+    (swap! conn assoc ::mcp/send-to-client write-string-fn)
     ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
     ;; loop itself. Each async write future adds a party via .register before
     ;; it is submitted, and removes it via .arriveAndDeregister in its
@@ -185,7 +195,8 @@
     {:server server
      :conn conn
      :read-line! #(.readLine reader)
-     :write-string-fn send!
+     :write-string-fn write-string-fn
+     :detach-writer! detach-writer!
      :phaser (Phaser. 1)
      :tracker (cancel/make-tracker)}))
 
@@ -206,9 +217,11 @@
    - The thread is interrupted
    - An unrecoverable error occurs
 
-   On shutdown the loop waits for in-flight requests to drain (subject to
-   a further interrupt) before returning. The input and output streams are
-   not closed; the caller owns their lifecycle.
+   An interrupt stops dispatch once the current read or handler returns.
+   On shutdown the loop drains in-flight responses. A further interrupt
+   cancels pending requests, but a write already in progress must finish
+   before return. The caller owns both streams and can reuse them after
+   return; `run` does not close them.
 
    The function blocks until the server stops."
   ([server ^InputStream is ^OutputStream os]
@@ -221,6 +234,11 @@
        (read-loop! ctx)
        (catch InterruptedException _
          (log/info "Stream server interrupted, stopping..."))
+       (catch SocketTimeoutException e
+         (throw e))
+       (catch InterruptedIOException _
+         (Thread/interrupted)
+         (log/info "Stream server I/O interrupted, stopping..."))
        (catch ClosedByInterruptException _
          (Thread/interrupted)
          (log/info "Stream server interrupted (channel closed), stopping..."))

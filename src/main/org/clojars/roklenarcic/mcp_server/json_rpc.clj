@@ -7,7 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (clojure.lang IDeref)
-           (java.util.concurrent CompletableFuture CompletionException)
+           (java.util.concurrent CompletableFuture)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn base-session
@@ -42,7 +42,6 @@
    handlers via `core/transport-meta`."
   [req-meta]
   (dissoc (or req-meta {})
-          ::mcp/exchange-fn
           ::mcp/stream-connection
           ::mcp/send-to-client
           ::mcp/outbound-mailbox
@@ -67,7 +66,7 @@
                     (delay (.copy fut)))]
     (reify RequestBase
       (-transport-meta [_] @transport-meta)
-      (-request-meta [_] (if req-meta-map @req-meta-map raw-meta))
+      (-request-meta [_] (when req-meta-map @req-meta-map))
       (-cancelled-future [_] (when cancelled @cancelled)))))
 
 ;; --- Dispatch ---------------------------------------------------------------
@@ -87,6 +86,11 @@
   "True if x is a two-era Dispatch (as opposed to a plain dispatch table map)."
   [x]
   (instance? Dispatch x))
+
+(defn ^:no-doc dispatch-entry
+  "A bare legacy handler accepts both requests and notifications."
+  [entry]
+  (if (vector? entry) entry [entry nil]))
 
 (defn dispatch-for
   "Returns the dispatch table for the era. `dispatch` is a Dispatch record or a
@@ -150,12 +154,8 @@
   [id]
   (make-error-response p/INTERNAL_ERROR internal-error-message id))
 
-(defn unwrap-exception
-  "Unwraps CompletionException layers that have a cause."
-  ^Throwable [^Throwable error]
-  (if-let [cause (when (instance? CompletionException error) (ex-cause error))]
-    (recur cause)
-    error))
+(util/defalias unwrap-exception util/unwrap-exception)
+(util/defalias ^:no-doc recoverable-cause util/recoverable-cause)
 
 (defn- expose-error-messages? [context]
   (mcp/expose-error-messages? (if (instance? IDeref context) (runtime/definition context) context)))
@@ -165,15 +165,17 @@
                         internal-error-message)))
 
 (defn wrap-error
-  "Catches handler exceptions, logs their causes at `logging-level`, and returns
+  "Recovers from handler exceptions, logs their causes at `logging-level`
+   (debug for cancelled requests), and returns
    JSON-RPC internal errors. The optional `:expose-message?` boolean overrides
    the session's `mcp/expose-error-messages?` setting for this handler."
   ([handler logging-level] (wrap-error handler logging-level nil))
   ([handler logging-level options]
    (fn error-middleware [context req-meta params]
      (let [recover (fn [e]
-                     (let [cause (unwrap-exception e)]
-                       (log/logp logging-level cause "Error in handler")
+                     (let [cause (recoverable-cause e)]
+                       (log/logp (if (cancelled? (cancelled-future req-meta)) :debug logging-level)
+                                 cause "Error in handler")
                        (exception-error cause (get options :expose-message? (expose-error-messages? context)))))]
        (try
          (util/pcatch (handler context req-meta params) recover)
@@ -214,7 +216,7 @@
 
 (defn- recover-dispatch
   [context {:keys [id method item-type]} cancelled e]
-  (let [cause (unwrap-exception e)
+  (let [cause (recoverable-cause e)
         req-cancelled? (and (some? id) (cancelled? cancelled))]
     (log/logp (if req-cancelled? :debug :error) cause
               "Error handling JSON-RPC" item-type method "ID" id)
@@ -225,7 +227,7 @@
   (when (some? id)
     (cond
       (cancelled? cancelled)
-      (do (log/debugf "Request %s cancelled, response ignored" id)
+      (do (log/debug "Request cancelled, response ignored")
           nil)
 
       (and (map? resp) (= "2.0" (:jsonrpc resp)))
@@ -305,12 +307,14 @@
   [parsed dispatch-table context req-meta]
   (handle-message parsed dispatch-table ::unresolved context req-meta))
 
-(defn parse-string [msg serde]
-  (try
-    (p/object->requests (ser/deserialize serde msg))
-    (catch Exception e
-      (log/debug "JSON Parse error" (ex-message e))
-      (p/parse-error e))))
+(defn parse-string
+  ([msg serde] (parse-string msg serde false))
+  ([msg serde expose-message?]
+   (try
+     (p/object->requests (ser/deserialize serde msg))
+     (catch Exception e
+       (log/debug "JSON Parse error" (ex-message e))
+       (p/parse-error e expose-message?)))))
 
 (defn apply-middleware
   "Applies middleware to a handler. Middleware is Reitit style vectors."
@@ -337,7 +341,7 @@
      (-> dispatch-table
          (with-middleware middleware-stack :legacy)
          (with-middleware middleware-stack :modern))
-     (update-vals dispatch-table #(update % 0 apply-middleware middleware-stack))))
+     (update-vals dispatch-table #(update (dispatch-entry %) 0 apply-middleware middleware-stack))))
   ([dispatch-table middleware-stack era]
    (when-not (#{:legacy :modern} era)
      (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))

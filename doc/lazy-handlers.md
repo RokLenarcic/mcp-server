@@ -115,6 +115,9 @@ transitively while loading a target namespace), they are warmed automatically:
 - Dynamic bindings active when the transport starts are conveyed to the warmup
   thread via `bound-fn`.
 - Starting a second server in the same JVM warms only its own handlers.
+- Removing or replacing a registration skips its pending warmup. A factory
+  already running is allowed to finish. If another registration still uses the
+  same handler (including in another protocol era), it still warms up.
 
 ## Concurrency, Errors, and Wrappers
 

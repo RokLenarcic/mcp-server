@@ -1,12 +1,12 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-completions-test
   (:require [clojure.test :refer [are deftest is testing]]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.completions :as completions]
-            [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.server :as server])
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (clojure.lang ExceptionInfo)
            (java.util.concurrent CompletableFuture)))
 
@@ -23,17 +23,17 @@
             handler (fn [request params]
                       (reset! seen {:legacy? (legacy/legacy-exchange? request) :params params})
                       (if async? (CompletableFuture/completedFuture response) response))
-            context (atom {})
+            context (test-in/test-server)
             _ (if fallback?
                 (server/set-completion-handler context handler)
                 (server/add-completion context (server/completion :prompt "fruit" handler)))
-            req-meta (when modern? {::mcp/exchange-fn modern-handler/create-exchange})
+            target (if modern? context (runtime/new-session context {}))
             wire-params {:ref {:type "ref/prompt" :name "fruit"}
                          :argument {:name "kind" :value "ap"}
                          :context {:arguments {:color "red"}}}
             result (completions/do-completion
-                    context req-meta
-                    (assoc wire-params :_meta {"io.modelcontextprotocol/protocolVersion" "2026-07-28"}))
+                    target nil
+                    (cond-> wire-params modern? (assoc :_meta (test-in/modern-meta))))
             result (if async? @result result)]
         (is (= {:invocation {:legacy? (not modern?) :params wire-params}
                 :result (if input-required?
@@ -50,11 +50,23 @@
            {:prompt (server/completion :prompt "code" h)
             :resource (server/completion :resource "file:///{path}" h)}))
     (is (thrown? ExceptionInfo (server/completion :other "x" h)))
-    (let [ctx (doto (atom {})
+    (let [ctx (doto (test-in/test-server)
                 (server/add-completion (server/completion :prompt "code" h)))]
       (is (= {["ref/prompt" "code"] h} (get-in @ctx [:handlers :completions])))
       (server/remove-completion ctx :prompt "code")
       (is (= {} (get-in @ctx [:handlers :completions]))))))
+
+(deftest remove-missing-completion-is-a-no-op-test
+  (let [ctx (test-in/test-server)
+        changes (atom [])]
+    (add-watch (:definition ctx) ::changes
+               (fn [_ _ _ new] (swap! changes conj (get-in new [:handlers :completions]))))
+    (server/remove-completion ctx :prompt "code")
+    (server/add-completion ctx (server/completion :prompt "code" identity))
+    (server/remove-completion ctx :resource "code")
+    (server/remove-completion ctx :prompt "code")
+    (server/remove-completion ctx :prompt "code")
+    (is (= [{["ref/prompt" "code"] identity} {}] @changes))))
 
 (deftest completion-shorthand-and-envelope-test
   (are [input expected] (= expected (completions/completion-result input))
@@ -64,55 +76,89 @@
     {:values ["a" "b"]}
     {:completion {:values ["a" "b"]}}
 
+    {:completion {:values ["a"] :hasMore false} :_meta nil}
+    {:completion {:values ["a"] :hasMore false}}
+
     ["a" "b"]
     {:completion {:values ["a" "b"] :total 2 :hasMore false}})
 
-  (is (thrown? ExceptionInfo (completions/completion-result {:foo 1}))))
+  (are [invalid] (thrown? ExceptionInfo (completions/completion-result invalid))
+    {:foo 1}
+    {:completion nil}
+    {:completion {}}
+    {:completion {:values "one"}}
+    {:completion {:values ["a" nil]}}
+    {:values [1]}
+    {:values [] :total -1}
+    {:values [] :hasMore "yes"}
+    {:completion {:values []} :_meta false}
+    ["a" false]))
+
+(deftest completion-page-limit-test
+  (let [page (mapv str (range 100))
+        more (conj page "100")]
+    (are [result expected] (= expected (completions/completion-result result))
+      {:values page}
+      {:completion {:values page}}
+
+      {:values (concat more (lazy-seq (throw (AssertionError. "Read past the page probe"))))}
+      {:completion {:values page :hasMore true}}
+
+      {:completion {:values more :total 120} :_meta {:trace "t"}}
+      {:completion {:values page :total 120 :hasMore true} :_meta {:trace "t"}}
+
+      more
+      {:completion {:values page :total 101 :hasMore true}})))
 
 (deftest completion-resource-ref-test
-  (testing "resource refs are routed by :uri to a specific handler"
-    (let [seen (atom nil)
-          handler (fn [_ params] (reset! seen params) (c/completion-result ["file-a"]))
-          context (doto (atom {})
-                    (server/add-completion (server/completion :resource "file:///a" handler)))
-          params {:ref {:type "ref/resource" :uri "file:///a"}
-                  :argument {:name "path" :value "f"}}
-          result (completions/do-completion context nil params)]
-      (is (= {:invocation params :result (c/completion-result ["file-a"])}
-             {:invocation @seen :result result}))))
-
-  (testing "the general handler receives the full wire params map"
-    (let [context (doto (atom {})
-                    (server/set-completion-handler (fn [_ {:keys [ref]}] (c/completion-result [(:uri ref)]))))]
-      (is (= (c/completion-result ["file:///a"])
-             (completions/do-completion context nil
-                                        {:ref {:type "ref/resource" :uri "file:///a"}
-                                         :argument {:name "path" :value "f"}}))))))
+  (let [seen (atom [])
+        handler (fn [value] (fn [_ params] (swap! seen conj params) (c/completion-result [value])))
+        context (doto (test-in/test-server)
+                  (server/add-completion (server/completion :resource "file:///a" (handler "file-a")))
+                  (server/set-completion-handler (handler "fallback")))
+        params (fn [uri] {:ref {:type "ref/resource" :uri uri} :argument {:name "path" :value "f"}})]
+    (are [uri expected] (= (c/completion-result [expected])
+                           (completions/do-completion context nil (params uri)))
+      "file:///a" "file-a"
+      "file:///b" "fallback")
+    (is (= [(params "file:///a") (params "file:///b")] @seen))))
 
 (deftest completion-errors-and-validation-test
-  (testing "returns method not found (-32601) when no completion handlers are configured"
-    (are [handlers] (= (c/->JSONRPCError parse/METHOD_NOT_FOUND "Method 'completion/complete' not found." nil)
-                       (completions/do-completion (atom {:handlers handlers}) nil
-                                                  {:ref {:type "ref/prompt" :name "p"}
-                                                   :argument {:name "a" :value ""}}))
-      {}
-      {:completions {}}))
+  (let [params {:ref {:type "ref/prompt" :name "p"} :argument {:name "a" :value ""}}]
+    (testing "returns method not found (-32601) when no completion handlers are configured"
+      (are [handlers] (= (c/->JSONRPCError parse/METHOD_NOT_FOUND "Method 'completion/complete' not found." nil)
+                         (completions/do-completion (atom {:handlers handlers}) nil params))
+        {}
+        {:completions {}}))
 
-  (testing "rejects non-map ref, argument, or context with Invalid Params (-32602)"
-    (let [context (doto (atom {})
-                    (server/set-completion-handler (fn [_ _] (c/completion-result []))))]
-      (are [params expected] (= (c/invalid-params expected)
-                                (completions/do-completion context nil params))
-        {:ref "bad" :argument {:name "a" :value ""}} "Param 'ref' must be an object"
-        {:ref nil :argument {:name "a" :value ""}} "Param 'ref' must be an object"
-        {:ref {:type "ref/prompt" :name "p"} :argument "bad"} "Param 'argument' must be an object"
-        {:ref {:type "ref/prompt" :name "p"} :argument nil} "Param 'argument' must be an object"
-        {:ref {:type "ref/prompt" :name "p"} :argument {:name "a" :value ""} :context []} "Param 'context' must be an object")))
+    (testing "invalid fields never reach a specific or fallback handler"
+      (let [handler (fn [_ _] (throw (AssertionError. "Unexpected completion invocation")))
+            context (doto (test-in/test-server)
+                      (server/add-completion (server/completion :prompt "p" handler))
+                      (server/set-completion-handler handler))
+            invoke #(completions/do-completion context nil (merge params %))]
+        (are [override expected] (= (c/invalid-params expected) (invoke override))
+          {:ref "bad"} "Param 'ref' must be an object"
+          {:ref nil} "Param 'ref' must be an object"
+          {:argument "bad"} "Param 'argument' must be an object"
+          {:argument nil} "Param 'argument' must be an object"
+          {:context []} "Param 'context' must be an object")
+        (are [override] (= parse/INVALID_PARAMS (:code (invoke override)))
+          {:ref {}}
+          {:ref {:type "ref/unknown" :name "p"}}
+          {:ref {:type "ref/prompt"}}
+          {:ref {:type "ref/prompt" :name 123}}
+          {:ref {:type "ref/resource" :name "p"}}
+          {:ref {:type "ref/resource" :uri []}}
+          {:argument {:value ""}}
+          {:argument {:name 123 :value ""}}
+          {:argument {:name "a"}}
+          {:argument {:name "a" :value []}})
+        (are [arguments] (= parse/INVALID_PARAMS (:code (invoke {:context {:arguments arguments}})))
+          nil [] false {:name 1} {"x" nil} {:a "ok" :b false})))
 
-  (testing "returns Invalid Params (-32602) for unknown target when completions are supported"
-    (let [context (doto (atom {})
-                    (server/add-completion (server/completion :prompt "known" (fn [_ _] (c/completion-result [])))))]
-      (is (= (c/invalid-params "Completion ref/prompt/unknown not found")
-             (completions/do-completion context nil
-                                        {:ref {:type "ref/prompt" :name "unknown"}
-                                         :argument {:name "a" :value ""}}))))))
+    (testing "returns Invalid Params (-32602) for unknown target when completions are supported"
+      (let [context (doto (test-in/test-server)
+                      (server/add-completion (server/completion :prompt "known" (fn [_ _] (c/completion-result [])))))]
+        (is (= (c/invalid-params "Completion ref/prompt/unknown not found")
+               (completions/do-completion context nil (assoc-in params [:ref :name] "unknown"))))))))

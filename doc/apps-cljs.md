@@ -36,11 +36,15 @@ needs no frontend build:
 
 Calling `show_cities` gives hosts without Apps support a text result.
 Use `(apps/client-supports-apps? request)` when a fallback needs different
-behavior. To declare content security policy settings, pass options such as
-`:connect-domains ["https://example.com"]` to `apps/html-resource`.
+behavior. `apps/html-resource` also accepts CSP domain options
+(`:connect-domains`, `:resource-domains`, `:frame-domains`, `:base-uri-domains`)
+as well as `:permissions`, `:domain`, and `:prefers-border`.
 
 For follow-up tools intended only for the UI, use `:_meta apps/app-only-meta`.
 This is a visibility hint for the host, not server authorization.
+If the tool also opens a UI, use
+`:_meta (merge-with merge (apps/meta cities-uri) apps/app-only-meta)`.
+Both helpers set `:ui`, so a plain `merge` would drop `:resourceUri`.
 
 ## Connect from ClojureScript
 
@@ -107,6 +111,11 @@ derefable handle:
 - **`(:connection-promise app)`** — JS promise resolving to `app` once the
   handshake completes, or rejecting on handshake failure or `apps/disconnect!`.
 
+`apps/connect!` rejects unknown top-level options before starting the handshake.
+Pass SDK-specific settings under `:sdk-options` using the SDK's field names.
+Outside an iframe, supply a custom `:transport`. Otherwise the connection
+enters `:failed` without sending `ui/initialize`.
+
 Pass `:on-state-change (fn [before after] ...)` to observe every snapshot
 transition. An app moves strictly forward through one linear lifecycle:
 
@@ -142,9 +151,10 @@ describes what the app itself supports.
 - **`apps/call-server-tool!`** waits for the initial handshake if called while
   `:connecting`, then returns a JS promise of a keyword-keyed CLJS map. Tool
   failures resolve with `:isError true`; transport and JSON-RPC failures reject.
-  Calls made after `apps/disconnect!` reject with `AbortError`. Arguments and
-  results use MCP wire field names, including namespaced keys (e.g.
-  `:example.org/id` encodes as `"example.org/id"`).
+  Calls reject with the handshake error if connecting fails, or with
+  `AbortError` after `apps/disconnect!`. Arguments and results use MCP wire
+  field names, including namespaced keys (e.g. `:example.org/id` encodes as
+  `"example.org/id"`).
 - **`:on-teardown`** registers `app.onteardown` before connecting so you can
   clean up resources (such as an `AudioContext` or timers) when the host sends
   `ui/resource-teardown` before unmounting the iframe. Return a CLJS map (or
@@ -154,7 +164,8 @@ describes what the app itself supports.
   `:host-context-changed`) before connecting; they see events as they arrive.
 - **`apps/disconnect!`** aborts a pending handshake or closes the active
   connection, removes listeners, stops the auto-resize `ResizeObserver`, and
-  sets `:connected?` to `false`. Repeated calls return the same promise.
+  sets `:connected?` to `false`. Repeated calls return the same promise, which
+  rejects if cleanup fails, even when the host initiated the close.
 
 ## Tools provided by the app
 
@@ -177,9 +188,12 @@ run in the iframe rather than on the MCP server:
 ```
 
 The `mcp-tools` and `mcp-content` builders work on both JVM and CLJS; the JVM
-`server/tool` and `core/*` helpers alias them. You can also supply plain wire
-maps directly (`:name`, `:description`, `:inputSchema`, and optionally `:title`,
-`:outputSchema`, `:annotations`, and `:_meta`).
+`server/tool` and `core/*` helpers alias them. You can also supply plain tool
+maps with required keys `:name` and `:handler` and optional keys `:description`,
+`:inputSchema`, `:title`, `:outputSchema`, `:annotations`, and `:_meta`.
+If a plain app tool map omits `:inputSchema`, the app supplies
+`{:type "object" :properties {}}`. An explicit schema, including the second
+argument to `tools/tool`, must be a map.
 
 The handler receives a request map with `:app` (the SDK instance), `:signal`
 (an `AbortSignal` when supplied by the SDK, otherwise `nil`), and
@@ -188,6 +202,13 @@ followed by an arguments map (`{}` for no arguments). Return an MCP tool result
 map or a native JS promise of one. App-provided tool calls do not affect the
 opening-tool snapshot. The host decides whether to expose app tools to the
 model.
+
+In CLJS, `content/image-content`, `content/audio-content`, and
+`content/resource` encode `js/Uint8Array` payloads as base64 immediately.
+For example, `(content/tool-result (content/resource bytes "image/png" "file:///chart.png"))`
+returns an embedded resource with a base64 `:blob`. If you already have a
+base64 string, pass it as `{:blob encoded}` to `content/resource`; a bare
+string creates a text resource.
 
 Schemas are advertised as plain JSON Schema. **By default no schema
 validation runs**, and no validator dependency or import is needed. To check

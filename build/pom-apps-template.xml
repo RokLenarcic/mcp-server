@@ -20,4 +20,12 @@
         <connection>scm:git:https://github.com/RokLenarcic/mcp-server.git</connection>
         <developerConnection>scm:git:ssh://git@github.com/RokLenarcic/mcp-server.git</developerConnection>
     </scm>
+    <build>
+        <sourceDirectory>src/apps</sourceDirectory>
+        <resources>
+            <resource>
+                <directory>src/shared</directory>
+            </resource>
+        </resources>
+    </build>
 </project>

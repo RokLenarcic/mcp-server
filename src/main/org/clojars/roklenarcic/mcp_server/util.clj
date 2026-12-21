@@ -3,9 +3,10 @@
    implementation. It includes helper functions for functional programming,
    map manipulation, and async operations."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-content :as mc])
+            [org.clojars.roklenarcic.mcp-content :as mc]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (java.lang ReflectiveOperationException)
-           (java.util.concurrent CompletableFuture Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory)
+           (java.util.concurrent ArrayBlockingQueue CompletableFuture CompletionException ExecutionException Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory ThreadPoolExecutor TimeUnit)
            (java.util.concurrent.atomic AtomicLong AtomicReference)
            (java.util.function BiConsumer Function)))
 
@@ -121,14 +122,28 @@
    (when-not (and nilable? (nil? opts))
      (when-not (map? opts)
        (throw (ex-info (str label " expects an options map" (when nilable? " or nil")) {:opts opts})))
-     (let [unknown (into [] (remove allowed) (keys opts))]
-       (when (seq unknown)
-         (run! (fn [old-key]
-                 (when-let [k (allowed (renamed-durations old-key))]
-                   (throw (ex-info (str "Replace " old-key " with " k " in seconds") {old-key (get opts old-key)}))))
-               unknown)
-         (throw (ex-info (str "Unknown " label " option(s): " (pr-str unknown))
-                         {:unknown unknown})))))))
+     (when-let [unknown (validate/unknown-option-keys opts allowed)]
+       (run! (fn [old-key]
+               (when-let [k (allowed (renamed-durations old-key))]
+                 (throw (ex-info (str "Replace " old-key " with " k " in seconds") {old-key (get opts old-key)}))))
+             unknown)
+       (throw (ex-info (str "Unknown " label " option(s): " (pr-str unknown))
+                       {:unknown unknown}))))))
+
+(defn ^:no-doc unwrap-exception
+  "Unwraps CompletionException and ExecutionException layers that have a cause."
+  ^Throwable [^Throwable error]
+  (if-let [cause (when (or (instance? CompletionException error)
+                           (instance? ExecutionException error))
+                   (ex-cause error))]
+    (recur cause)
+    error))
+
+(defn ^:no-doc recoverable-cause
+  "Applies the same catch Exception policy to failures wrapped by futures."
+  ^Exception [error]
+  (let [cause (unwrap-exception error)]
+    (if (instance? Exception cause) cause (throw cause))))
 
 (defn ^:no-doc bound-function
   "Like bound-fn* for java.util.function.Function. Reify explicitly so SAM
@@ -188,20 +203,25 @@
   (and (not *compile-files*) @virtual-threads-available?))
 
 (defn ^:no-doc new-daemon-task-executor
-  "Creates a virtual-thread executor, or a daemon cached pool on older JDKs."
-  ^ExecutorService [^String fallback-thread-prefix]
+  "Creates a virtual-thread executor, or a bounded daemon pool when virtual
+   threads are unavailable. The fallback rejects tasks when its queue is full."
+  ^ExecutorService [^String fallback-thread-prefix fallback-workers fallback-queue-capacity]
   (or (when (runtime-vthreads?)
         (try
           (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
               (.invoke nil (make-array Class 0)))
           (catch ReflectiveOperationException _
             nil)))
-      (let [n (AtomicLong. 0)]
-        (Executors/newCachedThreadPool
-         (reify ThreadFactory
-           (newThread [_ task]
-             (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
-               (.setDaemon true))))))))
+      (let [n (AtomicLong. 0)
+            workers (int fallback-workers)
+            thread-factory (reify ThreadFactory
+                             (newThread [_ task]
+                               (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
+                                 (.setDaemon true))))]
+        (doto (ThreadPoolExecutor. workers workers 60 TimeUnit/SECONDS
+                                   (ArrayBlockingQueue. (int fallback-queue-capacity))
+                                   thread-factory)
+          (.allowCoreThreadTimeOut true)))))
 
 (defn ^:no-doc new-daemon-scheduler
   "Creates a single-threaded daemon ScheduledExecutorService with
@@ -219,7 +239,7 @@
   [^ScheduledFuture sf label]
   (when sf
     (try (.cancel sf false)
-         (catch Throwable e (log/error e (str label " timer cancellation failed"))))))
+         (catch Exception e (log/error e (str label " timer cancellation failed"))))))
 
 (defn ^:no-doc cancel-timer-atom!
   "Atomically clears a timer atom and cancels any previously installed ScheduledFuture."

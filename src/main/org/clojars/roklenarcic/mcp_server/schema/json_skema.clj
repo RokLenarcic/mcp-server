@@ -9,13 +9,14 @@
     (server/create-server {... :params-validator (skema/validator)})"
   (:require [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.schema.common :as common])
-  (:import (clojure.lang BigInt Ratio)
-           (com.github.erosb.jsonsKema IJsonValue JsonArray JsonBoolean JsonNull JsonNumber
-                                       JsonObject JsonPointer JsonString PrepopulatedSchemaClient
-                                       SchemaClient SchemaLoader SchemaLoaderConfig SourceLocation
-                                       ValidationFailure Validator)
+  (:import (com.github.erosb.jsonsKema FormatValidationPolicy IJsonValue JsonArray JsonBoolean
+                                       JsonNull JsonNumber JsonObject JsonPointer JsonString
+                                       PrepopulatedSchemaClient SchemaClient SchemaLoader
+                                       SchemaLoaderConfig SourceLocation ValidationFailure
+                                       Validator ValidatorConfig)
+           (java.math BigDecimal)
            (java.net URI)
-           (java.util ArrayList Collections LinkedHashMap)))
+           (java.util Collections LinkedHashMap)))
 
 (def ^:private ^SchemaClient offline-client
   (let [bundled (PrepopulatedSchemaClient.
@@ -33,8 +34,22 @@
 
 (def ^:private ^SchemaLoaderConfig loader-config (SchemaLoaderConfig. offline-client))
 
+(def ^:private ^ValidatorConfig validator-config (ValidatorConfig. FormatValidationPolicy/NEVER))
+
+(defn- pointer-error? [^Error e]
+  ;; json-sKema 0.33.0 throws plain Error for these pointer failures.
+  (and (= Error (class e))
+       (some #(str/starts-with? (str (ex-message e)) %)
+             ["invalid json pointer:" "json pointer evaluation error:"])))
+
 (defn- load-schema [^IJsonValue schema]
-  (.load (SchemaLoader. schema loader-config)))
+  (try
+    (.load (SchemaLoader. schema loader-config))
+    (catch Error e
+      (if (pointer-error? e)
+        (throw (ex-info (str "Invalid JSON Schema: " (ex-message e))
+                        {::common/schema-errors [(ex-message e)]} e))
+        (throw e)))))
 
 (def ^:private meta-schema
   (delay (load-schema (.getParsed offline-client (URI/create "https://json-schema.org/draft/2020-12/schema")))))
@@ -56,11 +71,23 @@
   (SourceLocation. 0 0 ptr empty-uri))
 
 (defn- normalize-number ^Number [x]
-  (cond
-    (instance? BigInt x) (.toBigInteger ^BigInt x)
-    (or (instance? Double x) (instance? Float x)) (common/check-finite! x)
-    (instance? Ratio x) (double x)
-    :else x))
+  ;; json-sKema detects integers from the decimal point in Number.toString.
+  ;; A single-digit fraction in scientific notation needs one trailing zero
+  ;; (1.0E-8 instead of 1E-8). Don't expand the exponent to plain notation.
+  (let [n (common/canonical-number x)]
+    (if (and (instance? BigDecimal n) (= 1 (.precision ^BigDecimal n)) (> (.scale ^BigDecimal n) 6))
+      (.setScale ^BigDecimal n (inc (.scale ^BigDecimal n)))
+      n)))
+
+(declare clj->json-value)
+
+(defn- object-properties [x ^JsonPointer ptr]
+  (reduce-kv (fn [m k v]
+               (let [ks (common/key->string k)
+                     child-ptr (.plus ptr ks)]
+                 (common/put-child! m (JsonString. ks (location child-ptr))
+                                    (clj->json-value v child-ptr) ks)))
+             (LinkedHashMap.) x))
 
 (defn- clj->json-value ^IJsonValue [x ^JsonPointer ptr]
   (let [loc (location ptr)]
@@ -70,31 +97,21 @@
       (string? x) (JsonString. ^String x loc)
       (ident? x) (JsonString. (common/ident->string x) loc)
       (number? x) (JsonNumber. (normalize-number x) loc)
-      (map? x)
-      (let [props (LinkedHashMap.)]
-        (reduce-kv (fn [^LinkedHashMap m k v]
-                     (let [ks (common/key->string k)
-                           child-ptr (.plus ptr ks)]
-                       (.put m (JsonString. ks (location child-ptr))
-                             (clj->json-value v child-ptr))
-                       m))
-                   props x)
-        (JsonObject. props loc))
+      (map? x) (JsonObject. (object-properties x ptr) loc)
       (common/array-like? x)
-      (let [elems (ArrayList.)]
-        (loop [i 0, xs (seq x)]
-          (when xs
-            (.add elems (clj->json-value (first xs) (.plus ptr (str i))))
-            (recur (inc i) (next xs))))
-        (JsonArray. elems loc))
+      (JsonArray. (common/array-children x #(clj->json-value %2 (.plus ptr (str %1)))) loc)
       :else (common/unsupported-value! x))))
 
 (defn validator
   "Creates a SchemaValidator backed by com.github.erosb/json-sKema.
 
-  Uses Draft 2020-12. Only in-document references and bundled metaschemas are
-  available; external schemas are never fetched. Converts Clojure schema and
-  argument data directly to json-sKema IJsonValue nodes."
+  Uses Draft 2020-12 with `format` treated as annotation-only. Only in-document
+  references and bundled metaschemas are available; external schemas are never
+  fetched. Converts Clojure schema and argument data directly to json-sKema
+  IJsonValue nodes.
+
+  Note: json-sKema compares `minimum`/`maximum` bounds using `doubleValue()`,
+  which loses precision for integers above 2^53."
   []
   (common/validator
    (fn [schema]
@@ -104,5 +121,6 @@
        (load-schema schema-val)))
    (fn [compiled data]
      ;; Validation mutates the visitor, so reuse the schema, not the visitor.
-     (when-let [failure (.validate (Validator/forSchema compiled) (clj->json-value data root-pointer))]
+     (when-let [failure (.validate (Validator/create compiled validator-config)
+                                   (clj->json-value data root-pointer))]
        (collect-errors failure)))))

@@ -1,7 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.mailbox-test
   (:require [clojure.test :refer [are deftest is testing]]
+            [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox])
-  (:import (java.util.concurrent CompletableFuture CountDownLatch Executor ExecutorService Executors TimeUnit)))
+  (:import (java.util.concurrent CompletableFuture CompletionException CountDownLatch Executor ExecutorService Executors TimeUnit)))
 
 (defn- with-executor
   ([f] (with-executor (Executors/newSingleThreadExecutor) f))
@@ -183,6 +184,36 @@
             :failed-final (deref (mailbox/close! failing-final :final) 2000 ::timeout)
             :clean (deref (mailbox/close! clean) 2000 ::timeout)}))))
 
+(deftest mailbox-closes-before-propagating-errors-test
+  (let [failure (AssertionError. "Write failed")
+        direct (reify Executor (execute [_ task] (.run ^Runnable task)))
+        broken (reify Executor (execute [_ _] (throw failure)))
+        writer (fn [_] (throw failure))]
+    (log-test/with-log
+      (are [opts cause item]
+           (let [mb (mailbox/create opts)
+                 thrown (try (mailbox/offer! mb :item) (catch AssertionError e e))]
+             (= [failure {:cause cause :error failure :item item} :closed]
+                [thrown (deref (:closed-fut mb) 0 ::pending) (mailbox/offer! mb :next)]))
+        {:write-fn writer} :write-error :item
+        {:write-fn writer :executor direct} :write-error :item
+        {:write-fn writer :executor broken} :executor-rejected nil
+        {:write-async-fn (fn [_ _ fail] (fail failure))} :write-error :item
+        {:write-async-fn (fn [_ _ fail] (fail (Exception.)) (throw failure))} :write-error :item))))
+
+(deftest deferred-callback-error-test
+  (let [failure (AssertionError. "Write failed")
+        wrapped (CompletionException. failure)]
+    (doseq [post-write? [false true]]
+      (let [callback (promise)
+            mb (mailbox/create {:write-async-fn (fn [_ succeed fail]
+                                                  (deliver callback (if post-write? succeed #(fail wrapped))))})
+            ticket (mailbox/pull-ticket (constantly :item) #(throw wrapped))]
+        (mailbox/offer! mb ticket)
+        (is (= [failure {:cause :write-error :error wrapped :item :item}]
+               [(try (@callback) (catch AssertionError e e))
+                (deref (:closed-fut mb) 0 ::pending)]))))))
+
 (deftest async-idle-abort-completes-on-executor-test
   (let [caller-thread (Thread/currentThread)]
     (with-executor
@@ -328,9 +359,16 @@
     {:write-fn identity :write-async-fn (fn [_ s _] (s))}
     {:write-fn identity :buffer-size 0}
     {:write-fn identity :buffer-size -1}
+    {:write-fn identity :buffer-size (inc' Long/MAX_VALUE)}
     {:write-fn identity :max-batch 0}
     {:write-fn identity :max-batch -2}
+    {:write-fn identity :max-batch (inc' Long/MAX_VALUE)}
     {:write-fn identity :max-batch nil})
+
+  (testing "Long/MAX_VALUE is accepted before coercing integer options to long"
+    (is (mailbox/open? (mailbox/create {:write-fn identity
+                                        :buffer-size (bigint Long/MAX_VALUE)
+                                        :max-batch (bigint Long/MAX_VALUE)}))))
 
   (testing ":buffer-size nil allows unbounded queueing beyond default-buffer-size"
     (with-executor

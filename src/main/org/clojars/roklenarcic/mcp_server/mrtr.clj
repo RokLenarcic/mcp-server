@@ -44,7 +44,8 @@
      (from `mcp/operation` in `core/transport-meta`).
 
    Choose a provider and serializer that can round-trip your captured values.
-   The default memory store keeps them as-is.
+   The default memory store keeps them as-is. With a built-in JSON state
+   serializer, captured keyword values become strings on resume.
 
    Retries invoke the continuation instead of the initial function. Missing
    input responses bind to nil; decline/cancel remain ordinary result maps.
@@ -76,8 +77,10 @@
    global callees and function arguments) are late-bound on resume; use a `let`
    binding to snapshot a Var's value before suspending. Inline `fn` and `#'var`
    expressions are not saved; they are evaluated after suspension, capturing
-   their free locals instead. Locals surrounding the definition are captured
-   too, preserving their values when the definition is evaluated again.
+   their free locals instead. Referenced letfn helpers are rebuilt from their
+   closed-over values, including the original request if they use it.
+   Locals surrounding the definition are captured too, preserving their values
+   when the definition is evaluated again.
 
    Inferred type hints of saved values are kept, so interop on them does not
    reflect. A provider must therefore preserve their classes: a lossy
@@ -103,9 +106,10 @@
    Accepts core/defn declarations and arities, except return type hints.
    Primitive parameter hints are supported. Generated continuations register
    when the namespace loads, including AOT loading, so another process can resume
-   without executing the initial function. Fully macroexpanded step bodies,
-   capture layout and type hints determine their IDs, with locals compared up
-   to renaming; other changes can invalidate tokens.
+   without executing the initial function. All step IDs share a digest of the
+   definition's macroexpanded steps, capture layouts, type hints and step
+   references. Renaming locals preserves IDs; a change to any step invalidates
+   in-flight tokens for the entire definition.
    The function can also be called directly; a suspension is then returned as
    an input-required value that only mrtr/handler can encode."
   [name & declarations]
@@ -117,13 +121,12 @@
         ^Var self (intern target-ns (with-meta name nil))]
     (try
       ((compiler-var 'org.clojars.roklenarcic.mcp-server.mrtr.compiler/compile-definition) name declarations &env)
-      (catch Throwable e
-        ;; Only roll back the unbound placeholder this expansion introduced.
+      (finally
+         ;; Analysis needs the placeholder, but the generated def interns its own Var.
         (when (and (not (identical? previous self))
                    (identical? self (get (ns-map target-ns) name))
                    (not (.hasRoot self)))
           (ns-unmap target-ns name)
           (cond
             (var? previous) (.refer target-ns name previous)
-            (class? previous) (.importClass target-ns name previous)))
-        (throw e)))))
+            (class? previous) (.importClass target-ns name previous)))))))

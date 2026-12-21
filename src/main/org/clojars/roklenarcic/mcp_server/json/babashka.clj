@@ -1,16 +1,21 @@
 (ns org.clojars.roklenarcic.mcp-server.json.babashka
   (:require [babashka.json :as json]
-            [org.clojars.roklenarcic.mcp-server.json.common :as common]))
+            [clojure.set :as set]))
 
-(defn serde [opts]
-  ;; Our data.json adapter preserves namespaces and supports encoding options.
-  (if (= 'org.clojure/data.json (json/get-provider))
-    ((requiring-resolve 'org.clojars.roklenarcic.mcp-server.json.clj-data/serde) opts)
-    (let [read-opts (merge {:key-fn (common/safe-key-fn)} opts)
-          write-opts (dissoc opts :key-fn)]
-      (common/json-serializer
-       #(json/write-str % write-opts)
-       (fn [text]
-         (let [value (json/read-str text read-opts)]
-           ;; The Cheshire provider lazily parses top-level arrays.
-           (if (seq? value) (vec value) value)))))))
+(defn serde
+  "Uses the native adapter for babashka.json's selected provider. :key-fn
+   decodes keys; :encode-key-fn encodes them where supported. Other options
+   are provider-specific."
+  [opts]
+  ;; Resolve only the installed provider, and build its mapper/writer once.
+  (let [[adapter options]
+        (case (json/get-provider)
+          org.clojure/data.json ['org.clojars.roklenarcic.mcp-server.json.clj-data/serde opts]
+          com.cnuernber/charred ['org.clojars.roklenarcic.mcp-server.json.charred/serde opts]
+          metosin/jsonista ['org.clojars.roklenarcic.mcp-server.json.jsonista/serde
+                            (set/rename-keys opts {:key-fn :decode-key-fn})]
+          cheshire/cheshire ['org.clojars.roklenarcic.mcp-server.json.cheshire/serde
+                             (-> opts
+                                 (set/rename-keys {:key-fn :decode-key-fn})
+                                 (set/rename-keys {:encode-key-fn :key-fn}))])]
+    ((requiring-resolve adapter) options)))

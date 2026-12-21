@@ -20,14 +20,18 @@ notifications:
   default `16` per connection).
 - **Stdio:** shared over the output stream and tagged by subscription ID.
 
+Each listener uses the `:serde` in effect when it opens to serialize
+notifications. Changing `:serde` with `server/configure!` applies to newly
+opened listeners; existing listeners keep their original serializer.
+
 ### Automatic & Manual Notifications
 
 By default (`:auto-notify-list-changes? true`), adding or removing tools,
 prompts, static resources, or resource templates on the shared server
 automatically notifies matching modern listeners and initialized legacy
-sessions. Installing, replacing, or
-removing a resource provider also triggers `notifications/resources/list_changed`
-if either the previous or new provider supports list-change notifications.
+sessions. Installing, replacing, or removing a resource provider also triggers
+`notifications/resources/list_changed`, regardless of provider support for
+list-change notifications.
 Re-registering the same instance sends no notification.
 
 For changes originating outside the server (background jobs, database triggers,
@@ -55,6 +59,36 @@ the server where the change originated.
 On shutdown, call `(server/stop-subscriptions server)` to close all active
 modern subscription streams gracefully.
 
+### Revoking Active Subscriptions
+
+Use `server/close-subscriptions` to end matching modern streams, for example
+when a user's access is revoked. It drops queued notifications by default.
+Pass `{:drop-pending? false}` as the third argument to drain queued
+notifications before closing.
+
+Use `server/unsubscribe-resource` to remove a single URI while leaving the
+stream and other subscriptions open. Once it returns, new publications for
+that URI no longer match the affected listeners. Earlier or concurrent
+publications may still be delivered, including updates waiting for asynchronous
+fan-out or a mailbox write. Neither operation can recall a notification already
+being sent.
+
+Both functions take a predicate that receives a listener map with `:request`,
+`:subscription-id`, and `:accepted`. For example, if Ring middleware attaches
+a verified `::principal` to the request:
+
+```clojure
+(let [matches-user? (fn [{:keys [request]}]
+                      (= user-id (:id (::principal (core/transport-meta request)))))]
+  ;; Revoke access to just this resource:
+  (server/unsubscribe-resource server matches-user? "file:///a-resource.txt"))
+
+(let [matches-user? (fn [{:keys [request]}]
+                      (= user-id (:id (::principal (core/transport-meta request)))))]
+  ;; Revoke all active streams for this user:
+  (server/close-subscriptions server matches-user?))
+```
+
 ## Subscription ACL & Filtering Hooks
 
 Three composable hooks let you check authorization and resource existence
@@ -70,8 +104,9 @@ Custom dynamic resource providers can implement
 - `(filter-subscriptions [this request uris])` — runs during
   `subscriptions/listen` **before** `:on-subscribe`. Receives the incoming
   `core/Request` and the deduplicated vector of requested URI strings; returns
-  a sequential collection of accepted URI strings or a `JSONRPCError` to reject
-  the listen request.
+  a sequential subset of those URI strings or a `JSONRPCError` to reject the
+  listen request. To accept no resource URIs, return an empty collection such
+  as `[]`. Invalid returns cause an internal error before acknowledgement.
 
 See [Static Resources & Custom Resource Providers](resource-lookup.md) for a
 full example.
@@ -87,7 +122,9 @@ before the subscription is acknowledged.
 - `accepted` is the filtered map of accepted notification kinds and resource
   URIs.
 - Return the (optionally further filtered) `accepted` map to acknowledge, or
-  return a `JSONRPCError` to reject the subscription.
+  return a `JSONRPCError` to reject the subscription. The hook cannot add
+  notification kinds or restore URIs removed by the provider. Invalid returns
+  such as `nil` or `false` cause an internal error without opening a stream.
 
 This example sets a **soft limit** of five active subscriptions per user.
 `server/subscription-listeners` returns a snapshot. Concurrent requests can
@@ -129,7 +166,7 @@ Return value controls delivery:
 |---|---|
 | `:allow` (or any other truthy value) | Deliver the notification to this listener. |
 | `:skip` (or `nil` / `false`) | Drop this event for this listener; keep subscription open. |
-| `:unsubscribe` | Remove the matching URI or list kind from this listener. |
+| `:unsubscribe` | Skip this event and remove the URI or list kind from future matches. Earlier or concurrent publications may still be delivered. |
 | `:close` | Immediately close this listener and drop pending notifications. |
 
 If `:can-receive-event?` throws an `Exception`, that event is skipped for that

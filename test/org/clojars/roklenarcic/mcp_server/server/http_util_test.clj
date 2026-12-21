@@ -45,6 +45,10 @@
     "*/*;q=0.1, text/*;q=0, text/event-stream;q=0.2" true
     "*/*;q=0.1, text/*;q=0" false
     "text/event-stream;q=0.000, text/*, */*" false
+    "text/event-stream; Q = \t0.25 \t;q=0" true
+    "text/event-stream;q=;q=1" false
+    "text/event-stream;q=0 .5;q=1, */*" false
+    (str "text/event-stream;q=a" (.repeat " " 4096) "b") false
     "text/event-stream;q=bogus" false
     "text/event-stream;q=1.5" false
     "text/plain;note=\"other, text/event-stream, ignored\"" false

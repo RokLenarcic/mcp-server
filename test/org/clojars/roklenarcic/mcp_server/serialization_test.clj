@@ -2,6 +2,7 @@
   (:require [babashka.json :as bb-json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is are testing]]
+            [jsonista.core :as ji]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.babashka :as babashka]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
@@ -14,7 +15,10 @@
             [org.clojars.roklenarcic.mcp-server.serialization.fast-edn :as fast-edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]))
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
+            [taoensso.nippy :as raw-nippy])
+  (:import (java.io File)
+           (java.time LocalDate)))
 
 (def value {:a 1 :b "x" :c [1 2 {:d #{:e}}] :f nil :g 1.5 :h 'sym :i false})
 
@@ -47,14 +51,12 @@
     (fast-edn/serde)
     (nippy/serde)))
 
-(deftest json-preserves-namespaces-test
+(deftest json-preserves-key-namespaces-test
   (doseq [[adapter serde] json-adapters]
     (testing (name adapter)
-      (are [value expected] (= expected (ser/deserialize serde (ser/serialize serde value)))
-        :example/kw "example/kw"
-        'example/sym "example/sym"
-        {:example/key :example/kw, 'example/sym ['example/nested {:example/key :value}], :key 'sym}
-        {"example/key" "example/kw", "example/sym" ["example/nested" {"example/key" "value"}], :key "sym"}))))
+      (let [value {:example/key :kw, 'example/sym [{:example/key :value}], :key 'sym}]
+        (is (= {"example/key" "kw", "example/sym" [{"example/key" "value"}], :key "sym"}
+               (ser/deserialize serde (ser/serialize serde value))))))))
 
 (deftest safe-key-fn-test
   (let [key-fn (json-common/safe-key-fn 4)]
@@ -156,9 +158,41 @@
       (charred/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
       (charred/serde {:key-fn keyword}) {:city "Paris" :io.modelcontextprotocol/ui 1}
       (clj-data/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
-      (babashka/serde {:key-fn identity}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
       (jsonista/serde {:decode-key-fn false}) {"city" "Paris" "io.modelcontextprotocol/ui" 1}
       (jsonista/serde {:decode-key-fn true}) {:city "Paris" :io.modelcontextprotocol/ui 1})))
+
+(deftest babashka-provider-key-options-test
+  (doseq [provider '[cheshire/cheshire com.cnuernber/charred metosin/jsonista org.clojure/data.json]]
+    (testing (str provider)
+      (with-redefs [bb-json/get-provider (constantly provider)]
+        (let [raw "[{\"city\":\"Paris\",\"example/key\":1}]"
+              strings [{"city" "Paris" "example/key" 1}]]
+          (are [opts expected] (= expected (ser/deserialize (babashka/serde opts) raw))
+            nil [{:city "Paris" "example/key" 1}]
+            {:key-fn nil} strings
+            {:key-fn false} strings
+            {:key-fn identity} strings
+            {:key-fn keyword} [{:city "Paris" :example/key 1}]))
+        (let [codec (babashka/serde {:key-fn keyword})]
+          (is (= {:example/key 1} (ser/deserialize codec (ser/serialize codec {:example/key 1})))))))))
+
+(deftest babashka-native-options-test
+  (with-redefs [bb-json/get-provider (constantly 'cheshire/cheshire)]
+    (let [codec (babashka/serde {:key-fn identity :encode-key-fn name})]
+      (is (= {"key" 1} (ser/deserialize codec (ser/serialize codec {:example/key 1}))))))
+  (with-redefs [bb-json/get-provider (constantly 'com.cnuernber/charred)]
+    (let [codec (babashka/serde {:bigdec true :escape-slash false})]
+      (is (= [1.25M "\"a/b\""] [(ser/deserialize codec "1.25") (ser/serialize codec "a/b")]))))
+  (testing "Jsonista creates one mapper per serializer, not per message"
+    (let [mapper ji/object-mapper
+          calls (atom 0)]
+      (with-redefs [bb-json/get-provider (constantly 'metosin/jsonista)
+                    ji/object-mapper (fn [opts] (swap! calls inc) (mapper opts))]
+        (let [codec (babashka/serde {:bigdecimals true :strip-nils true})]
+          (is (= [[1.25M 2.5M] "{}" 1]
+                 [(mapv #(ser/deserialize codec %) ["1.25" "2.5"])
+                  (ser/serialize codec {:empty nil})
+                  @calls])))))))
 
 (deftest clj-data-custom-writer-options-test
   (let [serde (clj-data/serde {:encode-key-fn name
@@ -166,11 +200,18 @@
                                            (case k
                                              :example/replace (if (= :old/value v) [:new/value] v)
                                              :example/omit transform
+                                             :counter (inc v)
                                              v))})
         encoded (ser/serialize serde {:example/replace :old/value :example/omit 1
-                                      :example/array (object-array ['example/sym :example/kw])})]
-    (is (= {:replace ["new/value"] :array ["example/sym" "example/kw"]}
-           (ser/deserialize (clj-data/serde {}) encoded)))))
+                                      :example/array (object-array ['example/sym :example/kw])
+                                      :counter 1})]
+    (is (= {:replace ["value"] :array ["sym" "kw"] :counter 2}
+           (ser/deserialize serde encoded)))))
+
+(deftest clj-data-nil-writer-options-test
+  (let [serde (clj-data/serde {:value-fn nil :encode-key-fn nil})]
+    (is (= {"example/key" "value"}
+           (ser/deserialize serde (ser/serialize serde {:example/key :example/value}))))))
 
 (deftest json-key-options-are-directional-test
   (with-redefs [bb-json/get-provider (constantly 'org.clojure/data.json)]
@@ -239,37 +280,16 @@
                      payloads)]
       (is (= (vec (repeat 8 true)) (mapv deref futs))))))
 
-(deftest clj-data-write-value-fast-path-test
-  (let [serde (clj-data/serde {})
-        write-value @(var clj-data/write-value)
-        plain-vec [1 "a" [2 3] {:example/k :example/v}]
-        plain-set #{:a :b}
-        prim-arr (int-array [1 2 3])
-        qual-input {:nested [[1 2] [:example/kw {:example/inner 'example/sym}]]
-                    :lazy (map identity [:example/first :plain])
-                    :prim prim-arr
-                    :obj-arr (object-array ['example/a :plain])}]
-    (is (= {:plain-vec-identical? true
-            :plain-set-identical? true
-            :prim-arr-identical? true
-            :decoded {:nested [[1 2] ["example/kw" {"example/inner" "example/sym"}]]
-                      :lazy ["example/first" "plain"]
-                      :prim [1 2 3]
-                      :obj-arr ["example/a" "plain"]}}
-           {:plain-vec-identical? (identical? plain-vec (write-value plain-vec))
-            :plain-set-identical? (identical? plain-set (write-value plain-set))
-            :prim-arr-identical? (identical? prim-arr (write-value prim-arr))
-            :decoded (ser/deserialize serde (ser/serialize serde qual-input))}))))
-
 (deftest charred-propagates-key-conversion-exceptions-and-parse-string-handles-them-test
   (let [failure (IllegalArgumentException. "bad key")
-        serde (charred/serde {:key-fn (fn [_] (throw failure))})]
-    (is (= [true :error -32700 "bad key"]
-           [(try (ser/deserialize serde "{\"x\":1}") false
-                 (catch Exception e (identical? failure e)))
-            (:item-type (rpc/parse-string "{\"x\":1}" serde))
-            (get-in (rpc/parse-string "{\"x\":1}" serde) [:error :code])
-            (get-in (rpc/parse-string "{\"x\":1}" serde) [:error :data])]))))
+        serde (charred/serde {:key-fn (fn [_] (throw failure))})
+        msg "{\"x\":1}"
+        error {:code -32700 :message "Parse error"}]
+    (is (try (ser/deserialize serde msg) false
+             (catch Exception e (identical? failure e))))
+    (is (= [error (assoc error :data "bad key")]
+           [(:error (rpc/parse-string msg serde))
+            (:error (rpc/parse-string msg serde true))]))))
 
 (deftest custom-serializer-implementation-test
   (let [delegate (charred/serde {})
@@ -339,3 +359,40 @@
 (deftest deeply-nested-edn-throws-parse-exception-test
   (let [nested (str (apply str (repeat 50000 "[")) (apply str (repeat 50000 "]")))]
     (is (thrown? clojure.lang.ExceptionInfo (ser/deserialize (edn/serde) nested)))))
+
+(deftest nippy-allowlist-sync-test
+  (let [default-serde (nippy/serde)
+        file (File. "example")
+        today (LocalDate/of 2026 12 20)
+        file-serde (nippy/serde nil {:serializable-allowlist #{"java.io.File"}})
+        both-serde (nippy/serde {:serializable-allowlist #{"java.io.File"}}
+                                {:serializable-allowlist #{"java.io.File"}})
+        empty-serde (nippy/serde nil {:serializable-allowlist #{}})
+        nil-serde (nippy/serde nil {:serializable-allowlist nil})]
+    (is (= {:default-rejects-file? true
+            :default-date today
+            :default-ex-data {:a 1}
+            :thaw-opts-file file
+            :matching-opts-file file
+            :dynamic-file file
+            :empty-rejects-date? true
+            :nil-rejects-date? true}
+           {:default-rejects-file? (try (ser/serialize default-serde file) false
+                                        (catch clojure.lang.ExceptionInfo _ true))
+            :default-date (ser/deserialize default-serde (ser/serialize default-serde today))
+            :default-ex-data (ex-data (ser/deserialize default-serde (ser/serialize default-serde (ex-info "ok" {:a 1}))))
+            :thaw-opts-file (ser/deserialize file-serde (ser/serialize file-serde file))
+            :matching-opts-file (ser/deserialize both-serde (ser/serialize both-serde file))
+            :dynamic-file (binding [raw-nippy/*thaw-serializable-allowlist* #{"java.io.File"}]
+                            (ser/deserialize default-serde (ser/serialize default-serde file)))
+            :empty-rejects-date? (try (ser/serialize empty-serde today) false
+                                      (catch clojure.lang.ExceptionInfo _ true))
+            :nil-rejects-date? (try (ser/serialize nil-serde today) false
+                                    (catch clojure.lang.ExceptionInfo _ true))}))
+    (testing "conflicting freeze allowlists and non-map options are rejected"
+      (are [freeze-opts thaw-opts] (thrown? clojure.lang.ExceptionInfo (nippy/serde freeze-opts thaw-opts))
+        {:serializable-allowlist #{"java.io.File"}} nil
+        {:serializable-allowlist #{"*"}} {:serializable-allowlist #{"java.io.File"}}
+        {:serializable-allowlist #{"java.io.File"}} {:serializable-allowlist #{}}
+        [] nil
+        nil []))))

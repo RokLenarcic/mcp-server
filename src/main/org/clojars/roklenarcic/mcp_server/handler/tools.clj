@@ -19,7 +19,7 @@
    - resp: tool execution result. May be a JSONRPCError, an InputRequired
      record, a plain CallToolResult wire map (containing :content, optional
      :isError, :structuredContent, :_meta), a content block or resource
-     contents map, a sequential collection of content values, a non-map scalar,
+      contents map, a collection of non-nil content values, a non-map scalar,
      or nil.
 
    Returns a map in MCP tool response format with :content, :isError, and
@@ -59,7 +59,8 @@
   [rpc-session _req-meta {:keys [cursor]}]
   (log/debug "Client requested tool list")
   (let [res (common/paginated-handler-list (runtime/definition rpc-session) :tools cursor :tools)]
-    (log/trace "Returning" (count (:tools res)) "tools")
+    (when-let [tools (:tools res)]
+      (log/trace "Returning" (count tools) "tools"))
     res))
 
 (defn tools-call

@@ -9,6 +9,16 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
+(defn retry-params-error
+  "Validates retry fields for modern requests and directly invoked MRTR handlers."
+  [responses request-state]
+  (cond
+    (not (or (nil? responses) (map? responses)))
+    (c/invalid-params "inputResponses must be an object or null")
+
+    (and (some? request-state) (not (string? request-state)))
+    (c/invalid-params "Invalid request state")))
+
 (defn required-capability
   "Returns the client capability path required by an input request."
   [{:keys [method params]}]

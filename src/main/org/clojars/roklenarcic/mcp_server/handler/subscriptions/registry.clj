@@ -9,7 +9,7 @@
            (java.util.concurrent.locks ReentrantLock)
            (java.util.function Consumer)))
 
-(def list-changed-filters
+(def ^:private list-changed-filters
   {:tools "toolsListChanged"
    :prompts "promptsListChanged"
    :resources "resourcesListChanged"})
@@ -55,19 +55,15 @@
         (.remove index index-key)
         true))))
 
-(defn- listener-filter [listener]
-  (let [flt (:filter listener)]
-    (if (instance? clojure.lang.IDeref flt) @flt flt)))
-
 (defn- update-indexes! [^Registry reg listener index-fn!]
   (let [^ConcurrentHashMap by-list (:by-list-kind reg)
         ^ConcurrentHashMap by-uri (:by-uri reg)
-        flt (listener-filter listener)]
+        accepted @(:accepted listener)]
     (run! (fn [[kind filter-key]]
-            (when (get flt filter-key)
+            (when (get accepted filter-key)
               (index-fn! by-list kind listener)))
           list-changed-filters)
-    (run! #(index-fn! by-uri % listener) (get flt "resourceSubscriptions"))))
+    (run! #(index-fn! by-uri % listener) (get accepted "resourceSubscriptions"))))
 
 (defn index-add-locked! [^Registry reg key listener]
   (when-let [prev (.put ^ConcurrentHashMap (:entries reg) key listener)]
@@ -85,13 +81,23 @@
   (when (.containsKey ^ConcurrentHashMap (:entries reg) key)
     (with-registry-lock reg #(index-remove-locked! % key))))
 
-(defn remove-subscription! [^Registry reg key [index-name index-key] update-listener!]
+(defn- without-subscription [accepted index-name index-key]
+  (case index-name
+    :by-list-kind (dissoc accepted (list-changed-filters index-key))
+    :by-uri (update accepted "resourceSubscriptions"
+                    (fn [uris] (filterv #(not= index-key %) uris)))))
+
+;; Unsubscribe affects future registry matches only. A publisher that already
+;; matched this listener may still be waiting on its fan-out executor or mailbox.
+;; Don't recheck membership at enqueue or evict pending events: delivery timing
+;; isn't an unsubscribe boundary. Only closing the stream can drop its backlog.
+(defn remove-subscription! [^Registry reg key [index-name index-key]]
   (when (.containsKey ^ConcurrentHashMap (:entries reg) key)
     (with-registry-lock reg
       (fn [^Registry r]
         (when-let [listener (.get ^ConcurrentHashMap (:entries r) key)]
           (when (remove-from-index! (get r index-name) index-key listener)
-            (update-listener! listener)))))))
+            (vswap! (:accepted listener) without-subscription index-name index-key)))))))
 
 (defn entries-count ^long [^Registry reg]
   (.size ^ConcurrentHashMap (:entries reg)))

@@ -83,14 +83,10 @@
    (->Parsed id nil (?assoc {:code error-code :message message} :data data) nil nil :error)))
 
 (defn parse-error
-  "Creates a parse error message from an exception.
-   
-   Parameters:
-   - e: exception that occurred during parsing
-   
-   Returns a Parsed record representing a parse error."
-  [e]
-  (->error PARSE_ERROR "Parse error" (ex-message e) nil))
+  "Returns a Parsed error, including the parser message only when explicitly enabled."
+  ([e] (parse-error e false))
+  ([e expose-message?]
+   (->error PARSE_ERROR "Parse error" (when (true? expose-message?) (ex-message e)) nil)))
 
 (defn invalid-request
   "Creates an invalid request error message.

@@ -439,7 +439,7 @@
       (let [session-id (initialize-session server-info)
             headers {"Mcp-Session-Id" session-id}
             session (legacy-http/get-session sessions session-id)
-            fut (l.rpc/send-request (:session session) "sampling/createMessage" {:question "hi"} (fn [_]) 30)
+            fut (l.rpc/send-request (:session session) "sampling/createMessage" {:question "hi"} 30)
             get-resp (sse-resp (get-request base-url headers))
             req-id (get-in get-resp [:events 0 "id"])
             post-resp (post-request base-url {:jsonrpc "2.0" :id req-id :result {:answer "yo"}} headers)]
@@ -462,7 +462,7 @@
       (let [session-a-id (initialize-session server-info)
             session-b-id (initialize-session server-info)
             session-a (legacy-http/get-session sessions session-a-id)
-            fut-a (l.rpc/send-request (:session session-a) "sampling/createMessage" {:question "a"} (fn [_]) 30)
+            fut-a (l.rpc/send-request (:session session-a) "sampling/createMessage" {:question "a"} 30)
             messages-a (test-in/parse-sse-body (:body (get-request base-url {"Mcp-Session-Id" session-a-id})))
             req-id (get (first messages-a) "id")
             wrong-status (:status (post-request base-url {:jsonrpc "2.0" :id req-id :result {:answer "wrong"}}

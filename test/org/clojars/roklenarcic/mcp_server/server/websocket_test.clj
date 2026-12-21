@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server.websocket-test
   (:require [clojure.test :refer [are deftest is testing]]
+            [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
@@ -11,8 +12,9 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
-            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executors ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit TimeoutException)))
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
+  (:import (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor Executors ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -118,6 +120,31 @@
                       (while @cb
                         (let [f (first (reset-vals! cb nil))]
                           (f))))))))
+
+(deftest mailbox-write-failure-test
+  (doseq [err [(RuntimeException. "send failed") (InternalError. "VM failure")]]
+    (let [{:keys [conn closed-with send!]} (harness (make-template) {:send-fn (fn [_] (throw err))} {})]
+      (log-test/with-log
+        (let [thrown (try (send! (tool-req 1 "echo" {:text "test"})) (catch Throwable t t))]
+          (is (= {:thrown (when (instance? InternalError err) err)
+                  :close [1011 "Outbound write failed"] :closed nil
+                  :logged [[:error "WebSocket: Outbound write failed"]]}
+                 {:thrown thrown
+                  :close (deref closed-with 2000 ::pending)
+                  :closed (deref (:closed conn) 2000 ::pending)
+                  :logged (into [] (comp (filter #(identical? err (:throwable %)))
+                                         (map (juxt :level :message)))
+                                (log-test/the-log))})))))))
+
+(deftest parse-error-message-exposure-test
+  (let [ctx (make-template {:serde (wrap-serde {:on-deserialize (fn [_] (throw (Exception. "bad key")))})})
+        {:keys [conn decoded send!]} (harness ctx)
+        response {:jsonrpc "2.0" :id nil :error {:code -32700 :message "Parse error"}}]
+    (send! {:x 1})
+    (server/configure! ctx {:expose-error-messages? true})
+    (send! {:x 1})
+    @((:close! conn))
+    (is (= [response (assoc-in response [:error :data] "bad key")] (decoded)))))
 
 (deftest modern-request-progress-and-transport-meta-test
   (let [ctx (make-template)
@@ -271,6 +298,22 @@
                   :tool-text (get-in tool-resp [:result :content 0 :text])
                   :pending-failed? (.isCompletedExceptionally ^CompletableFuture pending-fut)})))))))
 
+(deftest websocket-peer-close-reason-test
+  (doseq [[reason expected] [["" "Peer closed"] [nil "Peer closed"] ["gone" "gone"]]]
+    (let [ctx (make-template)
+          roots (atom nil)
+          cancelled (atom nil)
+          {:keys [conn send!]} (harness ctx)]
+      (add-empty-tool! ctx "pending"
+                       (fn [req _]
+                         (reset! cancelled (c/cancelled-future req))
+                         (reset! roots (legacy/list-roots req))))
+      (initialize-legacy! send!)
+      (send! (tool-req 2 "pending" {} :legacy))
+      ((:on-close conn) ws/close-normal reason)
+      (is (= [expected expected]
+             [(deref @cancelled 2000 ::pending) (ex-message (unwrap-err @roots))])))))
+
 (deftest legacy-client-request-deadline-test
   (let [ctx (make-template)
         roots-fut-ref (atom nil)
@@ -348,6 +391,102 @@
                   :same-worker? (identical? worker (deref callback-thread 2000 ::timeout))
                   :decoded (decoded)}))))
       (finally (.shutdownNow in-exec)))))
+
+(deftest fast-path-fallback-saturation-closes-rejected-connection-test
+  (let [fast-exec (with-redefs [util/runtime-vthreads? (constantly false)]
+                    (util/new-daemon-task-executor "test-ws-fast-path-" 1 1))
+        in-exec (Executors/newSingleThreadExecutor)
+        worker-occupied (promise)
+        release-worker (promise)
+        handled (promise)
+        dispatch (assoc-in (server/make-dispatch) [:modern "notifications/cancelled"]
+                           [(fn [_ _ {:keys [requestId]}]
+                              (deliver handled [requestId (.isDaemon (Thread/currentThread))]))
+                            :notification])
+        ctx (make-template {:dispatch dispatch})
+        opts {:inbound-executor in-exec}
+        [queued rejected] (with-redefs [ws/fast-path-executor (delay fast-exec)]
+                            [(harness ctx {} opts) (harness ctx {} opts)])
+        notification {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId 1}}]
+    (try
+      (.execute fast-exec (fn []
+                            (deliver worker-occupied true)
+                            (deref release-worker 5000 nil)))
+      (is (true? (deref worker-occupied 2000 nil)))
+      ((:send! queued) notification)
+      ((:send! rejected) (assoc-in notification [:params :requestId] 2))
+      (let [before-release {:close (deref (:closed-with rejected) 2000 ::pending)
+                            :closed (deref (get-in rejected [:conn :closed]) 2000 ::pending)
+                            :queued-open? ((get-in queued [:conn :open?]))
+                            :handled? (realized? handled)}]
+        (deliver release-worker true)
+        (is (= {:close [1011 "Inbound dispatch failed"] :closed nil
+                :queued-open? true :handled? false :handled [1 true]}
+               (assoc before-release :handled (deref handled 2000 ::pending)))))
+      (finally
+        (deliver release-worker true)
+        (doseq [{:keys [conn]} [queued rejected]]
+          (deref ((:close! conn)) 2000 ::pending))
+        (.shutdownNow in-exec)
+        (.shutdownNow fast-exec)))))
+
+(deftest synchronous-error-during-cancellation-test
+  (let [tracker (cancel/make-tracker)
+        task (atom nil)
+        executor (reify Executor (execute [_ runnable] (reset! task runnable)))
+        drain! #(.run ^Runnable (first (reset-vals! task nil)))
+        invoked (atom [])
+        {:keys [conn decoded send!]} (with-redefs [cancel/make-tracker (constantly tracker)]
+                                       (harness (make-template) {} {:inbound-executor executor :max-in-flight 1}))]
+    (try
+      (with-redefs [rpc/handle-parsed (fn [{:keys [id]} _ _ _]
+                                        (swap! invoked conj id)
+                                        (throw (ex-info "dispatch failed" {})))]
+        (send! (tool-req 1 "echo"))
+        ;; Run dispatch after tracker removal but before the cancellation future completes.
+        (cancel/on-cancel! (.get tracker 1) drain!)
+        (cancel/cancel-id! tracker 1)
+        (send! (tool-req 2 "echo"))
+        (drain!)
+        (is (= {:invoked [1 2] :responses [(rpc/internal-error-response 2)] :in-flight {}}
+               {:invoked @invoked :responses (decoded) :in-flight (cancel/in-flight tracker)})))
+      (finally ((:close! conn))))))
+
+(deftest cancel-queued-request-during-legacy-handshake-test
+  (let [inbound-task (atom nil)
+        drain-inbound! #(.run ^Runnable (first (reset-vals! inbound-task nil)))
+        executor (reify Executor
+                   (execute [_ task] (reset! inbound-task task)))
+        cancellation-handled (promise)
+        dispatch (rpc/with-middleware
+                   (server/make-dispatch)
+                   [(fn [handler]
+                      (fn [session req-meta params]
+                        (let [result (handler session req-meta params)]
+                          (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
+                            (deliver cancellation-handled (::mcp/initialized? @session)))
+                          result)))])
+        {:keys [conn decoded send!]} (harness (make-template {:dispatch dispatch})
+                                              {} {:inbound-executor executor})]
+    (try
+      (send! {:jsonrpc "2.0" :id 1 :method "initialize"
+              :params {:protocolVersion era/latest-legacy-version
+                       :capabilities {}
+                       :clientInfo {:name "legacy-ws" :version "1"}}})
+      (drain-inbound!)
+      (send! {:jsonrpc "2.0" :method "notifications/initialized"})
+      (send! (tool-req 2 "echo" {:text "cancel me"} :legacy))
+      (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId 2}})
+      (let [initialized-at-cancel? (deref cancellation-handled 2000 ::timeout)]
+        (send! (tool-req 3 "echo" {:text "after"} :legacy))
+        (drain-inbound!)
+        (is (= {:initialized-at-cancel? false
+                :responses [[1 era/latest-legacy-version] [3 "legacy:after"]]}
+               {:initialized-at-cancel? initialized-at-cancel?
+                :responses (mapv (fn [{:keys [id result]}]
+                                   [id (or (:protocolVersion result) (get-in result [:content 0 :text]))])
+                                 (decoded))})))
+      (finally ((:close! conn))))))
 
 (deftest close-before-request-registration-test
   (let [ctx (make-template)
@@ -448,14 +587,19 @@
           (harness ctx {:send-async-fn (fn [_ _ _] nil)} {:outbound-buffer-size 1})]
       (send! (sub-req "sub-1" {:resourceSubscriptions ["file:///1"]}))
       (send! (sub-req "sub-2" {:resourceSubscriptions ["file:///2"]}))
-      ;; sub-1 ack is in flight, sub-2 ack fills out-mb (size 1); sub-1 update overflows out-mb.
+      ;; sub-1 ack is in flight, sub-2 ack fills out-mb (size 1); sub-1 update stays in its
+      ;; conflated pending map without consuming another out-mb slot, while sub-3 overflows out-mb.
       (server/notify-resource-changed ctx "file:///1")
-      (is (= {:close [ws/close-policy-violation "Outbound buffer overflow"]
-              :open? false
-              :active-listeners 0}
-             {:close (deref closed-with 2000 ::timeout)
-              :open? ((:open? conn))
-              :active-listeners (count (h.subscriptions/listeners reg))}))))
+      (let [open-before-sub-3? ((:open? conn))]
+        (send! (sub-req "sub-3" {:resourceSubscriptions ["file:///3"]}))
+        (is (= {:open-before-sub-3? true
+                :close [ws/close-policy-violation "Outbound buffer overflow"]
+                :open? false
+                :active-listeners 0}
+               {:open-before-sub-3? open-before-sub-3?
+                :close (deref closed-with 2000 ::timeout)
+                :open? ((:open? conn))
+                :active-listeners (count (h.subscriptions/listeners reg))})))))
 
   (testing "modern-only server rejects legacy requests on WebSocket"
     (let [ctx (make-template {mcp/supported-versions #{era/latest-modern-version}})
@@ -615,6 +759,76 @@
         (is (thrown? CancellationException (tick!)))
         (is (= [2000 2000 2 [ws/close-internal-error "WebSocket ping timeout"]]
                [initial-ms period-ms @pings (deref closed-with 2000 ::timeout)]))))))
+
+(deftest keep-alive-fifo-test
+  (let [writes (atom [])
+        resume! (atom nil)
+        {:keys [conn send! tick!]}
+        (ping-harness {:send-async-fn (fn [text succeed _]
+                                        (let [id (:id (decode text))]
+                                          (swap! writes conj id)
+                                          (if (= 1 id) (reset! resume! succeed) (succeed))))
+                       :ping-async-fn (fn [succeed _]
+                                        (swap! writes conj :ping)
+                                        (reset! resume! succeed))}
+                      {:ping-interval 1 :ping-timeout nil :outbound-buffer-size 3})]
+    (try
+      (send! (tool-req 1 "echo" {:text "first"}))
+      (send! (tool-req 2 "echo" {:text "before ping"}))
+      (tick!)
+      (tick!)
+      (send! (tool-req 3 "echo" {:text "after ping"}))
+      (let [while-sending @writes]
+        (@resume!)
+        (tick!)
+        (let [while-pinging @writes]
+          (@resume!)
+          (is (= [[1] [1 2 :ping] [1 2 :ping 3]]
+                 [while-sending while-pinging @writes]))))
+      (finally ((:close! conn))))))
+
+(deftest keep-alive-stalled-write-test
+  (let [now (atom 0)
+        finish (promise)
+        {:keys [conn send! tick! pings closed-with]}
+        (ping-harness {:send-async-fn (fn [_ succeed _] (deliver finish succeed))}
+                      {:ping-interval 2 :ping-timeout 4 :outbound-buffer-size 2})]
+    (try
+      (with-redefs [ws/mono-ns (fn ^long [] (.toNanos TimeUnit/SECONDS @now))]
+        (send! (tool-req 1 "echo" {:text "blocked"}))
+        (tick!)
+        ;; Both forms of inbound activity reset the timeout without adding
+        ;; another ping to the now full queue.
+        (reset! now 4)
+        (send! (tool-req 2 "echo" {:text "queued"}))
+        (tick!)
+        (reset! now 8)
+        ((:on-pong conn))
+        (tick!)
+        (reset! now 10)
+        (tick!)
+        (reset! now 12)
+        (is (thrown? CancellationException (tick!)))
+        (is (= [0 [ws/close-internal-error "WebSocket ping timeout"]]
+               [@pings (deref closed-with 0 nil)])))
+      (finally
+        ((:close! conn))
+        (when (realized? finish) (@finish))))))
+
+(deftest keep-alive-full-buffer-test
+  (let [finish (promise)
+        {:keys [conn send! tick! closed-with]}
+        (ping-harness {:send-async-fn (fn [_ succeed _] (deliver finish succeed))}
+                      {:ping-interval 1 :outbound-buffer-size 1})]
+    (try
+      (send! (tool-req 1 "echo" {:text "blocked"}))
+      (send! (tool-req 2 "echo" {:text "queued"}))
+      (is (thrown? CancellationException (tick!)))
+      (is (= [ws/close-policy-violation "Outbound buffer overflow"]
+             (deref closed-with 0 nil)))
+      (finally
+        ((:close! conn))
+        (when (realized? finish) (@finish))))))
 
 (deftest blocking-send-with-async-keep-alive-test
   (let [ping-started (promise)

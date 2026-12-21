@@ -11,8 +11,11 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.schema.common :as schema-common]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
+            [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
+            [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]
             [org.clojars.roklenarcic.mcp-server.server :as server]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]))
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]))
 
 (def sample-tool
   (server/tool "calculator"
@@ -30,8 +33,18 @@
                               (/ (:a params) (:b params)))))
                :description "A simple calculator tool"))
 
+(deftest tool-response-content-coercion-test
+  (are [response] (= #{{:type "text" :text "a"} {:type "text" :text "b"}}
+                     (set (:content (tools/map->tool-message response))))
+    #{"a" "b"}
+    {:content #{"a" "b"}})
+  (are [response] (thrown? clojure.lang.ExceptionInfo (tools/map->tool-message response))
+    [nil]
+    {:content [nil]}
+    {:type "resource" :resource {:uri "file:///a" :text nil}}))
+
 (deftest tools-list-test
-  (let [ctx (atom {})
+  (let [ctx (test-in/test-server)
         empty-list (tools/tools-list ctx {} {})
         out-schema {:type "object"
                     :properties {:result {:type "number"}}
@@ -73,7 +86,7 @@
 
 (deftest tools-list-pagination-test
   (testing "tools sorted and paginated when :page-size is set"
-    (let [ctx (atom {:page-size 1})
+    (let [ctx (test-in/test-server {:page-size 1})
           slim (fn [r] (update r :tools #(mapv (fn [t] (select-keys t [:name :description])) %)))]
       (doseq [[n d] [["charlie" "C"] ["alpha" "A"] ["bravo" "B"]]]
         (server/add-tool ctx (server/tool n (server/obj-schema nil {} []) (fn [_ _] nil) :description d)))
@@ -87,7 +100,7 @@
 
 (deftest tools-call-test
   (testing "Call existing tool successfully"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (server/add-tool ctx sample-tool)
       (are [params expected] (= expected (tools/tools-call ctx {} params))
         {:name "calculator" :arguments {:operation "add" :a 5 :b 3}}
@@ -135,12 +148,13 @@
       (server/add-tool ctx (server/tool "meta-tool"
                                         (server/obj-schema "No params" {} [])
                                         (fn [_ _]
-                                          (c/tool-result
-                                           [(c/text-content "ok")]
-                                           :structured {:result 42}
-                                           :_meta {:com.example/trace-id "abc-123"
-                                                   :other-key "v"}))
-                                        :description "Returns structured + _meta"
+                                          (assoc (c/tool-result
+                                                  [(c/text-content "ok")]
+                                                  :structured {:result 42}
+                                                  :_meta {:com.example/trace-id "abc-123"
+                                                          :other-key "v"})
+                                                 :extraField {:value 1}))
+                                        :description "Returns structured data, metadata, and an extra wire field"
                                         :output-schema {:type "object"
                                                         :properties {:result {:type "number"}}}))
       (are [tool-name expected] (= expected (tools/tools-call ctx {} {:name tool-name :arguments {}}))
@@ -182,6 +196,7 @@
         {:content [{:type "text" :text "ok"}]
          :structuredContent {:result 42}
          :isError false
+         :extraField {:value 1}
          :_meta {:com.example/trace-id "abc-123"
                  :other-key "v"}}))))
 
@@ -200,10 +215,10 @@
                                    (fn [_ _] (reset! called? true) "ok")
                                    :description "desc"))
         run-validation (fn [{:keys [validator bare? args]}]
-                         (let [ctx (atom {})
+                         (let [ctx (test-in/test-server)
                                called? (atom false)]
                            (if bare?
-                             (swap! ctx assoc-in [:handlers :tools "t"]
+                             (swap! (:definition ctx) assoc-in [:handlers :tools "t"]
                                     {:name "t" :handler (fn [_ _] (reset! called? true) "ok")})
                              (server/add-tool ctx (make-x-tool called?)))
                            (when validator
@@ -230,7 +245,7 @@
                {:called? called? :has-x? (contains? (:properties @schema-got) :x) :data @data-got}))))
 
     (testing "configure! with :params-validator nil removes the validator"
-      (let [ctx (atom {})
+      (let [ctx (test-in/test-server)
             called? (atom false)]
         (server/add-tool ctx (make-x-tool called?))
         (server/configure! ctx {:params-validator (mock-validator ["oops"])})
@@ -273,7 +288,7 @@
                      (fn [prepared _]
                        (when (not= id prepared) ["Wrong validator"]))))
         first-validator (validator :first)
-        ctx (atom {:params-validator first-validator})
+        ctx (test-in/test-server {:params-validator first-validator})
         spec #(server/tool "tool" {:type "object" :title %} (fn [_ _] "ok"))
         success? #(false? (:isError (tools/tools-call ctx {} {:name "tool"})))]
     (server/add-tool ctx (spec "original"))
@@ -299,7 +314,7 @@
 (deftest each-active-tool-keeps-its-prepared-schema-test
   (let [calls (atom [])
         validator (schema-common/validator (fn [s] (swap! calls conj (:title s)) s) (constantly nil))
-        ctx (atom {:params-validator validator})
+        ctx (test-in/test-server {:params-validator validator})
         names (mapv str (range 129))]
     (doseq [name names]
       (server/add-tool ctx (server/tool name {:type "object" :title name} (fn [_ _] "ok"))))
@@ -320,7 +335,7 @@
                        @resume)
                      s)
                    (constantly nil))
-        ctx (atom {:params-validator validator})
+        ctx (test-in/test-server {:params-validator validator})
         call #(tools/tools-call ctx {} {:name %})]
     (doseq [name ["slow" "fast"]]
       (server/add-tool ctx (server/tool name {:type "object" :title name} (fn [_ _] "ok"))))
@@ -337,19 +352,26 @@
                   @calls])))
         (finally (deliver resume true))))))
 
-(deftest failed-tool-schema-preparation-can-be-retried-test
-  (let [attempts (atom 0)
-        validator (schema-common/validator
-                   (fn [s]
-                     (when (= 1 (swap! attempts inc))
-                       (throw (ex-info "Preparation failed" {})))
-                     s)
-                   (constantly nil))
-        ctx (atom {:params-validator validator})
-        call #(tools/tools-call ctx {} {:name "calculator" :arguments {:operation "add" :a 1 :b 2}})]
-    (server/add-tool ctx sample-tool)
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Preparation failed" (call)))
-    (is (= [false false 2] [(:isError (call)) (:isError (call)) @attempts]))))
+(deftest failed-tool-schema-preparation-is-cached-test
+  (doseq [failure [(ex-info "Preparation failed" {}) (AssertionError. "Preparation failed")]]
+    (let [attempts (atom 0)
+          validator (schema-common/validator
+                     (fn [s]
+                       (when (= 1 (swap! attempts inc))
+                         (throw failure))
+                       s)
+                     (constantly nil))
+          ctx (test-in/test-server {:params-validator validator})
+          call #(tools/tools-call ctx {} {:name "calculator" :arguments {:operation "add" :a 1 :b 2}})]
+      (server/add-tool ctx sample-tool)
+      (dotimes [_ 2]
+        (is (thrown-with-msg? Throwable #"Preparation failed" (call))))
+      (is (= 1 @attempts))
+      (server/add-tool ctx sample-tool)
+      (is (= [false false 2] [(:isError (call)) (:isError (call)) @attempts])))))
+
+(defn- schema-validators [serde]
+  {:harrel (harrel/validator serde) :json-skema (skema/validator) :networknt (nnt/validator)})
 
 (deftest tools-call-schema-validation-exception-test
   (let [called? (atom false)
@@ -369,36 +391,42 @@
     (are [validator expose? expected] (match? {:code -32603 :message expected :data m/absent}
                                               (invoke validator expose?))
       exploding false "Internal server error"
-      exploding true  "boom"
-      (harrel/validator serde) false "Internal server error"
-      (harrel/validator serde) true  #"^Invalid JSON Schema: ")
+      exploding true  "boom")
+    (doseq [[adapter validator] (schema-validators serde)]
+      (testing (name adapter)
+        (are [expose? expected] (match? {:code -32603 :message expected :data m/absent}
+                                        (invoke validator expose?))
+          false "Internal server error"
+          true #"^Invalid JSON Schema: ")))
     (is (false? @called?))))
 
-(deftest tools-call-harrel-reference-validation-test
+(deftest tools-call-schema-reference-validation-test
   (let [serde (charred/serde {})
-        ctx (server/create-server {:server-info (server/server-info "Test" "1")
-                                   :serde serde
-                                   :params-validator (harrel/validator serde)})
+        ctx (server/create-server {:server-info (server/server-info "Test" "1") :serde serde})
         session (runtime/new-session ctx {::mcp/initialized? true})
         dispatch (rpc/dispatch-for (:dispatch @ctx) false)
-        called? (atom false)]
-    (are [input-schema code message]
-         (match? {:code code :message message}
-                 (do
-                   (server/add-tool ctx (server/tool "t" input-schema
-                                                     (fn [_ _] (reset! called? true) "ok")))
-                   (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
-                                               :params {:name "t" :arguments {:value 42}}}
-                                              dispatch session {}))))
-      {:$ref "#/$defs/missing"} -32603 "Internal server error"
-      {:$dynamicRef "#missing"} -32603 "Internal server error"
-      {:$defs {:value {:type "string"}}
-       :properties {:value {:$ref "#/$defs/value"}}} -32602 #"^Schema validation failed: ")
+        called? (atom false)
+        invoke (fn [input-schema]
+                 (server/add-tool ctx (server/tool "t" input-schema
+                                                   (fn [_ _] (reset! called? true) "ok")))
+                 (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
+                                             :params {:name "t" :arguments {:value 42}}}
+                                            dispatch session {})))]
+    (doseq [[adapter validator] (schema-validators serde)]
+      (testing (name adapter)
+        (server/configure! ctx {:params-validator validator})
+        (are [input-schema code message] (match? {:code code :message message} (invoke input-schema))
+          {:$ref "#/$defs/missing"} -32603 "Internal server error"
+          {:$defs {:value {:type "string"}}
+           :properties {:value {:$ref "#/$defs/value"}}} -32602 #"^Schema validation failed: ")
+        (when (= :harrel adapter)
+          (is (match? {:code -32603 :message "Internal server error"}
+                      (invoke {:$dynamicRef "#missing"}))))))
     (is (false? @called?))))
 
 (deftest tools-call-arguments-shape-test
   (let [seen (atom [])
-        ctx (atom {})]
+        ctx (test-in/test-server)]
     (server/add-tool ctx (server/tool "t" (server/obj-schema nil {} [])
                                       (fn [_ arguments] (swap! seen conj arguments) "ok") :description "desc"))
     (let [absent-res (tools/tools-call ctx {} {:name "t"})

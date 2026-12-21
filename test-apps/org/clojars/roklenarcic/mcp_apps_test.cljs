@@ -1,7 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-apps-test
   (:require ["@modelcontextprotocol/ext-apps" :refer [App]]
             ["@modelcontextprotocol/ext-apps/app-bridge" :refer [AppBridge]]
-            [cljs.test :refer [async deftest is]]
+            [cljs.test :refer [are async deftest is]]
             [org.clojars.roklenarcic.mcp-apps :as apps]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
             [org.clojars.roklenarcic.mcp-content :as content]
@@ -34,6 +34,22 @@
           [[view host] [host view]])
     [view host]))
 
+(defn- with-connected-app [opts f]
+  ((^:async fn []
+     (let [[view-transport host-transport] (transport-pair)
+           ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})]
+       (await (.connect host host-transport))
+       (try
+         (let [app (apps/connect! {:name "Score Player" :version "1"} (assoc opts :transport view-transport))]
+           (try
+             (await (timeout (:connection-promise app)))
+             (await (f host))
+             (finally (await (apps/disconnect! app)))))
+         (finally (await (.close host))))))))
+
+(defn- rpc-error [result]
+  (.then (timeout result) (constantly nil) #(vector (aget % "code") (ex-message %))))
+
 (defn- promise-outcome [^js promise]
   (.then promise (fn [value] [value nil]) (fn [error] [nil (some-> error .-name)])))
 
@@ -45,6 +61,7 @@
 (defn- in-page [f]
   (let [^js page (js/EventTarget.)
         previous-window (aget js/globalThis "window")]
+    (aset page "parent" page)
     (aset js/globalThis "window" page)
     (-> (js/Promise.resolve)
         (.then #(f page))
@@ -52,6 +69,50 @@
 
 (defn- post-host-message! [^js page source message]
   (.dispatchEvent page (js/Object.assign (js/Event. "message") #js {:source source :data message})))
+
+(defn- with-silenced-console-error [f]
+  (let [original js/console.error
+        errors (atom [])]
+    (set! js/console.error (fn [& args] (swap! errors conj (vec args))))
+    (-> (js/Promise.resolve)
+        (.then #(f errors))
+        (.finally #(set! js/console.error original)))))
+
+(defn- with-resize-page
+  ([f] (with-resize-page {} f))
+  ([{:keys [document observe]} f]
+   (in-page
+    (fn [page]
+      (let [globals ["ResizeObserver" "requestAnimationFrame" "cancelAnimationFrame" "document"]
+            previous (mapv #(aget js/globalThis %) globals)
+            observed (atom [])
+            disconnected (atom 0)
+            frames (atom {})
+            next-id (atom 0)
+            element #js {:style #js {:height ""} :getBoundingClientRect (fn [] #js {:height 240})}
+            body #js {}
+            doc (or document #js {:documentElement element :body body})]
+        (aset page "innerWidth" 320)
+        (when (undefined? (aget doc "documentElement"))
+          (aset doc "documentElement" element))
+        (aset js/globalThis "document" doc)
+        (aset js/globalThis "requestAnimationFrame"
+              (fn [callback]
+                (let [id (swap! next-id inc)]
+                  (swap! frames assoc id callback)
+                  id)))
+        (aset js/globalThis "cancelAnimationFrame" #(swap! frames dissoc %))
+        (aset js/globalThis "ResizeObserver"
+              (fn [_]
+                #js {:observe (fn [target]
+                                (swap! observed conj target)
+                                (when observe (observe target)))
+                     :disconnect #(swap! disconnected inc)}))
+        (-> (js/Promise.resolve)
+            (.then #(f page {:observed observed :disconnected disconnected
+                             :frames frames :element element :body body :document doc}))
+            (.finally #(run! (fn [[property value]] (restore-global! property value))
+                             (map vector globals previous)))))))))
 
 (defn- opening-tool-flow [notifications f]
   ((^:async fn []
@@ -171,9 +232,7 @@
          (finish-test!
           ((^:async fn []
              (doseq [validate? [false true]]
-               (let [[view-transport host-transport] (transport-pair)
-                     ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
-                     called (atom [])
+               (let [called (atom [])
                      checked (atom [])
                      prepared (atom [])
                      descriptor {:name "greet" :title "Greeting" :description "Greet by name"
@@ -199,36 +258,104 @@
                                  (-validate [_ required {:keys [name] :as arguments}]
                                    (swap! checked conj [required arguments])
                                    (when-not (string? name) ["Expected name to be a string"])))]
-                 (await (.connect host host-transport))
-                 (try
-                   (let [app (apps/connect! {:name "Score Player" :version "1"}
-                                            (cond-> {:transport view-transport :tools [tool]}
-                                              validate? (assoc :params-validator validator)))]
-                     (await (timeout (:connection-promise app)))
-                     (try
-                       (let [list-result (await (timeout (.listTools host #js {})))
-                             valid (await (timeout (.callTool host #js {:name "greet" :arguments #js {:name "Ada"}})))
-                             invalid (await (timeout (.then (.callTool host #js {:name "greet" :arguments #js {:name 42}})
-                                                            #(aget % "structuredContent" "greeting")
-                                                            #(re-find #"Expected name to be a string" (ex-message %)))))]
-                         (is (= {:capabilities {:tools {:listChanged true}}
-                                 :tools [descriptor]
-                                 :valid {:content [{:type "text" :text "Hello"}] :isError false :structuredContent {:greeting "Ada"}}
-                                 :invalid (if validate? "Expected name to be a string" "42")
-                                 :called (cond-> [[true {:name "Ada"}]] (not validate?) (conj [true {:name 42}]))
-                                 :prepared (if validate? [(:inputSchema descriptor)] [])
-                                 :checked (when validate? [[["name"] {:name "Ada"}]
-                                                           [["name"] {:name 42}]])}
-                                {:capabilities (js->clj (.getAppCapabilities host) :keywordize-keys true)
-                                 :tools (js->clj (aget list-result "tools") :keywordize-keys true)
-                                 :valid (js->clj valid :keywordize-keys true)
-                                 :invalid invalid
-                                 :called @called
-                                 :prepared @prepared
-                                 :checked (seq @checked)})))
-                       (finally (await (apps/disconnect! app)))))
-                   (finally (await (.close host))))))))
+                 (await
+                  (with-connected-app
+                    (cond-> {:tools [tool]} validate? (assoc :params-validator validator))
+                    (^:async fn [^js host]
+                      (let [list-result (await (timeout (.listTools host #js {})))
+                            valid (await (timeout (.callTool host #js {:name "greet" :arguments #js {:name "Ada"}})))
+                            invalid (await (timeout (.then (.callTool host #js {:name "greet" :arguments #js {:name 42}})
+                                                           #(aget % "structuredContent" "greeting")
+                                                           #(re-find #"Expected name to be a string" (ex-message %)))))]
+                        (is (= {:capabilities {:tools {:listChanged true}}
+                                :tools [descriptor]
+                                :valid {:content [{:type "text" :text "Hello"}] :isError false :structuredContent {:greeting "Ada"}}
+                                :invalid (if validate? "Expected name to be a string" "42")
+                                :called (cond-> [[true {:name "Ada"}]] (not validate?) (conj [true {:name 42}]))
+                                :prepared (if validate? [(:inputSchema descriptor)] [])
+                                :checked (when validate? [[["name"] {:name "Ada"}]
+                                                          [["name"] {:name 42}]])}
+                               {:capabilities (js->clj (.getAppCapabilities host) :keywordize-keys true)
+                                :tools (js->clj (aget list-result "tools") :keywordize-keys true)
+                                :valid (js->clj valid :keywordize-keys true)
+                                :invalid invalid
+                                :called @called
+                                :prepared @prepared
+                                :checked (seq @checked)}))))))))))
           done)))
+
+(deftest app-binary-tool-result-test
+  (let [bytes (.subarray (js/Uint8Array. #js [0 251 255 0]) 1 3)
+        image (content/image-content bytes "image/png")
+        audio (content/audio-content bytes "audio/wav")
+        resource (content/resource bytes nil "file:///test.bin")
+        expected {:content [{:type "image" :data "+/8=" :mimeType "image/png"}
+                            {:type "audio" :data "+/8=" :mimeType "audio/wav"}
+                            {:type "resource" :resource {:blob "+/8=" :uri "file:///test.bin"
+                                                         :mimeType "application/octet-stream"}}]
+                  :isError false}
+        tool (tools/tool "binary" {:type "object"} (fn [_ _] (content/tool-result [image audio resource])))]
+    (is (= (:content expected) [image audio {:type "resource" :resource resource}]))
+    (is (= expected (content/tool-result [(assoc image :data bytes) audio
+                                          {:type "resource" :resource (assoc resource :blob bytes)}])))
+    (async done
+           (finish-test!
+            (with-connected-app {:tools [tool]}
+              (^:async fn [^js host]
+                (let [result (await (timeout (.callTool host #js {:name "binary" :arguments #js {}})))]
+                  (is (= expected (js->clj result :keywordize-keys true))))))
+            done))))
+
+(deftest app-provided-tool-handler-errors-test
+  (let [schema {:type "object"}
+        tools [(tools/tool "throws" schema (fn [_ _] (throw (js/Error. "Handler threw"))))
+               (tools/tool "rejects" schema (fn [_ _] (js/Promise.reject (js/Error. "Handler rejected"))))
+               (tools/tool "fails" schema (fn [_ _] (content/tool-error "Tool failed")))]]
+    (async done
+           (finish-test!
+            (with-connected-app {:tools tools}
+              (^:async fn [^js host]
+                (let [call #(.callTool host #js {:name % :arguments #js {}})
+                      [throw-code throw-message] (await (rpc-error (call "throws")))
+                      [reject-code reject-message] (await (rpc-error (call "rejects")))
+                      failure (await (timeout (call "fails")))]
+                  (is (= [-32603 -32603 {:content [{:type "text" :text "Tool failed"}] :isError true}]
+                         [throw-code reject-code (js->clj failure :keywordize-keys true)]))
+                  (is (re-find #"Handler threw" (or throw-message "")))
+                  (is (re-find #"Handler rejected" (or reject-message ""))))))
+            done))))
+
+(deftest teardown-map-and-promise-test
+  (let [seen (atom [])
+        started (promise/deferred)
+        deferred (promise/deferred)
+        teardown (fn [params]
+                   (if (= 1 (count (swap! seen conj params)))
+                     {:closed true}
+                     (do ((:resolve started)) (:promise deferred))))]
+    (async done
+           (finish-test!
+            (with-connected-app {:on-teardown teardown}
+              (^:async fn [^js host]
+                (let [immediate (await (timeout (.teardownResource host #js {})))
+                      pending (.teardownResource host #js {})]
+                  (await (timeout (:promise started)))
+                  ((:resolve deferred) {:closed true :released ["audio"]})
+                  (is (= [[{} {}] {:closed true} {:closed true :released ["audio"]}]
+                         [@seen (js->clj immediate :keywordize-keys true)
+                          (js->clj (await (timeout pending)) :keywordize-keys true)])))))
+            done))))
+
+(deftest app-tool-validation-test
+  (let [register-tool! #'apps/register-app-tool!
+        spec {:name "greet" :handler identity}
+        app #js {:registerTool (fn [_ config _]
+                                 (js->clj ((aget config "inputSchema" "~standard" "jsonSchema" "input"))
+                                          :keywordize-keys true))}]
+    (is (= {:type "object" :properties {}} (register-tool! app nil spec)))
+    (is (thrown-with-msg? js/Error #":name" (tools/tool " \t" {} identity)))
+    (is (thrown-with-msg? js/Error #":inputSchema" (register-tool! app nil (assoc spec :inputSchema nil))))
+    (is (thrown-with-msg? js/Error #":inputSchema" (tools/tool "greet" nil identity)))))
 
 (deftest app-tool-without-request-signal-test
   (async done
@@ -239,7 +366,7 @@
                    request #js {}
                    app #js {:registerTool (fn [_ _ handler] (reset! callback handler))}
                    result (content/tool-result "ok")
-                   tool (tools/tool "greet" nil (fn [context _] (reset! seen context) result))
+                   tool (tools/tool "greet" {:type "object"} (fn [context _] (reset! seen context) result))
                    register-tool! #'apps/register-app-tool!]
                (register-tool! app nil tool)
                (let [response (await (@callback {} request))]
@@ -271,6 +398,37 @@
           :res-result (content/resource-result "hi" :_meta {:k 1})
           :completion (content/completion-result ["a" "b"] :_meta {:k 2})})))
 
+(deftest shared-builders-validate-options-test
+  (are [option form] (= {:unknown [option]}
+                        (try form (catch cljs.core/ExceptionInfo e (ex-data e))))
+    :outputSchema (tools/tool "greet" {:type "object"} identity :outputSchema {:type "object"})
+    :lastModified (content/content-annotations {:lastModified "2026-08-01T00:00:00Z"})
+    :metadata (content/text-content "hi" {:metadata {}})
+    :isError (content/tool-error "oops" {:isError true})
+    :sdkOptions (apps/connect! {:name "Test App" :version "1"} {:sdkOptions {:autoResize false}}))
+  (is (= {:completion {:values ["a"] :hasMore false}}
+         (content/completion-result ["a"] {:total nil :has-more? false}))))
+
+(deftest shared-content-coercion-test
+  (is (= {:content [] :isError false} (content/tool-result nil)))
+  (is (= #{{:type "text" :text "a"} {:type "text" :text "b"}}
+         (set (:content (content/tool-result #{"a" "b"})))))
+  (are [form] (thrown? cljs.core/ExceptionInfo form)
+    (content/text-content "hi" false)
+    (content/text-content "hi" {:annotations []})
+    (content/image-content [1 2] "image/png")
+    (content/audio-content (js/Uint8Array. 1) nil)
+    (content/resource-link {:uri "file:///a"})
+    (content/embedded-content {:text "hi"})
+    (content/tool-result {:blob "AQ=="})
+    (content/tool-result {:type "image" :data "AQ=="})
+    (content/tool-result [nil])
+    (content/tool-result {:type "resource" :resource {:uri "file:///a" :text nil}})
+    (content/resource-result [{:blob nil}])
+    (content/embedded-content {:blob nil}))
+  (is (= {:type "text" :text "hi" :annotations {:priority 0.5}}
+         (content/text-content "hi" {:annotations {:audience nil :priority 0.5}}))))
+
 (deftest disconnect-without-connection-test
   (async done
          (finish-test!
@@ -281,27 +439,78 @@
 (deftest remote-close-cleans-up-test
   (async done
          (finish-test!
+          (with-resize-page
+            (^:async fn [_ {:keys [disconnected frames]}]
+              (let [[view-transport host-transport] (transport-pair)
+                    ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})]
+                (await (.connect host host-transport))
+                (try
+                  (let [app (apps/connect! {:name "Score Player" :version "1"} {:transport view-transport})]
+                    (await (timeout (:connection-promise app)))
+                    ((aget view-transport "onclose"))
+                    (let [outcome (await (timeout (promise-outcome (apps/initial-tool-result app))))
+                          call (await (timeout (promise-outcome (apps/call-server-tool! app "refresh"))))
+                          remote-stops @disconnected]
+                      (await (apps/disconnect! app))
+                      (is (= [false [nil "AbortError"] [nil "AbortError"] 1 1 {}]
+                             [(:connected? @app) outcome call remote-stops @disconnected @frames]))))
+                  (finally (await (.close host)))))))
+          done)))
+
+(deftest remote-close-failure-test
+  (async done
+         (finish-test!
           ((^:async fn []
              (let [[view-transport host-transport] (transport-pair)
                    ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
-                   previous (aget js/globalThis "ResizeObserver")
-                   stopped (atom 0)]
+                   failure (js/Error. "Close failed")]
                (await (.connect host host-transport))
-               (aset js/globalThis "ResizeObserver" (fn []))
                (try
-                 (let [app (apps/connect! {:name "Score Player" :version "1"} {:transport view-transport})]
-                   (aset (:app app) "setupSizeChangedNotifications" (fn [] #(swap! stopped inc)))
+                 (let [app (apps/connect! {:name "Test App" :version "1"} {:transport view-transport})
+                       ^js sdk-app (:app app)]
                    (await (timeout (:connection-promise app)))
-                   ((aget view-transport "onclose"))
-                   (let [outcome (await (timeout (promise-outcome (apps/initial-tool-result app))))
-                         call (await (timeout (promise-outcome (apps/call-server-tool! app "refresh"))))
-                         remote-stops @stopped]
+                   (set! (.-close sdk-app) #(js/Promise.reject failure))
+                   ;; The remote callback handles cleanup failures; explicit callers still see them.
+                   (await (.onclose sdk-app))
+                   (let [closed (apps/disconnect! app)]
+                     (is (= [false true failure]
+                            [(:connected? @app) (identical? closed (apps/disconnect! app))
+                             (await (.catch closed identity))]))))
+                 (finally (await (.close host)))))))
+          done)))
+
+(deftest disconnect-with-in-flight-server-tool-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (let [[view-transport host-transport] (transport-pair)
+                   ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {:serverTools #js {}})
+                   started (promise/deferred)
+                   reply (promise/deferred)
+                   messages (atom {})
+                   send (aget view-transport "send")]
+               (aset view-transport "send"
+                     (fn [message]
+                       (swap! messages assoc (aget message "method") (js->clj message :keywordize-keys true))
+                       (send message)))
+               (set! (.-oncalltool host) (fn [params]
+                                           ((:resolve started) (aget params "name"))
+                                           (:promise reply)))
+               (await (.connect host host-transport))
+               (let [app (apps/connect! {:name "Score Player" :version "1"} {:transport view-transport})]
+                 (try
+                   (await (timeout (:connection-promise app)))
+                   (let [outcome (promise-outcome (apps/call-server-tool! app "slow"))
+                         name (await (timeout (:promise started)))]
+                     (await (timeout (apps/disconnect! app)))
+                     (let [request-id (get-in @messages ["tools/call" :id])
+                           cancelled-id (get-in @messages ["notifications/cancelled" :params :requestId])]
+                       (is (= ["slow" [nil "AbortError"] true]
+                              [name (await (timeout outcome)) (and (some? request-id) (= request-id cancelled-id))]))))
+                   (finally
+                     ((:resolve reply) #js {:content #js []})
                      (await (apps/disconnect! app))
-                     (is (= [false [nil "AbortError"] [nil "AbortError"] 1 1]
-                            [(:connected? @app) outcome call remote-stops @stopped]))))
-                 (finally
-                   (restore-global! "ResizeObserver" previous)
-                   (await (.close host)))))))
+                     (await (.close host))))))))
           done)))
 
 (deftest disconnect-during-handshake-test
@@ -434,6 +643,23 @@
                         [(await (apps/initial-tool-result app)) @app]))))))
           done)))
 
+(deftest opening-preview-after-early-result-test
+  (async done
+         (finish-test!
+          (opening-tool-flow
+           [[:tool-result "tool-result" {:content []}]
+            [:tool-input-partial "tool-input-partial" {:arguments {:city "Par"}}]
+            [:tool-input "tool-input" {:arguments {:city "Paris"}}]]
+           (^:async fn [app changes _ _]
+             (let [outcome (await (timeout (apps/initial-tool-result app)))]
+               (is (= [[[:waiting-for-input {:city "Par"}]
+                        [:inputs-finalized {:city "Paris"}]
+                        [:completed {:city "Paris"}]]
+                       {:content []}]
+                      [(mapv (fn [[_ after]] ((juxt :stage :input) after)) @changes)
+                       (:output outcome)])))))
+          done)))
+
 (deftest opening-cancelled-test
   (async done
          (finish-test!
@@ -499,7 +725,145 @@
   (is (= {:message "Unknown MCP Apps event" :data {:event :unknown}}
          (try
            (apps/connect! {:name "Score Player" :version "1"} {:handlers {:unknown identity}})
-           (catch :default error {:message (ex-message error) :data (ex-data error)})))))
+           (catch :default error {:message (ex-message error) :data (ex-data error)}))))
+  (are [opts] (thrown? cljs.core/ExceptionInfo (apps/connect! {:name "Score Player" :version "1"} opts))
+    false
+    [:handlers]
+    {:handlers [:tool-result]}
+    {:handlers false}
+    {:handlers {:tool-result "not-a-fn"}}
+    {:handlers {:tool-input 42}}
+    {:handlers {:tool-cancelled false}})
+  (let [handle (apps/connect! {:name "Score Player" :version "1"} {:handlers {:tool-result nil}})]
+    (is (some? (:app handle)))
+    (apps/disconnect! handle)))
+
+(deftest capabilities-and-teardown-errors-test
+  (let [calls (atom 0)
+        capabilities {:availableDisplayModes ["inline" "fullscreen"]}
+        teardown (fn [_]
+                   (if (= 1 (swap! calls inc))
+                     (throw (js/Error. "Teardown threw"))
+                     (js/Promise.reject (js/Error. "Teardown rejected"))))]
+    (async done
+           (finish-test!
+            (with-connected-app {:capabilities capabilities :on-teardown teardown}
+              (^:async fn [^js host]
+                (let [teardown-error #(rpc-error (.teardownResource host #js {}))
+                      [throw-code throw-msg] (await (teardown-error))
+                      [reject-code reject-msg] (await (teardown-error))]
+                  (is (= [capabilities -32603 -32603]
+                         [(js->clj (.getAppCapabilities host) :keywordize-keys true) throw-code reject-code]))
+                  (is (re-find #"Teardown threw" (or throw-msg "")))
+                  (is (re-find #"Teardown rejected" (or reject-msg ""))))))
+            done))))
+
+(deftest failed-handshake-disconnect-and-tool-calls-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (doseq [trigger [:on-state-change :initial-tool-result]]
+               (let [[view-transport _] (transport-pair)
+                     close (aget view-transport "close")
+                     failure (js/Error. (str "Handshake failed: " (name trigger)))
+                     closed (atom 0)
+                     handle-ref (volatile! nil)]
+                 (aset view-transport "start" #(js/Promise.reject failure))
+                 (aset view-transport "close" (fn [] (swap! closed inc) (close)))
+                 (let [handle (apps/connect! {:name "Score Player" :version "1"}
+                                             {:transport view-transport
+                                              :on-state-change (fn [_ after]
+                                                                 (when (and (= trigger :on-state-change)
+                                                                            (= :failed (:stage after)))
+                                                                   (apps/disconnect! @handle-ref)))})
+                       _ (vreset! handle-ref handle)
+                       queued-call (.then (apps/call-server-tool! handle "refresh") #(vector % nil) #(vector nil %))
+                       opening-promise (apps/initial-tool-result handle)]
+                   (when (= trigger :initial-tool-result)
+                     (.catch opening-promise (fn [_] (apps/disconnect! handle))))
+                   (let [conn-err (await (timeout (.then (:connection-promise handle) #(vector % nil) #(vector nil %))))
+                         opening-err (await (timeout (.then opening-promise #(vector % nil) #(vector nil %))))
+                         queued-err (await (timeout queued-call))
+                         after-err (await (timeout (.then (apps/call-server-tool! handle "after-fail")
+                                                          #(vector % nil) #(vector nil %))))]
+                     (await (apps/disconnect! handle))
+                     (is (= {:connection [nil failure]
+                             :opening [nil failure]
+                             :queued [nil failure]
+                             :after [nil failure]
+                             :closes 1}
+                            {:connection conn-err
+                             :opening opening-err
+                             :queued queued-err
+                             :after after-err
+                             :closes @closed}))))))))
+          done)))
+
+(deftest reentrant-disconnect-and-throwing-state-callback-test
+  (async done
+         (finish-test!
+          (with-silenced-console-error
+            (^:async fn [console-errors]
+              (let [[view-transport host-transport] (transport-pair)
+                    ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
+                    handle-ref (volatile! nil)
+                    reentrant-promise (volatile! nil)
+                    seen (atom [])]
+                (await (.connect host host-transport))
+                (try
+                  (let [handle (apps/connect! {:name "Score Player" :version "1"}
+                                              {:transport view-transport
+                                               :on-state-change
+                                               (fn [_ after]
+                                                 (swap! seen conj [(:stage after) (:connected? after)])
+                                                 (when (= :waiting-for-input (:stage after))
+                                                   (throw (js/Error. "Callback blew up")))
+                                                 (when (and (= :completed (:stage after)) (false? (:connected? after)))
+                                                   (vreset! reentrant-promise (apps/disconnect! @handle-ref))))})]
+                    (vreset! handle-ref handle)
+                    (await (timeout (:connection-promise handle)))
+                    (await (.sendToolInput host #js {:arguments #js {:n 1}}))
+                    (await (.sendToolResult host #js {:content #js []}))
+                    (let [outcome (await (timeout (apps/initial-tool-result handle)))
+                          stopped (apps/disconnect! handle)]
+                      (await (timeout stopped))
+                      (is (= {:stage :completed
+                              :input {:n 1}
+                              :seen [[:waiting-for-input true] [:inputs-finalized true]
+                                     [:completed true] [:completed false]]
+                              :same-promise? true
+                              :logged-errors 1}
+                             {:stage (:stage outcome)
+                              :input (:input outcome)
+                              :seen @seen
+                              :same-promise? (identical? stopped @reentrant-promise)
+                              :logged-errors (count @console-errors)}))))
+                  (finally (await (.close host)))))))
+          done)))
+
+(deftest partial-input-without-arguments-preserves-preview-test
+  (async done
+         (finish-test!
+          (opening-tool-flow
+           [[:tool-input-partial "tool-input-partial" {}]
+            [:tool-input-partial "tool-input-partial" {:arguments {:city "Pa"}}]
+            [:tool-input-partial "tool-input-partial" {}]]
+           (^:async fn [app changes notify _]
+             (await (timeout (:connection-promise app)))
+             (notify "tool-input-partial" {})
+             (notify "tool-input-partial" {:arguments {}})
+             (notify "tool-input-partial" {})
+             (notify "tool-input" {:arguments {:city "Paris"}})
+             (notify "tool-result" {:content []})
+             (let [outcome (await (timeout (apps/initial-tool-result app)))]
+               (is (= [[[:waiting-for-input {:city "Pa"}]
+                        [:waiting-for-input {}]
+                        [:inputs-finalized {:city "Paris"}]
+                        [:completed {:city "Paris"}]]
+                       {:city "Paris"}]
+                      [(mapv (fn [[_ after]] ((juxt :stage :input) after)) @changes)
+                       (:input outcome)])))))
+          done)))
 
 (defn- serve-initialization! [page parent message]
   (when (= "ui/initialize" (aget message "method"))
@@ -508,47 +872,110 @@
                              :result #js {:protocolVersion "2026-01-26" :hostCapabilities #js {}
                                           :hostInfo #js {:name "Test Host" :version "1"} :hostContext #js {}}})))
 
-(deftest default-connect-and-auto-resize-test
+(deftest default-connect-outside-iframe-test
   (async done
          (finish-test!
           (in-page
-           (^:async fn [^js page]
-             (let [info {:name "Score Player" :version "1"}
-                   globals ["ResizeObserver" "requestAnimationFrame" "document"]
-                   previous (mapv #(aget js/globalThis %) globals)
-                   observed (atom [])
-                   disconnected (atom 0)
-                   queued (atom [])
-                   el #js {:style #js {:height ""} :getBoundingClientRect (fn [] #js {:height 240})}
-                   body #js {}
-                   messages (atom [])
-                   parent #js {}]
-               (aset parent "postMessage"
-                     (fn [message _]
-                       (swap! messages conj message)
-                       (serve-initialization! page parent message)))
-               (aset page "parent" parent)
-               (aset page "innerWidth" 320)
-               (aset js/globalThis "document" #js {:documentElement el :body body})
-               (aset js/globalThis "requestAnimationFrame" (fn [callback] (swap! queued conj callback) 1))
-               (aset js/globalThis "ResizeObserver"
-                     (fn [_]
-                       #js {:observe #(swap! observed conj %)
-                            :disconnect #(swap! disconnected inc)}))
-               (try
-                 (let [handle (apps/connect! info)]
-                   (await (timeout (:connection-promise handle)))
-                   (try
-                     (is (= [[el body] 1] [@observed (count @queued)]))
-                     ((first @queued))
-                     (is (= {:width 320 :height 240}
-                            (js->clj (aget (last @messages) "params") :keywordize-keys true)))
-                     (finally (await (apps/disconnect! handle)))))
-                 (let [handle (apps/connect! info {:sdk-options {:autoResize false}})]
-                   (await (timeout (:connection-promise handle)))
-                   (try
-                     (is (= [[el body] 1 1] [@observed (count @queued) @disconnected]))
-                     (finally (await (apps/disconnect! handle)))))
-                 (is (= 1 @disconnected))
-                 (finally (run! (fn [[property value]] (restore-global! property value)) (map vector globals previous)))))))
+           (^:async fn [page]
+             (let [messages (atom [])]
+               (aset page "postMessage" (fn [message _] (swap! messages conj message)))
+               (let [handle (apps/connect! {:name "Test App" :version "1"})]
+                 (try
+                   (let [failure (await (timeout (.catch (:connection-promise handle) identity)))
+                         opening (await (timeout (.catch (apps/initial-tool-result handle) identity)))]
+                     (is (re-find #"requires an iframe" (.-message failure)))
+                     (is (= [:failed false failure failure []]
+                            [(:stage @handle) (:connected? @handle) (:error @handle) opening @messages])))
+                   (finally (await (apps/disconnect! handle))))))))
+          done)))
+
+(deftest auto-resize-without-body-and-failure-cleanup-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (let [doc (js/EventTarget.)]
+               (aset doc "body" nil)
+               (await
+                (with-resize-page {:document doc}
+                  (^:async fn [page {:keys [observed disconnected frames element body]}]
+                    (let [parent #js {}]
+                      (aset parent "postMessage" (fn [message _] (serve-initialization! page parent message)))
+                      (aset page "parent" parent)
+                      ;; Connect before <body> exists, then observe body on DOMContentLoaded.
+                      (let [handle (apps/connect! {:name "Score Player" :version "1"})]
+                        (try
+                          (await (timeout (:connection-promise handle)))
+                          (let [before-ready [@observed (count @frames) (:connected? @handle)]]
+                            (aset doc "body" body)
+                            (.dispatchEvent doc (js/Event. "DOMContentLoaded"))
+                            (is (= {:before [[element] 1 true]
+                                    :after [element body]}
+                                   {:before before-ready
+                                    :after @observed})))
+                          (finally (await (apps/disconnect! handle)))))
+                      ;; Disconnecting before DOMContentLoaded removes the listener.
+                      (aset doc "body" nil)
+                      (reset! observed [])
+                      (let [handle (apps/connect! {:name "Score Player" :version "1"})]
+                        (await (timeout (:connection-promise handle)))
+                        (await (apps/disconnect! handle))
+                        (aset doc "body" body)
+                        (.dispatchEvent doc (js/Event. "DOMContentLoaded"))
+                        (is (= [[element] {} 2] [@observed @frames @disconnected]))))))))
+             ;; A failing ResizeObserver cleans up without aborting the handshake.
+             (await
+              (with-silenced-console-error
+                (^:async fn [console-errors]
+                  (let [calls (atom 0)]
+                    (await
+                     (with-resize-page {:observe (fn [_]
+                                                   (when (= 2 (swap! calls inc))
+                                                     (throw (js/Error. "Observe failed"))))}
+                       (^:async fn [page {:keys [disconnected]}]
+                         (let [parent #js {}]
+                           (aset parent "postMessage" (fn [message _] (serve-initialization! page parent message)))
+                           (aset page "parent" parent)
+                           (let [handle (apps/connect! {:name "Score Player" :version "1"})]
+                             (try
+                               (await (timeout (:connection-promise handle)))
+                               (is (= [true :waiting-for-input 1 1]
+                                      [(:connected? @handle) (:stage @handle) @disconnected (count @console-errors)]))
+                               (finally (await (apps/disconnect! handle)))))))))))))))
+          done)))
+
+(deftest default-connect-and-auto-resize-test
+  (async done
+         (finish-test!
+          (with-resize-page
+            (^:async fn [page {:keys [observed disconnected frames element body]}]
+              (let [info {:name "Score Player" :version "1"}
+                    messages (atom [])
+                    parent #js {}]
+                (aset parent "postMessage"
+                      (fn [message _]
+                        (swap! messages conj message)
+                        (serve-initialization! page parent message)))
+                (aset page "parent" parent)
+                (let [handle (apps/connect! info)]
+                  (try
+                    (await (timeout (:connection-promise handle)))
+                    (is (= [[element body] 1] [@observed (count @frames)]))
+                    (let [[id resize] (first @frames)]
+                      (swap! frames dissoc id)
+                      (resize))
+                    (is (= {:width 320 :height 240}
+                           (js->clj (aget (last @messages) "params") :keywordize-keys true)))
+                    (finally (await (apps/disconnect! handle)))))
+                (let [handle (apps/connect! info {:sdk-options {:autoResize false}})]
+                  (try
+                    (await (timeout (:connection-promise handle)))
+                    (is (= [[element body] {} 1] [@observed @frames @disconnected]))
+                    (finally (await (apps/disconnect! handle)))))
+                (let [handle (apps/connect! info)]
+                  (try
+                    (await (timeout (:connection-promise handle)))
+                    (is (= 1 (count @frames)) "The initial resize has been queued")
+                    (finally (await (apps/disconnect! handle))))
+                  (is (= [{} 2] [@frames @disconnected]))
+                  (is (= 1 (count (filter #(= "ui/notifications/size-changed" (aget % "method")) @messages))))))))
           done)))

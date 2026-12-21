@@ -112,6 +112,9 @@
   (cond
     (= :client-resp (:method parsed)) false
     (modern-message? parsed) true
+    ;; On legacy-only connections, cancellation is intentionally dropped until
+    ;; initialize establishes the session. Initialize itself cannot be cancelled;
+    ;; this leaves the edge case of a ping still pending during the handshake.
     (= :notification (:item-type parsed)) (not legacy-initialized?)
     :else false))
 

@@ -46,7 +46,7 @@
       (map? x) (run! #(when (contains? x %) (close-streams! (get x %))) stream-holding-keys)
       (coll? x) (run! close-streams! x)
       :else nil)
-    (catch Throwable e
+    (catch Exception e
       (log/debug e "Failed to clean up unconsumed content streams"))))
 
 (defn- handle-convert-error [response t]
@@ -67,10 +67,6 @@
    (try (convert response a b)
         (catch Throwable t (handle-convert-error response t)))))
 
-(defn- convert-response-apply [response convert a b args]
-  (try (apply convert response a b args)
-       (catch Throwable t (handle-convert-error response t))))
-
 (defn convert-result
   "Converts a handler result (possibly a future), closing any unconsumed binary
    streams on failure and turning an over-limit binary stream into a JSON-RPC
@@ -82,14 +78,20 @@
   ([result convert a b]
    (papply result convert-response convert a b))
   ([result convert a b & args]
-   (papply result convert-response-apply convert a b args)))
+   (papply result convert-response #(apply convert % a b args))))
 
 (defn- require-resource-uri! [base-uri item-uri]
-  (let [uri (or item-uri base-uri)]
+  (let [uri (if (nil? item-uri) base-uri item-uri)]
     (when-not (and (string? uri) (seq uri))
       (log/error "Embedded or read resource is missing required :uri")
       (throw (ex-info "Resource contents must have a non-empty string :uri" {:uri uri})))
     uri))
+
+(defn- encode-resource [res stream-limit]
+  (cond-> res
+    (contains? res :blob) (update :blob base64-encode stream-limit)
+    (nil? (:mimeType res)) (dissoc :mimeType)
+    (nil? (:_meta res)) (dissoc :_meta)))
 
 (defn normalize-resource
   "Normalizes a resource contents value (plain wire map, String, byte array, or
@@ -115,44 +117,12 @@
       :mimeType "application/octet-stream"
       :blob (base64-encode o stream-limit)}
 
-     (and (map? o) (not (contains? o :type)))
-     (let [has-text? (contains? o :text)
-           has-blob? (contains? o :blob)]
-       (when (and has-text? has-blob?)
-         (throw (ex-info "Resource contents map cannot contain both :text and :blob" {:keys (keys o)})))
-       (when-not (or has-text? has-blob?)
-         (throw (ex-info "Resource contents map must contain :text or :blob" {:keys (keys o)})))
-       (when (and has-text? (not (string? (:text o))))
-         (throw (ex-info "Resource :text must be a string" {:type (type (:text o))})))
-       (let [uri (require-resource-uri! base-uri (:uri o))
-             res (if has-text?
-                   (assoc o :uri uri)
-                   (assoc o :uri uri :blob (base64-encode (:blob o) stream-limit)))]
-         (cond-> res
-           (nil? (:mimeType res)) (dissoc :mimeType)
-           (nil? (:_meta res)) (dissoc :_meta))))
+     (mc/resource-contents-map? o)
+     (encode-resource (assoc o :uri (require-resource-uri! base-uri (:uri o))) stream-limit)
 
      :else
      (throw (ex-info "Resource content must be a resource contents map, string, byte array, or InputStream"
                      {:type (type o)})))))
-
-(defn- normalize-content-block [o stream-limit]
-  (let [block (cond-> (mc/normalize-block-annotations o)
-                (nil? (:_meta o)) (dissoc :_meta))]
-    (case (:type block)
-      ("image" "audio")
-      (cond-> (update block :data base64-encode stream-limit)
-        (nil? (:mimeType block)) (dissoc :mimeType))
-
-      "resource"
-      (update block :resource #(normalize-resource nil % stream-limit))
-
-      "text"
-      (cond-> block
-        (nil? (:text block)) (dissoc :text))
-
-      "resource_link"
-      block)))
 
 (defn normalize-content
   "Normalizes a content value to outbound MCP wire format.
@@ -162,9 +132,12 @@
    str). Unrecognized maps and raw binary values throw ex-info."
   ([o] (normalize-content o nil))
   ([o stream-limit]
-   (mc/coerce-content-item o
-                           #(normalize-content-block % stream-limit)
-                           #(normalize-resource nil % stream-limit))))
+   (let [item (mc/coerce-content-item o)
+         block (if (nil? (:_meta item)) (dissoc item :_meta) item)]
+     (case (:type block)
+       ("image" "audio") (update block :data base64-encode stream-limit)
+       "resource" (update block :resource encode-resource stream-limit)
+       block))))
 
 (defn ->content-vector
   "Normalizes content value(s) to a vector of outbound MCP content block maps."
@@ -189,7 +162,11 @@
   "Normalizes a wire-shaped sampling/createMessage params map, converting
    `:messages` items via `normalize-message` and preserving all other wire keys."
   [{:keys [messages modelPreferences] :as req}]
-  (cond-> (assoc req :messages (mapv normalize-message (if (sequential? messages) messages [messages])))
-    (empty? modelPreferences) (dissoc :modelPreferences)
-    (nil? (:systemPrompt req)) (dissoc :systemPrompt)
-    (nil? (:maxTokens req)) (dissoc :maxTokens)))
+  (try
+    (cond-> (assoc req :messages (mapv normalize-message (if (sequential? messages) messages [messages])))
+      (empty? modelPreferences) (dissoc :modelPreferences)
+      (nil? (:systemPrompt req)) (dissoc :systemPrompt)
+      (nil? (:maxTokens req)) (dissoc :maxTokens))
+    (catch Throwable t
+      (close-streams! messages)
+      (throw t))))

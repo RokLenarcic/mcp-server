@@ -133,11 +133,14 @@ cancels the request only when the last caller stops waiting.
             (fn [roots]
               (println "Got" (count roots) "roots")))
 
-;; Register callback for client roots changes
+;; Register a callback for client roots changes. Pass nil or false to unset it.
 (legacy/set-roots-changed-callback server (fn [exchange] ...))
 ```
 
 ### Sampling
+
+`legacy/sampling` takes ownership of message `InputStream`s. It closes them
+without reading them if sampling is unsupported or the request options are invalid.
 
 Request text generation from a legacy client using `legacy/sampling-request`
 and `legacy/model-preferences` (both emit wire camelCase maps; raw wire maps
@@ -279,6 +282,9 @@ supply a custom `legacy-http/Sessions` implementation:
   seconds. Accessing a session resets its idle timer.
 - `:cleanup-interval-ms` sets the minimum time in milliseconds between automatic
   sweeps when adding sessions. `nil` removes the throttle.
+- Legacy POST-SSE requests can be cancelled before Ring starts writing the
+  response. If Ring never starts writing, the reservation expires after
+  30 seconds. This deadline does not limit the handler's execution time.
 - In-flight POST-SSE requests keep a session alive. The idle timer restarts
   when the last POST-SSE stream detaches. A passive GET-SSE stream does not
   prevent expiration.

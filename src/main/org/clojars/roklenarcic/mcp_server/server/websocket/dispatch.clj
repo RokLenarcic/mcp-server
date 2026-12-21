@@ -30,9 +30,10 @@
 
 (defn recover-error!
   [ctx serde {:keys [item-type id]} e]
-  (log/error (rpc/unwrap-exception e) "Error during WebSocket message processing")
-  (when (or (= :request item-type) (= :pre-parse item-type))
-    (send-response! ctx serde id (rpc/internal-error-response id))))
+  (let [cause (rpc/recoverable-cause e)]
+    (log/error cause "Error during WebSocket message processing")
+    (when (or (= :request item-type) (= :pre-parse item-type))
+      (send-response! ctx serde id (rpc/internal-error-response id)))))
 
 (defn- track-async-notification!
   [^CompletableFuture res gate]
@@ -151,10 +152,9 @@
           (send-response! ctx serde (:id parsed)
                           {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)})
           (route-valid-message! ctx template-map parsed notification-gate tracked))
-        (catch Throwable t
-          (cancel/claim-finish! tracked)
-          (when-not (rpc/cancelled? (:fut tracked))
-            (recover-error! ctx serde parsed t)))))))
+        (catch Exception e
+          (when (cancel/claim-finish! tracked)
+            (recover-error! ctx serde parsed e)))))))
 
 (defn enqueue!
   "Register requests before the inbound gate. Replies and cancellations bypass

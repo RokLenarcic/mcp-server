@@ -14,7 +14,8 @@
    - Idle-only offers (`offer-if-idle!`) for coalesced keep-alive ticks.
    - Graceful close (`close!` drains queued items and an optional final item)
      and immediate out-of-band `abort!` (drops pending items)."
-  (:require [clojure.tools.logging :as log])
+  (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang ILookup Volatile)
            (java.util ArrayDeque Objects)
            (java.util.concurrent CompletableFuture Executor)
@@ -27,6 +28,27 @@
 (def idle-item
   "Sentinel value passed to the write callback by `offer-if-idle!`."
   ::idle)
+
+(deftype PullTicket [pull-fn on-written])
+
+(defn pull-ticket
+  "Wraps a zero-arg `pull-fn` so the mailbox resolves its payload right before
+   writing. `pull-fn` may return nil (skip write) or a payload. Optional
+   zero-arg `on-written` runs only after the pull-and-write step completes
+   successfully (including when `pull-fn` returns nil, and not when pulling
+   or writing fails)."
+  ([pull-fn] (pull-ticket pull-fn nil))
+  ([pull-fn on-written] (PullTicket. pull-fn on-written)))
+
+(defn- run-on-written! [on-written]
+  (try
+    (when on-written (on-written))
+    :ok
+    (catch Throwable t
+      (if (instance? Exception (util/unwrap-exception t))
+        (do (log/error t "Mailbox post-write callback failed")
+            :ok)
+        [:err t]))))
 
 (defn- evict-idle!
   [^ArrayDeque queue]
@@ -42,13 +64,6 @@
      (.lock lock#)
      (try ~@body
           (finally (.unlock lock#)))))
-
-(defn- invoke-sync-write!
-  [write-fn item]
-  (try
-    (write-fn item)
-    :ok
-    (catch Throwable t [:err t])))
 
 (defn- should-record-failure? [failure cause state]
   (and (nil? failure)
@@ -237,13 +252,17 @@
         (let [{:keys [cause error] :as failure} (abort-drain-locked! mb :executor-rejected t nil)]
           (when (and (= cause :executor-rejected) (identical? error t))
             (log/error t "Mailbox executor rejected write task"))
-          (.complete ^CompletableFuture (.-closed-fut mb) failure))))
+          (.complete ^CompletableFuture (.-closed-fut mb) failure)
+          (util/recoverable-cause t))))
     (drain! mb)))
 
-(defn- complete-async-failure!
+(defn- complete-write-failure!
   [^Mailbox mb item err]
+  ;; CompletableFuture captures exceptions thrown by its dependents. Rethrow
+  ;; here on the drain/callback thread, after releasing ownership and notifying them.
   (.complete ^CompletableFuture (.-closed-fut mb)
-             (abort-drain-locked! mb :write-error err item)))
+             (abort-drain-locked! mb :write-error err item))
+  (util/recoverable-cause err))
 
 (defn- advance-completion!
   [^AtomicReference completion pending-result]
@@ -266,7 +285,10 @@
   [^AtomicReference completion sync-throw]
   (if sync-throw
     (let [prev (.getAndSet completion :done)]
-      (if (vector? prev) prev [:err sync-throw]))
+      ;; Only an ordinary exception can be superseded by a prior fail callback.
+      (if (and (vector? prev) (instance? Exception (util/unwrap-exception sync-throw)))
+        prev
+        [:err sync-throw]))
     (let [cur (.get completion)]
       (cond
         (identical? :ok cur) :ok
@@ -279,32 +301,52 @@
    completion. On :async, ownership of `draining` transfers to `succeed`
    (resumes via `submit-drain!`) and `fail` (aborts and releases `draining`).
    Returns :ok, :async, or [:err throwable]."
-  [^Mailbox mb item]
+  [^Mailbox mb item on-written]
   ;; State machine for `completion`:
   ;;   :pending -> :ok | [:err e] | :async | :done
   ;;   :async   -> :done
   (let [completion (AtomicReference. :pending)
         succeed #(when (advance-completion! completion :ok)
-                   (submit-drain! mb))
+                   (let [outcome (run-on-written! on-written)]
+                     (if (= :ok outcome)
+                       (submit-drain! mb)
+                       (complete-write-failure! mb item (second outcome)))))
         fail (fn [err]
                (let [err (or err (ex-info "Mailbox async write failed" {:item item}))]
                  (when (advance-completion! completion [:err err])
-                   (complete-async-failure! mb item err))))
+                   (complete-write-failure! mb item err))))
         sync-throw (try
                      ((.-write-async-fn mb) item succeed fail)
                      nil
-                     (catch Throwable t t))]
-    (settle-async-call! completion sync-throw)))
+                     (catch Throwable t t))
+        outcome (settle-async-call! completion sync-throw)]
+    (if (= :ok outcome) (run-on-written! on-written) outcome)))
+
+(defn- invoke-resolved-write!
+  [^Mailbox mb payload on-written]
+  (cond
+    (nil? payload)
+    (run-on-written! on-written)
+
+    (.-write-async-fn mb)
+    (invoke-async-write! mb payload on-written)
+
+    :else
+    (do ((.-write-fn mb) payload)
+        (run-on-written! on-written))))
 
 (defn- invoke-write!
   [^Mailbox mb item]
-  (if (.-write-async-fn mb)
-    (invoke-async-write! mb item)
-    (invoke-sync-write! (.-write-fn mb) item)))
+  (try
+    (if (instance? PullTicket item)
+      (invoke-resolved-write! mb ((.-pull-fn ^PullTicket item)) (.-on-written ^PullTicket item))
+      (invoke-resolved-write! mb item nil))
+    ;; Release the drain and settle closed-fut before propagating a failed write.
+    (catch Throwable t [:err t])))
 
 (defn- handle-write-error!
   [^Mailbox mb item err]
-  (complete-async-failure! mb item err)
+  (complete-write-failure! mb item err)
   (when (and (nil? (.-executor mb)) (.-rethrow-sync-errors? mb))
     (throw err)))
 
@@ -335,8 +377,8 @@
           (run-write-step! mb item) (recur (inc batch)))))))
 
 (defn- validate-positive-int! [k v]
-  (when-not (and (integer? v) (pos? (long v)))
-    (throw (ex-info (str k " must be a positive integer") {k v})))
+  (when-not (and (integer? v) (<= 1 v Long/MAX_VALUE))
+    (throw (ex-info (str k " must be a positive integer no greater than Long/MAX_VALUE") {k v})))
   (long v))
 
 (defn- validate-buffer-size! [v]
@@ -369,17 +411,17 @@
                            without calling it suspends draining without blocking
                            a thread until the stored `succeed` (or `fail`) is
                            called later from any thread. While suspended,
-                           `draining?` stays held so `:closed-fut` waits until
-                           `succeed` or `fail` is eventually invoked (including
-                           after `close!`/`abort!`). Mutually exclusive with
-                           :write-fn.
+                           `:closed-fut` waits until `succeed` or `fail` is
+                           invoked, even after `close!`/`abort!`. Mutually
+                           exclusive with :write-fn.
    - :on-overflow          (optional) (fn []) invoked off-lock immediately when
                            the mailbox overflows (even while an active write is
                            still in flight and :closed-fut is deferred).
    - :executor             (optional) Executor for async draining; nil drains synchronously
-   - :buffer-size          positive integer max queued items (default 256), or nil for unlimited
-   - :max-batch            positive integer items drained per async turn before yielding (default 16)
-   - :rethrow-sync-errors? boolean (default false); rethrow write errors to sync callers"
+   - :buffer-size          max queued items in [1, Long/MAX_VALUE] (default 256), or nil for unlimited
+   - :max-batch            items drained per async turn in [1, Long/MAX_VALUE] (default 16)
+   - :rethrow-sync-errors? boolean (default false); rethrow write exceptions to sync callers.
+     Errors always propagate after mailbox cleanup."
   [{:keys [write-fn write-async-fn on-overflow executor
            max-batch rethrow-sync-errors?]
     :or {max-batch default-max-batch
@@ -406,12 +448,6 @@
   "Returns true when the mailbox is in :open state."
   [^Mailbox mb]
   (= :open (.deref ^Volatile (.-state mb))))
-
-(defn draining?
-  "Returns true if a drain is scheduled, active, or paused for async completion."
-  [^Mailbox mb]
-  (with-lock (.-lock mb)
-    (.deref ^Volatile (.-draining mb))))
 
 (defn offer!
   "Enqueues non-nil `item` in FIFO order. Evicts any unpopped idle item from

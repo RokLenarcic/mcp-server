@@ -174,6 +174,9 @@
      request-state namespace for integrity protection helpers."
   ([input-requests] (input-required input-requests nil))
   ([input-requests request-state]
+   (when-not (or (nil? input-requests) (map? input-requests))
+     (throw (ex-info "input-required :input-requests must be a map or nil"
+                     {:type (type input-requests)})))
    (when (and (empty? input-requests) (nil? request-state))
      (throw (ex-info "input-required needs at least one of input-requests or request-state" {})))
    (->InputRequired input-requests request-state)))

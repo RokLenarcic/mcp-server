@@ -14,9 +14,10 @@
   "Builds a fresh StreamableSession for testing."
   ([] (streamable-session 16 16))
   ([q-capacity replay-capacity]
-   (let [session (atom {::mcp/q (LinkedBlockingDeque. (int q-capacity))
-                        ::mcp/sse-retention-ms 60000})]
-     (sse/make-streamable-session session replay-capacity))))
+   (sse/make-streamable-session (atom {})
+                                {:capacity q-capacity
+                                 :replay-cap replay-capacity
+                                 :sse-retention-ms 60000})))
 
 (defn- record [event-id msg] [event-id 0 msg])
 
@@ -31,7 +32,7 @@
 
 (defn- run-write-responses [q-items new-item os-fn]
   (let [ss (streamable-session)
-        q (::mcp/q @(:session ss))
+        q (:q ss)
         os (os-fn q)]
     (doseq [[id msg] q-items] (.offer q (record id msg)))
     (sse/set-os! ss os)
@@ -98,7 +99,7 @@
 
   (testing "Replay buffer at capacity drops oldest to make room for newest written events"
     (let [ss (streamable-session 16 2)
-          q (::mcp/q @(:session ss))
+          q (:q ss)
           replay (:replay-buffer ss)
           os (ByteArrayOutputStream.)]
       (.offer replay (record 1 "old"))
@@ -132,13 +133,13 @@
     (let [ss (streamable-session)
           send! (sse/send-to-client-fn ss)]
       (run! send! ["a" "b" "c"])
-      (is (= [[1 "a"] [2 "b"] [3 "c"]] (events (::mcp/q @(:session ss)))))))
+      (is (= [[1 "a"] [2 "b"] [3 "c"]] (events (:q ss))))))
 
   (testing "drops oldest entry when bounded queue is full"
     (let [ss (streamable-session 2 16)
           send! (sse/send-to-client-fn ss)]
       (run! send! ["a" "b" "c"])
-      (is (= [[2 "b"] [3 "c"]] (events (::mcp/q @(:session ss)))))))
+      (is (= [[2 "b"] [3 "c"]] (events (:q ss))))))
 
   (testing "writes immediately to attached GET stream and appends to replay buffer"
     (let [ss (streamable-session)
@@ -147,7 +148,7 @@
           send! (sse/send-to-client-fn ss)]
       (send! "live")
       (is (= {:q [] :out "id: 1\ndata: live\n\n" :replay [[1 "live"]]}
-             {:q (events (::mcp/q @(:session ss)))
+             {:q (events (:q ss))
               :out (os-text os)
               :replay (events (:replay-buffer ss))}))))
 
@@ -156,12 +157,12 @@
           send! (sse/send-to-client-fn ss)]
       (send! nil)
       (is (= {:q [] :counter 0}
-             {:q (events (::mcp/q @(:session ss)))
+             {:q (events (:q ss))
               :counter (.get ^AtomicLong (:sse-next-event-id ss))})))))
 
 (deftest event-retention-uses-elapsed-time-test
   (let [ss (streamable-session)
-        q (::mcp/q @(:session ss))
+        q (:q ss)
         replay (:replay-buffer ss)
         send! (sse/send-to-client-fn ss)
         initial-stream (ByteArrayOutputStream.)
@@ -225,7 +226,7 @@
     {:get (os-text get-os)
      :posts (into {} (keep (fn [[k os]] (when-let [t (os-text os)] [k t]))) post-oses)
      :registered (into #{} (map os->label) (keys @(:post-streams ss)))
-     :q (events (::mcp/q @(:session ss)))
+     :q (events (:q ss))
      :replay (events (:replay-buffer ss))}))
 
 (deftest send-to-client-routing-test
@@ -312,7 +313,7 @@
                                                    :on-close #(reset! closed? true)}))]
     (testing "write-responses and replay-events close detached streams on IOException and IllegalStateException"
       (let [ss (streamable-session)
-            q (::mcp/q @(:session ss))
+            q (:q ss)
             replay (:replay-buffer ss)
             c1 (atom false)
             c2 (atom false)

@@ -80,7 +80,8 @@
   [rpc-session _req-meta {:keys [cursor]}]
   (log/trace "Client requested prompt list")
   (let [res (common/paginated-handler-list (runtime/definition rpc-session) :prompts cursor :prompts)]
-    (log/debug "Returning" (count (:prompts res)) "prompts")
+    (when-let [prompts (:prompts res)]
+      (log/debug "Returning" (count prompts) "prompts"))
     res))
 
 (defn- argument-present?

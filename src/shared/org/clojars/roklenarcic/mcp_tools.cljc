@@ -48,9 +48,9 @@
    Optionally sets additionalProperties and patternProperties."
   ([description properties required]
    (obj-schema description properties required nil nil))
-  ([description properties required additionalProperties patternProperties]
+  ([description properties required additional-properties pattern-properties]
    (omit-nils {:description description :properties properties :required required :type "object"
-               :additionalProperties additionalProperties :patternProperties patternProperties})))
+               :additionalProperties additional-properties :patternProperties pattern-properties})))
 
 (defn tool-annotations
   "Creates a ToolAnnotations map (MCP wire keys) for the :annotations option of tool.
@@ -61,12 +61,14 @@
    - :destructive-hint - the tool may perform destructive updates
    - :idempotent-hint - repeated calls with the same arguments have no additional effect
    - :open-world-hint - the tool interacts with an open world of external entities"
-  [& {:keys [title read-only-hint destructive-hint idempotent-hint open-world-hint]}]
+  [& {:keys [title read-only-hint destructive-hint idempotent-hint open-world-hint] :as opts}]
+  (validate/check-unknown-keys! opts #{:title :read-only-hint :destructive-hint :idempotent-hint :open-world-hint}
+                                "tool-annotations")
   (omit-nils {:title title :readOnlyHint read-only-hint :destructiveHint destructive-hint
               :idempotentHint idempotent-hint :openWorldHint open-world-hint}))
 
 (defn tool
-  "Creates a tool specification from a non-empty string name, object JSON Schema, and a
+  "Creates a tool specification from a non-blank string name, object JSON Schema, and a
    local (fn [request arguments] ...) handler. The request and result contracts
    depend on where the tool is registered (server or app).
 
@@ -77,7 +79,8 @@
    - :output-schema - JSON Schema for the result's :structuredContent
    - :_meta - arbitrary tool metadata (wire keys are preserved)
    - :icons - vector of icon maps (supported by the JVM server)"
-  [name input-schema handler & {:keys [description title annotations output-schema _meta icons]}]
+  [name input-schema handler & {:keys [description title annotations output-schema _meta icons] :as opts}]
+  (validate/check-unknown-keys! opts #{:description :title :annotations :output-schema :_meta :icons} "tool")
   (validate/tool!
    (merge {:name name :inputSchema input-schema :handler handler}
           (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema

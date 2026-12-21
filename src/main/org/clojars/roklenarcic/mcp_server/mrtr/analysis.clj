@@ -157,8 +157,13 @@
 (defn- resolve-continuation [provider state-binding token]
   (try
     (let [descriptor (state/recall-state provider state-binding token)
-          [id captures input-keys] (extract-continuation! descriptor)]
-      [(entry id) captures input-keys])
+          [id captures input-keys] (extract-continuation! descriptor)
+          step (entry id)]
+      ;; Previously compiled steps have no capture-count metadata.
+      (when-let [expected (::capture-count (meta step))]
+        (when-not (= expected (count captures))
+          (invalid-continuation!)))
+      [step captures input-keys])
     (catch clojure.lang.ExceptionInfo e
       (let [{:keys [type reason]} (ex-data e)]
         (if (#{::state/invalid-state ::mrtr/invalid-continuation ::mrtr/unknown-continuation} type)
@@ -177,25 +182,18 @@
   [f provider additional-binding request single-arg? arg-or-args]
   (let [responses (c/input-responses request)
         token (c/request-state request)]
-    (cond
-      (not (or (nil? responses) (map? responses)))
-      (c/invalid-params "inputResponses must be an object or null")
-
-      (and (some? token) (not (string? token)))
-      (invalid-request-state :malformed)
-
-      :else
-      (let [operation (require-operation! request)
-            invoke (fn [handler]
-                     (if single-arg?
-                       (handler request arg-or-args)
-                       (apply handler request arg-or-args)))
-            state-binding {:operation operation
-                           :additional (when additional-binding (invoke additional-binding))}
-            result (if (nil? token)
-                     (invoke f)
-                     (resume-continuation request provider state-binding token responses))]
-        (finish request provider state-binding result)))))
+    (or (input-required/retry-params-error responses token)
+        (let [operation (require-operation! request)
+              invoke (fn [handler]
+                       (if single-arg?
+                         (handler request arg-or-args)
+                         (apply handler request arg-or-args)))
+              state-binding {:operation operation
+                             :additional (when additional-binding (invoke additional-binding))}
+              result (if (nil? token)
+                       (invoke f)
+                       (resume-continuation request provider state-binding token responses))]
+          (finish request provider state-binding result)))))
 
 (defn make-handler [f provider additional-binding]
   (fn

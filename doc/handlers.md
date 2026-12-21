@@ -13,7 +13,7 @@ whose contents depend on what the client asked for:
 
 Any of these handlers can also return a [`CompletableFuture`](async.md).
 
-Use non-empty strings for names, resource URIs, URI templates, and completion
+Use non-blank strings for names, resource URIs, URI templates, and completion
 targets. Both the spec builders and `server/add-*` reject invalid identifiers
 and non-callable handlers. `server/prompt-arg` also accepts a keyword and
 converts it to a string.
@@ -159,8 +159,22 @@ These requirements also apply when configuring a built-in adapter:
 The built-in adapters decode simple ASCII identifier keys
 (`[A-Za-z_][A-Za-z0-9_-]*`, up to 256 characters)
 as keywords. Reverse-DNS metadata keys such as `"com.example/trace-id"`, URLs,
-and other non-identifiers stay strings. Qualified keywords and symbols encode
-as `"namespace/name"`.
+and other non-identifiers stay strings. Qualified keyword and symbol **keys**
+encode as `"namespace/name"`. For **values**, `json.clj-data` (including
+`json.babashka` backed by data.json) writes only the name: `:order/open`
+becomes `"open"`. Use an explicit string such as `"order/open"` when the
+namespace matters.
+
+`json.babashka` selects the native adapter for `babashka.json`'s provider
+when you construct the serializer. `:key-fn` controls decoding (`nil` or
+`false` keeps string keys). Use `:encode-key-fn` for writing keys with
+Cheshire, Jsonista or data.json. Other options follow the selected adapter.
+For `json.clj-data`, a `nil` `:encode-key-fn` uses the default key encoder.
+
+JSON has no numeric representation for `NaN` or infinity. The adapters keep
+their providers' defaults: Cheshire and Jsonista write these values as
+strings, while Charred and data.json throw. This also applies to ratios
+that overflow when converted to doubles.
 
 ## Titles and metadata
 

@@ -17,19 +17,23 @@
   (->Server (atom definition) context session-context-fn subscriptions warmup
             (ConcurrentHashMap.)))
 
+(defn server? [target]
+  (instance? Server target))
+
 (defn server
   "Resolve a dispatch target (server or legacy session) to the shared server."
   [target]
-  (if (instance? Server target) target (or (::mcp/server @target) target)))
+  (if (server? target) target (or (::mcp/server @target) target)))
 
 (defn definition [target]
   @(server target))
 
 (defn definition-atom [target]
-  (cond
-    (instance? Server target) (:definition target)
-    (::mcp/server @target) (throw (ex-info "Registration and configuration require the shared server, not a session" {}))
-    :else target))
+  (if (server? target)
+    (:definition target)
+    (throw (ex-info (str "Registration and configuration require the shared server from server/create-server "
+                         "or core/server on a request")
+                    {:target-type (type target)}))))
 
 (defn sender
   "Resolve a modern sender at use time. A queued stream handler may run after EOF."

@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.resource-limits-test
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json.charred :as json]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
@@ -45,6 +46,19 @@
       :replay-capacity (legacy-http/create-session ctx {:replay-capacity 5})
       :transport-metadata (streams/run ctx (ByteArrayInputStream. (byte-array 0))
                                        (ByteArrayOutputStream.) {:transport-metadata {}}))))
+
+(deftest utf8-limit-matches-jdk-test
+  (let [prefix (.repeat "a" 4095)
+        high (char 0xd800)
+        low (char 0xdc00)]
+    (are [text] (let [size (alength (utf8 text))]
+                  (= [true false false]
+                     (mapv #(bounded/exceeds-utf8-limit? text %) [(dec size) size (inc size)])))
+      "ascii"
+      "é漢🙂"
+      (str prefix "🙂" prefix "🙂")
+      (str prefix high "x" low high)
+      (.repeat "漢" 8193))))
 
 (deftest http-body-limit-test
   (doseq [async? [false true]
@@ -99,19 +113,34 @@
         (is (= {:status 413 :closed? true :remaining 123}
                {:status (:status result) :closed? @closed? :remaining (.available in)}))))))
 
+(deftest parse-error-message-exposure-test
+  (let [ctx (context {} (json/serde {:key-fn (fn [_] (throw (Exception. "bad key")))}))
+        conn (streams/connection ctx)
+        handler (http/ring-handler ctx)
+        msg "{\"x\":1}"
+        error {:code -32700 :message "Parse error"}]
+    (doseq [expose? [false true]]
+      (server/configure! ctx {:expose-error-messages? expose?})
+      (let [resp (handler {:request-method :post :headers {"content-type" "application/json"} :body msg})
+            expected {:jsonrpc "2.0" :id nil :error (cond-> error expose? (assoc :data "bad key"))}]
+        (is (= [400 expected expected]
+               [(:status resp) (ser/deserialize serde (:body resp)) (streams/process conn msg)]))))))
+
 (deftest deeply-nested-json-returns-parse-error-test
-  (let [deep (str (apply str (repeat 20000 "[")) (apply str (repeat 20000 "]")))
-        handler (http/ring-handler (context {}))
-        http-resp (handler {:request-method :post
-                            :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
-                            :body (ByteArrayInputStream. (utf8 deep))})
-        stdio-resp (streams/process (streams/connection (context {})) deep)]
-    (is (= {:http-status 400
-            :http-code -32700
-            :stdio-code -32700}
-           {:http-status (:status http-resp)
-            :http-code (get-in (ser/deserialize serde (:body http-resp)) [:error :code])
-            :stdio-code (get-in stdio-resp [:error :code])}))))
+  ;; A valid nested array can parse successfully depending on stack size and JIT
+  ;; compilation. Use malformed input and exercise overflow handling independently.
+  (doseq [[parser input] [[serde (str (.repeat "[" 20000) "!")]
+                          [(json/serde {:key-fn (fn [_] (throw (StackOverflowError.)))}) "{\"x\":1}"]]]
+    (let [ctx (context {} parser)
+          handler (http/ring-handler ctx)
+          http-resp (handler {:request-method :post
+                              :headers {"content-type" "application/json" "accept" "application/json, text/event-stream"}
+                              :body (ByteArrayInputStream. (utf8 input))})
+          stdio-resp (streams/process (streams/connection ctx) input)]
+      (is (= {:http-status 400 :http-code -32700 :stdio-code -32700}
+             {:http-status (:status http-resp)
+              :http-code (get-in (ser/deserialize serde (:body http-resp)) [:error :code])
+              :stdio-code (get-in stdio-resp [:error :code])})))))
 
 (deftest content-stream-limit-test
   (doseq [method ["tools/call" "prompts/get" "resources/read"]

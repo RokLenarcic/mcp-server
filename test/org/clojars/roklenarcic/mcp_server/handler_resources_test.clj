@@ -4,7 +4,6 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
-            [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
@@ -13,7 +12,9 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.server :as server])
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (clojure.lang ExceptionInfo)
            (java.util HashMap)
            (java.util.concurrent CompletableFuture CountDownLatch ExecutionException TimeUnit)))
@@ -25,12 +26,12 @@
              (into {} (resources/resources-list ctx {} {}))))))
 
   (testing "List resources with templates only returns empty resources list"
-    (let [ctx (atom {:handlers {}})]
+    (let [ctx (test-in/test-server)]
       (server/add-resource-template ctx (server/resource-template "file:///{name}" "files"))
       (is (= {:resources []} (resources/resources-list ctx {} {})))))
 
   (testing "Static resources work out of the box via server/add-resource and remove-resource"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (server/add-resource ctx (server/resource-spec "file:///test.txt" "Test File"
                                                      (fn [_ {:keys [uri]}] (str "content:" uri))
                                                      :description "A test"
@@ -51,16 +52,38 @@
              (into {} (resources/resources-list ctx {} {}))))))
 
   (testing "Static resource spec validation"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (are [spec pattern] (thrown-with-msg? ExceptionInfo pattern (server/add-resource ctx spec))
-        {:name "No URI" :handler (constantly "x")} #"non-empty string :uri"
-        {:uri "" :name "Empty URI" :handler (constantly "x")} #"non-empty string :uri"
-        {:uri "file:///a" :name "No handler"} #"callable :handler")
+        {:name "No URI" :handler (constantly "x")} #"non-blank string :uri"
+        {:uri "" :name "Empty URI" :handler (constantly "x")} #"non-blank string :uri"
+        {:uri "  " :name "Blank URI" :handler (constantly "x")} #"non-blank string :uri"
+        {:uri "file:///a" :name "No handler"} #"callable :handler"
+        {:uri "file:///a" :name "A" :handler identity :annotations false} #":annotations must be a map")
       (is (empty? (get-in @ctx [:handlers :resources]))))))
+
+(deftest explicit-list-change-after-last-template-removal-test
+  (let [ctx (test-in/test-server {:auto-notify-list-changes? false})
+        session (runtime/new-session ctx {::mcp/initialized? true})
+        sent (atom [])]
+    (with-redefs [rpc/send-notification (fn [_ method params] (swap! sent conj [method params]))]
+      (l.resources/notify-changed-list session)
+      (server/add-resource-template ctx (server/resource-template "file:///{name}" "files"))
+      (server/remove-resource-template ctx "files")
+      (l.resources/notify-changed-list session))
+    (is (= [["notifications/resources/list_changed" nil]] @sent))))
+
+(deftest static-resource-annotations-test
+  (let [ctx (test-in/test-server)
+        spec {:uri "file:///a" :name "A" :handler (constantly "A")}]
+    (server/add-resource ctx (assoc spec :annotations {:audience [:user "assistant"] :priority 0.5}))
+    (server/add-resource ctx (assoc spec :uri "file:///b" :name "B" :annotations nil))
+    (is (= {:resources [{:uri "file:///a" :name "A" :annotations {:audience ["user" "assistant"] :priority 0.5}}
+                        {:uri "file:///b" :name "B"}]}
+           (resources/resources-list ctx {} {})))))
 
 (deftest static-resources-pagination-test
   (testing "Static resources sorted by URI and paginated when :page-size is set"
-    (let [ctx (atom {:page-size 1})]
+    (let [ctx (test-in/test-server {:page-size 1})]
       (doseq [[uri n] [["file:///c.txt" "C"] ["file:///a.txt" "A"] ["file:///b.txt" "B"]]]
         (server/add-resource ctx (server/resource-spec uri n (constantly "x") :description n :mime-type "text/plain")))
       (let [p1 (resources/resources-list ctx {} {})
@@ -77,7 +100,7 @@
 
 (deftest static-resources-read-and-errors-test
   (testing "Read resource with binary content"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (server/add-resource ctx (server/resource-spec "file:///binary.dat" "bin"
                                                      (fn [_ _] (byte-array [1 2 3 4 5]))))
       (is (match? {:contents [{:uri "file:///binary.dat"
@@ -87,8 +110,8 @@
 
   (testing "Read errors: unsupported, invalid uri, missing resource, throwing handler"
     (let [empty-ctx (atom {})
-          tmpl-ctx (doto (atom {}) (server/add-resource-template (server/resource-template "file:///{n}" "t")))
-          res-ctx (doto (atom {})
+          tmpl-ctx (doto (test-in/test-server) (server/add-resource-template (server/resource-template "file:///{n}" "t")))
+          res-ctx (doto (test-in/test-server)
                     (server/add-resource (server/resource-spec "file:///err.txt" "err"
                                                                (fn [_ _] (throw (ex-info "Resource error" {}))))))]
       (is (= {:unsupported {:code -32601 :message "Method 'resources/read' not found." :data nil}
@@ -139,7 +162,7 @@
                   :notifications @sent}))))))
 
   (testing "Concurrent add/remove operations leave expected static resources"
-    (let [ctx (atom {})
+    (let [ctx (test-in/test-server)
           futs (doall (for [i (range 10)]
                         (future
                           (let [uri (str "file:///test" i ".txt")]
@@ -153,7 +176,7 @@
   (let [provider (reify res/Resources
                    (read-resource [_ _ _] "dynamic"))]
     (testing "Cannot set custom provider while static resources exist"
-      (let [ctx (doto (atom {})
+      (let [ctx (doto (test-in/test-server)
                   (server/add-resource (server/resource-spec "file:///a" "a" (constantly "x"))))]
         (is (thrown-with-msg? ExceptionInfo #"while static resources are registered"
                               (server/set-resources-provider ctx provider)))
@@ -162,7 +185,7 @@
         (is (identical? provider (get-in @ctx [:handlers :resources-provider])))))
 
     (testing "Cannot add static resources while custom provider is set"
-      (let [ctx (doto (atom {})
+      (let [ctx (doto (test-in/test-server)
                   (server/set-resources-provider provider))]
         (is (thrown-with-msg? ExceptionInfo #"while a custom resources provider is configured"
                               (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))))
@@ -172,14 +195,14 @@
 
     (testing "Provider must satisfy resources/Resources"
       (is (thrown-with-msg? ExceptionInfo #"satisfy resources/Resources"
-                            (server/set-resources-provider (atom {}) {:not :a-provider}))))))
+                            (server/set-resources-provider (test-in/test-server) {:not :a-provider}))))))
 
 (deftest composable-provider-protocols-test
   (testing "Minimal Resources-only provider serves read-resource and empty list without listing/sub capabilities"
     (let [read-only (reify res/Resources
                       (read-resource [_ _ uri]
                         (when (= uri "db://item/1") (str "row:" uri))))
-          ctx (doto (atom {}) (server/set-resources-provider read-only))]
+          ctx (test-in/test-server {:resources-provider read-only})]
       (is (= {:modern-caps {:resources {:subscribe false :listChanged false}}
               :legacy-caps {:resources {:subscribe false :listChanged false}}
               :list {:resources []}
@@ -199,11 +222,12 @@
                        res/ResourceListing
                        (list-resources [_ _ _] {:resources [{:uri "file:///x" :name "x"}]})
                        (supports-list-changed? [_] lc?))
-            ctx (doto (atom {::mcp/initialized? true}) (server/set-resources-provider provider))
+            ctx (test-in/test-server {:resources-provider provider})
+            session (runtime/new-session ctx {::mcp/initialized? true})
             notifications (atom [])]
         (with-redefs [rpc/send-notification
                       (fn [_ method params] (swap! notifications conj {:method method :params params}))]
-          (l.resources/notify-changed-list ctx))
+          (l.resources/notify-changed-list session))
         (is (= {:caps {:resources {:subscribe false :listChanged lc?}}
                 :list {:resources [{:uri "file:///x" :name "x"}]}
                 :notified (if lc? [{:method "notifications/resources/list_changed" :params nil}] [])}
@@ -228,7 +252,6 @@
           listen (fn [user uris]
                    (subscriptions/listen srv
                                          {::mcp/request-id 1
-                                          ::mcp/exchange-fn h.modern/create-exchange
                                           ::mcp/send-to-client #(swap! sent conj %)
                                           :user user}
                                          {:notifications {:resourceSubscriptions uris}}))
@@ -250,8 +273,9 @@
 
 (deftest static-legacy-subscriptions-test
   (testing "Static resources support legacy subscribe/unsubscribe and unsubscribe after removal"
-    (let [session (atom {})]
-      (server/add-resource session (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
+    (let [srv (test-in/test-server)
+          session (runtime/new-session srv {})]
+      (server/add-resource srv (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
       (is (= {:sub {}
               :missing (c/resource-not-found "file:///missing.txt")
               :bad-uri (c/invalid-params "Param 'uri' needs to be a string.")
@@ -260,17 +284,17 @@
               :missing (l.resources/subscribe-request session {} {:uri "file:///missing.txt"})
               :bad-uri (l.resources/subscribe-request session {} {:uri 1})
               :tracked (::mcp/resource-subscriptions @session)}))
-      (server/remove-resource session "file:///test.txt")
+      (server/remove-resource srv "file:///test.txt")
       (is (= {:unsub {} :remaining #{}}
              {:unsub (l.resources/unsubscribe-request session {} {:uri "file:///test.txt"})
               :remaining (::mcp/resource-subscriptions @session)}))))
 
   (testing "Static resource legacy notify-changed delivers only when subscribed"
     (let [sent (atom [])
-          session (atom {::mcp/initialized? true
-                         :serde (charred/serde {})
-                         ::mcp/send-to-client #(swap! sent conj %)})]
-      (server/add-resource session (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
+          srv (test-in/test-server)
+          session (runtime/new-session srv {::mcp/initialized? true
+                                            ::mcp/send-to-client #(swap! sent conj %)})]
+      (server/add-resource srv (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
       (l.resources/notify-changed session "file:///test.txt")
       (is (empty? @sent))
       (l.resources/subscribe-request session {} {:uri "file:///test.txt"})
@@ -279,7 +303,7 @@
 
 (deftest resource-templates-test
   (testing "List templates when none exist and with templates"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (is (= {:resourceTemplates []} (resources/templates-list ctx {} {})))
       (let [tmpl (server/resource-template "file:///{name}.txt" "Text Files"
                                            :description "Text file template"
@@ -294,14 +318,14 @@
                (resources/templates-list ctx {} {}))))))
 
   (testing "Templates are stored as a map keyed by :name and replace same-name entries"
-    (let [ctx (atom {})]
+    (let [ctx (test-in/test-server)]
       (server/add-resource-template ctx (server/resource-template "file:///{a}" "same" :description "first" :mime-type "text/plain"))
       (server/add-resource-template ctx (server/resource-template "file:///{b}" "same" :description "second" :mime-type "text/plain"))
       (is (= {"same" {:uriTemplate "file:///{b}" :name "same" :description "second" :mimeType "text/plain"}}
              (get-in @ctx [:handlers :resource-templates])))))
 
   (testing "Templates sorted by name and paginated when :page-size is set"
-    (let [ctx (atom {:page-size 1})]
+    (let [ctx (test-in/test-server {:page-size 1})]
       (doseq [n ["Gamma" "Alpha" "Beta"]]
         (server/add-resource-template ctx (server/resource-template "file:///{name}.txt" n :description n)))
       (let [p1 (resources/templates-list ctx {} {})
@@ -382,11 +406,54 @@
              "resources/subscribe" "resources/unsubscribe" "resources/templates/list"}
            (set (keys enhanced-handlers))))))
 
+(deftest resource-listing-provider-validation-test
+  (let [list-with (fn [f cursor]
+                    (let [provider (reify
+                                     res/Resources
+                                     (read-resource [_ _ _] nil)
+                                     res/ResourceListing
+                                     (list-resources [_ _ cursor] (f cursor))
+                                     (supports-list-changed? [_] false))
+                          ctx (test-in/test-server {:resources-provider provider})]
+                      (resources/resources-list ctx {} {:cursor cursor})))]
+    (testing "Only nil and opaque string cursors reach the provider"
+      (let [seen (atom [])
+            list-page (fn [cursor]
+                        (swap! seen conj cursor)
+                        {:resources []})
+            cursors [false 1 {} [] nil "opaque-page-token"]
+            invalid (c/invalid-params "Invalid cursor")]
+        (is (= {:pages [invalid invalid invalid invalid {:resources []} {:resources []}]
+                :seen [nil "opaque-page-token"]}
+               {:pages (mapv #(list-with list-page %) cursors)
+                :seen @seen}))))
+
+    (testing "Synchronous and asynchronous results must have a valid page shape"
+      (let [invalid (c/internal-error "Resource listing provider returned an invalid result")
+            page {:resources (list {:uri "file:///a" :name "a"}) :nextCursor "next"}]
+        (doseq [async? [false true]]
+          (are [result expected]
+               (= expected
+                  (let [response (list-with (constantly (if async?
+                                                          (CompletableFuture/completedFuture result)
+                                                          result))
+                                            nil)]
+                    (if async? (.get ^CompletableFuture response 1 TimeUnit/SECONDS) response)))
+            nil invalid
+            [] invalid
+            {:nextCursor "next"} invalid
+            {:resources nil} invalid
+            {:resources {}} invalid
+            {:resources [nil]} invalid
+            {:resources [] :nextCursor false} invalid
+            {:resources [] :nextCursor nil} {:resources []}
+            page page))))))
+
 (deftest async-mrtr-and-error-resources-provider-test
   (let [custom-err (c/invalid-params "Denied")
         input-req (c/input-required {"k" (c/elicitation-input "msg" {:type "object"})})]
     (testing "resources-list handles CompletableFuture results and JSONRPCError"
-      (let [mk (fn [f] (doto (atom {})
+      (let [mk (fn [f] (doto (test-in/test-server)
                          (server/set-resources-provider
                           (reify
                             res/Resources
@@ -407,7 +474,7 @@
                 :err (.get ^CompletableFuture err-fut 1 TimeUnit/SECONDS)}))))
 
     (testing "resources-read handles async read-resource, nil, JSONRPCError, and MRTR input-required"
-      (let [mk (fn [f] (doto (atom {})
+      (let [mk (fn [f] (doto (test-in/test-server)
                          (server/set-resources-provider
                           (reify res/Resources
                             (read-resource [_ req uri] (f req uri))))))
@@ -417,11 +484,9 @@
                                             {} {:uri "file:///missing"})
             r-err (resources/resources-read (mk (fn [_ _] (CompletableFuture/completedFuture custom-err)))
                                             {} {:uri "file:///denied"})
-            r-mrtr-modern (resources/resources-read (mk (fn [_ _] input-req))
-                                                    {::mcp/exchange-fn h.modern/create-exchange}
-                                                    {:uri "file:///ask"})
-            r-mrtr-legacy (resources/resources-read (mk (fn [_ _] input-req))
-                                                    {} {:uri "file:///ask"})]
+            ask-server (mk (fn [_ _] input-req))
+            r-mrtr-modern (resources/resources-read ask-server {} {:uri "file:///ask"})
+            r-mrtr-legacy (resources/resources-read (runtime/new-session ask-server {}) {} {:uri "file:///ask"})]
         (is (= {:async {:contents [{:uri "file:///1" :text "v:file:///1" :mimeType "text/plain"}]}
                 :nil (c/resource-not-found "file:///missing")
                 :err custom-err
@@ -436,12 +501,15 @@
 (deftest legacy-provider-subscriptions-test
   (let [uri "file:///resource"
         denied (c/invalid-params "Denied")
+        input-required (c/input-required nil "state")
+        unsupported (c/internal-error "input-required is only supported under MCP 2026-07-28")
         failure (ex-info "Provider failed" {})]
     (testing "provider without LegacyResourceSubscriptions returns method not found"
-      (let [ctx (doto (atom {})
-                  (server/set-resources-provider (reify res/Resources (read-resource [_ _ _] "x"))))]
+      (let [ctx (doto (test-in/test-server)
+                  (server/set-resources-provider (reify res/Resources (read-resource [_ _ _] "x"))))
+            session (runtime/new-session ctx {})]
         (are [method handler] (= (c/->JSONRPCError -32601 (format "Method '%s' not found." method) nil)
-                                 (handler ctx {} {:uri uri}))
+                                 (handler session {} {:uri uri}))
           "resources/subscribe" l.resources/subscribe-request
           "resources/unsubscribe" l.resources/unsubscribe-request)))
 
@@ -456,13 +524,13 @@
                        (subscribe [this _ _] this)
                        (unsubscribe [this _ _] this)
                        (subscribed? [_ _ _] true))
-            ctx (doto (atom {}) (server/set-resources-provider provider))]
+            ctx (test-in/test-server {:resources-provider provider})]
         (is (= {:modern-sub false
                 :legacy-sub false
                 :sub-err (c/->JSONRPCError -32601 "Method 'resources/subscribe' not found." nil)}
                {:modern-sub (get-in (discover/->capabilities {} (:handlers @ctx) true true) [:resources :subscribe])
                 :legacy-sub (get-in (discover/->capabilities {} (:handlers @ctx) false true) [:resources :subscribe])
-                :sub-err (l.resources/subscribe-request ctx {} {:uri uri})}))))
+                :sub-err (l.resources/subscribe-request (runtime/new-session ctx {}) {} {:uri uri})}))))
 
     (doseq [subscribe? [true false]]
       (testing (if subscribe? "async/error legacy subscribe" "async/error legacy unsubscribe")
@@ -475,19 +543,21 @@
                                         (subscribe [_ _ _] operation-result)
                                         (unsubscribe [_ _ _] operation-result)
                                         (subscribed? [_ _ _] false))
-                             ctx (doto (atom {}) (server/set-resources-provider provider))]
-                         (request ctx {} {:uri uri})))
+                             ctx (test-in/test-server {:resources-provider provider})]
+                         (request (runtime/new-session ctx {}) {} {:uri uri})))
               operation (CompletableFuture.)
               ^CompletableFuture pending (invoke operation)]
           (is (not (.isDone pending)))
           (.complete operation nil)
           (is (= {} (.get pending 1 TimeUnit/SECONDS)))
-          (are [result] (= denied (let [reply (invoke result)]
-                                    (if (instance? CompletableFuture reply)
-                                      (.get ^CompletableFuture reply 1 TimeUnit/SECONDS)
-                                      reply)))
-            denied
-            (CompletableFuture/completedFuture denied))
+          (are [result expected] (= expected (let [reply (invoke result)]
+                                               (if (instance? CompletableFuture reply)
+                                                 (.get ^CompletableFuture reply 1 TimeUnit/SECONDS)
+                                                 reply)))
+            denied denied
+            (CompletableFuture/completedFuture denied) denied
+            input-required unsupported
+            (CompletableFuture/completedFuture input-required) unsupported)
           (is (thrown-with-msg? ExecutionException #"Provider failed"
                                 (.get ^CompletableFuture (invoke (CompletableFuture/failedFuture failure))
                                       1 TimeUnit/SECONDS))))))))

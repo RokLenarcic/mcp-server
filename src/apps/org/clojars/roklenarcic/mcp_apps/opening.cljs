@@ -81,6 +81,11 @@
   ;; An unmatched result must not prevent cancellation before final input.
   (or (cancelled-outcome? outcome) (boolean (and input outcome))))
 
+(defn- buffer-tool-input-partial [{:keys [input outcome] :as pending} params]
+  (if (or input (cancelled-outcome? outcome) (nil? (:arguments params)))
+    pending
+    (assoc pending :preview (:arguments params))))
+
 (defn- buffer-tool-input [{:keys [input outcome] :as pending} params]
   (if (or input (cancelled-outcome? outcome))
     pending
@@ -91,9 +96,9 @@
     pending
     (assoc pending :outcome {:stage :cancelled :reason (:reason params)})))
 
-(defn- buffer-event [{:keys [input outcome] :as pending} event params]
+(defn- buffer-event [{:keys [outcome] :as pending} event params]
   (case event
-    :tool-input-partial (if (or input outcome) pending (assoc pending :preview (:arguments params)))
+    :tool-input-partial (buffer-tool-input-partial pending params)
     :tool-input (buffer-tool-input pending params)
     :tool-result (if outcome pending (assoc pending :outcome {:stage :completed :output params}))
     :tool-cancelled (buffer-tool-cancelled pending params)))

@@ -3,15 +3,17 @@
             [clojure.test :refer [deftest is are testing]]
             [equibytes.core :as eb]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
+            [org.clojars.roklenarcic.mcp-server.json.clj-data :as clj-data]
             [org.clojars.roklenarcic.mcp-server.json.jsonista :as jsonista]
             [org.clojars.roklenarcic.mcp-server.request-state :as rs]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
-            [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy])
+            [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.nio.charset StandardCharsets)
            (java.security KeyPair KeyPairGenerator)
            (java.util Base64)
-           (javax.crypto Mac SecretKey)
+           (javax.crypto BadPaddingException Mac SecretKey)
            (javax.crypto.spec SecretKeySpec)))
 
 (def hmac-k (rs/hmac-key "0123456789abcdef0123456789abcdef"))
@@ -106,6 +108,13 @@
                 :principal (reason #(rs/recall-state p (assoc binding* :principal "bob") t))
                 :tampered (reason #(rs/recall-state p binding* (flip-char t)))}))))))
 
+(deftest aes-bad-padding-test
+  (let [p (rs/aes-gcm-provider aes-k {:serializer (edn/serde)})
+        token (rs/emit-state p binding* :state)]
+    ;; Some JCA providers use the superclass for authentication failure.
+    (with-redefs [rs/aes-cipher (fn [& _] (throw (BadPaddingException. "Authentication failed")))]
+      (is (= :verification-failed (reason #(rs/recall-state p binding* token)))))))
+
 (deftest canonical-base64url-test
   (let [alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"]
     (doseq [[name p] (providers)]
@@ -172,6 +181,15 @@
       (charred/serde {}) {:principal :alice} {:step 1} {:serialize 1 :deserialize 2}
       (charred/serde {:key-fn identity}) {:principal "alice"} {"step" 1} {:serialize 1 :deserialize 2})))
 
+(deftest binding-normalization-failure-test
+  (let [invalid-binding {:principal (Object.)}]
+    (are [serializer]
+         (let [p (rs/hmac-provider hmac-k {:serializer serializer})
+               token (rs/emit-state p binding* "state")]
+           (= :binding-mismatch (reason #(rs/recall-state p invalid-binding token))))
+      (clj-data/serde {})
+      (edn/serde))))
+
 (deftest ttl-seconds-test
   (doseq [[opts lifetime-ms] [[{} 900000] [{:ttl nil} 900000] [{:ttl 2} 2000]]
           [kind provider] (providers opts)]
@@ -183,6 +201,49 @@
             (is (= [:live :expired]
                    [(rs/recall-state provider binding* token)
                     (do (swap! clock inc)
+                        (reason #(rs/recall-state provider binding* token)))]))))))))
+
+(deftest expiry-timestamp-representation-test
+  (let [delegate (edn/serde)
+        provider (fn [coerce-expiry]
+                   (rs/hmac-provider hmac-k
+                                     {:ttl 1
+                                      :serializer (reify ser/Serializer
+                                                    (serialize [_ value] (ser/serialize delegate value))
+                                                    (deserialize [_ text]
+                                                      (update (ser/deserialize delegate text) :e coerce-expiry)))}))]
+    (with-redefs [rs/now (constantly 1000)]
+      (testing "exact integer representations preserve the expiration boundary"
+        (are [coerce] (let [p (provider coerce)
+                            token (rs/emit-state p binding* :live)]
+                        (= [:live :expired]
+                           [(rs/recall-state p binding* token)
+                            (with-redefs [rs/now (constantly 2000)]
+                              (reason #(rs/recall-state p binding* token)))]))
+          bigint
+          biginteger))
+      (testing "non-integer and out-of-range timestamps are malformed"
+        (are [coerce] (let [p (provider coerce)
+                            token (rs/emit-state p binding* :live)]
+                        (= :malformed (reason #(rs/recall-state p binding* token))))
+          double
+          (constantly (inc (bigint Long/MAX_VALUE)))
+          (constantly (dec (bigint Long/MIN_VALUE))))))))
+
+(deftest ttl-timestamp-overflow-test
+  (let [ttl (quot Long/MAX_VALUE 1000)
+        latest-emission (- Long/MAX_VALUE (* ttl 1000))
+        clock (atom latest-emission)]
+    (with-redefs [rs/now #(deref clock)]
+      (doseq [[kind provider] (providers {:ttl ttl})]
+        (testing (name kind)
+          (reset! clock latest-emission)
+          (let [token (rs/emit-state provider binding* :live)]
+            (swap! clock inc)
+            (is (= [:live {:message ":ttl exceeds the timestamp range" :data {:ttl ttl}} :expired]
+                   [(rs/recall-state provider binding* token)
+                    (invalid-error #(rs/emit-state provider binding* :overflow))
+                    (do (reset! clock Long/MAX_VALUE)
                         (reason #(rs/recall-state provider binding* token)))]))))))))
 
 (deftest expiry-test
@@ -452,6 +513,12 @@
         :serializer (rs/kv-provider (rs/memory-store) o)
         :serialized (rs/kv-provider (rs/memory-store) {:serialized true})
         :max-entry (rs/memory-store {:max-entry 100})))
+    (testing "provider options misplaced in a key ring"
+      (are [ctor ring] (= {:message "Unknown key ring option(s): [:ttl]" :data {:unknown [:ttl]}}
+                          (invalid-error #(ctor (assoc ring :ttl 10) o)))
+        rs/hmac-provider {:kid "k1" :keys {"k1" hmac-k}}
+        rs/aes-gcm-provider {:kid "k1" :keys {"k1" aes-k}}
+        rs/ed25519-provider {:kid "k1" :private-key priv :public-keys {"k1" pub}}))
     (testing "bad provider options"
       (doseq [[k vals] [[:ttl [0 1.5 ##Inf ##NaN "1000" Long/MAX_VALUE]]
                         [:max-token-bytes [0 -1 1.5 "100" false (inc Integer/MAX_VALUE)]]]
@@ -459,12 +526,17 @@
         (is (thrown? clojure.lang.ExceptionInfo (rs/hmac-provider hmac-k (assoc o k v)))))
       (are [ctor key opts] (thrown? clojure.lang.ExceptionInfo (ctor key opts))
         rs/hmac-provider hmac-k {}
+        rs/hmac-provider hmac-k {:serializer {}}
         rs/ed25519-provider ed-kp {:serializer nil}
+        rs/ed25519-provider ed-kp {:serializer false}
         rs/ed25519-provider ed-kp (assoc o :max-token-bytes 0)
         rs/ed25519-provider ed-kp (assoc o :max-token-bytes -5)
+        rs/aes-gcm-provider aes-k {:serializer "edn"}
         rs/aes-gcm-provider aes-k (assoc o :max-token-bytes 0)
         rs/aes-gcm-provider aes-k (assoc o :max-token-bytes "512")
         rs/kv-provider nil {}
+        rs/kv-provider false {}
+        rs/kv-provider {} {}
         rs/kv-provider (rs/memory-store) {:ttl -1}
         rs/kv-provider (rs/memory-store) {:ttl-ms 1000}))
     (testing "bad key and key-ring arguments"
@@ -531,24 +603,12 @@
         (with-redefs [rs/sweep! (fn [m]
                                   (swap! cleanups inc)
                                   (deliver scan-started true)
-                                  (deref release-scan 2000 nil)
+                                  (deref release-scan 10000 nil)
                                   (orig-sweep m))]
-          (f {:mono mono :now now :cleanups cleanups
-              :scan-started scan-started :release-scan release-scan}))))))
-
-(defn- await-waiting-writer! [write-fn]
-  (let [thread-p (promise)
-        fut (future
-              (deliver thread-p (Thread/currentThread))
-              (write-fn))
-        ^Thread t (deref thread-p 2000 nil)
-        start (System/nanoTime)
-        timeout-ns (ms->ns 2000)]
-    (while (and t
-                (not= Thread$State/WAITING (.getState t))
-                (< (unchecked-subtract (System/nanoTime) start) timeout-ns))
-      (Thread/yield))
-    {:future fut :waiting? (= Thread$State/WAITING (.getState t))}))
+          (try
+            (f {:mono mono :now now :cleanups cleanups
+                :scan-started scan-started :release-scan release-scan})
+            (finally (deliver release-scan true))))))))
 
 (deftest memory-store-test
   (with-clocks
@@ -684,7 +744,7 @@
             (let [writer-a (future (rs/store! store "a" {:v 4} 9000))
                   _ (is (true? (deref scan-started 2000 :timeout)))
                   {writer-b :future b-waiting? :waiting?}
-                  (await-waiting-writer! #(rs/store! store "b" {:v 5} 9000))]
+                  (test-in/await-waiting-writer! #(rs/store! store "b" {:v 5} 9000))]
               (deliver release-scan true)
               (deref writer-a 2000 :timeout)
               (deref writer-b 2000 :timeout)
@@ -705,7 +765,7 @@
                   b-before-release (deref (future (rs/store! store "b" {:v 5} 9000)) 1000 :blocked)
                   ;; Store is now at capacity (4 == 4), so writer-c awaits the in-flight sweep.
                   {writer-c :future c-waiting? :waiting?}
-                  (await-waiting-writer! #(rs/store! store "c" {:v 6} 9000))
+                  (test-in/await-waiting-writer! #(rs/store! store "c" {:v 6} 9000))
                   b-visible-during-scan (rs/lookup store "b")]
               (deliver release-scan true)
               (deref writer-a 2000 :timeout)

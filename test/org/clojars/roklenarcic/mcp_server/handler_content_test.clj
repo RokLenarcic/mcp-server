@@ -34,6 +34,17 @@
     (c/message "assistant" (c/text-content "hi")) {:role "assistant" :content {:type "text" :text "hi"}}
     {:role :assistant :content "hi"} {:role "assistant" :content {:type "text" :text "hi"}}))
 
+(deftest text-block-requires-string-test
+  (is (= {:type "text" :text ""} (content/normalize-content (c/text-content ""))))
+  (are [form] (thrown-with-msg? clojure.lang.ExceptionInfo #":text must be a string" form)
+    (c/text-content nil)
+    (c/text-content 42 {:annotations {:priority 1}})
+    (c/tool-result {:type "text" :text false})
+    (c/message :assistant {:type "text"})
+    (content/normalize-content {:type "text"})
+    (content/normalize-content {:type "text" :text nil})
+    (content/normalize-content {:type "text" :text 42})))
+
 (deftest normalize-content-plain-maps-and-rejections-test
   (testing "plain wire maps are normalized directly, never stringified"
     (are [input expected] (= expected (content/normalize-content input))
@@ -54,6 +65,14 @@
 
       {:type "resource_link" :uri "file:///a.txt" :name "a"}
       {:type "resource_link" :uri "file:///a.txt" :name "a"}))
+
+  (testing "invalid media and link blocks are rejected even without a builder"
+    (are [item] (thrown? clojure.lang.ExceptionInfo (content/normalize-content item))
+      {:type "image" :data "AQ=="}
+      {:type "audio" :data "AQ==" :mimeType nil}
+      {:type "audio" :data false :mimeType "audio/wav"}
+      {:type "resource_link" :uri "file:///a"}
+      {:type "resource_link" :name "a"}))
 
   (testing "unrecognized maps and raw binary values are rejected"
     (are [item] (thrown? clojure.lang.ExceptionInfo (content/normalize-content item))
@@ -84,10 +103,19 @@
     (let [closed? (atom false)
           in (proxy [ByteArrayInputStream] [(byte-array [1])]
                (close [] (reset! closed? true)))]
-      (content/close-streams! [(c/embedded-content "text")
-                               (c/embedded-content (byte-array [1]))
-                               (c/embedded-content (c/resource in nil nil))])
+      (content/close-streams! [(c/embedded-content (c/resource "text" nil "file:///a"))
+                               (c/embedded-content (c/resource (byte-array [1]) nil "file:///b"))
+                               (c/embedded-content (c/resource in nil "file:///c"))])
       (is (true? @closed?)))))
+
+(deftest invalid-media-closes-unread-stream-test
+  (let [closed? (atom false)
+        in (proxy [ByteArrayInputStream] [(byte-array [1])]
+             (close [] (reset! closed? true)))
+        result {:type "image" :data in}]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":mimeType"
+                          (content/convert-result result content/normalize-content)))
+    (is @closed?)))
 
 (deftest conversion-cleanup-isolates-throwing-close-test
   (let [original (ex-info "Conversion failed" {})
@@ -132,6 +160,14 @@
              {:error res :closed? @closed?})))))
 
 (deftest sampling-params-wire-map-test
+  (testing "a malformed message closes streams in later messages and propagates the error"
+    (let [closed? (atom false)
+          in (proxy [ByteArrayInputStream] [(byte-array [1])]
+               (close [] (reset! closed? true)))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Content map"
+                            (content/sampling-params
+                             {:messages ["ok" {:type "bad"} {:role "user" :content {:type "image" :data in}}]})))
+      (is @closed?)))
   (testing "raw wire sampling maps work unchanged while still normalizing :messages"
     (is (= {:messages [{:role "user" :content {:type "text" :text "Hello"}}
                        {:role "assistant" :content {:type "text" :text "World"}}]

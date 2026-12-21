@@ -55,6 +55,10 @@
      :method nil :params nil :item-type :error}
 
     (parse/parse-error (Exception. "JSON parse failed"))
+    {:id nil :result nil :error {:code parse/PARSE_ERROR :message "Parse error"}
+     :method nil :params nil :item-type :error}
+
+    (parse/parse-error (Exception. "JSON parse failed") true)
     {:id nil :result nil :error {:code parse/PARSE_ERROR :message "Parse error" :data "JSON parse failed"}
      :method nil :params nil :item-type :error}
 
@@ -192,15 +196,20 @@
                    :cancellation-outcome (.getNow cancelled ::pending)
                    :logged (logged-exceptions)})))
         throwing (fn [& _] (throw failure))
-        failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. (CompletionException. failure))))]
+        deref-failed (fn [& _] @(CompletableFuture/failedFuture failure))
+        failed (fn [& _]
+                 (CompletableFuture/failedFuture
+                  (CompletionException. (ExecutionException. (CompletionException. failure)))))]
     (are [expose? handler message]
          (= {:response {:jsonrpc "2.0" :id "req-1" :error {:code -32603 :message message}}
              :cancellation-outcome ::pending
              :logged [[:error failure]]}
             (run (atom {:expose-error-messages? expose?}) handler))
       nil throwing "Internal server error"
+      nil deref-failed "Internal server error"
       nil failed "Internal server error"
       true throwing "Private detail"
+      true deref-failed "Private detail"
       true failed "Private detail"
       "true" failed "Internal server error")
     (testing "explicitly returned errors keep their message and data"
@@ -209,6 +218,38 @@
               :cancellation-outcome ::pending
               :logged []}
              (run (atom {}) (constantly (c/internal-error "Try again" {:retry true}))))))))
+
+(deftest synchronous-and-asynchronous-handler-errors-test
+  (let [failure (IllegalStateException. "Private detail")
+        request (parse/->request "test" {} 42)
+        throwing (fn [& _] (throw failure))
+        failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. failure)))]
+    (are [handler level message]
+         (= {:response {:jsonrpc "2.0" :id 42 :error {:code -32603 :message message}}
+             :logged [[level failure]]}
+            (log-test/with-log
+              (let [response (rpc/handle-resolved request handler {} {})]
+                {:response (if (instance? CompletableFuture response) @response response)
+                 :logged (logged-exceptions)})))
+      throwing :error "Internal server error"
+      failed :error "Internal server error"
+      (rpc/wrap-error throwing :warn {:expose-message? true}) :warn "Private detail"
+      (rpc/wrap-error failed :warn {:expose-message? true}) :warn "Private detail")))
+
+(deftest handler-errors-bypass-recovery-test
+  (let [failure (AssertionError. "Handler invariant")
+        request (parse/->request "test" {} 42)
+        failed (CompletableFuture/failedFuture failure)]
+    (doseq [wrap [identity #(rpc/wrap-error % :error)]]
+      (are [handler] (identical? failure
+                                 (try
+                                   (let [response (rpc/handle-resolved request (wrap handler) {} {})]
+                                     (if (instance? CompletableFuture response) @response response))
+                                   (catch ExecutionException e (ex-cause e))
+                                   (catch AssertionError e e)))
+        (fn [& _] (throw failure))
+        (fn [& _] @failed)
+        (fn [& _] failed)))))
 
 (deftest failed-notification-and-cancelled-request-test
   (let [failure (ex-info "Handler failed" {})
@@ -221,25 +262,26 @@
           (is (= {:response nil :logged [[:error failure]]}
                  {:response response :logged (logged-exceptions)})))))
     (testing "a request that fails after cancellation logs at :debug and suppresses response"
-      (log-test/with-log
-        (let [pending (CompletableFuture.)
-              cancelled (CompletableFuture.)
-              reply (rpc/handle-parsed (parse/->request "test" {} 1)
-                                       {"test" [(constantly pending) :request]}
-                                       context {::mcp/cancelled-future cancelled})]
-          (.complete cancelled "gone")
-          (.completeExceptionally pending (CompletionException. failure))
-          (is (= {:response nil :logged [[:debug failure]]}
-                 {:response @reply :logged (logged-exceptions)}))))
-      (log-test/with-log
-        (let [cancelled (CompletableFuture.)
-              reply (rpc/handle-parsed (parse/->request "test" {} 2)
-                                       {"test" [(fn [& _]
-                                                  (.complete cancelled "gone")
-                                                  (throw failure)) :request]}
-                                       context {::mcp/cancelled-future cancelled})]
-          (is (= {:response nil :logged [[:debug failure]]}
-                 {:response reply :logged (logged-exceptions)})))))))
+      (doseq [wrap [identity #(rpc/wrap-error % :warn)]]
+        (log-test/with-log
+          (let [pending (CompletableFuture.)
+                cancelled (CompletableFuture.)
+                reply (rpc/handle-parsed (parse/->request "test" {} 1)
+                                         {"test" [(wrap (constantly pending)) :request]}
+                                         context {::mcp/cancelled-future cancelled})]
+            (.complete cancelled "gone")
+            (.completeExceptionally pending (CompletionException. failure))
+            (is (= {:response nil :logged [[:debug failure]]}
+                   {:response @reply :logged (logged-exceptions)}))))
+        (log-test/with-log
+          (let [cancelled (CompletableFuture.)
+                reply (rpc/handle-parsed (parse/->request "test" {} 2)
+                                         {"test" [(wrap (fn [& _]
+                                                          (.complete cancelled "gone")
+                                                          (throw failure))) :request]}
+                                         context {::mcp/cancelled-future cancelled})]
+            (is (= {:response nil :logged [[:debug failure]]}
+                   {:response reply :logged (logged-exceptions)}))))))))
 
 (deftest wrap-executor-cancellation-test
   (testing "cancelled while queued never invokes handler"
@@ -303,17 +345,15 @@
                {:sync sync-resp :async @async-resp}))))))
 
 (deftest legacy-immediate-response-test
-  (let [session (atom {:serde test-serde})
-        sent-id (atom nil)]
+  (let [session (atom {:serde test-serde})]
     (swap! session assoc ::mcp/send-to-client
            (fn [text]
              (let [id (:id (ser/deserialize test-serde text))]
-               (reset! sent-id id)
                (l.rpc/handle-client-response session nil {:id id :result {:immediate true}}))))
-    (let [result (l.rpc/send-request session "test" {} identity 30)]
+    (let [result (l.rpc/send-request session "test" {} 30)]
       (is (= {:result {:immediate true} :pending? false}
              {:result (deref result 1000 ::timeout)
-              :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session @sent-id))})))))
+              :pending? (l.rpc/has-pending-requests? session)})))))
 
 (deftest legacy-send-failure-cleanup-test
   (doseq [failure-point [:serialize :send]]
@@ -323,33 +363,31 @@
                     (if (= :serialize failure-point) (throw error) (ser/serialize test-serde value)))
                   (deserialize [_ text]
                     (ser/deserialize test-serde text)))
-          session (atom {:serde serde ::mcp/send-to-client (fn [_] (throw error))})
-          pending-before (set (.keySet l.rpc/client-req-pending))]
-      (is (= {:error error :pending pending-before}
-             {:error (try (l.rpc/send-request session "test" {} identity 30)
+          session (atom {:serde serde ::mcp/send-to-client (fn [_] (throw error))})]
+      (is (= {:error error :pending? false}
+             {:error (try (l.rpc/send-request session "test" {} 30)
                           (catch Exception e e))
-              :pending (set (.keySet l.rpc/client-req-pending))})))))
+              :pending? (l.rpc/has-pending-requests? session)})))))
 
 (deftest legacy-error-data-test
   (doseq [data ["detail" 42 [1 2] {:detail true} nil]]
-    (let [session (atom {})
-          id 987654
-          key (l.rpc/client-req-key session id)
-          result (CompletableFuture.)]
-      (.put l.rpc/client-req-pending key result)
-      (l.rpc/handle-client-response session nil {:id id :error {:code -1 :message "oops" :data data}})
+    (let [sent-id (atom nil)
+          session (atom {:serde test-serde
+                         ::mcp/send-to-client #(reset! sent-id (:id (ser/deserialize test-serde %)))})
+          result (l.rpc/send-request session "test" {} 30)]
+      (l.rpc/handle-client-response session nil {:id @sent-id :error {:code -1 :message "oops" :data data}})
       (is (= {:message "oops" :data {:code -1 :type :jsonrpc-client-error :data data} :pending? false}
              (merge (try (.get result 1 java.util.concurrent.TimeUnit/SECONDS)
                          (catch ExecutionException e
                            {:message (ex-message (.getCause e)) :data (ex-data (.getCause e))}))
-                    {:pending? (.containsKey l.rpc/client-req-pending key)}))))))
+                    {:pending? (l.rpc/has-pending-requests? session)}))))))
 
 (deftest malformed-legacy-error-completes-the-pending-request-test
   (doseq [payload [nil false "oops" 42 [] {:code -1 :message 42} {:code -1}]]
     (let [sent (atom nil)
           session (atom {:serde test-serde
                          ::mcp/send-to-client #(reset! sent (ser/deserialize test-serde %))})
-          result (l.rpc/send-request session "roots/list" nil nil 30)
+          result (l.rpc/send-request session "roots/list" nil 30)
           id (:id @sent)
           parsed (rpc/parse-string (ser/serialize test-serde {:jsonrpc "2.0" :id id :error payload}) test-serde)]
       (try
@@ -365,18 +403,28 @@
 (deftest client-request-management-test
   (testing "a caller completing its own future releases the pending request without more traffic"
     (let [session (atom {:serde test-serde ::mcp/send-to-client identity})
-          fut (l.rpc/send-request session "test" {} nil 30)]
+          fut (l.rpc/send-request session "test" {} 30)]
       (.complete fut :fallback)
       (is (= [:fallback false] [@fut (l.rpc/has-pending-requests? session)]))))
 
-  (testing "client-req-key uses session id when present, atom identity otherwise"
-    (let [http-session (atom {::mcp/id "abc"})
-          stream-session (atom {})]
-      (is (= {:http [42 "abc"] :stream [42 stream-session] :distinct? true}
-             {:http (l.rpc/client-req-key http-session 42)
-              :stream (l.rpc/client-req-key stream-session 42)
-              :distinct? (not= (l.rpc/client-req-key (atom {}) 42)
-                               (l.rpc/client-req-key (atom {}) 42))})))))
+  (testing "pending requests are scoped per session atom even when ::mcp/id matches"
+    (let [sent-a (atom nil)
+          sent-b (atom nil)
+          session-a (atom {::mcp/id "same-id" :serde test-serde
+                           ::mcp/send-to-client #(reset! sent-a (:id (ser/deserialize test-serde %)))})
+          session-b (atom {::mcp/id "same-id" :serde test-serde
+                           ::mcp/send-to-client #(reset! sent-b (:id (ser/deserialize test-serde %)))})
+          fut-a (l.rpc/send-request session-a "roots/list" nil nil)
+          fut-b (l.rpc/send-request session-b "roots/list" nil nil)]
+      (try
+        (l.rpc/fail-session-requests! session-a "Replaced")
+        (is (= {:a-failed? true :b-done? false :a-pending? false :b-pending? true}
+               {:a-failed? (.isCompletedExceptionally fut-a)
+                :b-done? (.isDone fut-b)
+                :a-pending? (l.rpc/has-pending-requests? session-a)
+                :b-pending? (l.rpc/has-pending-requests? session-b)}))
+        (finally
+          (.cancel fut-b false))))))
 
 (deftest middleware-test
   (let [base (fn [& _] "original")
@@ -415,7 +463,7 @@
       legacy :unknown)))
 
 (deftest error-middleware-test
-  (let [failure (ex-info "Private detail" {})
+  (let [failure (ex-info "Private detail" {:private true})
         run (fn [handler context opts]
               (log-test/with-log
                 (let [wrapped (apply rpc/wrap-error handler :error opts)
@@ -423,6 +471,7 @@
                       async? (instance? CompletableFuture response)]
                   {:response (if async? @response response) :async? async? :logged (logged-exceptions)})))
         throwing (fn [& _] (throw failure))
+        deref-failed (fn [& _] @(CompletableFuture/failedFuture failure))
         failed (fn [& _] (CompletableFuture/failedFuture (CompletionException. failure)))
         dev {:expose-error-messages? true}
         generic "Internal server error"]
@@ -433,10 +482,12 @@
       failed {} [] true generic
       failed (atom dev) [] true "Private detail"
       throwing {} [{:expose-message? true}] false "Private detail"
+      deref-failed {} [{:expose-message? true}] false "Private detail"
       failed dev [{:expose-message? false}] true generic
       throwing dev [{:expose-message? nil}] false generic)
     (testing "the opt-in still returns a generic string for missing or empty exception messages"
-      (doseq [cause [(NullPointerException.) (Exception. "") (CompletionException. nil nil)]]
+      (doseq [cause [(NullPointerException.) (Exception. "")
+                     (CompletionException. nil nil) (ExecutionException. nil nil)]]
         (is (= {:response (c/internal-error generic) :async? false :logged [[:error cause]]}
                (run (fn [& _] (throw cause)) dev [])))))))
 
@@ -452,33 +503,33 @@
         nil)))
 
   (testing "Unknown-id response does not disturb other pending entries on the same session"
-    (.clear l.rpc/client-req-pending)
-    (let [session (atom {::mcp/id "session-A"})
-          fut (CompletableFuture.)
-          live-key (l.rpc/client-req-key session 1)]
-      (.put l.rpc/client-req-pending live-key fut)
+    (let [sent-id (atom nil)
+          session (atom {::mcp/id "session-A" :serde test-serde
+                         ::mcp/send-to-client #(reset! sent-id (:id (ser/deserialize test-serde %)))})
+          fut (l.rpc/send-request session "test" {} nil)]
       (try
         (is (= {:ret nil :done? false :still-pending? true}
-               {:ret (l.rpc/handle-client-response session nil {:result {:success true} :id 99})
+               {:ret (l.rpc/handle-client-response session nil {:result {:success true} :id (inc @sent-id)})
                 :done? (.isDone fut)
-                :still-pending? (some? (.get l.rpc/client-req-pending live-key))}))
-        (finally (.remove l.rpc/client-req-pending live-key)))))
+                :still-pending? (l.rpc/has-pending-requests? session)}))
+        (finally (.cancel fut false)))))
 
   (testing "Response completes only on the originating session"
-    (let [session-a (atom {::mcp/id "session-A"})
-          session-b (atom {::mcp/id "session-B"})
-          fut (CompletableFuture.)
-          key-a (l.rpc/client-req-key session-a 7777)]
-      (.put l.rpc/client-req-pending key-a fut)
-      (let [hijack-ret (l.rpc/handle-client-response session-b nil {:result {:hijacked true} :id 7777})
-            after-hijack {:ret hijack-ret :done? (.isDone fut) :pending? (some? (.get l.rpc/client-req-pending key-a))}
-            _ (l.rpc/handle-client-response session-a nil {:result {:legit true} :id 7777N})]
-        (is (= {:after-hijack {:ret nil :done? false :pending? true}
-                :done? true :value {:legit true} :pending? false}
-               {:after-hijack after-hijack
-                :done? (.isDone fut)
-                :value (.getNow fut ::pending)
-                :pending? (some? (.get l.rpc/client-req-pending key-a))}))))))
+    (let [sent-id (atom nil)
+          session-a (atom {::mcp/id "session-A" :serde test-serde
+                           ::mcp/send-to-client #(reset! sent-id (:id (ser/deserialize test-serde %)))})
+          session-b (atom {::mcp/id "session-B" :serde test-serde ::mcp/send-to-client identity})
+          fut (l.rpc/send-request session-a "test" {} nil)
+          id @sent-id
+          hijack-ret (l.rpc/handle-client-response session-b nil {:result {:hijacked true} :id id})
+          after-hijack {:ret hijack-ret :done? (.isDone fut) :pending? (l.rpc/has-pending-requests? session-a)}
+          _ (l.rpc/handle-client-response session-a nil {:result {:legit true} :id (bigint id)})]
+      (is (= {:after-hijack {:ret nil :done? false :pending? true}
+              :done? true :value {:legit true} :pending? false}
+             {:after-hijack after-hijack
+              :done? (.isDone fut)
+              :value (.getNow fut ::pending)
+              :pending? (l.rpc/has-pending-requests? session-a)})))))
 
 (deftest base-session-test
   (let [server-info {:name "test" :version "1.0"}
@@ -496,7 +547,7 @@
                        :serde test-serde})]
     (rpc/send-notification session "test/notification" {:data "test"})
     (let [notif-sent (first (reset-vals! sent []))
-          fut (l.rpc/send-request session "test/request" {:param "value"} identity 30)]
+          fut (l.rpc/send-request session "test/request" {:param "value"} 30)]
       (is (match? {:without-transport nil
                    :notif [{:jsonrpc "2.0" :method "test/notification" :params {:data "test"}}]
                    :future? true
@@ -622,43 +673,44 @@
 
 (deftest legacy-send-request-cancel-semantics-test
   (let [start-req! (fn []
-                     (let [sent-id (atom nil)
-                           cancelled-ids (atom [])
+                     (let [sent (atom [])
                            session (atom {:serde test-serde
-                                          ::mcp/send-to-client #(reset! sent-id (:id (ser/deserialize test-serde %)))})
-                           fut (l.rpc/send-request session "test/op" {} #(swap! cancelled-ids conj %) 30)]
-                       {:session session :sent-id sent-id :cancelled-ids cancelled-ids :fut fut}))]
-    (testing "cancel transitions once, removes pending entry, and invokes cancel-handler at most once"
-      (let [{:keys [session sent-id cancelled-ids fut]} (start-req!)]
-        (is (= {:first true :second false :cancelled? true :calls [@sent-id] :pending? false}
+                                          ::mcp/send-to-client #(swap! sent conj (ser/deserialize test-serde %))})
+                           fut (l.rpc/send-request session "test/op" {} 30)]
+                       {:session session :id (:id (first @sent)) :sent sent :fut fut}))]
+    (testing "cancel transitions once, removes the pending entry, and notifies the client once"
+      (let [{:keys [session id sent fut]} (start-req!)]
+        (is (= {:first true :second false :cancelled? true :pending? false
+                :notifications [{:jsonrpc "2.0" :method "notifications/cancelled"
+                                 :params {:requestId id}}]}
                {:first (.cancel fut true)
                 :second (.cancel fut true)
                 :cancelled? (.isCancelled fut)
-                :calls @cancelled-ids
-                :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session @sent-id))}))))
+                :notifications (subvec @sent 1)
+                :pending? (l.rpc/has-pending-requests? session)}))))
 
-    (testing "cancel(false) removes pending entry without calling cancel-handler"
-      (let [{:keys [session sent-id cancelled-ids fut]} (start-req!)]
-        (is (= {:res true :cancelled? true :calls [] :pending? false}
+    (testing "cancel(false) removes the pending entry without notifying the client"
+      (let [{:keys [session sent fut]} (start-req!)]
+        (is (= {:res true :cancelled? true :notifications [] :pending? false}
                {:res (.cancel fut false)
                 :cancelled? (.isCancelled fut)
-                :calls @cancelled-ids
-                :pending? (.containsKey l.rpc/client-req-pending (l.rpc/client-req-key session @sent-id))}))))
+                :notifications (subvec @sent 1)
+                :pending? (l.rpc/has-pending-requests? session)}))))
 
     (testing "cancelling an already-completed future is a no-op"
-      (let [{:keys [session sent-id cancelled-ids fut]} (start-req!)]
-        (l.rpc/handle-client-response session nil {:id @sent-id :result {:done true}})
-        (is (= {:res false :cancelled? false :calls [] :value {:done true}}
+      (let [{:keys [session id sent fut]} (start-req!)]
+        (l.rpc/handle-client-response session nil {:id id :result {:done true}})
+        (is (= {:res false :cancelled? false :notifications [] :value {:done true}}
                {:res (.cancel fut true)
                 :cancelled? (.isCancelled fut)
-                :calls @cancelled-ids
+                :notifications (subvec @sent 1)
                 :value (.getNow fut ::missing)}))))))
 
 (deftest fail-session-requests-isolation-test
   (let [session-a (atom {::mcp/id "sess-fail-a" :serde test-serde ::mcp/send-to-client (fn [_])})
         session-b (atom {::mcp/id "sess-fail-b" :serde test-serde ::mcp/send-to-client (fn [_])})
-        fut-a (l.rpc/send-request session-a "roots/list" nil nil 30)
-        fut-b (l.rpc/send-request session-b "roots/list" nil nil nil)]
+        fut-a (l.rpc/send-request session-a "roots/list" nil 30)
+        fut-b (l.rpc/send-request session-b "roots/list" nil nil)]
     (try
       (l.rpc/fail-session-requests! session-a "Session deleted")
       (is (= {:a-error {:message "Session deleted" :type :session-closed}
