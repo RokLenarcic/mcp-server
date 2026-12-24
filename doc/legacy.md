@@ -92,6 +92,7 @@ progress map). Omit `:timeout` to use the method's default:
 | `elicitation` | 900 s | Submitted form, decline, or cancellation |
 | `elicitation-url` | 300 s | Decision to open the URL; browser interaction can finish later |
 
+Use `:timeout` rather than calling `.orTimeout` on the returned future.
 The timeout applies to the whole request, even if the client reports progress.
 On expiry the future fails with `TimeoutException`, the server sends
 `notifications/cancelled` and ignores late replies.

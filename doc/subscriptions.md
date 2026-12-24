@@ -59,9 +59,9 @@ modern subscription streams gracefully.
 ### Revoking Active Subscriptions
 
 Use `server/close-subscriptions` to end matching modern streams, for example
-when a user's access is revoked. It drops queued notifications by default.
-Pass `{:drop-pending? false}` as the third argument to drain queued
-notifications before closing.
+when a user's access is revoked. Closing a stream drops pending notifications.
+Pass `{:error json-rpc-error}` as the third argument to end the stream with
+an error instead of the normal completion result.
 
 Use `server/unsubscribe-resource` to remove a single URI while leaving the
 stream and other subscriptions open. Once it returns, new publications for

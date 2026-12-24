@@ -401,12 +401,6 @@
         (finally (l.rpc/fail-session-requests! session "Test finished"))))))
 
 (deftest client-request-management-test
-  (testing "a caller completing its own future releases the pending request without more traffic"
-    (let [session (atom {:serde test-serde ::mcp/send-to-client identity})
-          fut (l.rpc/send-request session "test" {} 30)]
-      (.complete fut :fallback)
-      (is (= [:fallback false] [@fut (l.rpc/has-pending-requests? session)]))))
-
   (testing "pending requests are scoped per session atom even when ::mcp/id matches"
     (let [sent-a (atom nil)
           sent-b (atom nil)

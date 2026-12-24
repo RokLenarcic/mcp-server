@@ -534,12 +534,10 @@
   "Gracefully ends modern subscriptions/listen streams for which
    `(pred listener)` returns a truthy value (e.g. on user/token revocation).
    `listener` is a map with `:request`, `:subscription-id`, and `:accepted`.
-   Drops pending queued notifications by default. Pass `:drop-pending? false`
-   to drain them first, or `:error` to finish with a JSONRPCError."
+   Drops pending notifications. Pass `:error` to finish with a JSONRPCError."
   ([server pred] (close-subscriptions server pred nil))
   ([server pred opts]
-   (util/check-unknown-keys! opts #{:drop-pending? :error} "close-subscriptions" true)
-   (util/check-boolean! :drop-pending? (get opts :drop-pending? true))
+   (util/check-unknown-keys! opts #{:error} "close-subscriptions" true)
    (some-> (:subscriptions server) (h.subscriptions/close-where pred opts))))
 
 (defn unsubscribe-resource

@@ -13,8 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc wire-id-key]])
   (:import (java.util Map$Entry)
            (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)
-           (java.util.concurrent.atomic AtomicBoolean AtomicLong)
-           (java.util.function BiConsumer)))
+           (java.util.concurrent.atomic AtomicBoolean AtomicLong)))
 
 (def ^:private ^AtomicLong client-req-cnt
   "Atomic counter for generating unique request IDs."
@@ -145,16 +144,10 @@
                                           (.complete app out)
                                           (.completeExceptionally app out)))
                             :error (.completeExceptionally app a)
-                            :cancel (.completeExceptionally app b)
-                            :external nil)))
+                            :cancel (.completeExceptionally app b))))
                       true)
                     false))]
     (vreset! finish-ref finish!)
-    ;; Best-effort cleanup if a caller manually completes the consumer-facing future.
-    (.whenComplete app
-                   (reify BiConsumer
-                     (accept [_ _ _]
-                       (finish! :external nil nil))))
     [finish! app]))
 
 (defn- dispatch-pending-request!

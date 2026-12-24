@@ -11,8 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [get-key]])
   (:import (java.util UUID)
            (java.util.concurrent CancellationException CompletableFuture)
-           (java.util.concurrent.atomic AtomicBoolean)
-           (java.util.function BiConsumer)))
+           (java.util.concurrent.atomic AtomicBoolean)))
 
 (defn notify-progress
   [rpc-session sender progress-token msg]
@@ -164,26 +163,18 @@
                 false))))
         finish! (fn self [kind a b]
                   (if (.compareAndSet claimed? false true)
-                    (let [leave! (fn [interrupt?]
-                                   (when (realized? request)
-                                     (stop-waiting! @request waiters self interrupt?)))]
+                    (do
                       (case kind
                         :roots (if b
                                  (.completeExceptionally caller b)
                                  (.complete caller a))
                         :leave (try
-                                 (leave! a)
+                                 (stop-waiting! @request waiters self a)
                                  (finally
-                                   (.completeExceptionally caller b)))
-                        :external (leave! false))
+                                   (.completeExceptionally caller b))))
                       true)
                     false))]
     (vreset! finish-ref finish!)
-    ;; Best-effort cleanup if a caller manually completes the consumer-facing future.
-    (.whenComplete caller
-                   (reify BiConsumer
-                     (accept [_ _ _]
-                       (finish! :external nil nil))))
     [finish! caller]))
 
 (defn- cached-list-roots [rpc-session sender {:keys [timeout progress-callback]}]

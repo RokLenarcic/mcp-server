@@ -65,27 +65,17 @@
                         :params (assoc-in (or params {}) [:_meta era/meta-subscription-id] subscription-id)}))
 
 (defn- clear-listener-closed!
-  [{:keys [^LinkedHashMap pending state ticket-outstanding?] :as listener}]
+  [{:keys [^LinkedHashMap pending state] :as listener}]
   (with-listener-lock listener
     (vreset! state :closed)
-    (vreset! ticket-outstanding? false)
     (.clear pending)))
 
-(defn- complete-done-after!
-  "Completes `done` with `result`, waiting for `mailbox-fut` first when the
-   listener owns its mailbox."
-  [{:keys [^CompletableFuture done own-mailbox?]} mailbox-fut-fn result]
-  (if own-mailbox?
-    (.thenAccept ^CompletableFuture (mailbox-fut-fn)
-                 (fn [failure]
-                   (when-not failure
-                     (.complete done result))))
-    (.complete done result)))
-
 (defn- fail-listener!
-  [r {:keys [id ^CompletableFuture done] :as listener} result]
+  [r {:keys [id ^CompletableFuture done mailbox own-mailbox?] :as listener} result]
   (clear-listener-closed! listener)
   (reg/remove-listener! r id)
+  ;; Completing done can synchronously run blocking response callbacks.
+  (when own-mailbox? (mailbox/abort! mailbox))
   (.complete done result)
   nil)
 
@@ -95,13 +85,6 @@
    (when err
      (log/debug err "Failed to deliver subscription notification"))
    (fail-listener! r listener (c/internal-error "Failed to deliver subscription notification"))))
-
-(defn- abort-listener!
-  [r {:keys [mailbox own-mailbox?] :as listener}]
-  (fail-listener! r listener nil)
-  (when own-mailbox?
-    (mailbox/abort! mailbox nil))
-  nil)
 
 (declare offer-ticket!)
 
@@ -141,25 +124,14 @@
     (render-pulled-payload listener items)))
 
 (defn- on-write-complete!
-  "Invoked by the mailbox strictly after a pulled step completes (either after
-   its payload finishes writing, or immediately when pull returned nil).
-   Decides whether to reschedule remaining pending items, complete a draining
-   listener, or go idle."
-  [r {:keys [mailbox ^LinkedHashMap pending ticket-outstanding? state drain-result] :as listener}]
-  (let [action
-        (with-listener-lock listener
-          ;; Closing clears pending under this lock. Keep the ticket claimed
-          ;; across writes until the last pending event has been sent.
-          (if (.isEmpty pending)
-            (do (vreset! ticket-outstanding? false)
-                (when (= :draining @state)
-                  (vreset! state :closed)
-                  :complete))
-            :schedule))]
-    (case action
-      :schedule (offer-ticket! r listener)
-      :complete (complete-done-after! listener #(mailbox/close! mailbox) @drain-result)
-      nil)))
+  "Keep the ticket claimed across writes until no pending events remain."
+  [r {:keys [^LinkedHashMap pending state] :as listener}]
+  (let [reschedule? (with-listener-lock listener
+                      (when (= :scheduled @state)
+                        (if (.isEmpty pending)
+                          (do (vreset! state :idle) false)
+                          true)))]
+    (when reschedule? (offer-ticket! r listener))))
 
 (defn- offer-ticket!
   [r {:keys [mailbox own-mailbox? pull-ticket] :as listener}]
@@ -178,55 +150,32 @@
       :error)))
 
 (defn- enqueue-event!
-  [r {:keys [^LinkedHashMap pending ticket-outstanding? state] :as listener}
+  [r {:keys [^LinkedHashMap pending state] :as listener}
    subscription-key item]
   (let [schedule? (with-listener-lock listener
-                    (when (= :open @state)
+                    (when-not (= :closed @state)
                       (.put pending subscription-key item)
-                      (when-not @ticket-outstanding?
-                        (vreset! ticket-outstanding? true))))]
+                      (when (= :idle @state)
+                        (vreset! state :scheduled))))]
     (when schedule?
       (offer-ticket! r listener))))
 
-(defn- mark-draining-locked!
-  [{:keys [^LinkedHashMap pending ticket-outstanding? state drain-result] :as listener} result]
-  (with-listener-lock listener
-    (cond
-      (= :closed @state) nil
-
-      (and (not @ticket-outstanding?) (.isEmpty pending))
-      (do (vreset! state :closed) :complete)
-
-      :else
-      (do (vreset! state :draining)
-          (vreset! drain-result result)
-          (when-not @ticket-outstanding?
-            (vreset! ticket-outstanding? true)
-            :schedule)))))
-
-(defn- close-draining! [r {:keys [mailbox] :as listener} result]
-  (case (mark-draining-locked! listener result)
-    :complete (complete-done-after! listener #(mailbox/close! mailbox) result)
-    :schedule (offer-ticket! r listener)
-    nil))
-
 (defn- finish-close-listener!
-  [r {:keys [subscription-id mailbox] :as listener}
-   {:keys [error drop-pending?] :or {drop-pending? true}}]
+  [{:keys [subscription-id mailbox own-mailbox? ^CompletableFuture done] :as listener} error]
+  (clear-listener-closed! listener)
   (let [result (or error {:_meta {era/meta-subscription-id subscription-id}})]
-    (if drop-pending?
-      (do (clear-listener-closed! listener)
-          (complete-done-after! listener #(mailbox/abort! mailbox) result))
-      (close-draining! r listener result))))
+    (if own-mailbox?
+      ;; Wait for an active write. The mailbox failure watcher handles errors.
+      (.thenAccept ^CompletableFuture (mailbox/abort! mailbox)
+                   (fn [failure] (when-not failure (.complete done result))))
+      (.complete done result))))
 
 (defn close-listener!
-  "Gracefully ends a single subscription listener. Drops pending queued
-   notifications by default (:drop-pending? true) so revoked or closing clients
-   do not receive stale events."
+  "End a listener, discarding notifications that have not been pulled for writing."
   ([r listener] (close-listener! r listener nil))
-  ([r {:keys [id] :as listener} opts]
+  ([r {:keys [id] :as listener} {:keys [error]}]
    (when (reg/remove-listener! r id)
-     (finish-close-listener! r listener opts))
+     (finish-close-listener! listener error))
    nil))
 
 (defn- invoke-eligibility [can-receive? listener event]
@@ -260,7 +209,7 @@
       :allow (enqueue-event! r listener subscription-key item)
       :skip nil
       :unsubscribe (reg/remove-subscription! r (:id listener) subscription-key)
-      :close (close-listener! r listener {:drop-pending? true}))))
+      :close (close-listener! r listener))))
 
 (defn- deliver-to-listeners!
   [r matched delivery {:keys [can-receive-event? fanout-executor]}]
@@ -308,12 +257,12 @@
   (when r
     (run! (fn [listener]
             (when (identical? connection (:stream-connection listener))
-              (close-listener! r listener {:drop-pending? true})))
+              (close-listener! r listener)))
           (reg/with-registry-lock r reg/listeners))))
 
 (defn close-where
   "Gracefully ends all subscriptions in `r` for which `(pred listener-view)`
-   returns a truthy value. Drops pending queued notifications by default."
+   returns a truthy value. Drops pending notifications."
   ([r pred] (close-where r pred nil))
   ([r pred opts]
    (when r
@@ -341,7 +290,7 @@
   ([r] (close-all r nil))
   ([r before-snapshot-fn]
    (when r
-     (run! #(finish-close-listener! r % {:drop-pending? true})
+     (run! #(finish-close-listener! % nil)
            (reg/drain-all-locked! r before-snapshot-fn)))))
 
 (defn- accepted-filter
@@ -407,13 +356,10 @@
               {:status :ok :listener listener}))))))
 
 (defn- schedule-initial-ack!
-  [r {:keys [^LinkedHashMap pending ticket-outstanding? state] :as listener}]
+  [r {:keys [^LinkedHashMap pending state] :as listener}]
   (let [schedule? (with-listener-lock listener
-                    (when (and (not= :closed @state)
-                               (not @ticket-outstanding?)
-                               (not (.isEmpty pending)))
-                      (vreset! ticket-outstanding? true)
-                      true))]
+                    (when (and (= :idle @state) (not (.isEmpty pending)))
+                      (vreset! state :scheduled)))]
     (when schedule?
       (offer-ticket! r listener))))
 
@@ -435,29 +381,25 @@
      :own-mailbox? (nil? shared-mb)
      :lock (ReentrantLock.)
      :pending pending
-     :ticket-outstanding? (volatile! false)
-     :state (volatile! :open)
-     :drain-result (volatile! nil)}))
+     :state (volatile! :idle)}))
 
 (defn- open-listener
   [r req-meta {:keys [limit] :as opts}]
   (let [cancelled (rpc/cancelled-future req-meta)
         shared-mb (::mcp/outbound-mailbox req-meta)
-        {:keys [id ^CompletableFuture done] :as listener}
-        (make-listener req-meta shared-mb opts)]
-    (.whenComplete done (fn [_ _] (reg/remove-listener! r id)))
-    (let [{:keys [status error] :as reg-res}
-          (register-listener r {:req-meta req-meta
-                                :key id :listener listener :limit limit
-                                :shared-mb shared-mb :cancelled cancelled})]
-      (case status
-        :cancelled (CompletableFuture/completedFuture nil)
-        :error error
-        :ok (let [listener (:listener reg-res)]
-              (when cancelled
-                (.thenAccept ^CompletableFuture cancelled (fn [_] (abort-listener! r listener))))
-              (schedule-initial-ack! r listener)
-              done)))))
+        initial (make-listener req-meta shared-mb opts)
+        {:keys [status error listener]}
+        (register-listener r {:req-meta req-meta
+                              :key (:id initial) :listener initial :limit limit
+                              :shared-mb shared-mb :cancelled cancelled})]
+    (case status
+      :cancelled (CompletableFuture/completedFuture nil)
+      :error error
+      :ok (do
+            (when cancelled
+              (.thenAccept ^CompletableFuture cancelled (fn [_] (fail-listener! r listener nil))))
+            (schedule-initial-ack! r listener)
+            (:done listener)))))
 
 (defn- validate-subscription-uris [uris max-uris]
   (cond

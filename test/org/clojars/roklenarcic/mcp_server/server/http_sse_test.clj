@@ -725,7 +725,7 @@
             :legacy-saw-body? @legacy-saw-body?
             :register-saw-body? @register-saw-body?}))))
 
-(deftest modern-sse-subscription-drain-completes-after-final-notification-test
+(deftest modern-sse-subscription-close-drops-pending-and-finishes-active-write-test
   (doseq [pending? [false true]]
     (testing (if pending? "ack in flight with a queued notification" "only the ack in flight")
       (with-executor [executor 1]
@@ -744,14 +744,12 @@
             (attach-sse! handler (sub-listen-req 77 {:toolsListChanged true}) os)
             (is (.await ack-started 2 TimeUnit/SECONDS))
             (when pending? (server/notify-list-changed srv :tools))
-            (server/close-subscriptions srv (constantly true) {:drop-pending? false})
+            (server/close-subscriptions srv (constantly true))
             (is (not (realized? closed)))
             (finally (.countDown release-ack)))
           (is (= true (deref closed 2000 ::timeout)))
           (let [events (sse-events os)]
-            (is (= {:event-kinds (if pending?
-                                   ["notifications/subscriptions/acknowledged" "notifications/tools/list_changed" :response]
-                                   ["notifications/subscriptions/acknowledged" :response])
+            (is (= {:event-kinds ["notifications/subscriptions/acknowledged" :response]
                     :final-id 77 :result-type "complete"}
                    {:event-kinds (mapv #(or (:method %) :response) events)
                     :final-id (:id (last events))

@@ -14,6 +14,12 @@ The simplest and safest way to make specific slow handlers asynchronous is to re
 - **Promesa**: A Clojure library for promises and futures
 - **core.async**: Clojure's asynchronous programming library with CompletableFuture integration
 
+The producer owns completion. You can complete futures you create in a handler.
+For futures returned by the library, observe or compose the result and use
+`.cancel` only where documented. Methods such as `.complete`, `.completeExceptionally`,
+`.orTimeout` and `.completeOnTimeout` mutate the original future. For a timeout
+on a legacy client request, use the [request's `:timeout` option](legacy.md#legacy-server-to-client-rpc).
+
 ## Cancellation over stdio
 
 By default, the same thread reads stdin and runs your handlers. While a tool

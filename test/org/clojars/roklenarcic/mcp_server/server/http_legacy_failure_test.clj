@@ -379,9 +379,9 @@
                   :body (when (map? resp) (ser/deserialize serde (:body resp)))})))
         (deref run 2000 ::timeout)))))
 
-(deftest post-sse-client-timeout-test
+(deftest post-sse-client-request-cleanup-test
   (doseq [cached? [false true]
-          mode [:timeout :cancel-true :cancel-false :external-error]]
+          mode [:timeout :cancel-true :cancel-false :client-error]]
     (testing (str {:cached? cached? :mode mode})
       (let [sessions (legacy/memory-sessions-store)
             roots-fut (atom nil)
@@ -416,7 +416,9 @@
           :timeout ((second @expire) (TimeoutException.))
           :cancel-true (.cancel ^CompletableFuture @roots-fut true)
           :cancel-false (.cancel ^CompletableFuture @roots-fut false)
-          :external-error (.completeExceptionally ^CompletableFuture @roots-fut (TimeoutException.)))
+          :client-error (let [req (first (test-in/parse-sse-body (str post-os) {:key-fn keyword}))]
+                          (l.rpc/handle-client-response session nil
+                                                        {:id (:id req) :error {:code -32603 :message "Cannot list roots"}})))
         (let [[req & replies] (test-in/parse-sse-body (str post-os) {:key-fn keyword})
               expected-replies (if (#{:timeout :cancel-true} mode)
                                  [{:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId (:id req)}}

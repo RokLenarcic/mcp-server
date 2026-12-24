@@ -147,7 +147,7 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
   bytes, and checks the UTF-8 size of `String` bodies.
   `resource-limits-test/http-body-limit-test` covers these body representations
   with non-ASCII input.
-- Legacy server-to-client request futures (`legacy/sampling`, `elicitation`, `elicitation-url`, `list-roots`) claim completion once via an `AtomicBoolean`-guarded callback paired with a consumer-facing `CompletableFuture` proxy (overriding only `cancel`). Protocol replies, `:timeout`, session teardown, and `.cancel` run cleanup and any `notifications/cancelled` send on the claiming thread before completing the consumer future. Manually completing the returned future (`.complete`, `.completeExceptionally`, `.orTimeout`, `.completeAsync`) is outside the consumer contract: a fallback `.whenComplete` still performs best-effort cleanup, without pre-callback ordering guarantees.
+- Legacy server-to-client request futures (`legacy/sampling`, `elicitation`, `elicitation-url`, `list-roots`) claim completion once via an `AtomicBoolean`-guarded callback paired with a consumer-facing `CompletableFuture` proxy (overriding only `cancel`). Protocol replies, `:timeout`, session teardown, and `.cancel` run cleanup and any `notifications/cancelled` send on the claiming thread before completing the consumer future. Manually completing the returned future (`.complete`, `.completeExceptionally`, `.orTimeout`, `.completeAsync`) is outside the consumer contract.
 - Handlers can return plain values or CompletableFuture instances for async operations
 - Middleware pattern is used for customizing the RPC dispatch table
 - Error handling uses JSON-RPC error objects with specific error codes
