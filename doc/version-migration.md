@@ -46,9 +46,10 @@ Changes from the previous release:
   for runtime option updates (`server/set-page-size` and
   `server/set-params-validator` are removed). `server/server-info-ext` is
   merged into `server/server-info`.
-- `server/cold-handler`, `server/warm-handler`, and global `server/warm-up!`
-  are replaced by per-server `(server/lazy-handler target & [{:keys [warm?]}])`
-  (default `:warm? true`).
+- Replace `server/cold-handler` with `(server/lazy-handler target {:warm? false})`
+  and `server/warm-handler` with `(server/lazy-handler target)`. Replace global
+  `server/warm-up!` with [`(server/warmup! srv)`](lazy-handlers.md#optional-warmup).
+  Warmup runs on the calling thread. Transports no longer start it automatically.
 - `core/invalid-request`, `core/invalid-params`, and `core/internal-error`
   now take `([message] [message data])` (matching `core/header-mismatch`,
   `core/->JSONRPCError`, and `ex-info`) instead of `([data] [data message])`.
@@ -83,17 +84,24 @@ Changes from the previous release:
   and `server/notify-resources-list-changed` are consolidated into
   `(server/notify-list-changed server kind & [opts])` (`kind` in
   `#{:tools :prompts :resources}`), supporting both protocol eras uniformly.
-- `server/add-async-to-dispatch` requires an explicit `Executor` or a
-  [scheduler options map](async.md#fair-scheduling-across-clients) (1-arity removed).
+- Replace `server/add-async-to-dispatch` with `:executor` on `server/create-server`.
+  Move the other [scheduler options](async.md#fair-scheduling-across-clients)
+  into `:scheduling`. Ordinary handlers now run concurrently by default,
+  even on stdio, with 32 in flight and 1,024 waiting. Low-level calls to
+  `streams/process` and `rpc/handle-parsed` can now return a `CompletableFuture`
+  for plain handlers. Set `:executor nil` and omit `:scheduling` for inline
+  execution. These settings are creation-only and shared by all transports
+  of one server, even when you replace `:dispatch`.
 - Remove `:inbound-executor`, `:inbound-buffer-size` and `:max-in-flight` from
-  `ws/connect` and `ws-ring/ring-handler`. WebSocket dispatches directly on the
-  caller, with no default per-connection limit of 8 or queue of 256. Configure
-  `:executor`, `:max-in-flight` and `:queue-capacity` on the dispatch to bound
-  work across connections. Queue overflow now rejects the individual request
+  `ws/connect` and `ws-ring/ring-handler`. WebSocket resolves methods on the
+  caller, with no default per-connection limit of 8 or queue of 256. Use
+  `:scheduling` on the server to tune limits across connections.
+  Queue overflow now rejects the individual request
   with JSON-RPC `429` instead of closing the socket.
 - All transport, server, and `request-state/memory-store` limit/buffer/interval
   options follow one rule: omitted = library default, `nil` =
-  disabled/unlimited, positive int = active bound (`0` throws; use
+  disabled/unlimited, positive int = active bound (`0` disables waiting for
+  scheduling queue capacities and otherwise throws; use
   `:subscriptions? false` on `server/create-server` to disable modern subscriptions).
 - `ws/connect` and `ws-ring/ring-handler` no longer accept `:subscriptions?`.
   Use `:max-subscriptions` to cap active subscriptions per WebSocket connection.
@@ -170,16 +178,22 @@ Changes from the previous release:
 
 ## Dispatch and middleware
 
+- Move `:sse-executor` from `http/ring-handler` or `legacy.server.http/create-session`
+  and `:outbound-executor` from `ws/connect` or `ws-ring/ring-handler` to a
+  single `:outbound-executor` on `server/create-server`. It controls
+  [SSE and WebSocket writes](async.md#transport-level-async-options) and
+  defaults to asynchronous execution. Pass `:outbound-executor nil` for
+  inline writes, independently of handler dispatch.
 - `:dispatch` (`mcp/dispatch`) holds a `json-rpc/Dispatch` record with separate
   `:legacy` and `:modern` tables instead of a plain map, and retains per-era
   middleware stacks so `server/assoc-method` applies them automatically. Build
   it with `server/make-dispatch`, change it with `server/assoc-method`.
 - `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
   `:modern`) to wrap only one table.
-- Replace `[rpc/wrap-executor executor]` with
-  `[rpc/wrap-async (rpc/executor-submitter executor)]` to offload every
-  handler, including control messages. Prefer `server/add-async-to-dispatch`
-  to keep initialization notifications, cancellations and client replies inline.
+- Remove `rpc/wrap-executor` or `rpc/wrap-async` and `rpc/executor-submitter`
+  from middleware. The server schedules ordinary handlers **before** dispatch
+  middleware. Initialization notifications, cancellations, client replies,
+  progress and roots changes run inline, including their middleware.
 - Dispatch handlers receive `(context req-meta params)`; `params`, results and
   `req-meta` stay wire-shaped.
 

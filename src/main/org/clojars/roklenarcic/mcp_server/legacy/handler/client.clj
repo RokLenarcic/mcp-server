@@ -10,8 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [get-key]])
   (:import (java.util UUID)
-           (java.util.concurrent CancellationException CompletableFuture)
-           (java.util.concurrent.atomic AtomicBoolean)))
+           (java.util.concurrent CompletableFuture)))
 
 (defn notify-progress
   [rpc-session sender progress-token msg]
@@ -21,11 +20,10 @@
         true)
     false))
 
-(defn- attach-progress-token [rpc-session params {:keys [progress-callback progress-waiters]}]
-  (if (or progress-callback progress-waiters)
+(defn- attach-progress-token [rpc-session params progress-callback]
+  (if progress-callback
     (let [token (str (UUID/randomUUID))]
-      (swap! rpc-session assoc-in [::mcp/client-progress token]
-             (or progress-waiters (bound-fn* progress-callback)))
+      (swap! rpc-session assoc-in [::mcp/client-progress token] (bound-fn* progress-callback))
       [(assoc-in params [:_meta :progressToken] token)
        #(swap! rpc-session update ::mcp/client-progress dissoc token)])
     [params nil]))
@@ -48,8 +46,8 @@
    - opts: resolved :timeout in seconds and optional :progress-callback, :transform
 
    Returns a CompletableFuture that will complete with the client's response."
-  [rpc-session sender method params {:keys [timeout transform] :as opts}]
-  (let [[params cleanup!] (attach-progress-token rpc-session params opts)]
+  [rpc-session sender method params {:keys [timeout transform progress-callback]}]
+  (let [[params cleanup!] (attach-progress-token rpc-session params progress-callback)]
     (try
       (l.rpc/send-request rpc-session sender method params timeout
                           {:on-done cleanup! :transform transform})
@@ -72,19 +70,6 @@
     (log/debug "Received roots response - count:" (count roots))
     (vec roots)))
 
-(defn- list-roots-req
-  "Sends a request to the client to list its root directories.
-
-   Returns a CompletableFuture containing a vector of root objects. Cancelling
-   the returned future propagates cancellation to the client before completing."
-  [rpc-session sender opts]
-  (log/trace "Requesting root list from client")
-  (send-request rpc-session sender "roots/list" nil (assoc opts :transform parse-roots)))
-
-(defn ^:no-doc wrap-callback-submitter [handler submit]
-  (fn [context req-meta params]
-    (handler context (assoc req-meta ::mcp/submit-callback submit) params)))
-
 (defn ^:no-doc invoke-callback
   "Submit a notification callback if async dispatch is enabled. Its return
    value is ignored; only submission failures and exceptions reach dispatch."
@@ -93,110 +78,29 @@
     (submit (dissoc req-meta ::mcp/submit-callback) nil (bound-fn [] (f) nil))
     (do (f) nil)))
 
-(defn- progress-thunk [target params]
-  (if (ifn? target)
-    #(target params)
-    ;; Snapshot the shared roots callbacks before a reply clears the waiters.
-    (when-let [callbacks (not-empty (into [] (keep val) @target))]
-      #(doseq [cb callbacks]
-         (try (cb params)
-              (catch Exception t
-                (log/warn t "Roots progress callback failed")))))))
-
 (def handle-progress
   "Handler for progress notification from the client."
   (wrap-check-init
    (fn [rpc-session req-meta params]
      (log/debug "Client reported progress")
      (when-let [token (:progressToken params)]
-       (when-let [target (get-in @rpc-session [::mcp/client-progress token])]
-         (when-let [thunk (progress-thunk target params)]
-           (invoke-callback req-meta thunk)))))))
+       (when-let [callback (get-in @rpc-session [::mcp/client-progress token])]
+         (invoke-callback req-meta #(callback params)))))))
 
-(defn- evict-cached-roots! [rpc-session waiters]
-  (swap! rpc-session
-         (fn [s]
-           (if (identical? (:waiters (::mcp/roots s)) waiters)
-             (dissoc s ::mcp/roots)
-             s))))
-
-(defn- shared-roots-request [rpc-session sender waiters]
-  (try
-    ;; Always request progress: callers with callbacks may join after the request is sent.
-    (let [^CompletableFuture fut (list-roots-req rpc-session sender {:timeout nil :progress-waiters waiters})]
-      (.whenComplete fut
-                     (fn [roots err]
-                       (when err (evict-cached-roots! rpc-session waiters))
-                       (let [err (when err (rpc/unwrap-exception err))]
-                         (run! (fn [finish!]
-                                 (finish! :roots roots err))
-                               (keys (first (reset-vals! waiters nil)))))))
-      fut)
-    (catch Throwable t
-      (evict-cached-roots! rpc-session waiters)
-      (throw t))))
-
-(defn- roots-cache [cached rpc-session sender]
-  ;; Never send from inside swap!, which can retry.
-  (or cached
-      (let [waiters (atom {})]
-        {:request (delay (shared-roots-request rpc-session sender waiters))
-         :waiters waiters})))
-
-(defn- stop-waiting! [^CompletableFuture request waiters waiter interrupt-if-running]
-  ;; nil closes admission atomically with the last waiter leaving.
-  (let [[before after] (swap-vals! waiters #(not-empty (dissoc % waiter)))]
-    (when (contains? before waiter)
-      (when-not after (.cancel request (boolean interrupt-if-running)))
-      true)))
-
-(defn- make-roots-waiter [request waiters]
-  (let [claimed? (AtomicBoolean. false)
-        finish-ref (volatile! nil)
-        ^CompletableFuture caller
-        (proxy [CompletableFuture] []
-          (cancel [interrupt-if-running]
-            (let [^CompletableFuture this this]
-              (if (and (not (.isDone this))
-                       (@finish-ref :leave (boolean interrupt-if-running) (CancellationException.)))
-                (.isCancelled this)
-                false))))
-        finish! (fn self [kind a b]
-                  (if (.compareAndSet claimed? false true)
-                    (do
-                      (case kind
-                        :roots (if b
-                                 (.completeExceptionally caller b)
-                                 (.complete caller a))
-                        :leave (try
-                                 (stop-waiting! @request waiters self a)
-                                 (finally
-                                   (.completeExceptionally caller b))))
-                      true)
-                    false))]
-    (vreset! finish-ref finish!)
-    [finish! caller]))
-
-(defn- cached-list-roots [rpc-session sender {:keys [timeout progress-callback]}]
-  (loop []
-    (let [{:keys [request waiters]} (::mcp/roots (swap! rpc-session update ::mcp/roots roots-cache rpc-session sender))
-          [finish! ^CompletableFuture caller] (make-roots-waiter request waiters)
-          progress (some-> progress-callback bound-fn*)]
-      (if (swap! waiters #(when % (assoc % finish! progress)))
-        (let [_ @request]
-          (l.rpc/schedule-timeout! caller timeout #(finish! :leave true %))
-          caller)
-        (let [^CompletableFuture shared @request]
-          (if (and (.isDone shared) (not (.isCompletedExceptionally shared)))
-            (.copy shared)
-            ;; The last caller is cancelling this request. Retry with a fresh one.
-            (do (evict-cached-roots! rpc-session waiters)
-                (recur))))))))
+(defn- cached-list-roots [rpc-session sender opts]
+  ;; Invalidation detaches this atom, so late replies cannot refill the new cache.
+  (let [cache (or (::mcp/roots @rpc-session)
+                  (::mcp/roots (swap! rpc-session update ::mcp/roots #(or % (atom nil)))))]
+    (if-let [roots @cache]
+      (CompletableFuture/completedFuture roots)
+      (let [transform (fn [result]
+                        (let [roots (parse-roots result)]
+                          (compare-and-set! cache nil roots)
+                          roots))]
+        (send-request rpc-session sender "roots/list" nil (assoc opts :transform transform))))))
 
 (defn list-roots
-  "Lists the client's root directories, using caching when appropriate.
-
-   Callers sharing a pending request have independent timeouts."
+  "Cache successful results only for clients advertising roots.listChanged."
   [rpc-session sender opts]
   (let [opts (request-options opts 30)
         {::mcp/keys [client-capabilities]} @rpc-session
@@ -211,8 +115,7 @@
       (cached-list-roots rpc-session sender opts)
 
       :else
-      (do (log/trace "Client doesn't support list change notifications, requesting fresh roots")
-          (list-roots-req rpc-session sender opts)))))
+      (send-request rpc-session sender "roots/list" nil (assoc opts :transform parse-roots)))))
 
 (defn- supports? [rpc-session cap-path]
   (era/has-capability? (::mcp/client-capabilities @rpc-session) cap-path))

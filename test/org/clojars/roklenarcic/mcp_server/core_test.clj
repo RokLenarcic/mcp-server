@@ -2,8 +2,7 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
-            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.util :as util])
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy])
   (:import (java.io ByteArrayInputStream)))
 
 (deftest input-required-test
@@ -145,14 +144,6 @@
       c/resource-result))
   (is (= {:type "text" :text "hi" :annotations {:priority 0.5}}
          (c/text-content "hi" {:annotations {:audience nil :priority 0.5}}))))
-
-(deftest virtual-thread-detection-observes-compile-binding-test
-  (let [available? (try
-                     (boolean (Class/forName "java.lang.Thread$Builder$OfVirtual"))
-                     (catch ClassNotFoundException _ false))]
-    (is (= [false available?]
-           [(binding [*compile-files* true] (util/runtime-vthreads?))
-            (binding [*compile-files* false] (util/runtime-vthreads?))]))))
 
 (deftest content-creation-test
   (let [opts {:annotations {:audience :user :lastModified "2026-08-01T00:00:00Z"}

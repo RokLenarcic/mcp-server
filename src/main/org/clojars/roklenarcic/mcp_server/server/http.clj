@@ -31,7 +31,6 @@
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header json-resp empty-resp parse-body]]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc papply]])
@@ -173,7 +172,7 @@
     (case response-type
       :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
       :sse (sse/streaming-response (merge (:sse-opts ring-opts) dispatcher
-                                          {:id (:id parsed) :serde serde :sync? sync?}))
+                                          {:server server-context :id (:id parsed) :serde serde :sync? sync?}))
       :json (papply (dispatch nil) json-rpc-resp serde))))
 
 (defn- handle-modern-post
@@ -268,11 +267,11 @@
 (def ^:private ring-option-keys
   #{:legacy-sessions :allowed-hosts :allowed-origins :max-request-body-bytes
     :sse-retention :sse-queue-capacity :sse-replay-capacity :prefer-sse?
-    :sse-keep-alive :sse-executor :sse-buffer-size :register-cancel})
+    :sse-keep-alive :sse-buffer-size :register-cancel})
 
 (defn- normalize-ring-opts
   [context-map
-   {:keys [allowed-hosts allowed-origins prefer-sse? sse-executor register-cancel legacy-sessions] :as opts}]
+   {:keys [allowed-hosts allowed-origins prefer-sse? register-cancel legacy-sessions] :as opts}]
   (util/check-unknown-keys! opts ring-option-keys "http/ring-handler" true)
   (when (and (contains? opts :legacy-sessions) (nil? legacy-sessions) (era/legacy-enabled? context-map))
     (throw (ex-info "Legacy protocol versions are enabled, ring-handler needs a :legacy-sessions store"
@@ -281,25 +280,23 @@
     (throw (ex-info ":legacy-sessions must implement legacy.server.http/Sessions or be nil"
                     {:legacy-sessions legacy-sessions})))
   (let [sessions (delay (or legacy-sessions (l.http/memory-sessions-store)))]
-    (util/check-optional-executor! :sse-executor sse-executor)
     (util/check-boolean! :prefer-sse? prefer-sse? true)
     (util/check-optional-fn! :register-cancel register-cancel)
     (let [capacity (bounded/validate-limit-opt opts :sse-queue-capacity 1024)
           replay-cap (bounded/validate-limit-opt opts :sse-replay-capacity capacity)
           retention (util/seconds-opt opts :sse-retention l.http/default-sse-retention)
           keep-alive (util/seconds-opt opts :sse-keep-alive default-sse-keep-alive)
-          writes {:sse-executor sse-executor
-                  :sse-buffer-size (bounded/validate-limit-opt opts :sse-buffer-size mailbox/default-buffer-size)}
+          buffer-size (bounded/validate-limit-opt opts :sse-buffer-size mailbox/default-buffer-size)
           legacy-session-opts (cond-> {:capacity capacity :replay-cap replay-cap
-                                       :sse-executor sse-executor
                                        :sse-retention retention}
                                 (contains? opts :sse-buffer-size)
-                                (assoc :sse-buffer-size (:sse-buffer-size writes)))]
+                                (assoc :sse-buffer-size buffer-size))]
       {:legacy-sessions sessions
        :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
        :body-limit (bounded/validate-limit-opt opts :max-request-body-bytes (* 4 1024 1024))
        :legacy-session-factory #(l.http/create-session-validated % legacy-session-opts)
-       :sse-opts (assoc writes :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive)))
+       :sse-opts {:sse-buffer-size buffer-size
+                  :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive))}
        :prefer-sse? (boolean prefer-sse?)
        :register-cancel register-cancel})))
 
@@ -317,9 +314,10 @@
      - :allowed-hosts, :allowed-origins, :max-request-body-bytes (4 MiB),
        :sse-retention (120 seconds, legacy queued and replay events), :sse-queue-capacity (1024),
        :sse-replay-capacity, :prefer-sse? (false), :sse-keep-alive (15 seconds),
-       :sse-executor, :sse-buffer-size (256 per modern stream, 1024 per legacy
+       :sse-buffer-size (256 per modern stream, 1024 per legacy
        session), :register-cancel.
 
+   SSE writes use the server's `:outbound-executor` (explicit nil for inline).
    Returns a Ring handler supporting 1-arity (sync) and 3-arity (async) modes.
    On failure, the sync handler throws the same unwrapped cause that the
    async handler passes to `raise`.
@@ -330,7 +328,6 @@
    (let [ctx {:server-context server :ring-opts (normalize-ring-opts @server opts)}
          dispatch! (fn [req sync?]
                      (handle-common req (assoc ctx :session-map @server :sync? sync?)))]
-     (lazy/start-warmup! server)
      (fn
        ([req]
         (try

@@ -1,6 +1,7 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-server.server.scheduler
-  "Bounded async dispatch shared by the methods and transports of one Dispatch."
-  (:require [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
+  "Bounded handler execution shared by all methods and transports of one server."
+  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
+            [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util HashMap LinkedHashSet)
@@ -47,10 +48,10 @@
           (throw (ex-info ":executor must offload tasks, not run them inline" {:executor executor})))
         (vreset! caller nil)))))
 
-(defn create [{:keys [executor bucket-fn] :as opts}]
-  (util/check-unknown-keys! opts #{:executor :bucket-fn :max-in-flight :queue-capacity
+(defn- scheduler [executor {:keys [bucket-fn] :as opts}]
+  (util/check-unknown-keys! opts #{:bucket-fn :max-in-flight :queue-capacity
                                    :max-in-flight-per-bucket :queue-capacity-per-bucket}
-                            "add-async-to-dispatch")
+                            ":scheduling" true)
   (util/check-optional-fn! :bucket-fn bucket-fn)
   (let [max-in-flight (bounded/validate-limit-opt opts :max-in-flight 32)]
     {:executor (checked-executor executor max-in-flight)
@@ -175,7 +176,7 @@
             (.completeExceptionally (result task) failure))
           (when next-task (recur next-task)))))))
 
-(defn submitter [{:keys [bucket-fn] :as scheduler}]
+(defn- submitter [{:keys [bucket-fn] :as scheduler}]
   (fn [req-meta ^CompletableFuture cancelled invoke]
     (let [result (CompletableFuture.)
           task (Task. (bucket-fn req-meta) invoke result)]
@@ -185,3 +186,43 @@
                   (.whenComplete cancelled (fn [_ _] (cancel-queued! scheduler task))))
         :full (.complete result rpc/queue-full))
       result)))
+
+(defn- submit-listener [executor invoke]
+  ;; A listener can live for the whole connection. Its own admission limits
+  ;; apply instead of reserving a request slot for that lifetime.
+  (try
+    (-> (CompletableFuture/supplyAsync invoke executor)
+        (.thenCompose (fn [ret]
+                        (if (instance? CompletableFuture ret)
+                          ret
+                          (CompletableFuture/completedFuture ret)))))
+    (catch RejectedExecutionException _
+      (CompletableFuture/completedFuture rpc/executor-rejected))))
+
+(defn create
+  "Build the server's execution policy for resolved handlers, or nil for inline
+   execution. The resolved handler already includes all dispatch middleware."
+  [executor opts]
+  (when (and (some? opts) (nil? executor))
+    (throw (ex-info ":scheduling requires :executor" {:scheduling opts})))
+  (when (some? executor)
+    (let [sched (scheduler executor opts)
+          submit (submitter sched)]
+      (fn execute-handler [method handler context req-meta params]
+        (case method
+          ;; These must make progress even when every worker is blocked.
+          (:client-resp "notifications/cancelled" "notifications/initialized")
+          (handler context req-meta params)
+
+          ;; Resolve progress callbacks and invalidate roots before admission.
+          ("notifications/roots/list_changed" "notifications/progress")
+          (handler context (assoc req-meta ::mcp/submit-callback submit) params)
+
+          (let [cancelled (rpc/cancelled-future req-meta)
+                invoke (bound-fn []
+                         (when-not (rpc/cancelled? cancelled)
+                           (handler context req-meta params)))]
+            (cond
+              (rpc/cancelled? cancelled) (CompletableFuture/completedFuture nil)
+              (= method "subscriptions/listen") (submit-listener (:executor sched) invoke)
+              :else (submit req-meta cancelled invoke))))))))

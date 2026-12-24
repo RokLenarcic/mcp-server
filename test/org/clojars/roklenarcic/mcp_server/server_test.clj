@@ -52,7 +52,7 @@
                {:server-info (server/server-info "Test MCP Server" "1.0.0"
                                                  :instructions "Instructions on how to use this server"
                                                  :logging :debug)
-                :serde (cheshire/serde {})})
+                :serde (cheshire/serde {}) :executor nil})
               lines))
   ([session lines]
    (let [payload (str (str/join "\n" (map #(if (string? %) % (json/write-json-str %)) lines)) "\n")
@@ -753,6 +753,7 @@
             handler (fn [_ _ _]
                       (if async? (CompletableFuture/completedFuture {}) {}))
             session (server/create-server {:server-info (server/server-info "Serialize" "1")
+                                           :executor nil
                                            :serde serde
                                            :dispatch {"ping" handler}
                                            :expose-error-messages? true})
@@ -769,6 +770,7 @@
   (let [failure (IOException. "Broken stdout")
         pending (CompletableFuture.)
         session (server/create-server {:server-info (server/server-info "Log" "1")
+                                       :executor nil
                                        :serde (cheshire/serde {})
                                        :dispatch {"ping" (fn [_ _ _] pending)}})
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))
@@ -796,6 +798,28 @@
         (.close stdin)
         (is (= {:responses [] :reason "User requested cancellation"}
                {:responses (vec (read-responses stdout)) :reason @reason}))))))
+
+(deftest cancelled-stdio-request-does-not-hold-eof-test
+  (doseq [legacy? [true false]]
+    (testing (if legacy? "legacy" "modern")
+      (let [pending (CompletableFuture.)
+            reason (promise)
+            tool (server/tool "wait" (server/obj-schema nil {} [])
+                              (fn [request _]
+                                (.thenAccept (c/cancelled-future request) #(deliver reason %))
+                                pending))]
+        (with-stdio-server [{:keys [stdin stdout runner]} {:init? legacy? :setup #(server/add-tool % tool)}]
+          (try
+            (test-in/print-req stdin "tools/call" (cond-> {:name "wait" :arguments {}}
+                                                    (not legacy?) (assoc :_meta (test-in/modern-meta))) 7)
+            (test-in/print-notif stdin "notifications/cancelled" {:requestId 7 :reason "stop"})
+            (.close stdin)
+            (let [stopped (deref runner 2000 ::timeout)
+                  completed? (.complete pending "late")]
+              (is (= [nil "stop" true []]
+                     [stopped (deref reason 2000 ::timeout) completed?
+                      (when (realized? runner) (vec (read-responses stdout)))])))
+            (finally (.complete pending nil))))))))
 
 (deftest progress-notification-test
   (with-stdio-server [{:keys [stdin stdout]}
@@ -858,7 +882,7 @@
   (let [seen (promise)]
     (with-stdio-server [{:keys [stdin stdout server]} {}]
       (let [session (first (vals (:sessions server)))]
-        (swap! session assoc ::mcp/roots (delay []))
+        (swap! session assoc ::mcp/roots (atom []))
         (legacy/set-roots-changed-callback
          server (fn [exchange]
                   (legacy/notify-elicitation-complete exchange "elicitation-123")
@@ -875,64 +899,40 @@
   (let [handler (fn [_ _ params] params)
         table {"custom" handler "notifications/cancelled" handler "request" [handler :request]}
         middleware (fn [h] (fn [ctx meta params] (h ctx meta (assoc params :wrapped true))))
-        executor (reify Executor (execute [_ task] (.run task)))
-        wrapped (rpc/with-middleware table [middleware])
-        async (server/add-async-to-dispatch table executor)]
-    (are [kind] (= [{:wrapped true} {:async true}]
-                   [((rpc/resolve-method wrapped kind "custom") nil nil {})
-                    @((rpc/resolve-method async kind "custom") nil nil {:async true})])
+        wrapped (rpc/with-middleware table [middleware])]
+    (are [kind] (= {:wrapped true} ((rpc/resolve-method wrapped kind "custom") nil nil {}))
       :request :notification)
-    (is (= [:inline nil nil]
-           [((rpc/resolve-method async :notification "notifications/cancelled") nil nil :inline)
-            (rpc/resolve-method async :notification "request")
-            (rpc/resolve-method wrapped :notification "request")]))))
+    (is (nil? (rpc/resolve-method wrapped :notification "request")))))
 
-(deftest async-middleware-registration-test
-  (let [executor (reify Executor (execute [_ task] (.run task)))
-        method "notifications/cancelled"
-        generic (server/make-dispatch [[rpc/wrap-async (rpc/executor-submitter executor)]])
-        managed (server/add-async-to-dispatch (server/make-dispatch) executor)]
-    (doseq [era [:legacy :modern]]
-      (testing (str era " only add-async-to-dispatch exempts cancellation")
-        (let [async? (fn [dispatch]
-                       (let [handler (rpc/resolve-method (get dispatch era) :notification method)]
-                         (instance? CompletableFuture (handler nil {} {}))))
-              replace-handler #(server/assoc-notification % method (constantly nil))]
-          (is (= [true true false false]
-                 (mapv async? [generic (replace-handler generic) managed (replace-handler managed)]))))))))
-
-(deftest add-async-to-dispatch-validation-test
+(deftest execution-outside-dispatch-middleware-test
   (let [executor (Executors/newSingleThreadExecutor)
-        handled-on (promise)
         caller (Thread/currentThread)
-        handler (fn [_ _ _] (deliver handled-on (Thread/currentThread)) {})]
+        seen (atom [])
+        record! #(swap! seen conj [% (identical? caller (Thread/currentThread))])
+        middleware (fn [k]
+                     (fn [handler]
+                       (fn [ctx meta params]
+                         (record! k)
+                         (handler ctx meta params))))
+        dispatch (-> (server/make-dispatch [(middleware :inner)])
+                     (server/assoc-method "test/async" (fn [& _] (record! :handler) {}) :legacy)
+                     (rpc/with-middleware [(middleware :outer)]))
+        invoke (fn [opts]
+                 (let [srv (test-in/test-server (assoc opts :dispatch dispatch))
+                       session (doto (streams/connection srv) (swap! assoc ::mcp/initialized? true))]
+                   (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")))]
     (try
-      (testing "requires an explicit Executor (no 1-arity, rejects nil and non-executors)"
-        (is (thrown? clojure.lang.ArityException (server/add-async-to-dispatch (server/make-dispatch))))
-        (are [bad] (thrown? clojure.lang.ExceptionInfo
-                            (server/add-async-to-dispatch (server/make-dispatch) bad))
-          nil
-          :not-an-executor
-          (fn [r] (.run ^Runnable r))))
-      (testing "custom methods added after add-async-to-dispatch also run on the executor"
-        (let [dispatch (-> (server/make-dispatch)
-                           (server/add-async-to-dispatch executor)
-                           (server/assoc-method "test/async" handler :legacy))
-              session (doto (streams/connection (server/create-server {:server-info (server/server-info "Async" "1")
-                                                                       :serde (cheshire/serde {})
-                                                                       :dispatch dispatch}))
-                        (swap! assoc ::mcp/initialized? true))
-              reply (streams/process session "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/async\"}")]
-          (is (= {:future? true :reply {:id 1 :result {}} :off-caller? true}
-                 {:future? (instance? CompletableFuture reply)
-                  :reply (select-keys (.get ^CompletableFuture reply 5 TimeUnit/SECONDS) [:id :result])
-                  :off-caller? (not= caller @handled-on)}))))
+      (let [inline (invoke {})
+            async (invoke {:executor executor})]
+        (is (= [{:jsonrpc "2.0" :id 1 :result {}} true
+                [[:outer true] [:inner true] [:handler true]
+                 [:outer false] [:inner false] [:handler false]]]
+               [inline (= inline (.get ^CompletableFuture async 5 TimeUnit/SECONDS)) @seen])))
       (finally (.shutdownNow executor)))))
 
 (deftest bounded-async-dispatch-control-plane-test
   (testing "1-thread bounded executor does not deadlock on :client-resp or notifications/cancelled"
     (let [executor (Executors/newSingleThreadExecutor)
-          dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)
           sent (promise)
           cancel-started (CountDownLatch. 1)
           cancel-seen (promise)
@@ -942,7 +942,7 @@
           srv (server/create-server
                {:server-info (server/server-info "Bounded" "1")
                 :serde (cheshire/serde {})
-                :dispatch dispatch})
+                :executor executor})
           session (doto (streams/connection srv)
                     (swap! assoc
                            ::mcp/initialized? true
@@ -992,6 +992,7 @@
 
 (deftest stream-read-interrupt-test
   (let [srv (server/create-server {:server-info (server/server-info "Interrupt" "1")
+                                   :executor nil
                                    :serde (cheshire/serde {})
                                    :dispatch {"ping" (fn [_ _ _]
                                                        (.interrupt (Thread/currentThread))
@@ -1043,6 +1044,7 @@
                              (.thenAccept cf #(deliver cancel-reason %)))
                            result)}
         session (server/create-server {:server-info (server/server-info "Drain" "1")
+                                       :executor nil
                                        :serde serde
                                        :dispatch dispatch})
         thread (doto (Thread. (fn []
@@ -1328,6 +1330,11 @@
         (assoc base :auto-notify-list-changes? nil)
         (assoc base :subscriptions? nil)
         (assoc base :session-context-fn 123)
+        (assoc base :executor false)
+        (assoc base :executor nil :scheduling {})
+        (assoc base :scheduled-executor (reify java.util.concurrent.Executor (execute [_ _])))
+        (assoc base :maintenance-executor nil)
+        (assoc base :outbound-executor false)
         (assoc base :default-completion-handler false)
         (assoc base :resources-provider false)
         (assoc base :state {})))
@@ -1398,6 +1405,7 @@
                    (swap! saved assoc (:source (c/transport-meta req)) (legacy/session-id req))
                    "ok")
         srv (server/create-server {:server-info (server/server-info "Streams" "1")
+                                   :executor nil
                                    :serde (cheshire/serde {})
                                    :tools [(server/tool "remember" {:type "object"} remember)]})
         open! (fn [source]
@@ -1443,6 +1451,7 @@
   (let [context (Object.)
         created (atom 0)
         srv (server/create-server {:server-info (server/server-info "Contexts" "1")
+                                   :executor nil
                                    :serde (cheshire/serde {})
                                    :context context
                                    :session-context-fn #(atom (swap! created inc))})
@@ -1477,7 +1486,7 @@
         executor (reify Executor (execute [_ task] (swap! tasks conj task)))
         srv (server/create-server {:server-info (server/server-info "Async" "1")
                                    :serde (cheshire/serde {})
-                                   :dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)})
+                                   :executor executor})
         conn (streams/connection srv)
         send! #(streams/process conn (json/write-json-str (assoc % :jsonrpc "2.0")))
         initialized (send! {:id 1 :method "initialize" :params init-params})]
@@ -1547,6 +1556,10 @@
     (are [bad-opts] (thrown? clojure.lang.ExceptionInfo (server/configure! srv bad-opts))
       {:context {}}
       {:session-context-fn identity}
+      {:executor nil}
+      {:scheduling nil}
+      {:scheduled-executor nil}
+      {:outbound-executor nil}
       {:tools []}
       {:unknown true}
       {:page-size 0}
@@ -1591,6 +1604,7 @@
                      (server/assoc-notification "x/updated" handler)
                      (server/assoc-notification "x/extra" handler :modern))
         srv (server/create-server {:server-info (server/server-info "Notifications" "1")
+                                   :executor nil
                                    :serde (cheshire/serde {})
                                    :dispatch dispatch})
         session (streams/connection srv)
@@ -1627,6 +1641,7 @@
         base-handler (fn [_ _ _] {:trace [:handler]})
         call-era (fn [dispatch era]
                    (let [srv (server/create-server {:server-info (server/server-info "MW" "1.0")
+                                                    :executor nil
                                                     :serde (cheshire/serde {})
                                                     :dispatch dispatch})
                          target (if (= era :modern) srv (atom {::mcp/server srv ::mcp/initialized? true}))

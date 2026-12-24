@@ -83,6 +83,38 @@
     (is (= [nil :executor-rejected [false false]]
            [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected)) @cleanups]))))
 
+(deftest emergency-cleanup-saturation-test
+  (with-executor (#'mailbox/cleanup-pool 1)
+    (fn [pool]
+      (with-redefs [mailbox/emergency-cleanup (delay pool)]
+        (let [{:keys [block! await-entered! release!]} (blocking-gate)
+              reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
+              events (atom [])
+              writer (fn [id]
+                       (mailbox/create {:executor reject
+                                        :write-fn #(swap! events conj [:write %])
+                                        :on-close (fn [_]
+                                                    (swap! events conj [id (.isDaemon (Thread/currentThread))])
+                                                    (when (= :active id) (block!)))}))
+              active (writer :active)
+              queued (writer :queued)
+              failed (writer :failed)]
+          (try
+            (mailbox/offer! active :a)
+            (is (await-entered!))
+            (mailbox/offer! queued :b)
+            (log-test/with-log
+              (let [thrown (try (mailbox/offer! failed :c) (catch RejectedExecutionException e e))
+                    failure (try (.join ^CompletableFuture (mailbox/close! failed))
+                                 (catch CompletionException e (ex-cause e)))]
+                (is (= [true true :closed [[:active true]] [:error]]
+                       [(instance? RejectedExecutionException thrown)
+                        (identical? thrown failure)
+                        (mailbox/offer! failed :retry) @events (mapv :level (log-test/the-log))]))))
+            (finally (release!)))
+          (is (= [[:executor-rejected :executor-rejected] [[:active true] [:queued true]]]
+                 [(mapv #(:cause (deref (:closed-fut %) 2000 nil)) [active queued]) @events])))))))
+
 (deftest batch-yielding-fairness-test
   (doseq [mode [:sync :async-reentrant]]
     (testing (name mode)

@@ -18,11 +18,11 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as h.tools]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
             [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
@@ -32,7 +32,7 @@
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]
             [org.clojars.roklenarcic.mcp-tools :as tools])
-  (:import (java.util.concurrent Executor)))
+  (:import (java.util.concurrent ScheduledExecutorService)))
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
@@ -76,8 +76,7 @@
   (log/info "Adding tool:" (:name tool-spec))
   (let [tool (mcp-headers/validate-tool! tool-spec)]
     (swap! (runtime/definition-atom server) #(assoc-cached-handler % :tools (:name tool)
-                                                                   (tool-registry/with-preparation (mcp/params-validator %) tool)))
-    (lazy/sync-registration! server [:handlers :tools (:name tool) :handler]))
+                                                                   (tool-registry/with-preparation (mcp/params-validator %) tool))))
   server)
 
 (defn- remove-handler! [server kind label item-name]
@@ -90,9 +89,7 @@
       (when (contains? (get-in s path) item-name)
         (let [updated (cond-> (update-in s path dissoc item-name)
                         (not completion?) (handler/cache-wire-list kind))]
-          (if (compare-and-set! definition s updated)
-            (lazy/sync-registration! server (cond-> (conj path item-name)
-                                              (not completion?) (conj :handler)))
+          (when-not (compare-and-set! definition s updated)
             (recur @definition))))))
   server)
 
@@ -107,8 +104,7 @@
   (let [{:keys [name handler] :as spec} (validate/prompt! prompt-spec)]
     (mrtr-validation/check-handler! handler)
     (log/info "Adding prompt:" name)
-    (swap! (runtime/definition-atom server) assoc-cached-handler :prompts name spec)
-    (lazy/sync-registration! server [:handlers :prompts name :handler]))
+    (swap! (runtime/definition-atom server) assoc-cached-handler :prompts name spec))
   server)
 
 (defn remove-prompt
@@ -129,8 +125,7 @@
              (when (get-in s [:handlers :resources-provider])
                (throw (ex-info "Cannot add static resources while a custom resources provider is configured"
                                {:uri uri})))
-             (assoc-cached-handler s :resources uri spec)))
-    (lazy/sync-registration! server [:handlers :resources uri :handler]))
+             (assoc-cached-handler s :resources uri spec))))
   server)
 
 (defn remove-resource
@@ -167,7 +162,6 @@
     (mrtr-validation/check-handler! handler :completion)
     (log/info "Adding completion handler for" type target)
     (swap! (runtime/definition-atom server) update-in [:handlers :completions] assoc completion-key handler)
-    (lazy/sync-registration! server [:handlers :completions completion-key])
     server))
 
 (defn remove-completion
@@ -190,7 +184,6 @@
     (do
       (log/info "Unsetting default completion handler")
       (swap! (runtime/definition-atom server) update :handlers dissoc :def-completion)))
-  (lazy/sync-registration! server [:handlers :def-completion])
   server)
 
 (defn set-resources-provider
@@ -287,55 +280,6 @@
   ([dispatch method handler era]
    (register-method dispatch method handler :notification [era])))
 
-(defn add-async-to-dispatch
-  "Run handlers asynchronously. Pass an Executor for direct submission or an
-   options map for bounded, best-effort round-robin scheduling:
-
-   - :executor (required) must offload accepted tasks exactly once and throw
-     RejectedExecutionException on rejection. No inline execution or discards.
-   - :bucket-fn maps request metadata to an immutable key (default one nil
-     bucket). Keys use Java equals/hashCode: (int 1) and (long 1) select
-     different buckets. Use the same key type across requests and transports.
-   - :max-in-flight (32) counts submitted work until handler futures settle.
-   - :queue-capacity (1024) limits waiting work, excluding in-flight work.
-   - :max-in-flight-per-bucket and :queue-capacity-per-bucket default to nil.
-
-   For scheduled dispatch use a dedicated fixed thread pool or a virtual
-   thread per task. A ThreadPoolExecutor needs AbortPolicy or equivalent and
-   its own queue with capacity >= :max-in-flight (unbounded if nil). Keep
-   the executor running until accepted work drains. See doc/async.md.
-
-   Nil limits are unbounded; scheduler queue capacities may be zero to reject
-   instead of waiting. Full queues and executor rejection return JSON-RPC error 429.
-   Both eras and all transports using this dispatch share the scheduler.
-   subscriptions/listen runs on the executor under separate listener limits.
-
-   `notifications/initialized` runs inline before subsequent requests.
-   Control-plane methods (`:client-resp` and `\"notifications/cancelled\"`) are left
-   synchronous so incoming client responses and cancellations can always unblock a
-   saturated bounded executor (matching per-handler `CompletableFuture` mode). Keep
-   cancellation callbacks lightweight and use `*Async` with your executor if
-   chaining blocking or heavy work onto `sampling`, `elicitation`, or `list-roots`
-   futures. `notifications/roots/list_changed` and `notifications/progress`
-   run inline, including custom replacements. The built-in handlers submit
-   only registered callbacks, using the notification's metadata.
-
-   Returns the updated dispatch. A `Dispatch` also applies the executor to
-   methods added later with `assoc-method` or `assoc-notification`."
-  [dispatch executor-or-opts]
-  (let [scheduler (when-not (instance? Executor executor-or-opts)
-                    (scheduler/create executor-or-opts))
-        direct (rpc/executor-submitter (if scheduler (:executor scheduler) executor-or-opts))
-        submit (if scheduler (scheduler/submitter scheduler) direct)
-        wrap (fn [handler method]
-               (case method
-                 (:client-resp "notifications/cancelled" "notifications/initialized") handler
-                 ("notifications/roots/list_changed" "notifications/progress")
-                 (l.client/wrap-callback-submitter handler submit)
-                 "subscriptions/listen" (rpc/wrap-async handler direct)
-                 (rpc/wrap-async handler submit)))]
-    (rpc/with-middleware dispatch [{::rpc/wrap-method wrap}])))
-
 (defn- normalize-dispatch
   "A plain map dispatch (pre 2026-07-28 API) is used as the legacy table; the
    default modern table is used alongside it."
@@ -390,6 +334,10 @@
 (def ^:private init-only-option-keys
   #{mcp/context
     mcp/session-context-fn
+    mcp/executor
+    mcp/scheduling
+    mcp/scheduled-executor
+    mcp/outbound-executor
     mcp/tools
     mcp/prompts
     mcp/resources
@@ -432,6 +380,10 @@
    Requires `:server-info` from `server-info` and a JSON `:serde`. Supply
    `:tools`, `:prompts`, etc. to register handlers at creation. See
    `org.clojars.roklenarcic.mcp-server` for all options and defaults.
+   Handlers and dispatch middleware run asynchronously by default. Set
+   :executor nil for inline handlers, :outbound-executor nil for inline SSE
+   and WebSocket writes, or :scheduling to tune the server-wide limits.
+   See doc/async.md for executor requirements.
    Option vars and plain keywords are interchangeable."
   [opts]
   (util/check-unknown-keys! opts create-option-keys "create-server")
@@ -440,13 +392,19 @@
   (when-not (contains? opts :serde)
     (throw (ex-info "create-server requires :serde" {})))
   (util/check-optional-fn! :session-context-fn (:session-context-fn opts))
-  (let [validated (validate-config-map (merge default-config opts))
+  (when-some [scheduler (:scheduled-executor opts)]
+    (when-not (instance? ScheduledExecutorService scheduler)
+      (throw (ex-info ":scheduled-executor must be a java.util.concurrent.ScheduledExecutorService or nil"
+                      {:scheduled-executor scheduler}))))
+  (util/check-optional-executor! :outbound-executor (:outbound-executor opts))
+  (let [opts (background/with-defaults opts)
+        validated (validate-config-map (merge default-config opts))
         {:keys [server-info serde dispatch]} validated
         definition (merge (rpc/base-session server-info serde dispatch)
                           validated
                           {::mcp/wire-server-info [server-info (h.discover/->server-info server-info)]})
-        server (runtime/create definition opts (h.subscriptions/registry) (lazy/make-warmup))]
-    (lazy/sync-registration! server [:dispatch] :warm-handlers)
+        execute-handler (scheduler/create (:executor opts) (:scheduling opts))
+        server (runtime/create definition opts (h.subscriptions/registry) execute-handler)]
     (when-some [provider (:resources-provider opts)]
       (set-resources-provider server provider))
     (let [register-all! (fn [k register!]
@@ -463,7 +421,7 @@
 
 (defn configure!
   "Updates supplied `create-server` options and returns the server. Context,
-   session-context factory and initial registrations are creation-only.
+   session-context factory, executors, scheduling and initial registrations are creation-only.
    See `org.clojars.roklenarcic.mcp-server` for option details."
   [server opts]
   (util/check-unknown-keys! opts config-option-keys "configure!")
@@ -481,9 +439,7 @@
 
                    (contains? validated :server-info)
                    (assoc ::mcp/logging-level (:logging info)
-                          ::mcp/wire-server-info [info (h.discover/->server-info info)])))))
-      (when (contains? validated :dispatch)
-        (lazy/sync-registration! server [:dispatch] :warm-handlers))))
+                          ::mcp/wire-server-info [info (h.discover/->server-info info)])))))))
   server)
 
 (defalias start-server-on-streams streams/run)
@@ -641,6 +597,7 @@
 (defalias tool-annotations tools/tool-annotations)
 (defalias tool tools/tool)
 (defalias lazy-handler lazy/lazy-handler)
+(defalias warmup! lazy/warmup!)
 
 (defn mcp-header
   "Marks a property schema to be mirrored by clients into the

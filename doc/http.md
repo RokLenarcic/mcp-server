@@ -144,6 +144,11 @@ to restrict their use. Both wrappers above use the same namespace-qualified
 
 ## Ring handler options
 
+Configure [transport writes](async.md#transport-level-async-options) with
+`:outbound-executor` on `server/create-server`. Modern and legacy SSE writes
+run off the calling thread by default. Explicit `nil` runs them inline,
+so slow sockets can block notification senders and keep-alive timers.
+
 Pass these options as the second argument to `http/ring-handler`. For limits,
 buffers and intervals, omit the key for the default, use `nil` to disable the
 limit or interval, or supply a positive integer.
@@ -155,9 +160,12 @@ limit or interval, or supply a positive integer.
 | `:max-request-body-bytes` | 4 MiB | Excess POST bodies return `413`. A decoded Ring `Reader` counts UTF-16 code units; enforce wire bytes at the HTTP server. |
 | `:prefer-sse?` | `false` | Choose SSE over JSON for ordinary modern requests when both have positive `Accept` quality, regardless of relative weights. Requests requiring a stream always need an acceptable SSE type. |
 | `:sse-keep-alive` | `15` | Seconds between keep-alive comments on modern SSE streams. |
-| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern and legacy SSE streams asynchronously. Recommended for remote deployments to isolate slow clients during fan-out and modern keep-alives. |
 | `:sse-buffer-size` | `256` modern, `1024` legacy | Maximum queued operations per modern SSE stream or per legacy session, for inline and asynchronous writes. Overflow closes the modern stream or terminates the legacy session. `nil` removes the limit. The legacy GET backlog has a separate `:sse-queue-capacity` limit. |
 | `:register-cancel` | `nil` | `(fn [ring-request cancel] ...)` lets your adapter register a disconnect callback for modern JSON and SSE requests before the handler runs. |
+
+If `cancel` wins while a modern JSON result is pending, the Ring handler
+returns an empty `202` without waiting for the application's future. For SSE,
+cancellation closes the stream after any active write finishes.
 
 For `:legacy-sessions`, `:sse-retention`, `:sse-queue-capacity` and
 `:sse-replay-capacity`, see the [legacy guide](legacy.md#legacy-http-session-store).

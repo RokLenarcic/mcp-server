@@ -268,11 +268,11 @@
                             {:type ::session-store-full :limit max-sessions}))
             (teardown-displaced! res ss))))
       ;; Remove only this session, even if its ID was reused during teardown.
-      (.thenRun ^CompletableFuture (:closed-fut (:mailbox ss))
-                (fn []
-                  (when-let [^SessionEntry entry (.get storage session-id)]
-                    (when (identical? ss (.-ss entry))
-                      (.remove storage session-id entry)))))
+      (.whenComplete ^CompletableFuture (:closed-fut (:mailbox ss))
+                     (fn [_ _]
+                       (when-let [^SessionEntry entry (.get storage session-id)]
+                         (when (identical? ss (.-ss entry))
+                           (.remove storage session-id entry)))))
       (log/debug "Session registered:" session-id)
       ss))
   (all-sessions [_]
@@ -355,12 +355,12 @@
 
 (defn create-session
   "Builds a fresh StreamableSession referencing `server`, assigning a new
-  `::mcp/id` and wiring in the SSE sender and outbound queue.
+  `::mcp/id` and wiring in the SSE sender and outbound queue. Session writes
+  use the server's `:outbound-executor`.
   The session is NOT added to any store; the caller
   decides when (and whether) to register it via `add-session`.
 
   Optional `opts` map:
-  - `:sse-executor` - optional executor for the session writer
   - `:sse-buffer-size` - maximum queued operations per session (default 1024,
     nil for unbounded); overflow terminates the session
   - `:sse-retention` - maximum age of queued and replay events in seconds
@@ -373,9 +373,8 @@
     dropped."
   ([server] (create-session server nil))
   ([server opts]
-   (util/check-unknown-keys! opts #{:capacity :replay-cap :sse-retention :sse-executor :sse-buffer-size}
+   (util/check-unknown-keys! opts #{:capacity :replay-cap :sse-retention :sse-buffer-size}
                              "create-session" true)
-   (util/check-optional-executor! :sse-executor (:sse-executor opts))
    (let [capacity (bounded/validate-limit-opt opts :capacity 1024)
          replay-cap (bounded/validate-limit-opt opts :replay-cap capacity)
          retention (util/seconds-opt opts :sse-retention default-sse-retention)]
@@ -383,7 +382,6 @@
       server
       {:capacity capacity
        :replay-cap replay-cap
-       :sse-executor (:sse-executor opts)
        :sse-buffer-size (bounded/validate-limit-opt opts :sse-buffer-size sse/default-buffer-size)
        :sse-retention retention}))))
 

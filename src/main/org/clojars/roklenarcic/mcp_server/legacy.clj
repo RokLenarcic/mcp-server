@@ -17,7 +17,6 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (java.util.concurrent CompletableFuture)))
@@ -40,10 +39,10 @@
 
      Options: :timeout (default 30 seconds; nil disables), :progress-callback.
 
-     Returns a CompletableFuture containing a vector of root objects. If the
-     client supports roots list-change notifications, the request is shared
-     until invalidated. Each caller has its own timeout. Cancellation or timeout
-     only cancels the shared request once no callers are waiting.")
+     Returns a CompletableFuture containing a vector of root objects. When the
+     client advertises roots.listChanged, successful results are cached until
+     the next roots change notification or session end. Concurrent cache misses
+     send independent requests.")
   (^CompletableFuture sampling [this sampling-request] [this sampling-request opts]
     "Requests the client to perform LLM sampling/completion.
      Returns CompletableFuture with result, or nil if client doesn't support sampling.
@@ -209,7 +208,6 @@
         (swap! (runtime/definition-atom server) update :handlers assoc :roots-changed-callback callback))
     (do (log/info "Unsetting roots changed callback")
         (swap! (runtime/definition-atom server) update :handlers dissoc :roots-changed-callback)))
-  (lazy/sync-registration! server [:handlers :roots-changed-callback])
   server)
 
 (def handle-changed-root

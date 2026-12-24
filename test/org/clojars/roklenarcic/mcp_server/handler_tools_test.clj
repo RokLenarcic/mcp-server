@@ -382,9 +382,9 @@
         invoke (fn [validator expose?]
                  (server/configure! ctx {:params-validator validator
                                          :expose-error-messages? expose?})
-                 (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
-                                             :params {:name "t" :arguments {}}}
-                                            dispatch session {})))
+                 (:error @(rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
+                                              :params {:name "t" :arguments {}}}
+                                             dispatch session {})))
         exploding (schema-common/validator identity (fn [_ _] (throw (ex-info "boom" {:reason :test}))))]
     (server/add-tool ctx (server/tool "t" {:type "object" :required "invalid"}
                                       (fn [_ _] (reset! called? true) "ok") :description "desc"))
@@ -409,9 +409,9 @@
         invoke (fn [input-schema]
                  (server/add-tool ctx (server/tool "t" input-schema
                                                    (fn [_ _] (reset! called? true) "ok")))
-                 (:error (rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
-                                             :params {:name "t" :arguments {:value 42}}}
-                                            dispatch session {})))]
+                 (:error @(rpc/handle-parsed {:item-type :request :id 1 :method "tools/call"
+                                              :params {:name "t" :arguments {:value 42}}}
+                                             dispatch session {})))]
     (doseq [[adapter validator] (schema-validators serde)]
       (testing (name adapter)
         (server/configure! ctx {:params-validator validator})

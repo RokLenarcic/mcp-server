@@ -1,46 +1,144 @@
 # Synchronous and Asynchronous Execution
 
-**Stay on synchronous modes until your deployment actually needs async.**
+**No transport requires an application-supplied executor.** By default, the
+server runs ordinary handlers concurrently, even on stdio. Handlers can return
+plain values. Protect shared mutable state and don't rely on request order for
+side effects. [Dispatch limits](#fair-scheduling-across-clients) default to 32
+in flight and 1,024 waiting per server.
 
-By default, handlers and transports run synchronously. Synchronous code is simpler to debug, avoids callback interleaving, and naturally bounds handler concurrency to your server's worker threads.
+See [minimums by transport](#execution-by-transport) before opting into inline
+execution, and [deployment limits](dos-mitigation.md) for multi-user servers.
 
-Before enabling async execution—or before exposing a synchronous server to untrusted or unreliable clients—read the [Denial of Service Mitigation & Sync vs. Async Guide](dos-mitigation.md) so you know both the limits of sync mode and the new concurrency hazards async introduces.
+## Choosing executors
+
+Omit `:executor` and `:outbound-executor` to get these lazy defaults:
+
+- **JDK 21+:** one virtual thread per task, using a shared executor across
+  servers and both roles.
+- **JDK 15–20:** separate pools per server, up to 32 handler threads and 50
+  outbound threads. Each pool creates daemon threads on demand, retires them
+  after 60 seconds idle and rejects submissions when its 4,096-task queue
+  fills. These queues are separate from the dispatch queue and mailboxes.
+  Raising `:max-in-flight` doesn't resize the pool.
+
+Set either option explicitly to `nil` to run that work inline. With
+`:executor nil`, omit `:scheduling`: inline dispatch has no admission limits.
+For sequential ordinary handlers that still leave the reader free, use
+`:scheduling {:max-in-flight 1}` with the default executor.
+
+> [!WARNING]
+> **With fixed-size pools, keep blocking handlers on a separate pool from
+> `:outbound-executor` and `:scheduled-executor`.** If all four workers in a
+> shared pool are waiting on `@(legacy/list-roots request)`, no worker can run
+> the timeout task. If the client never replies, the handlers can wait forever
+> even with a 30-second timeout. Sharing the write pool can also prevent the
+> request from reaching the client in the first place.
+
+| Where to supply it | Responsibility | Default |
+|---|---|---|
+| `server/create-server` → `:executor` (`Executor`) | Handlers, their dispatch middleware and registered progress and roots-changed callbacks | Virtual threads or handler pool |
+| `server/create-server` → `:outbound-executor` (`Executor`) | [Transport writes](#transport-level-async-options): modern and legacy SSE events, WebSocket messages, keep-alives and pings | Virtual threads or outbound pool |
+| `server/create-server` → `:scheduled-executor` (`ScheduledExecutorService`) | Modern SSE keep-alives, WebSocket pings and timeout checks, legacy client request deadlines and the 30-second legacy POST-SSE attachment deadline | One lazy scheduler shared across servers, with two daemon threads |
+| `server/notify-*` → `:fanout-executor` (`Executor`) | Distributing a notification to listeners, including per-listener checks | Inline on the notifying thread |
+
+If you already manage a virtual-thread-per-task executor on JDK 21+, you can
+share it across handlers, writes and subscription fan-out:
+
+```clojure
+(import '(java.util.concurrent Executors))
+
+(def workers (Executors/newVirtualThreadPerTaskExecutor))
+
+(server/create-server
+  {:server-info info
+   :serde serde
+   :outbound-executor workers
+   :executor workers
+   :scheduling {:max-in-flight 32 :queue-capacity 4096}})
+```
+
+Set the server executors and `:scheduling` at server creation. Omitting
+`:scheduled-executor` or passing `nil` selects the shared scheduler.
+You own every executor you supply. Keep them running
+until transports close and pending work finishes, then shut them down.
+Timer cancellation follows request or mailbox completion. Waiting for the
+future does not guarantee that the scheduler has removed the timer. If you
+supply a `ScheduledThreadPoolExecutor`, enable `(.setRemoveOnCancelPolicy timers true)`
+to remove cancelled timers promptly.
+
+With `:outbound-executor nil`, two blocking keep-alive writes can occupy
+both scheduler threads and delay deadlines across servers. A `ScheduledThreadPoolExecutor`
+has an unbounded queue; use [bounded dispatch](#fair-scheduling-across-clients)
+to limit application work.
+
+Executors must run accepted tasks and throw `RejectedExecutionException` on
+rejection. If scheduling a deadline fails, the affected operation fails
+rather than running without a deadline.
+
+### Execution by transport
+
+To minimize background threads, use `{:executor nil :outbound-executor nil}`
+with short handlers, nonblocking continuations and a trusted, responsive peer.
+Modern stdio then needs no library background threads. Stdio ignores the
+outbound setting, so `:executor nil` alone suffices there.
+
+The table shows which defaults to **keep** for blocking handlers, responsive
+cancellation and isolation from slow writers. Timers start only when used.
+
+| Transport | Handler offload | Outbound offload | Timers |
+|---|---|---|---|
+| Modern stdio | Keep reader free | — | — |
+| Legacy stdio | Keep reader free for cancellations and client replies | — | Client RPC deadlines |
+| Modern HTTP JSON | Optional with Ring capacity | — | — |
+| Modern HTTP SSE | Optional with Ring capacity | Events and stream closure | Keep-alive ticks |
+| Legacy HTTP | Optional with Ring capacity for replies | Session SSE events, replay and stream closure | POST-SSE attachment and client RPC deadlines |
+| Modern WebSocket | Keep frame reader free | Sends, pings and closure | Ping ticks and timeout checks |
+| Legacy WebSocket | Keep frame reader free for cancellations and client replies | Sends, pings and closure | Ping checks and client RPC deadlines |
+
+- With inline stdio or WebSocket handlers, return a `CompletableFuture`
+  promptly for slow work. Never wait on the reader for a legacy client reply.
+- A synchronous Ring adapter still needs a worker per open response, even with
+  handler offload. Reserve enough capacity for incoming replies or use async
+  Ring. Clients can request SSE even if you normally serve JSON.
+- A fully nonblocking WebSocket adapter can use inline writes if sends, pings
+  and closure all return promptly. Ring pings block. Disable optional ticks
+  with `:ping-interval nil` (WebSocket) or `:sse-keep-alive nil` (modern HTTP).
+
+Legacy client RPC expiry runs on the timer thread, including the attempt to
+send `notifications/cancelled` before completing the future. Stdio writes
+inline; SSE and WebSocket use their usual writer.
 
 ## Returning CompletableFuture Objects
 
-The simplest and safest way to make specific slow handlers asynchronous is to return a `CompletableFuture` from only those handlers:
+If a handler already has asynchronous work, return a `CompletableFuture`
+instead of blocking a worker while waiting for it:
 
-- **Java Executors**: Built-in `CompletableFuture/supplyAsync` with a **bounded** executor
+- **Java Executors**: `CompletableFuture/supplyAsync` with an explicit executor and [limits on concurrent work](#fair-scheduling-across-clients)
 - **Promesa**: A Clojure library for promises and futures
 - **core.async**: Clojure's asynchronous programming library with CompletableFuture integration
 
 The producer owns completion. You can complete futures you create in a handler.
 For futures returned by the library, observe or compose the result and use
 `.cancel` only where documented. Methods such as `.complete`, `.completeExceptionally`,
-`.orTimeout` and `.completeOnTimeout` mutate the original future. For a timeout
-on a legacy client request, use the [request's `:timeout` option](legacy.md#legacy-server-to-client-rpc).
+`.orTimeout` and `.completeOnTimeout` mutate the original future. To limit only
+your own wait, use `(.orTimeout (.copy fut) 5 TimeUnit/SECONDS)`. To time out
+a legacy client request itself, use the [request's `:timeout` option](legacy.md#legacy-server-to-client-rpc).
+
+Cancellation completes inline. Non-async continuations can run on a transport,
+timer or cleanup thread, or on the registering thread if the future is
+already complete. Keep them short. For expensive work, use
+`(.thenApplyAsync fut process-result worker-pool)` with an explicit executor.
 
 ## Cancellation over stdio
 
-By default, the same thread reads stdin and runs your handlers. While a tool
-is running on that thread, the server can't read `notifications/cancelled`.
-Keep short tools synchronous. For work that can stop early, free the read
-loop **and** have the work respond to cancellation.
-
-### Recommended: return a future from the cancellable tool
-
-If a client library already returns a `CompletableFuture`, return it directly
-and use `core/cancelled-future` to signal the underlying operation to stop.
-For synchronous work, move just that tool onto a worker. This example checks
-for cancellation between batches:
+By default, the reader can process `notifications/cancelled` while a tool runs.
+Use `core/cancelled-future` to signal the underlying operation to stop. This
+plain handler checks for cancellation between batches:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.core :as core]
          '[org.clojars.roklenarcic.mcp-server.json.charred :as json]
          '[org.clojars.roklenarcic.mcp-server.server :as server])
-(import '(java.util.concurrent CompletableFuture Executors))
-
-(def worker (Executors/newSingleThreadExecutor))
 
 (defn generate-report [request _args]
   (let [cancelled (core/cancelled-future request)]
@@ -51,57 +149,32 @@ for cancellation between batches:
         :else (do (Thread/sleep 100) ; simulate one batch
                   (recur (inc batch)))))))
 
-(defn async-report [request args]
-  (CompletableFuture/supplyAsync
-    (fn [] (generate-report request args))
-    worker))
-
-(defn report-tool [handler]
-  (server/tool "report" (server/obj-schema nil {} []) handler
-               :description "Generate a report"))
-
 (def srv
   (server/create-server
     {:server-info (server/server-info "Reports" "1.0")
      :serde (json/serde {})
-     :tools [(report-tool async-report)]}))
+     :tools [(server/tool "report" (server/obj-schema nil {} []) generate-report
+                          :description "Generate a report")]}))
+
+(server/start-server-on-streams srv System/in System/out)
 ```
 
-Return the future immediately. Dereferencing it in `async-report` would block
-the read loop again. When cancellation wins, the server suppresses the response.
-The worker stops at the next check; a blocking call needs its own cancellation
-mechanism if it must stop sooner.
+When cancellation wins, stdio stops waiting for that response.
+EOF still drains other outstanding responses. The worker stops at
+the next check; a blocking call needs its own cancellation mechanism if it
+must stop sooner.
 
-### Alternative: run dispatch on a worker
+With `:executor nil`, a blocking handler prevents the reader from receiving
+cancellation. You can still offload just that tool by returning
+`(CompletableFuture/supplyAsync #(generate-report request args) worker)`
+using your own executor. Return the future immediately.
 
-**Even a single-threaded executor enables cancellation.** It runs synchronous
-handlers one at a time while the read loop processes cancellations and legacy
-client replies. If you prefer this for the whole server, replace the `srv`
-definition above and register `generate-report` directly:
+## Bounded handler dispatch
 
-```clojure
-(def srv
-  (server/create-server
-    {:server-info (server/server-info "Reports" "1.0")
-     :serde (json/serde {})
-     :dispatch (server/add-async-to-dispatch (server/make-dispatch) worker)
-     :tools [(report-tool generate-report)]}))
-```
-
-In either example, start the server and shut down the worker when it stops:
-
-```clojure
-(try
-  (server/start-server-on-streams srv System/in System/out)
-  (finally (.shutdown worker)))
-```
-
-## Making All Handlers Asynchronous
-
-`server/add-async-to-dispatch` works with every transport. Passing an
-`Executor` directly submits each invocation to it. A fixed thread pool limits
-the number of workers, but its queue is unbounded, and a handler that returns
-a future frees the worker before the operation finishes.
+By default, one server admits **32 in-flight operations** and
+**1,024 waiting operations** across stdio, HTTP and WebSocket. A handler
+that returns a future frees the worker but keeps its slot until the future
+settles. Use `:scheduling` to change the limits.
 
 ### Fair scheduling across clients
 
@@ -113,28 +186,24 @@ connections. Authentication middleware must set `[:identity :user-id]` on
 each Ring request, including WebSocket upgrades.
 
 ```clojure
-(def worker-pool (Executors/newFixedThreadPool 32))
-
-(def dispatch
-  (server/add-async-to-dispatch
-    (server/make-dispatch)
-    {:executor worker-pool
-     :bucket-fn #(get-in % [:identity :user-id])
-     :max-in-flight 32
-     :max-in-flight-per-bucket 4
-     :queue-capacity-per-bucket 128
-     :queue-capacity 4096}))
+(def srv
+  (server/create-server
+    {:server-info info
+     :serde serde
+     :scheduling {:bucket-fn #(get-in % [:identity :user-id])
+                  :max-in-flight 32
+                  :max-in-flight-per-bucket 4
+                  :queue-capacity-per-bucket 128
+                  :queue-capacity 4096}}))
 ```
 
-Use this dispatch as `:dispatch` in `server/create-server`. All transports,
-methods and protocol versions using the same dispatch share its limits.
-Replacing `:dispatch` via `server/configure!` applies to subsequent messages
-on existing connections. Previously queued work stays with the old scheduler;
-keep its executor running until that work drains.
+Replacing `:dispatch` via `server/configure!` affects subsequent messages
+on existing connections. Queued work keeps its original handler and middleware.
+The same limits and queue apply before and after the change. Two servers
+using the same `:dispatch` or `:executor` have independent budgets.
 
-| Option | Default | Meaning |
+| `:scheduling` option | Default | Meaning |
 |---|---|---|
-| `:executor` | required | Offloads admitted handlers; see [executor requirements](#scheduled-executor-requirements) |
 | `:bucket-fn` | one shared bucket | Called with `req-meta` before submission. Return a stable key; all `nil` keys share one bucket. |
 | `:max-in-flight` | `32` | Submitted operations, including unfinished handler futures |
 | `:queue-capacity` | `1024` | Waiting operations across all buckets |
@@ -176,16 +245,16 @@ error with application code `429` and `data` containing `retryable: true`
 and `reason: "queue_full"` or `"executor_rejected"`. This is a response to
 that request, not an HTTP status or a WebSocket close. Rejected notifications
 have no response; the server logs the method and rejection reason at `INFO`.
-Executor rejection also returns `429` for direct submission and
-`subscriptions/listen` registration. Registration bypasses the scheduler;
+Executor rejection also returns `429` for `subscriptions/listen` registration.
+Registration bypasses the scheduler;
 [listener limits](subscriptions.md) bound active subscriptions.
 
-### Scheduled executor requirements
+### Bounded dispatch executor requirements
 
-These requirements apply to the **options-map** form of `add-async-to-dispatch`.
-Use a dedicated `Executors/newFixedThreadPool` or, on JDK 21+, an
-`Executors/newVirtualThreadPerTaskExecutor`. For synchronous handlers, match
-the fixed pool size to `:max-in-flight` so waiting work stays in the scheduler.
+These requirements apply when supplying your own `:executor`.
+For blocking handlers, prefer `Executors/newVirtualThreadPerTaskExecutor`
+on JDK 21+. If using a fixed pool, dedicate it to dispatch and match its size
+to `:max-in-flight` so waiting work stays in the scheduler.
 
 - **Offload every accepted task exactly once.** A direct executor or
   `CallerRunsPolicy` can run a queued handler on the thread completing the
@@ -216,8 +285,12 @@ the application must ensure they meet the same contract.
 <details>
 <summary>Implementation Details</summary>
 
-`add-async-to-dispatch` wraps handlers in both tables, including custom methods
-added later with `server/assoc-method` or `server/assoc-notification`.
+The server resolves the method and makes its scheduling decision **before**
+running dispatch middleware. For ordinary methods the entire middleware
+stack runs on the executor, including for custom methods and notifications.
+Queue rejection skips the stack. `:bucket-fn` runs on the calling thread,
+so keep it fast and supply any identity it needs through transport metadata.
+
 `notifications/initialized` runs inline so a subsequent request cannot
 overtake the handshake. `:client-resp` and `notifications/cancelled` also run
 inline to unblock a saturated executor. Keep cancellation callbacks lightweight
@@ -236,20 +309,42 @@ middleware and custom replacements for these two methods lightweight.
 
 ## Transport-Level Async Options
 
-Handler execution is only one of the sync/async axes. Depending on your transport and client profile, you may also need transport-level async settings:
+**Who writes when `:outbound-executor` is `nil`?** The thread that submits
+work to an idle writer starts writing inline. If a write is in progress,
+the new message waits in the same FIFO queue. Each modern SSE stream, legacy
+SSE session and WebSocket connection has one writer.
+
+- A handler running on `:executor` often writes its own
+  progress and response on the dispatch worker. Dispatch doesn't assign an
+  executor to writes.
+- For a pending `CompletableFuture`, the thread completing it can write the
+  response. If the result is already available when the transport registers
+  its callback, the Ring or WebSocket caller can write it instead.
+- A notification can run on the publishing or fan-out thread. A keep-alive
+  can run on the scheduler. An asynchronous WebSocket send can resume the
+  queue on the socket callback thread.
+
+By default `:outbound-executor` offloads these writes, including WebSocket
+pings, which block in Ring. The
+initial SSE header flush still runs on the Ring body thread. Plain HTTP JSON
+responses and stdio writes do not use this executor.
 
 - **HTTP Ring adapter (1-arity sync vs. 3-arity async):** `http/ring-handler` supports both. In 1-arity sync mode, open modern SSE streams (including `subscriptions/listen`) and in-flight legacy POSTs pin Ring worker threads. Either disable subscriptions with `{:subscriptions? false}`, run sync Ring on JDK 21+ virtual threads, or switch to a 3-arity async Ring adapter.
-- **HTTP SSE writes (`:sse-executor`):** Defaults to `nil` (inline writes). Pass an executor on remote deployments to keep stalled writes off the shared modern keep-alive timer and the threads sending notifications to modern subscriptions and legacy sessions. Use a separate pool from handler dispatch.
-- **[WebSocket](websocket.md#per-connection-limits--backpressure):** Plain synchronous handlers block the caller of `:on-text`. Use scheduled dispatch for bounded handler execution. Set `:outbound-executor` for Ring keep-alive so a blocking ping cannot stall the shared timer. Use a separate pool for writes.
+- **[WebSocket](websocket.md#per-connection-limits--backpressure):** With `:executor nil`, synchronous handlers block the caller of `:on-text`.
 - **Subscription fan-out (`:fanout-executor`):** Pass `:fanout-executor` to `server/notify-*` calls when `:can-receive-event?` performs I/O or when fanning out to many listeners from a latency-sensitive producer thread.
 
 SSE and WebSocket writers serialize cleanup with writes. Overflow stops new
 offers and discards pending writes immediately. Cancellation callbacks and
-transport closure run after the active write finishes. Set a transport write
-timeout so a stalled write cannot postpone cleanup indefinitely. Use executors
-that report rejection by throwing; a rejected drain runs cleanup on a fallback
-executor. A caller-runs policy can block the producer, and silently discarded
-tasks can leave streams open.
+transport closure run after the active write finishes. Configure transport
+timeouts so writes and closes eventually return or throw. A caller-runs policy
+can block the producer, and silently discarded tasks can leave streams open.
+
+If `:outbound-executor` rejects a drain, the mailbox drops pending writes
+and submits only terminal cleanup to a single lazy daemon worker shared
+across servers. It can queue 4,096 cleanups. If that queue is full, the
+mailbox logs an error, fails its closure future and throws
+`RejectedExecutionException` on submission. Cleanup does not run inline;
+the affected transport may remain open.
 
 For modern SSE, the writer closes the output stream before it signals
 cancellation. A synchronous Ring body waits for inline cancellation callbacks

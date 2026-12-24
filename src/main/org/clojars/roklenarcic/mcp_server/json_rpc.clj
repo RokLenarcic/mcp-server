@@ -7,7 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (clojure.lang IDeref)
-           (java.util.concurrent CompletableFuture RejectedExecutionException)
+           (java.util.concurrent CompletableFuture)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn base-session
@@ -163,41 +163,12 @@
          (util/pcatch (handler context req-meta params) recover)
          (catch Exception e (recover e)))))))
 
-(defn wrap-async
-  "Calls (submit req-meta cancelled invoke) unless already cancelled. The
-   zero-argument invoke checks cancellation again under the caller's dynamic
-   bindings. submit must return a CompletableFuture for the final result."
-  [handler submit]
-  (fn async-middleware [context req-meta params]
-    (let [cancelled (cancelled-future req-meta)]
-      (if (cancelled? cancelled)
-        (CompletableFuture/completedFuture nil)
-        (submit req-meta cancelled
-                (bound-fn []
-                  (when-not (cancelled? cancelled)
-                    (handler context req-meta params))))))))
-
 (defn- busy [reason]
   (c/->JSONRPCError 429 "Too many concurrent requests. Retry after outstanding requests finish."
                     {:reason reason :retryable true}))
 
 (def ^:no-doc executor-rejected (busy "executor_rejected"))
 (def ^:no-doc queue-full (busy "queue_full"))
-
-(defn executor-submitter
-  "Returns a submit function for wrap-async that runs invoke on executor
-   and flattens a CompletableFuture returned by the handler. Rejected
-   submissions return a retryable JSON-RPC error."
-  [executor]
-  (fn [_ _ invoke]
-    (try
-      (-> (CompletableFuture/supplyAsync invoke executor)
-          (.thenCompose (fn [ret]
-                          (if (instance? CompletableFuture ret)
-                            ret
-                            (CompletableFuture/completedFuture ret)))))
-      (catch RejectedExecutionException _
-        (CompletableFuture/completedFuture executor-rejected)))))
 
 (defn- prepare-req-meta
   [req-meta {:keys [id method params]}]
@@ -248,7 +219,11 @@
   (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
         finish (fn [resp] (finish-response id method cancelled resp))]
     (try
-      (let [result (or (params-error params) (resolved context req-meta params))]
+      (let [result (or (params-error params)
+                       (if-let [execute (when (instance? IDeref context)
+                                          (:execute-handler (runtime/server context)))]
+                         (execute method resolved context req-meta params)
+                         (resolved context req-meta params)))]
         (if (instance? CompletableFuture result)
           (-> ^CompletableFuture result
               (.thenApply finish)

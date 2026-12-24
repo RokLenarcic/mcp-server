@@ -13,9 +13,10 @@
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io IOException InputStream)
-           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor ForkJoinPool TimeUnit TimeoutException)))
+           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor ForkJoinPool RejectedExecutionException ScheduledExecutorService ScheduledFuture TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -89,7 +90,7 @@
 (deftest roots-cache-cleared-before-callback-test
   (let [seen (atom nil)
         session (atom {::mcp/initialized? true
-                       ::mcp/roots (delay [])
+                       ::mcp/roots (atom [])
                        :handlers {:roots-changed-callback
                                   (fn [exchange]
                                     (reset! seen (contains? @(c/server exchange) ::mcp/roots)))}})]
@@ -185,7 +186,7 @@
         exchange (legacy/create-req-session session nil nil)
         sample {:messages ["question"] :maxTokens 10}
         timeouts (atom [])]
-    (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout _] (swap! timeouts conj timeout))]
+    (with-redefs [l.rpc/schedule-timeout! (fn [_ _ timeout _] (swap! timeouts conj timeout))]
       (try
         (legacy/list-roots exchange)
         (legacy/sampling exchange sample)
@@ -224,13 +225,42 @@
     {} {:timeout -1} -1
     {:sampling {}} {:timeout -1} -1))
 
+(deftest client-request-expires-on-timer-thread-test
+  (let [timer (atom nil)
+        events (atom [])
+        caller (Thread/currentThread)
+        scheduler (reify ScheduledExecutorService
+                    (^ScheduledFuture schedule [_ ^Runnable task ^long delay ^TimeUnit unit]
+                      (reset! timer [task (.toSeconds unit delay)])
+                      nil))
+        srv (test-in/test-server {:scheduled-executor scheduler :serde serde})
+        session (runtime/new-session srv {::mcp/send-to-client #(swap! events conj (:method (ser/deserialize serde %)))})
+        fut (l.rpc/send-request session "roots/list" nil 42)
+        [tick seconds] @timer]
+    (.whenComplete ^CompletableFuture fut
+                   (fn [_ err] (swap! events conj [(class err) (identical? caller (Thread/currentThread))
+                                                   (l.rpc/has-pending-requests? session)])))
+    (.run ^Runnable tick)
+    (is (= [42 ["roots/list" "notifications/cancelled" [TimeoutException true false]]]
+           [seconds @events]))))
+
+(deftest client-request-deadline-rejection-test
+  (let [scheduler (reify ScheduledExecutorService
+                    (^ScheduledFuture schedule [_ ^Runnable _ ^long _ ^TimeUnit _]
+                      (throw (RejectedExecutionException.))))
+        sent (atom [])
+        srv (test-in/test-server {:scheduled-executor scheduler})
+        session (runtime/new-session srv {::mcp/send-to-client #(swap! sent conj %)})]
+    (is (thrown? RejectedExecutionException (l.rpc/send-request session "roots/list" nil 30)))
+    (is (= [[] false] [@sent (l.rpc/has-pending-requests? session)]))))
+
 (deftest client-request-timeout-test
   (let [sent (atom [])
         session (atom {:serde serde ::mcp/client-capabilities {:elicitation {}}
                        ::mcp/send-to-client #(swap! sent conj [(ser/deserialize serde %) test-in/*request-tag*])})
         exchange (legacy/create-req-session session nil nil)
         expire (atom nil)
-        fut (with-redefs [l.rpc/schedule-timeout! (fn [_ _ expire!] (reset! expire expire!))]
+        fut (with-redefs [l.rpc/schedule-timeout! (fn [_ _ _ expire!] (reset! expire expire!))]
               (binding [test-in/*request-tag* :original]
                 (legacy/elicitation exchange "Name?" {} {:timeout 1 :progress-callback identity})))
         id (:id (ffirst @sent))
@@ -303,8 +333,8 @@
         (is (= [] @seen))
         (finally (.cancel fut false))))))
 
-(deftest list-roots-cache-eviction-test
-  (testing "evicts cached roots delay on malformed results, client errors, disconnects, or send failures"
+(deftest list-roots-retries-after-failure-test
+  (testing "malformed results, client errors, disconnects and send failures are not cached"
     (doseq [mode [:malformed :error :disconnect :throw]]
       (let [attempt (atom 0)
             session (atom {::mcp/initialized? true
@@ -339,9 +369,9 @@
           :disconnect (let [f1 (legacy/list-roots ex)]
                         (l.rpc/fail-session-requests! session)
                         (is (thrown? ExecutionException (.get ^CompletableFuture f1 1 TimeUnit/SECONDS)))))
-        (is (not (contains? @session ::mcp/roots)) (str "mode " mode " should evict poisoned cache"))
         (let [f2 (legacy/list-roots ex)]
-          (is (= [{:uri "file:///ok" :name "ok"}] (.get ^CompletableFuture f2 1 TimeUnit/SECONDS))))))))
+          (is (= [2 [{:uri "file:///ok" :name "ok"}]]
+                 [@attempt (.get ^CompletableFuture f2 1 TimeUnit/SECONDS)])))))))
 
 (defn- roots-client [roots-capability]
   (let [sent (atom [])
@@ -360,10 +390,10 @@
 (deftest roots-change-invalidates-cache-when-scheduler-full-test
   (let [{:keys [session sent ex]} (roots-client {:listChanged true})
         hold (CompletableFuture.)
-        dispatch (-> (server/make-dispatch)
-                     (server/assoc-method "hold" (fn [_ _ _] hold) :legacy)
-                     (server/add-async-to-dispatch {:executor (ForkJoinPool/commonPool)
-                                                    :max-in-flight 1 :queue-capacity 0}))
+        dispatch (server/assoc-method (server/make-dispatch) "hold" (constantly hold) :legacy)
+        srv (test-in/test-server {:dispatch dispatch :serde serde :executor (ForkJoinPool/commonPool)
+                                  :scheduling {:max-in-flight 1 :queue-capacity 0}})
+        _ (swap! session assoc ::mcp/server srv)
         handle #(rpc/handle-parsed % (:legacy dispatch) session {})
         read-roots (fn [uri]
                      (let [^CompletableFuture result (legacy/list-roots ex)]
@@ -391,8 +421,9 @@
       (let [{:keys [session sent ex]} (roots-client {:listChanged cached?})
             queue (atom [])
             executor (reify Executor (execute [_ task] (swap! queue conj task)))
-            dispatch (server/add-async-to-dispatch (server/make-dispatch) {:executor executor})
-            handle #(rpc/handle-parsed % (:legacy dispatch) session {})
+            srv (test-in/test-server {:serde serde :executor executor})
+            _ (swap! session assoc ::mcp/server srv)
+            handle #(rpc/handle-parsed % (:legacy (:dispatch @srv)) session {})
             seen (atom [])
             result (legacy/list-roots ex {:progress-callback #(swap! seen conj (:progress %))})
             {:keys [id params]} (first @sent)
@@ -406,45 +437,64 @@
                    [before (.get ^CompletableFuture progress 2 TimeUnit/SECONDS) @seen])))
           (finally (l.rpc/fail-session-requests! session)))))))
 
-(deftest cached-list-roots-caller-cancellation-test
-  (let [{:keys [session sent ex]} (roots-client {:listChanged true})
-        progress (atom [])
-        roots [{:uri "file:///ok" :name "ok"}]
-        ^CompletableFuture first-caller (legacy/list-roots ex)
-        token (get-in (first @sent) [:params :_meta :progressToken])
-        ^CompletableFuture second-caller (legacy/list-roots ex {:progress-callback #(swap! progress conj (:progress %))})]
-    (try
-      (is (.cancel first-caller true))
-      (is (thrown? CancellationException (.get first-caller 1 TimeUnit/SECONDS)))
-      (client/handle-progress session nil {:progressToken token :progress 1})
-      (l.rpc/handle-client-response session nil {:id (:id (first @sent)) :result {:roots roots}})
-      (is (= {:second roots :later roots :methods ["roots/list"] :progress [1]}
-             {:second (.get second-caller 1 TimeUnit/SECONDS)
-              :later (.get ^CompletableFuture (legacy/list-roots ex) 1 TimeUnit/SECONDS)
-              :methods (mapv :method @sent) :progress @progress}))
-      (finally (l.rpc/fail-session-requests! session)))))
+(deftest list-roots-cache-requires-change-notifications-test
+  (are [cap expected]
+       (let [{:keys [session sent ex]} (roots-client cap)
+             read! (fn [roots]
+                     (let [f (legacy/list-roots ex)]
+                       (when-not (.isDone f)
+                         (l.rpc/handle-client-response session nil {:id (:id (peek @sent)) :result {:roots roots}}))
+                       (.getNow f ::pending)))]
+         (= expected [(read! []) (read! [{:uri "file:///new"}]) (count @sent)]))
+    {} [[] [{:uri "file:///new"}] 2]
+    {:listChanged false} [[] [{:uri "file:///new"}] 2]
+    {:listChanged true} [[] [] 1]))
 
-(deftest cached-list-roots-independent-timeouts-test
+(deftest list-roots-caches-first-success-since-invalidation-test
   (let [{:keys [session sent ex]} (roots-client {:listChanged true})
-        progress (atom [])
-        timers (atom {})
-        error (TimeoutException.)]
-    (try
-      (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout expire!] (swap! timers assoc timeout expire!))]
-        (let [first-call (legacy/list-roots ex {:timeout 1 :progress-callback (fn [_] (swap! progress conj :first))})
-              second-call (legacy/list-roots ex {:timeout 10 :progress-callback (fn [_] (swap! progress conj :second))})
-              id (:id (first @sent))
-              token (get-in (first @sent) [:params :_meta :progressToken])]
-          ((get @timers 1) error)
-          (client/handle-progress session nil {:progressToken token :progress 1})
-          (is (= [error true false ["roots/list"] [:second]]
-                 [(try (deref first-call 1000 ::pending) (catch ExecutionException e (ex-cause e)))
-                  (l.rpc/has-pending-requests? session) (.isDone second-call) (mapv :method @sent) @progress]))
-          ((get @timers 10) error)
-          (is (= [true false nil {:method "notifications/cancelled" :params {:requestId id}}]
-                 [(.isCompletedExceptionally second-call) (l.rpc/has-pending-requests? session)
-                  (::mcp/roots @session) (select-keys (second @sent) [:method :params])]))))
-      (finally (l.rpc/fail-session-requests! session)))))
+        old (legacy/list-roots ex)
+        reply! (fn [n roots]
+                 (l.rpc/handle-client-response session nil {:id (:id (nth @sent n)) :result {:roots roots}}))]
+    (legacy/handle-changed-root session nil nil)
+    (let [a (legacy/list-roots ex)
+          b (legacy/list-roots ex)
+          cached [{:uri "file:///b"}]]
+      ;; An invalidated reply still belongs to its caller. The two current
+      ;; requests may complete in either order and each gets its own result.
+      (reply! 0 [{:uri "file:///old"}])
+      (reply! 2 cached)
+      (reply! 1 [{:uri "file:///a"}])
+      (is (= [[{:uri "file:///old"}] [{:uri "file:///a"}] cached cached
+              ["roots/list" "roots/list" "roots/list"]]
+             [(.getNow old ::pending) (.getNow a ::pending) (.getNow b ::pending)
+              (.getNow (legacy/list-roots ex) ::pending) (mapv :method @sent)]))
+      (runtime/disconnect! session)
+      (is (thrown? ExecutionException (.get (legacy/list-roots ex) 1 TimeUnit/SECONDS))))))
+
+(deftest list-roots-independent-requests-test
+  (doseq [mode [:cancel :timeout]]
+    (testing (name mode)
+      (let [{:keys [session sent ex]} (roots-client {:listChanged true})
+            progress (atom [])
+            expire (atom nil)
+            a (with-redefs [l.rpc/schedule-timeout! (fn [_ _ _ expire!] (reset! expire expire!))]
+                (legacy/list-roots ex {:timeout 1 :progress-callback #(swap! progress conj [:a (:progress %)])}))
+            b (legacy/list-roots ex {:progress-callback #(swap! progress conj [:b (:progress %)])})
+            [req-a req-b] @sent
+            report! #(client/handle-progress session nil {:progressToken (get-in %1 [:params :_meta :progressToken])
+                                                          :progress %2})]
+        (report! req-b 1)
+        (case mode
+          :cancel (.cancel a true)
+          :timeout (@expire (TimeoutException.)))
+        (report! req-a 2)
+        (report! req-b 3)
+        (l.rpc/handle-client-response session nil {:id (:id req-b) :result {:roots []}})
+        (is (= {:cancelled (:id req-a) :progress [[:b 1] [:b 3]] :results [true [] []]
+                :methods ["roots/list" "roots/list" "notifications/cancelled"]}
+               {:cancelled (get-in (peek @sent) [:params :requestId]) :progress @progress
+                :results [(.isCompletedExceptionally a) (.getNow b ::pending) (.getNow (legacy/list-roots ex) ::pending)]
+                :methods (mapv :method @sent)}))))))
 
 (deftest list-roots-invalid-capabilities-test
   (are [caps] (let [sent (atom [])
@@ -459,19 +509,6 @@
     {:roots true}
     {:roots []}))
 
-(deftest cached-list-roots-progress-callback-isolation-test
-  (let [{:keys [session sent ex]} (roots-client {:listChanged true})
-        seen (atom [])
-        ^CompletableFuture bad (legacy/list-roots ex {:progress-callback (fn [_] (throw (ex-info "boom" {})))})
-        ^CompletableFuture good (legacy/list-roots ex {:progress-callback #(swap! seen conj (:progress %))})
-        token (get-in (first @sent) [:params :_meta :progressToken])]
-    (try
-      (client/handle-progress session nil {:progressToken token :progress 42})
-      (is (= [42] @seen))
-      (finally
-        (.cancel bad false)
-        (.cancel good false)))))
-
 (deftest list-roots-completion-ordering-and-cleanup-test
   (doseq [cached? [false true]
           mode [:cancel-true :cancel-false :timeout]]
@@ -483,7 +520,7 @@
                            ::mcp/send-to-client #(swap! events conj [:wire (:method (ser/deserialize serde %))])})
             ex (legacy/create-req-session session nil nil)
             ^CompletableFuture fut
-            (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout expire!]
+            (with-redefs [l.rpc/schedule-timeout! (fn [_ _ timeout expire!]
                                                     (when timeout (reset! expire-fn expire!)))]
               (legacy/list-roots ex {:timeout (when (= mode :timeout) 30) :progress-callback identity}))
             cb-snapshot (promise)]
@@ -493,7 +530,7 @@
                          (deliver cb-snapshot {:val val :err-class (some-> err class)
                                                :pending? (l.rpc/has-pending-requests? session)
                                                :progress (count (::mcp/client-progress @session))
-                                               :roots-cache (::mcp/roots @session)})))
+                                               :roots-cache (some-> (::mcp/roots @session) deref)})))
         (case mode
           :cancel-true (.cancel fut true)
           :cancel-false (.cancel fut false)
@@ -534,7 +571,7 @@
               ex (legacy/create-req-session session nil nil)
               opts {:timeout (when (= trigger :timeout) 30) :progress-callback identity}
               ^CompletableFuture fut
-              (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout expire!]
+              (with-redefs [l.rpc/schedule-timeout! (fn [_ _ timeout expire!]
                                                       (when timeout (reset! expire-fn expire!)))]
                 (case variant
                   :elicitation (legacy/elicitation ex "q" {:type "object"} opts)
@@ -576,5 +613,5 @@
                         :events @events
                         :pending? (l.rpc/has-pending-requests? session)
                         :progress (count (::mcp/client-progress @session))
-                        :roots-cache (::mcp/roots @session)}))))
+                        :roots-cache (some-> (::mcp/roots @session) deref)}))))
             (finally (.countDown release-cancel))))))))

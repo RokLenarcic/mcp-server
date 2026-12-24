@@ -294,7 +294,7 @@
         executor (reify Executor (execute [_ task] (deliver queued task)))
         ctx (server/create-server {:server-info (server/server-info "S" "1")
                                    :serde (json/serde {})
-                                   :dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)})
+                                   :executor executor})
         sender-removed (promise)
         close! streams/close-connection!
         output (ByteArrayOutputStream.)

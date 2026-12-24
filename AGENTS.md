@@ -28,7 +28,7 @@ The library follows a layered architecture:
 - **Legacy API** (src/main/org/clojars/roklenarcic/mcp_server/legacy.clj) - Legacy (2025-11-25 and earlier) `LegacyExchange` (`session-id`, `sampling`, `elicitation`, `elicitation-url`, `notify-elicitation-complete`, `list-roots`), `legacy-exchange?`, `session-ids`, `session-exchange`, `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers
 - **Server management** (src/main/org/clojars/roklenarcic/mcp_server/server.clj) - Server creation (`create-server` options map), runtime config updates (`configure!`), user context accessor (`context`), spec builders (`server-info`, `tool`, `prompt`, `prompt-arg`, `resource-spec`, `resource-template`, `completion`), handler registration (`add-*`/`remove-*`, `set-resources-provider`, `set-completion-handler`), and server lifecycle
 - **Resource provider protocols** (src/main/org/clojars/roklenarcic/mcp_server/resources.clj) - Composable protocols for custom dynamic resource providers: `Resources` (`read-resource`), optional `ResourceListing` (`list-resources`, `supports-list-changed?`), and optional `ResourceSubscriptions` (`supports-subscriptions?`, `filter-subscriptions`); optional legacy per-session hooks live in `legacy/LegacyResourceSubscriptions`
-- **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `lazy-handler` (aliased in `server`) to defer namespace loading/handler construction past startup and warm registered handlers per server on a background daemon thread when its transport starts
+- **Lazy handlers** (src/main/org/clojars/roklenarcic/mcp_server/server/lazy.clj) - `server/lazy-handler` defers namespace loading/handler construction until first use or explicit `server/warmup!`. Warmup runs synchronously over a snapshot of the server's registrations, skipping `:warm? false`.
 - **Tool spec builders** (src/shared/org/clojars/roklenarcic/mcp_tools.cljc) - Tool specs, annotations, and JSON Schema maps shared by JVM and CLJS
 - **JSON-RPC layer** (src/main/org/clojars/roklenarcic/mcp_server/json_rpc.clj) - JSON-RPC protocol implementation
 - **Transport layer** (src/main/org/clojars/roklenarcic/mcp_server/server/) - HTTP, SSE, stream-based, and WebSocket (`server.websocket` container-agnostic engine + `server.websocket.ring` Ring 1.11+ adapter) transports
@@ -66,7 +66,7 @@ User handlers always receive a `core/Request` for era-neutral operations. Legacy
 
 ## Server Context Architecture
 
-`server/create-server` returns a `server.runtime/Server`. Its `:definition` atom holds configuration and handlers. `@server` returns that definition. `:subscriptions`, `:warmup`, and `:sessions` (initialized legacy sessions keyed by ID) are server-owned runtime components. One definition watch notifies subscribed modern listeners and initialized legacy sessions. Use `server/configure!` and registration functions to update the shared server.
+`server/create-server` returns a `server.runtime/Server`. Its `:definition` atom holds configuration and handlers. `@server` returns that definition. `:subscriptions` and `:sessions` (initialized legacy sessions keyed by ID) are server-owned runtime components. One definition watch notifies subscribed modern listeners and initialized legacy sessions. Use `server/configure!` and registration functions to update the shared server.
 
 `core/server` returns that same server across all transports. `core/context` / `server/context` return the supplied `:context` as-is. Legacy session atoms reference the server via `::mcp/server`, with separate handshake, logging, roots and subscription state. Legacy exchanges implement `core/SessionScoped`; `core/session-context` returns the value produced once by `:session-context-fn` at initialization. Request/connection metadata belongs in `core/transport-meta`. Each `streams/run` owns its own connection and removes only its listeners on EOF.
 
@@ -148,6 +148,14 @@ See [examples/README.md](examples/README.md) for client walkthroughs.
   `resource-limits-test/http-body-limit-test` covers these body representations
   with non-ASCII input.
 - Legacy server-to-client request futures (`legacy/sampling`, `elicitation`, `elicitation-url`, `list-roots`) claim completion once via an `AtomicBoolean`-guarded callback paired with a consumer-facing `CompletableFuture` proxy (overriding only `cancel`). Protocol replies, `:timeout`, session teardown, and `.cancel` run cleanup and any `notifications/cancelled` send on the claiming thread before completing the consumer future. Manually completing the returned future (`.complete`, `.completeExceptionally`, `.orTimeout`, `.completeAsync`) is outside the consumer contract.
+- **Future completion is not a timer cleanup barrier.** `server.background` ties
+  deadlines to operation futures and periodic keep-alives to the mailbox's
+  internal `:closed-fut`. A waiter can observe completion before the cancellation
+  callback runs. Even after `.cancel(false)`, a running tick may finish and the
+  scheduler may retain a cancelled task in its queue. This is intentional.
+  Late ticks must not write to closed transports, and late deadlines must not
+  override a completed operation. Test these effects and eventual cancellation,
+  not immediate queue removal or ordering between future callbacks.
 - Handlers can return plain values or CompletableFuture instances for async operations
 - Middleware pattern is used for customizing the RPC dispatch table
 - Error handling uses JSON-RPC error objects with specific error codes

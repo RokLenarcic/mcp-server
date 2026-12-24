@@ -92,19 +92,25 @@
     error
     (CompletionException. ^Throwable error)))
 
-(defn- handle-async-completion [cancellation resp error]
-  (cond
-    (not (claim-finish! cancellation)) nil
-    error (throw (wrap-completion-error error))
-    :else resp))
+(defn- async-response [cancellation result]
+  ;; Either completion wakes the transport. Only the atomic claim decides
+  ;; whether it may send a response, even if cancellation is still running hooks.
+  (if-let [signal (cancelled-future cancellation)]
+    (.handle (CompletableFuture/anyOf (into-array CompletableFuture [result signal]))
+             (reify BiFunction
+               (apply [_ resp error]
+                 (when (claim-finish! cancellation)
+                   (if error (throw (wrap-completion-error error)) resp)))))
+    ;; Cancelled while dispatch-fn was returning the application future.
+    (CompletableFuture/completedFuture nil)))
 
 (defn run-cancellable
   "Runs `(dispatch-fn)` arbitrated by `cancellation`.
 
-   If cancellation wins before dispatch completes (sync or async), suppresses
-   the response (or async error) and returns nil. Synchronous Throwables always
-   release the cancellation state before rethrowing. With nil cancellation,
-   returns the dispatch result directly."
+   If cancellation wins, suppresses the response (or async error). An async
+   reply completes with nil without waiting for or cancelling the application's
+   future. A synchronous throw releases the cancellation state before
+   rethrowing. With nil cancellation, returns the dispatch result directly."
   [cancellation dispatch-fn]
   (if (nil? cancellation)
     (dispatch-fn)
@@ -114,10 +120,7 @@
                      (claim-finish! cancellation)
                      (throw t)))]
       (if (instance? CompletableFuture result)
-        (.handle ^CompletableFuture result
-                 (reify BiFunction
-                   (apply [_ resp error]
-                     (handle-async-completion cancellation resp error))))
+        (async-response cancellation result)
         (when (claim-finish! cancellation)
           result)))))
 

@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server.sse-test
   (:require [clojure.test :refer :all]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.sse-fixtures :refer [attach-get! get-os post-outputs session-sender start-post!]]
@@ -319,7 +320,7 @@
 (deftest failed-async-post-retries-current-event-and-keeps-draining-test
   (let [tasks (LinkedBlockingDeque.)
         executor (reify Executor (execute [_ task] (.add tasks task)))
-        ss (sse/make-streamable-session (atom {}) {:sse-executor executor})
+        ss (legacy/create-session (test-in/test-server {:outbound-executor executor}))
         os (test-in/failing-os {:flush-error nil})
         sibling (ByteArrayOutputStream.)
         send! (session-sender ss)
@@ -358,7 +359,7 @@
 (deftest async-get-reconnect-drains-queued-events-after-replay-test
   (let [tasks (LinkedBlockingDeque.)
         executor (reify Executor (execute [_ task] (.add tasks task)))
-        ss (sse/make-streamable-session (atom {}) {:capacity 2 :sse-executor executor})
+        ss (legacy/create-session (test-in/test-server {:outbound-executor executor}) {:capacity 2 :replay-cap nil})
         send! (session-sender ss)
         old (ByteArrayOutputStream.)
         fresh (ByteArrayOutputStream.)]

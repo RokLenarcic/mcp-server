@@ -173,8 +173,8 @@ Return value controls delivery:
 
 If `:can-receive-event?` throws an `Exception`, that event is skipped for that
 listener. If your callback performs I/O, pass `:fanout-executor` to
-`notify-resource-changed` / `notify-list-changed` (and configure `:sse-executor`
-on `http/ring-handler`) so slow callbacks or sockets cannot stall fan-out.
+`notify-resource-changed` / `notify-list-changed`. The default `:outbound-executor`
+keeps SSE and WebSocket writes off the fan-out thread.
 
 ## Subscription Limits
 

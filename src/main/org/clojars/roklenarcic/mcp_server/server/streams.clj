@@ -11,7 +11,6 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream InterruptedIOException OutputStream Writer)
@@ -170,14 +169,14 @@
    unbounded; use HTTP or WebSocket for untrusted peers. Pass `:transport-meta`
    in opts to expose a map via `core/transport-meta` on every request.
 
-   An interrupt stops dispatch after the current read or handler returns.
+   EOF drains outstanding responses without waiting for cancelled requests'
+   handler futures. An interrupt stops dispatch after the current read or handler returns.
    Shutdown drains responses; another interrupt cancels pending requests.
    Active writes finish before return. Both streams remain open for the caller."
   ([server ^InputStream is ^OutputStream os]
    (run server is os {}))
   ([server ^InputStream is ^OutputStream os opts]
    (let [ctx (make-run-context server is os opts)]
-     (lazy/start-warmup! server)
      (log/debug "Starting MCP server main loop")
      (try
        (read-loop! ctx)

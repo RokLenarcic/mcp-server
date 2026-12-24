@@ -8,8 +8,10 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
+            [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
@@ -62,8 +64,7 @@
   (proxy [ByteArrayOutputStream] [] (close [] (swap! closes inc))))
 
 (defn- test-session [initialized?]
-  (let [ss (legacy/create-session (server/create-server {:server-info (server/server-info "Test" "1")
-                                                         :serde serde}))]
+  (let [ss (legacy/create-session (test-in/test-server {:serde serde}))]
     (swap! (:session ss) assoc ::mcp/initialized? false)
     (when initialized? (runtime/initialized! (:session ss)))
     ss))
@@ -92,7 +93,8 @@
                                                   tag)))))
             server (server/create-server {:server-info (server/server-info "Test" "1")
                                           :serde serializer :tools [tool]
-                                          :dispatch (server/add-async-to-dispatch (server/make-dispatch) executor)})
+                                          :outbound-executor nil
+                                          :executor executor})
             sessions (legacy/memory-sessions-store)
             ss (legacy/add-session sessions (legacy/create-session server))
             req {:headers {"mcp-session-id" (::mcp/id @(:session ss))}}
@@ -198,8 +200,7 @@
   (let [sessions (legacy/memory-sessions-store)
         handler (init-handler sessions
                               {:sse-retention 3 :prefer-sse? true :max-request-body-bytes 1024
-                               :sse-keep-alive 5 :sse-buffer-size 8
-                               :sse-executor (reify Executor (execute [_ task] (.run ^Runnable task)))})
+                               :sse-keep-alive 5 :sse-buffer-size 8})
         response (with-redefs [legacy/create-session
                                (fn [& _] (throw (AssertionError. "Ring already validated the session options")))]
                    (handler (init-request)))
@@ -210,15 +211,15 @@
             :atom-settings (some-> (:session ss) deref
                                    (select-keys [::mcp/q ::mcp/sse-retention ::mcp/prefer-sse?
                                                  ::mcp/max-request-body-bytes ::mcp/sse-keep-alive
-                                                 ::mcp/sse-buffer-size ::mcp/sse-executor]))}))))
+                                                 ::mcp/sse-buffer-size :outbound-executor]))}))))
 
 (deftest legacy-executor-isolates-sessions-during-fanout-test
   (doseq [stream [:get :post]]
     (testing (name stream)
       (let [executor (Executors/newFixedThreadPool 2)
             sessions (legacy/memory-sessions-store)
-            srv (server/create-server {:server-info (server/server-info "Test" "1") :serde serde})
-            handler (http/ring-handler srv {:legacy-sessions sessions :sse-executor executor})
+            srv (test-in/test-server {:serde serde :outbound-executor executor})
+            handler (http/ring-handler srv {:legacy-sessions sessions})
             open! #(legacy/get-session sessions (:sid (initialize! handler {})))
             slow (open!)
             healthy (open!)
@@ -258,8 +259,8 @@
   (let [task (promise)
         executor (reify Executor (execute [_ t] (deliver task t)))
         sessions (legacy/memory-sessions-store)
-        srv (server/create-server {:server-info (server/server-info "Test" "1") :serde serde})
-        handler (http/ring-handler srv {:legacy-sessions sessions :sse-executor executor :sse-buffer-size 2})
+        srv (test-in/test-server {:serde serde :outbound-executor executor})
+        handler (http/ring-handler srv {:legacy-sessions sessions :sse-buffer-size 2})
         sid (:sid (initialize! handler {}))
         ss (legacy/get-session sessions sid)
         pending (CompletableFuture.)
@@ -293,7 +294,7 @@
 (deftest legacy-retired-streams-close-even-if-mailbox-discards-their-work-test
   (let [task (promise)
         executor (reify Executor (execute [_ t] (deliver task t)))
-        ss (legacy/create-session (atom {}) {:sse-executor executor :sse-buffer-size 2})
+        ss (legacy/create-session (test-in/test-server {:outbound-executor executor}) {:sse-buffer-size 2})
         pending (CompletableFuture.)
         closes (atom 0)
         attach! #(ring/write-body-to-stream % nil (close-tracking-os closes))]
@@ -311,7 +312,7 @@
 (deftest cancelled-post-drops-queued-progress-and-leaves-reused-output-alone-test
   (let [tasks (LinkedBlockingQueue.)
         executor (reify Executor (execute [_ t] (.add tasks t)))
-        ss (legacy/create-session (atom {}) {:sse-executor executor})
+        ss (legacy/create-session (test-in/test-server {:outbound-executor executor}))
         pending (CompletableFuture.)
         os (ByteArrayOutputStream.)
         get-os (ByteArrayOutputStream.)
@@ -330,7 +331,7 @@
 (deftest legacy-writer-rejection-closes-session-and-releases-sync-get-test
   (let [sessions (legacy/memory-sessions-store)
         executor (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
-        ss (legacy/add-session sessions (legacy/create-session (atom {}) {:sse-executor executor}))
+        ss (legacy/add-session sessions (legacy/create-session (test-in/test-server {:outbound-executor executor})))
         closes (atom 0)
         attempt (future
                   (ring/write-body-to-stream (sse/get-resp ss true nil) nil (close-tracking-os closes))
@@ -338,6 +339,30 @@
     (is (= [:done true 1 nil nil]
            [(deref attempt 2000 :timeout) (sse/closed? ss) @closes (fixture/get-os ss)
             (legacy/get-session sessions (::mcp/id @(:session ss)))]))))
+
+(deftest emergency-rejection-fails-sync-get-and-post-test
+  (let [attached (promise)
+        pending (CompletableFuture.)
+        executor (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
+        sessions (legacy/memory-sessions-store)
+        ss (legacy/add-session sessions (legacy/create-session (test-in/test-server {:outbound-executor executor})))
+        closes (atom 0)
+        write! (fn [body]
+                 (future
+                   (try (ring/write-body-to-stream body nil (close-tracking-os closes))
+                        (catch Exception e (class (util/unwrap-exception e))))))
+        dispatch (fn [_] (deliver attached true) pending)
+        post-result (write! (sse/reserve-post! ss dispatch serde true 1))]
+    ;; The GET drain and its emergency cleanup both fail submission while
+    ;; the synchronous POST is waiting for its own stream to close.
+    (try
+      (is (deref attached 2000 false))
+      (with-redefs [mailbox/emergency-cleanup (delay executor)]
+        (let [get-result (write! (sse/get-resp ss true nil))]
+          (is (= [RejectedExecutionException RejectedExecutionException 0 nil]
+                 [(deref get-result 2000 ::timeout) (deref post-result 2000 ::timeout)
+                  @closes (legacy/get-session sessions (::mcp/id @(:session ss)))]))))
+      (finally (.complete pending nil)))))
 
 (deftest initialization-publication-test
   (doseq [async? [false true]
@@ -387,6 +412,7 @@
             roots-fut (atom nil)
             srv (server/create-server
                  {:server-info (server/server-info "Test" "1")
+                  :executor nil :outbound-executor nil
                   :serde serde
                   :tools [(server/tool "roots" (server/obj-schema nil {} [])
                                        (fn [ex _]
@@ -407,7 +433,7 @@
             expire (atom nil)
             ss (legacy/get-session sessions sid)
             session (:session ss)]
-        (with-redefs [l.rpc/schedule-timeout! (fn [_ timeout expire!]
+        (with-redefs [l.rpc/schedule-timeout! (fn [_ _ timeout expire!]
                                                 (when timeout (reset! expire [timeout expire!])))]
           (handler (post-request sid {:id 7 :method "tools/call" :params {:name "roots" :arguments {}}})
                    #(deliver post-resp %) #(deliver post-resp %))
@@ -431,7 +457,7 @@
 (deftest sync-post-sse-handler-error-waits-for-close-test
   (let [drain (promise)
         executor (reify Executor (execute [_ task] (deliver drain task)))
-        ss (sse/make-streamable-session (atom {}) {:sse-executor executor})
+        ss (legacy/create-session (test-in/test-server {:outbound-executor executor}))
         failure (AssertionError. "Handler invariant")
         closes (atom 0)
         os (close-tracking-os closes)
@@ -480,17 +506,17 @@
         pending (CompletableFuture.)
         calls (atom [])
         reserve (fn [deadline tag]
-                  (with-redefs [sse/attachment-deadline (constantly deadline)]
+                  (with-redefs [background/schedule-until! (fn [_ _ _ task] (reset! deadline task))]
                     (sse/reserve-post! ss (fn [_] (swap! calls conj tag) pending) serde false 7)))
-        early (CompletableFuture.)
-        late (CompletableFuture.)
+        early (atom nil)
+        late (atom nil)
         abandoned (reserve early :abandoned)
         active (reserve late :active)
         [expired running] (get (cancel/in-flight tracker) 7)
         closes (atom 0)]
     (ring/write-body-to-stream active nil (close-tracking-os closes))
-    (.completeExceptionally early (TimeoutException.))
-    (.completeExceptionally late (TimeoutException.))
+    (@early)
+    (@late)
     (ring/write-body-to-stream abandoned nil (close-tracking-os closes))
     (is (= [[:active] "POST-SSE attachment timed out" {7 running} 1]
            [@calls (.getNow ^CompletableFuture expired nil) (cancel/in-flight tracker) @closes]))

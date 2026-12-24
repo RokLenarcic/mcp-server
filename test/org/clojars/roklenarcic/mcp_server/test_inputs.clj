@@ -154,13 +154,15 @@
      (.flush))))
 
 (defn test-server
+  "An inline server for tests that inspect state immediately after dispatch."
   ([] (test-server {}))
   ([opts]
    (server/create-server
     (merge {:server-info (server/server-info "Test MCP Server" "1.0.0"
                                              :instructions "Instructions on how to use this server"
                                              :logging :debug)
-            :serde (cheshire/serde {})}
+            :serde (cheshire/serde {})
+            :executor nil :outbound-executor nil}
            opts))))
 
 (defn create-server

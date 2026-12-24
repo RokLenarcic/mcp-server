@@ -13,8 +13,10 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [ring.core.protocols :as ring])
   (:import (java.io OutputStream)
            (java.nio.charset StandardCharsets)
@@ -52,6 +54,11 @@
 
 (defn- make-stream ^Stream [os tracked sync?]
   (Stream. os tracked (when sync? (CompletableFuture.))))
+
+(defn- stream-completion ^CompletableFuture [ss ^Stream stream]
+  ;; Normally the writer closes each stream before completing the mailbox.
+  ;; If emergency cleanup was rejected, only the mailbox can wake Ring.
+  (CompletableFuture/anyOf (into-array CompletableFuture [(.-closed stream) (:closed-fut (:mailbox ss))])))
 
 (defn- close-stream! [^Stream stream]
   (try
@@ -242,17 +249,16 @@
   `opts` keys:
   - `:capacity` - outbound queue capacity (or nil for unbounded)
   - `:replay-cap` - replay buffer capacity (or nil for unbounded)
-   - `:sse-retention` - age-based eviction limit in seconds (or nil)
-  - `:sse-executor` - optional executor for session writes
+  - `:sse-retention` - age-based eviction limit in seconds (or nil)
   - `:sse-buffer-size` - maximum queued operations per session (or nil)
   - `:on-close` - (fn [ss reason]) for session teardown on the writer"
-  [session {:keys [capacity replay-cap sse-retention sse-executor sse-buffer-size on-close]
+  [session {:keys [capacity replay-cap sse-retention sse-buffer-size on-close]
             :or {sse-buffer-size default-buffer-size}}]
   (let [self (volatile! nil)
-        mb (mailbox/create {:write-fn #(deliver! @self %)
-                            :executor sse-executor
-                            :buffer-size sse-buffer-size
-                            :on-close #(finish-session! @self on-close %)})
+        mb (mailbox/create-outbound (runtime/server session)
+                                    {:write-fn #(deliver! @self %)
+                                     :buffer-size sse-buffer-size
+                                     :on-close #(finish-session! @self on-close %)})
         ss (map->StreamableSession
             {:session session
              :mailbox mb
@@ -303,7 +309,7 @@
       (let [stream (make-stream os nil sync?)]
         (when-let [previous (attach! ss stream)]
           (mailbox/offer! (:mailbox ss) [:get stream last-event-id (:get previous)])
-          (when sync? (.join ^CompletableFuture (.-closed stream))))))))
+          (when sync? (.join (stream-completion ss stream))))))))
 
 (defn- dispatch-post-sse [ss ^Stream stream dispatch abort!]
   (let [tracked (.-tracked stream)]
@@ -351,11 +357,20 @@
       (finally
         ;; A fatal dispatch error can leave the close queued on the writer.
         (when sync?
-          (await-post-stream-close! (.-closed stream) tracked abort!))))
+          (await-post-stream-close! (stream-completion ss stream) tracked abort!))))
     nil))
 
-(defn- attachment-deadline ^CompletableFuture []
-  (.orTimeout (CompletableFuture.) 30 TimeUnit/SECONDS))
+(defn- attachment-deadline ^CompletableFuture [ss tracked]
+  (let [attachment (CompletableFuture.)]
+    (try
+      (background/schedule-until! (runtime/server (:session ss)) attachment 30
+                                  #(when (.complete attachment nil)
+                                     (cancel/cancel! tracked "POST-SSE attachment timed out")))
+      (catch Throwable t
+        (cancel/cancel! tracked "POST-SSE attachment deadline failed")
+        (throw t)))
+    (cancel/on-cancel! tracked #(.complete attachment nil))
+    attachment))
 
 (defn reserve-post!
   "Reserves cancellation tracking for a legacy POST-SSE request and returns a
@@ -372,13 +387,11 @@
                        (when-not (closed? ss)
                          (cancel/track! (:cancel-tracker ss) id)))]
     ;; Stream attachment and future completion may run on other threads.
-    (let [attachment (attachment-deadline)
+    (let [attachment (attachment-deadline ss tracked)
           dispatch! (bound-fn [stream abort!] (dispatch-post-sse ss stream dispatch abort!))
           serialize! (bound-fn [resp] (http-util/serialize-response serde resp id))]
       ;; Only the winner can dispatch or expire this reservation. A late
       ;; timeout must never cancel an attached stream or a reused request ID.
-      (.exceptionally attachment (fn [_] (cancel/cancel! tracked "POST-SSE attachment timed out")))
-      (cancel/on-cancel! tracked #(.complete attachment nil))
       (reify ring/StreamableResponseBody
         (write-body-to-stream [_ _ os]
           (if (.complete attachment nil)

@@ -62,8 +62,7 @@ to the dispatch:
 (def custom-dispatch
   (-> (server/make-dispatch)
       (server/assoc-method "x/hello" (fn [rpc-session req-meta params] {:hi true}))
-      (server/assoc-notification "x/updated" (fn [_ _ params] (reset! last-update params)))
-      (server/add-async-to-dispatch bounded-executor)))
+      (server/assoc-notification "x/updated" (fn [_ _ params] (reset! last-update params)))))
 
 (server/create-server
   {:server-info info
@@ -125,6 +124,12 @@ or `nil` field uses the configured default. Legacy resource responses omit
 both fields.
 
 ## Dispatch Middleware
+
+By default, [scheduling](async.md#fair-scheduling-across-clients)
+happens before the entire middleware stack. Middleware runs on the same thread
+as the handler it calls. Control messages, including cancellations, client
+replies, initialization acknowledgments, progress and roots changes, still
+run inline. Keep their middleware lightweight.
 
 Dispatch handlers and dispatch middleware follow a Ring-like pattern with three
 arguments:

@@ -7,7 +7,7 @@
      time, so bursts to a stalled recipient never claim additional threads.
    - Sync writes (`:write-fn`) or non-blocking async writes (`:write-async-fn`).
    - Terminal cleanup is the last drain step, after any active write. It never
-     needs queue capacity, and `:closed-fut` waits for it.
+     needs mailbox capacity, and `:closed-fut` waits for it.
    - Sync mode (executor = nil): drains inline in O(1) stack space.
    - Async mode (executor = Executor): drains up to max-batch items per turn
      and re-submits when more remain so busy recipients share fixed pools fairly.
@@ -18,12 +18,26 @@
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang ILookup Volatile)
            (java.util ArrayDeque Objects)
-           (java.util.concurrent CompletableFuture Executor RejectedExecutionException)
+           (java.util.concurrent ArrayBlockingQueue CompletableFuture Executor RejectedExecutionException
+                                 ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit)
            (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks ReentrantLock)))
 
 (def ^:const default-buffer-size 256)
 (def ^:const default-max-batch 16)
+
+(defn- cleanup-pool [capacity]
+  (ThreadPoolExecutor.
+   1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. capacity)
+   (reify ThreadFactory
+     (newThread [_ task]
+       (doto (Thread. ^Runnable task "mcp-emergency-cleanup")
+         (.setDaemon true))))
+   (ThreadPoolExecutor$AbortPolicy.)))
+
+;; Only a rejected writer needs this worker. Never run transport cleanup on
+;; the submitting thread (which may be the shared timer or a different writer).
+(defonce ^:private emergency-cleanup (delay (cleanup-pool 4096)))
 
 (def idle-item
   "Sentinel value passed to the write callback by `offer-if-idle!`."
@@ -142,6 +156,10 @@
         (do (.addLast queue item)
             (claim-drain! mb))))))
 
+(defn- mark-closed! [^Mailbox mb]
+  (vreset! (.-state mb) :closed)
+  (vreset! (.-draining mb) false))
+
 (defn- next-step!
   "Locked drain step selection. Returns the dequeued item to write, or one of
    the private sentinels `step-yield`, `step-closed` (releasing `draining`),
@@ -154,9 +172,7 @@
       (let [s (.deref state)]
         (cond
           (or (= :terminating s) (and (= :closing s) (.isEmpty queue)))
-          (do (.reset state :closed)
-              (.reset draining false)
-              step-closed)
+          (do (mark-closed! mb) step-closed)
 
           (and yield? (not (.isEmpty queue)))
           step-yield
@@ -185,16 +201,16 @@
 
         :else :open))))
 
-(def ^:private cleanup-executor
-  (delay (util/new-daemon-task-executor "mcp-mailbox-cleanup-" 4 256)))
-
 (defn- submit-cleanup! [^Mailbox mb]
-  ;; Only the terminal step can run here. Never retry a rejected write, or
-  ;; make a fan-out producer run transport teardown under pool saturation.
   (try
-    (.execute ^Executor @cleanup-executor mb)
-    (catch RejectedExecutionException _
-      (CompletableFuture/runAsync mb))))
+    (.execute ^Executor @emergency-cleanup mb)
+    (catch RejectedExecutionException e
+      ;; No drain owner remains. Fail waiters rather than report a clean close
+      ;; or retry potentially blocking I/O on the caller.
+      (util/with-lock (.-lock mb) (mark-closed! mb))
+      (log/error e "Emergency mailbox cleanup queue full; transport cleanup could not run")
+      (.completeExceptionally ^CompletableFuture (.-closed-fut mb) e)
+      (throw e))))
 
 (defn- submit-drain!
   ([mb] (submit-drain! mb mb))
@@ -203,8 +219,9 @@
      (try
        (.execute exec task)
        (catch Throwable t
-         ;; A direct executor may propagate an Error after the drain closed.
+          ;; A direct executor may propagate an Error after the drain closed.
          (when-not (= :closed (request-abort! mb :executor-rejected t nil))
+            ;; Only run terminal cleanup, never retry a rejected write.
            (submit-cleanup! mb))
          (util/recoverable-cause t)))
      (.run task))))
@@ -346,6 +363,8 @@
    `nil` on clean close or `{:cause :error :item}` on failure (:overflow,
    :write-error, :executor-rejected or a cause supplied to `abort!`). For
    :write-error, :item is the resolved payload, or the ticket if pulling failed.
+   If both the writer and emergency cleanup reject submission, cleanup cannot
+   run: `:closed-fut` fails exceptionally and the submitter throws.
 
    Options:
    - :write-fn             (fn [item]) writes one dequeued item synchronously
@@ -361,14 +380,12 @@
                            exclusive with :write-fn.
    - :on-close             (optional) (fn [failure]) last drain step, off-lock
                            after any active write, before :closed-fut completes.
-                           Executor rejection schedules cleanup independently.
    - :executor             (optional) Executor for async draining; nil drains synchronously
    - :buffer-size          max queued items in [1, Long/MAX_VALUE] (default 256), or nil for unlimited
    - :max-batch            items drained per async turn in [1, Long/MAX_VALUE] (default 16)
    - :rethrow-sync-errors? boolean (default false); rethrow write exceptions to sync callers.
      Errors propagate after the terminal step has been run or scheduled."
-  [{:keys [write-fn write-async-fn on-close executor
-           max-batch rethrow-sync-errors?]
+  [{:keys [write-fn write-async-fn on-close executor max-batch rethrow-sync-errors?]
     :or {max-batch default-max-batch
          rethrow-sync-errors? false}
     :as opts}]
@@ -391,6 +408,11 @@
                (volatile! :open)
                (volatile! false)
                (volatile! nil))))
+
+(defn create-outbound
+  "Create a transport writer using the server's outbound executor."
+  [server opts]
+  (create (assoc opts :executor (:outbound-executor server))))
 
 (defn open?
   "Returns true when the mailbox is in :open state."

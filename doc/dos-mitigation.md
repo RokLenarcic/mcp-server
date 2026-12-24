@@ -1,10 +1,9 @@
 # Denial of Service Mitigation & Choosing Sync vs. Async
 
-**Stay on synchronous modes until your deployment actually needs async.**
-
-Synchronous execution is easier to debug, test, and reason about, and it gives you a natural concurrency cap (your HTTP server's worker pool or stdio's single read loop). Moving to async prematurely adds operational complexity—and, done without bounded concurrency, can *worsen* DoS exposure.
-
-That said, every synchronous default in this library has specific ways a slow or malicious client can exhaust threads, block shared timers, or leak memory. Use this guide to decide when sync is safe, what to tighten while staying sync, and which exact trigger calls for each async setting.
+By default, the server bounds ordinary handler work and offloads SSE and
+WebSocket writes. Your HTTP server still controls how many connections and
+open responses it can sustain. Choose a Ring mode separately from the
+[server's execution settings](async.md#execution-by-transport).
 
 ---
 
@@ -12,16 +11,16 @@ That said, every synchronous default in this library has specific ways a slow or
 
 | Deployment profile | Recommended mode | Key protections to configure |
 |---|---|---|
-| **Local stdio** (single trusted parent process) | **100% sync** | Keep default sync loop. Only return `CompletableFuture` from individual handlers if you need in-flight cancellation or legacy server-to-client requests (`elicitation`/`sampling`/`list-roots`). |
-| **Loopback / private HTTP** (single user or small trusted team, fast tools, no subscriptions) | **Sync Ring (1-arity) + sync handlers + `:sse-executor nil`** | Set `:allowed-hosts` and `:allowed-origins` (prevents browser DNS rebinding). Disable legacy (`:supported-versions #{"2026-07-28"}`) if unused. Set `:subscriptions? false` if you don't use subscriptions. |
-| **Internal authenticated HTTP** (moderate concurrency, occasional slow tools or subscriptions) | **Sync Ring on JDK 21+ virtual threads**, *or* **3-arity async Ring** + `:sse-executor` | Set `:sse-executor` so stalled clients cannot block keep-alives or fan-out. Lower `:max-request-body-bytes`. Set HTTP server idle/read/write timeouts. Wire `:register-cancel` for slow tools. |
-| **Public / multi-tenant HTTP or WebSocket** | **Async Ring (3-arity)** + `:sse-executor` (HTTP) / `:outbound-executor` (WS) + [bounded dispatch](async.md#fair-scheduling-across-clients) | Authenticate every request. Enforce reverse-proxy connection/rate limits and container timeouts. Use verified identities for dispatch buckets, stateless MRTR tokens (`aes-gcm-provider`) and soft per-user limits in `:on-subscribe`. |
+| **Local stdio** (single trusted parent process) | Default dispatch or `:executor nil` for short handlers | Keep the reader free for in-flight cancellation and legacy client replies. |
+| **Loopback / private HTTP** (small trusted team, fast tools, no subscriptions) | Sync Ring (1-arity) | Set `:allowed-hosts` and `:allowed-origins` to prevent browser DNS rebinding. Disable legacy (`:supported-versions #{"2026-07-28"}`) if unused. Set `:subscriptions? false` if you don't use subscriptions. |
+| **Internal authenticated HTTP** (moderate concurrency, occasional slow tools or subscriptions) | Sync Ring on JDK 21+ virtual threads or 3-arity async Ring | Lower `:max-request-body-bytes`. Set HTTP server idle/read/write timeouts. Wire `:register-cancel` for slow tools. |
+| **Public / multi-tenant HTTP or WebSocket** | Async Ring (3-arity) and [per-user dispatch limits](async.md#fair-scheduling-across-clients) | Authenticate every request. Enforce reverse-proxy connection/rate limits and container timeouts. Use verified identities for dispatch buckets, stateless MRTR tokens (`aes-gcm-provider`) and soft per-user limits in `:on-subscribe`. |
 
 ---
 
 ## Sync-Mode DoS Vectors
 
-This library has five independent sync-vs-async axes. Know how each sync default can be abused before exposing a server to untrusted or unreliable networks.
+The following risks apply when using synchronous Ring or opting into inline execution.
 
 ### 1. Sync Ring (1-arity `http/ring-handler`) — Worker Thread Exhaustion
 
@@ -33,47 +32,46 @@ In 1-arity synchronous Ring mode, every open HTTP response pins a server worker 
 - **Legacy POSTs waiting on client input.** A synchronous POST waiting for `legacy/elicitation` or `legacy/sampling` can pin a worker thread for **900 s** or **300 s** respectively. Set a shorter `:timeout` in seconds on the [client request](legacy.md#legacy-server-to-client-rpc) when necessary.
 - **Slowloris / slow-reader clients.** Slow POST body uploads (`parse-body` reads synchronously up to `:max-request-body-bytes`) and clients that stop reading responses pin worker threads until your HTTP server's read/write/idle timeouts fire.
 
-### 2. Modern HTTP SSE with `:sse-executor nil` (Default) — Shared Keep-Alive & Fan-Out Stalls
+### 2. Modern HTTP SSE with `:outbound-executor nil` — Shared Keep-Alive & Fan-Out Stalls
 
 Even when `:prefer-sse?` is `false` and you do not use subscriptions, **any modern client can force an SSE response** on any request by sending `Accept: text/event-stream` (without `application/json`) or including `_meta.progressToken` / `_meta.logLevel`.
 
-With `:sse-executor nil`:
+With `:outbound-executor nil`:
 
-- **Single shared keep-alive timer thread (`mcp-sse-keepalive`).** One daemon thread services keep-alives for *every* modern SSE stream in the JVM (`:sse-keep-alive`, default 15 s). When an idle stream (such as a subscription or a tool running longer than 15 s) belongs to a client that stopped reading its TCP socket, the keep-alive write runs inline on that single thread—blocking keep-alives and disconnect detection for **all** other SSE streams until the container write timeout fires.
+- **Shared keep-alive scheduler.** Modern SSE keep-alives (`:sse-keep-alive`, default 15 s) write inline on the [scheduled executor](async.md#choosing-executors). Two stalled writes can occupy both default threads, delaying disconnect detection, WebSocket pings and legacy deadlines across servers until a write returns or times out.
 - **Inline subscription fan-out and revocation.** `server/notify-resource-changed`, `server/notify-list-changed`, automatic list-change notifications (on `server/add-tool`, `remove-tool`, `server/add-resource`), `server/close-subscriptions`, and `server/stop-subscriptions` write inline on the caller's thread. One stalled subscriber stalls delivery to every subsequent listener, your event-bus consumer, or your revocation loop.
 
-**Mitigation:** For remote or unreliable clients, pass an `:sse-executor` (such as `(Executors/newVirtualThreadPerTaskExecutor)` on JDK 21+ or a sized thread pool) to `http/ring-handler` and tune `:sse-buffer-size` (default `256`; overflow cancels and closes the stalled stream). If `:can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
+**Mitigation:** Keep the default outbound executor or supply a dedicated write pool. Tune `:sse-buffer-size` on `http/ring-handler` (default `256`; overflow cancels and closes the stalled stream). If `:can-receive-event?` performs I/O, also pass `:fanout-executor` to `notify-*`.
 
 ### 3. WebSocket handlers and writes
 
-- **`:outbound-executor nil` + keep-alive enabled (`:ping-interval 15` default):** In Ring WebSockets, `ring.websocket/ping` is **always synchronous** even when text sends use `AsyncSocket`. One stalled peer blocks the single shared `mcp-ws-keepalive` timer thread, halting pings and `:ping-timeout` dead-peer checks for every WebSocket connection in the JVM. Pass `:outbound-executor` (or set `:ping-interval nil` if you rely on container/proxy timeouts).
-- **Plain dispatch:** Synchronous handlers run on the container's `on-message` thread, delaying cancellations and legacy client replies. Use [scheduled dispatch](async.md#fair-scheduling-across-clients) to offload handlers and limit unfinished work across sockets. When the queue fills, excess requests get JSON-RPC `429` and the connection stays open.
+- **`:outbound-executor nil` + keep-alive enabled (`:ping-interval 15` default):** In Ring WebSockets, `ring.websocket/ping` is **always synchronous** even when text sends use `AsyncSocket`. Stalled pings can exhaust the same scheduler used for SSE keep-alives and deadlines. Keep the default outbound executor or set `:ping-interval nil` if you rely on container/proxy timeouts.
+- **`:executor nil`:** Synchronous handlers run on the container's `on-message` thread, delaying cancellations and legacy client replies. Default [scheduled dispatch](async.md#fair-scheduling-across-clients) limits unfinished work across sockets. When the queue fills, excess requests get JSON-RPC `429` and the connection stays open.
 
 ### 4. Stdio (`server.streams`)
 
-- **Head-of-line blocking:** `streams/run` reads one line at a time. While a handler runs on the read loop, `notifications/cancelled` cannot be read. [Return a future from individual tools or use a single dispatch worker](async.md#cancellation-over-stdio) to keep the loop free.
+- **Head-of-line blocking:** With `:executor nil`, `streams/run` cannot read `notifications/cancelled` until the handler returns. [Keep the default dispatch or return a future](async.md#cancellation-over-stdio) to keep the loop free.
 - **Self-deadlock on legacy client requests:** Never deref `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or `@(legacy/list-roots ...)` on the stdio read loop—the loop is the only thread reading the client's reply, so it will deadlock until the request times out (indefinitely with `:timeout nil`). Compose on the returned `CompletableFuture` with `.thenApply` instead.
 - **Trusted local peer only (intentionally no line-size limit):** `streams/run` is designed for local stdio pipes owned by a trusted parent process and intentionally does not enforce an input line-size limit (lines are read directly via `BufferedReader/readLine`). Do not expose `streams/run` directly to untrusted network sockets or pipes: a line-size cap alone would not mitigate missing authentication, missing read/idle timeouts, missing in-flight caps, or head-of-line blocking. Use HTTP (`:max-request-body-bytes`) or WebSocket (`:max-message-bytes`) for remote or untrusted peers instead.
 
 ### 5. Legacy HTTP SSE (`legacy.server.sse`)
 
-- One writer handles all attached streams in a session. With `:sse-executor nil`, the first send to an idle session runs inline. A stalled socket can block `server/add-tool`, `server/notify-list-changed` or `server/notify-resource-changed` and delay delivery to other sessions.
-- Pass `:sse-executor` to `http/ring-handler` to move writes off the caller. Each session occupies at most one writer at a time. A stalled write delays all streams in that session; configure a container write timeout. Bound the writer queue with `:sse-buffer-size` and the separate GET backlog with `:sse-queue-capacity`.
+- One writer handles all attached streams in a session. With `:outbound-executor nil`, the first send to an idle session runs inline. A stalled socket can block `server/add-tool`, `server/notify-list-changed` or `server/notify-resource-changed` and delay delivery to other sessions.
+- Even with the default outbound executor, each session occupies at most one writer at a time. A stalled write delays all streams in that session; configure a container write timeout. Bound the writer queue with `:sse-buffer-size` and the separate GET backlog with `:sse-queue-capacity`.
 
 ---
 
-## The Async Trap: New DoS Vectors When Turning Async On
+## Keeping asynchronous work bounded
 
-Switching to async without bounding concurrency trades thread-pool exhaustion for worse failure modes:
+Watch for these risks when changing the defaults:
 
-1. **Passing an unbounded executor to `server/add-async-to-dispatch`.**
-   - `Executors/newCachedThreadPool` spawns unbounded OS threads under bursts and can crash the JVM with `OutOfMemoryError: unable to create native thread`.
+1. **Removing the server's scheduling limits.**
    - `Executors/newVirtualThreadPerTaskExecutor` (JDK 21+) keeps threads cheap, but unbounded concurrent handler execution still exhausts heap, CPU, file descriptors, and database connection pools.
-   - Use [scheduled dispatch](async.md#fair-scheduling-across-clients) to limit unfinished operations and waiting requests across connections. When passing an executor directly, bound its queue and limit outstanding asynchronous work separately.
+   - Keep `:max-in-flight` and `:queue-capacity` bounded in [the server's `:scheduling` options](async.md#fair-scheduling-across-clients) to limit unfinished operations and waiting requests across connections.
 2. **Returning a future frees the caller before work finishes.**
    - Without scheduled dispatch, WebSocket, HTTP and stdio have no built-in cap on unfinished ordinary requests. A single client can accumulate many pending operations. Use per-bucket limits keyed by verified identity to bound a user's share across connections.
-3. **Never share a small fixed executor across inbound and outbound directions.**
-   - Use separate pools for handler dispatch and writes (`:sse-executor` / `:outbound-executor`) so stalled client sockets cannot starve request handling.
+3. **Keep blocking handlers off fixed pools used for writes or timeouts.**
+   - Slow writes can occupy every handler thread. Conversely, if every thread waits for a legacy client reply, no thread can process the timeout. On JDK 21+, you can [share a virtual-thread executor](async.md#choosing-executors) for handlers and writes while keeping timers on the default scheduler.
 
 ---
 
@@ -105,7 +103,7 @@ Apply these regardless of whether you run sync or async:
           (when-let [ch (:async-channel req)]
             (httpkit/on-close ch (fn [_status] (cancel "Client disconnected")))))}
        ```
-     - Standard `ring-jetty-adapter` does not expose `HttpServletRequest` or a disconnect callback in the Ring request map, so plain JSON responses cannot detect disconnects there. For slow modern tools on `ring-jetty-adapter`, enable `:prefer-sse? true` (alongside `:sse-executor`) so MCP-compliant clients receive SSE responses and periodic keep-alive writes (`:sse-keep-alive`) detect disconnects automatically.
+     - Standard `ring-jetty-adapter` does not expose `HttpServletRequest` or a disconnect callback in the Ring request map, so plain JSON responses cannot detect disconnects there. For slow modern tools on `ring-jetty-adapter`, set `:prefer-sse? true` on `http/ring-handler` so MCP-compliant clients receive SSE responses and periodic keep-alive writes (`:sse-keep-alive`) detect disconnects automatically.
    - **Cooperate with cancellation and time out downstream I/O:** Detecting a disconnect does nothing unless your handler observes `core/cancelled-future` to stop work—for example, propagating cancellation to an interruptible downstream future or checking `(.isDone cancelled)` between steps:
      ```clojure
      (defn search-tool [request {:keys [query]}]
@@ -135,8 +133,8 @@ use these conventions:
 | `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Checks declared `Content-Length`, bytes from an `InputStream`, and UTF-8 size of a `String`. For a `Reader`, the read limit is in UTF-16 code units. Returns HTTP `413` without dispatch on overflow. |
 | `:sse-buffer-size` | `http/ring-handler` | `256` modern, `1024` legacy | Bounds queued operations per modern SSE stream or legacy session. Overflow closes the modern stream or terminates the legacy session. |
 | `:max-message-bytes` | `ws/connect` / `ws-ring/ring-handler` | `4 MiB` | Closes connection with WebSocket `1009` (binary frames close with `1003`). |
-| `:max-in-flight` | `server/add-async-to-dispatch` (options map) | `32` | Bounds unfinished work across transports sharing the dispatch. |
-| `:queue-capacity` | `server/add-async-to-dispatch` (options map) | `1024` | Bounds waiting work; `0` disables waiting. Excess requests get JSON-RPC `429`. |
+| `:max-in-flight` | `server/create-server` → `:scheduling` | `32` | With `:executor`, bounds unfinished work across transports sharing the server. |
+| `:queue-capacity` | `server/create-server` → `:scheduling` | `1024` | Bounds waiting work; `0` disables waiting. Excess requests get JSON-RPC `429`. |
 | `:outbound-buffer-size` | `ws/connect` / `ws-ring/ring-handler` | `256` | Closes connection with WebSocket `1008` on write queue overflow. |
 | `:max-subscriptions` | `ws/connect` / `ws-ring/ring-handler` | `16` | Rejects excess `subscriptions/listen` on that connection with JSON-RPC `-32000`. |
 | `:subscriptions?` | `server/create-server` | `true` | Boolean; `false` disables modern `subscriptions/listen` across all transports (`-32000`). |

@@ -5,8 +5,8 @@ Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with or
 - **[Plain data, zero lock-in](doc/handlers.md)** — handlers are `(fn [request params] ...)` returning strings or plain Clojure maps. Bring your own [JSON parser](doc/handlers.md#json-serializers), [JSON Schema validator](doc/tools.md#tool-parameter-validation), and Ring server—stdio needs no HTTP dependencies.
 - **[Hardened against misbehaving clients](#multi-tenant--dos-isolation)** — bounded single-flight mailboxes, conflated lock-free subscriptions, non-interning JSON key decoding, and strict byte/queue/session caps keep one slow or abusive client from degrading the server for others.
 - **[Sequential multi-step workflows](#ask-the-user-for-input)** — pause inside `let`, `if`, `case`, and `loop`/`recur` with `mrtr/=>` to ask for user input and resume across stateless HTTP retries, with optional [encrypted/signed tokens](doc/mrtr.md#serialized-tokens--multiple-servers) that hold zero state in server RAM.
-- **[Fast startup & live REPL updates](doc/lazy-handlers.md)** — beat `stdio` startup timeouts with background `lazy-handler` warmup or a [GraalVM native binary](examples/README.md#building-weather-as-a-graalvm-native-binary), and add or remove tools live at the REPL with automatic `list_changed` notifications.
-- **[Synchronous by default, async on demand](doc/async.md)** — return plain values, return a `CompletableFuture` from individual slow tools, or run dispatch on a bounded `Executor`—no reactive wrapper types.
+- **[Fast startup & live REPL updates](doc/lazy-handlers.md)** — defer loading handlers until first use or an explicit `server/warmup!` call, or build a [GraalVM native binary](examples/README.md#building-weather-as-a-graalvm-native-binary). Add or remove tools live at the REPL with automatic `list_changed` notifications.
+- **[Concurrent handlers by default](doc/async.md)** — return plain values or a `CompletableFuture`. The server uses virtual threads on Java 21+ and bounded pools on older JVMs. Supply your own executors or opt into inline execution.
 - **[Dual-era protocol compatibility](doc/legacy.md)** — serve stateless `2026-07-28` and session-based `2025-11-25` / `2025-06-18` clients side by side on the same stdio, Streamable HTTP, or [WebSocket (beta)](doc/websocket.md) endpoint.
 - **[Full-stack ClojureScript MCP Apps](#mcp-apps)** — pair server tools with interactive browser UIs using the zero-JVM-dependency [`mcp-apps`](doc/apps-cljs.md) ClojureScript library and shared `.cljc` specs.
 
@@ -127,8 +127,8 @@ closes stdin. If startup is slow, [defer loading expensive handlers](doc/lazy-ha
 or [build a native executable](examples/README.md#building-weather-as-a-graalvm-native-binary).
 
 Need to [cancel a running stdio tool](doc/async.md#cancellation-over-stdio)?
-Return a `CompletableFuture` from that tool so the server can keep reading
-client messages. Other tools can stay synchronous.
+The reader stays free by default. Check `core/cancelled-future` between
+work items or use it to stop a pending operation.
 
 Use **Streamable HTTP** for a running service. If you control both ends,
 there's also a custom [WebSocket transport (beta)](doc/websocket.md).

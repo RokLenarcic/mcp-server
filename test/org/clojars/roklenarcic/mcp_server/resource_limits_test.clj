@@ -150,7 +150,7 @@
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array size)]
                  (close [] (reset! closed? true)))
-            ctx (context {:max-content-stream-bytes 3})
+            ctx (context {:executor nil :max-content-stream-bytes 3})
             uri "file:///sample"
             result (case method
                      "tools/call" (c/image-content in "image/png")
@@ -179,7 +179,7 @@
                         (close [] (swap! closed conj tag))))
             in1 (make-in :first 4)
             in2 (make-in :second 2)
-            ctx (context {:max-content-stream-bytes 3})
+            ctx (context {:executor nil :max-content-stream-bytes 3})
             uri "file:///multi"
             result (case method
                      "tools/call" [(c/image-content in1 "image/png") (c/audio-content in2 "audio/mpeg")]

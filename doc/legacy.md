@@ -94,14 +94,20 @@ progress map). Omit `:timeout` to use the method's default:
 
 Use `:timeout` rather than calling `.orTimeout` on the returned future.
 The timeout applies to the whole request, even if the client reports progress.
-On expiry the future fails with `TimeoutException`, the server sends
-`notifications/cancelled` and ignores late replies.
+On expiry the timer thread attempts to send `notifications/cancelled` before
+failing the future with `TimeoutException`. The server ignores late replies.
+Keep synchronous continuations short so they don't delay other timers.
+
+If handlers block waiting for a reply, **don't share their fixed-size pool
+with `:outbound-executor` or `:scheduled-executor`**.
+If every worker is waiting, none can send the request or run the timeout task. On JDK 21+, prefer
+[virtual threads for blocking handlers](async.md#choosing-executors).
 
 > [!WARNING]
-> On synchronous stdio (`server/start-server-on-streams`), **never deref**
+> With `:executor nil` on stdio or WebSocket, **never deref**
 > `@(legacy/elicitation ...)`, `@(legacy/sampling ...)`, or
-> `@(legacy/list-roots ...)` inside a handler: the stdio read loop is the only
-> thread reading the client's reply, so blocking it deadlocks until
+> `@(legacy/list-roots ...)` inside a handler: blocking the reader prevents
+> it from processing the client's reply until
 > the request times out (indefinitely with `:timeout nil`). Compose on the returned `CompletableFuture` with
 > `.thenApply` instead.
 
@@ -112,10 +118,11 @@ then other open POSTs, then the queue.
 
 ### Listing Roots & Root Change Callbacks
 
-If the client advertises `roots.listChanged`, results from `legacy/list-roots`
-are cached until the client sends a roots-changed notification. Concurrent
-callers share the same request but have independent timeouts. The server
-cancels the request only when the last caller stops waiting.
+If the client advertises `roots.listChanged: true`, `legacy/list-roots` caches
+the first successful result until the client sends a roots-changed notification
+or the session ends. Otherwise, each call asks the client for fresh roots.
+Concurrent cache misses send independent requests, each with its own timeout,
+cancellation and progress callback.
 
 ```clojure
 ;; Basic root listing
@@ -318,8 +325,9 @@ supply a custom `legacy-http/Sessions` implementation:
   A failed GET leaves attempted events available for replay via
   `Last-Event-ID`. Unattempted events stay in the backlog for the next GET.
   POST frames omit `id:`; JSON-RPC responses keep the request ID.
+- GET and POST event writes use the server's `:outbound-executor` after the
+  initial header flush. Set it to `nil` to run writes inline.
 - Legacy HTTP Ring handler options:
-  - `:sse-executor` — executor for GET and POST writes after the initial header flush. Defaults to inline writes. Use a separate executor for remote clients so a slow write cannot stall the caller sending notifications.
   - `:sse-buffer-size` — maximum queued operations per session, including events, GET replay/drain requests, stream closes and final responses (default: `1024`; `nil` removes the limit). On overflow, executor rejection or session deletion the session stops accepting work immediately. The writer fails pending client requests and closes the streams after any active write.
   - `:sse-retention` — maximum age of GET backlog and replay events in seconds (default: `120`; `nil` disables age-based eviction). Independent of client request timeouts.
   - `:sse-queue-capacity` — separate backlog for events awaiting a GET when no stream is available or a reconnect is awaiting replay (default: `1024`; oldest entries are evicted first).

@@ -9,7 +9,8 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
-            [org.clojars.roklenarcic.mcp-server.serialization :as ser])
+            [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)))
 
 (def test-serde (charred/serde {}))
@@ -283,16 +284,16 @@
             (is (= {:response nil :logged [[:debug failure]]}
                    {:response reply :logged (logged-exceptions)}))))))))
 
-(deftest wrap-async-cancellation-test
+(deftest scheduled-cancellation-test
   (testing "cancelled while queued never invokes handler"
     (let [task (atom nil)
           executor (reify Executor (execute [_ runnable] (reset! task runnable)))
           cancelled (CompletableFuture.)
           called (atom false)
-          handler (rpc/wrap-async (fn [& _] (reset! called true)) (rpc/executor-submitter executor))
+          handler (fn [& _] (reset! called true))
           response (rpc/handle-parsed (parse/->request "mutate" {} 1)
                                       {"mutate" [handler :request]}
-                                      (atom {}) {::mcp/cancelled-future cancelled})]
+                                      (test-in/test-server {:executor executor}) {::mcp/cancelled-future cancelled})]
       (.complete cancelled "disconnected")
       (.run ^Runnable @task)
       (is (= {:called? false :response nil}
@@ -303,18 +304,13 @@
           called? (atom false)
           executor (reify Executor (execute [_ _] (reset! submitted? true)))
           cancelled (doto (CompletableFuture.) (.complete "disconnected"))
-          handler (rpc/wrap-async (fn [& _] (reset! called? true)) (rpc/executor-submitter executor))
-          fut (handler (atom {}) {::mcp/cancelled-future cancelled} {})]
-      (is (= {:future? true :done? true :result nil :submitted? false :called? false}
-             {:future? (instance? CompletableFuture fut)
-              :done? (.isDone ^CompletableFuture fut)
-              :result @fut
-              :submitted? @submitted?
-              :called? @called?})))))
+          response (rpc/handle-parsed (parse/->request "mutate" {} 1)
+                                      {"mutate" [(fn [& _] (reset! called? true)) :request]}
+                                      (test-in/test-server {:executor executor}) {::mcp/cancelled-future cancelled})]
+      (is (= [nil false false] [response @submitted? @called?])))))
 
 (deftest cancelled-in-flight-and-nil-result-test
-  (let [submit (rpc/executor-submitter (reify Executor (execute [_ r] (.run r))))
-        ctx (atom {})]
+  (let [ctx (atom {})]
     (testing "pre-cancelled and in-flight sync/async handlers suppress responses"
       (let [pre-called (atom false)
             pre-resp (rpc/handle-parsed (parse/->request "op" {} 0)
@@ -338,7 +334,7 @@
                                          {"op" [(constantly nil) :request]}
                                          ctx {::mcp/cancelled-future (CompletableFuture.)})
             async-resp (rpc/handle-parsed (parse/->request "op" {} 2)
-                                          {"op" [(rpc/wrap-async (constantly nil) submit) :request]}
+                                          {"op" [(constantly (CompletableFuture/completedFuture nil)) :request]}
                                           ctx {::mcp/cancelled-future (CompletableFuture.)})]
         (is (= {:sync {:jsonrpc "2.0" :result nil :id 1}
                 :async {:jsonrpc "2.0" :result nil :id 2}}

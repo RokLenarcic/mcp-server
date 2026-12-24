@@ -13,6 +13,7 @@
   ([message] (call (server/make-dispatch) message))
   ([dispatch message]
    (let [session (server/create-server {:server-info (server/server-info "t" "1")
+                                        :executor nil
                                         :serde serde
                                         :dispatch dispatch})]
      (rpc/handle-parsed (rpc/parse-string (ser/serialize serde message) serde)

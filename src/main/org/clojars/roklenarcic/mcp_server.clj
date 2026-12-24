@@ -3,8 +3,8 @@
    plus request metadata keys placed in `core/transport-meta`.
 
    `create-server` requires `:server-info` and `:serde`. `configure!` accepts
-   any subset of options except context, session-context-fn and initial
-   registrations.
+   any subset of options except context, session-context-fn, executors,
+   scheduling and initial registrations.
 
    Server option vars hold plain `:kebab-case` keywords (so `{mcp/page-size 50}`
    and `{:page-size 50}` are identical — use vars for compile-time typo checks
@@ -37,6 +37,37 @@
 (def dispatch
   "`json-rpc/Dispatch` from `server/make-dispatch` (default `(server/make-dispatch)`)."
   :dispatch)
+
+(def executor
+  "Executor for handlers and their dispatch middleware (create-server only).
+   Defaults to virtual threads on Java 21+, otherwise a per-server pool of
+   up to 32 daemon threads. Explicit nil runs inline without scheduling.
+   Control messages stay inline. See `scheduling` and doc/async.md."
+  :executor)
+
+(def scheduling
+  "Admission limits for :executor, shared across transports and protocol eras
+   (create-server only). :max-in-flight (32) includes unfinished handler futures;
+   :queue-capacity (1024) counts waiting operations. :bucket-fn maps request
+   metadata to a stable key (default one bucket). :max-in-flight-per-bucket
+   and :queue-capacity-per-bucket default to nil. Nil limits are unbounded;
+   zero queue capacity rejects instead of waiting."
+  :scheduling)
+
+(def scheduled-executor
+  "ScheduledExecutorService for keep-alives, pings and legacy deadlines
+   (create-server only). Legacy client requests expire on the timer thread.
+   Defaults to a shared, lazy two-thread daemon scheduler. The application
+   owns any supplied executor."
+  :scheduled-executor)
+
+(def outbound-executor
+  "Executor for transport writes: modern and legacy SSE events and WebSocket
+   messages, including keep-alives and pings (create-server only). Defaults to
+   virtual threads on Java 21+, otherwise a separate per-server pool of up to
+   50 daemon threads. Explicit nil runs the writer inline on the caller.
+   Independent of handler dispatch. The application owns any supplied executor."
+  :outbound-executor)
 
 ;; Server configuration (create-server / configure!)
 

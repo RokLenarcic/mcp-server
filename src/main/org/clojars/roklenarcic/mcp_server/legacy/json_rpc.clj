@@ -9,10 +9,11 @@
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc wire-id-key]])
   (:import (java.util Map$Entry)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeUnit TimeoutException)
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap TimeoutException)
            (java.util.concurrent.atomic AtomicBoolean AtomicLong)))
 
 (def ^:private ^AtomicLong client-req-cnt
@@ -49,16 +50,12 @@
   (when (.remove pending req-key finish!)
     (finish! :error error nil)))
 
-(defn schedule-timeout!
+(defn- schedule-timeout!
   "Runs expire! with a TimeoutException after timeout seconds unless fut completes first."
-  [^CompletableFuture fut timeout expire!]
+  [server ^CompletableFuture fut timeout expire!]
   (when (and timeout (not (.isDone fut)))
-    ;; Completing the request can run application callbacks. Keep that off the timer thread.
-    (let [timer (.orTimeout (CompletableFuture.) (long timeout) TimeUnit/SECONDS)]
-      (.exceptionallyAsync timer (fn [_]
-                                   (expire! (TimeoutException. "Client Request Timed Out"))
-                                   nil))
-      (.whenComplete fut (fn [_ _] (.complete timer nil))))))
+    (background/schedule-until! server fut timeout
+                                #(expire! (TimeoutException. "Client Request Timed Out")))))
 
 (defn fail-session-requests!
   "Fails and removes all pending client requests belonging to `rpc-session`
@@ -151,9 +148,9 @@
     [finish! app]))
 
 (defn- dispatch-pending-request!
-  [send-to-client encoded ^ConcurrentHashMap pending req-key finish! ^CompletableFuture app timeout]
+  [server send-to-client encoded ^ConcurrentHashMap pending req-key finish! ^CompletableFuture app timeout]
   (try
-    (schedule-timeout! app timeout #(finish! :cancel true %))
+    (schedule-timeout! server app timeout #(finish! :cancel true %))
     (send-to-client encoded)
     (log/debug "Request" req-key "queued, pending responses:" (.size pending))
     (catch Throwable e
@@ -194,6 +191,6 @@
      ;; Teardown can clear the session transport during serialization, even
      ;; when a request-specific sender is available.
      (if (and send-to-client (identical? send-to-client (::mcp/send-to-client @rpc-session)))
-       (dispatch-pending-request! (or sender send-to-client) encoded pending req-key finish! app timeout)
+       (dispatch-pending-request! (runtime/server rpc-session) (or sender send-to-client) encoded pending req-key finish! app timeout)
        (fail-request! pending req-key finish! (ex-info "Session closed" {:type :session-closed})))
      app)))

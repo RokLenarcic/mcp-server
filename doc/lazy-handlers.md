@@ -26,7 +26,7 @@ entrypoint namespace without requiring heavy implementation namespaces in its
 (def search-tool
   (server/tool "search"
                (server/obj-schema nil {:query (server/str-schema "Query" nil)} ["query"])
-               ;; Warm by default: loads on a background thread once this server's transport starts (or on first call)
+               ;; Loads on first use or an explicit call to server/warmup!
                (server/lazy-handler 'my.app.tools.search/handle)
                :description "Search documents"))
 
@@ -46,22 +46,34 @@ entrypoint namespace without requiring heavy implementation namespaces in its
                 {:server-info (server/server-info "My App" "1.0.0")
                  :serde (json/serde {})
                  :tools [search-tool export-tool]})]
-    ;; Responds to initialize and tools/list immediately; warms search-tool in the background.
+    ;; Discovery works without loading either tool.
     (server/start-server-on-streams server System/in System/out)))
 ```
 
 If your entrypoint namespace still `:require`s the implementation namespace,
 Clojure loads that namespace before `main` even runs and defeats lazy loading.
 
-## Warm vs. Cold Modes
+## Optional warmup
 
-| Mode | When it resolves | Good for |
-|---|---|---|
-| `(server/lazy-handler target)` (default `:warm? true`) | On a single per-server background daemon thread after the server's transport starts, or immediately on first invocation if called sooner | Frequently used tools where you want fast startup *and* low first-call latency |
-| `(server/lazy-handler target {:warm? false})` | On first invocation only | Rarely used tools, optional heavy dependencies, admin-only operations |
+Starting a transport never loads lazy handlers. To reduce first-call latency,
+call `server/warmup!` after registering your handlers. It resolves them
+sequentially on the calling thread without invoking them, then returns `nil`.
+In the example above, it loads `search` and skips `export_pdf` because of
+`:warm? false`. The default `:warm? true` means eligible for explicit warmup.
 
-Warm handlers are warmed sequentially in registration order, so register the
-most likely first-called handlers earlier.
+Choose **one** of these, or skip warmup entirely:
+
+```clojure
+(server/warmup! srv)                        ; wait for the pass to finish
+(future (server/warmup! srv))               ; use Clojure's future pool
+(.execute workers #(server/warmup! srv))    ; use your own executor
+```
+
+For stdio, submit background warmup before entering the blocking
+`server/start-server-on-streams` call. Each pass uses a snapshot of the
+server's registrations. Handlers added during or after a pass load on first
+use or on the next pass. Successful resolutions are cached. Don't rely on
+registration order.
 
 ## Target Forms
 
@@ -94,31 +106,6 @@ library accepts a handler function:
 Both synchronous handlers and asynchronous handlers returning
 `CompletableFuture` work unchanged.
 
-## Per-Server Background Warmup
-
-Warmup is **scoped to each server**—there is no process-global queue and no
-manual `warm-up!` step. Starting any built-in transport automatically starts
-warmup for that server after validating its options:
-
-- `server/start-server-on-streams` / `streams/run` (just before entering the read loop)
-- `http/ring-handler` (when constructing the Ring handler)
-- `ws-ring/ring-handler` (when constructing the Ring WebSocket handler)
-- `ws/connect` (when opening a standalone WebSocket connection)
-
-Warmup resolves that server's queued handlers sequentially on a single
-background daemon thread named `"mcp-server-warmup"`. If new warm handlers are
-registered on that server after its transport has already started (including
-transitively while loading a target namespace), they are warmed automatically:
-
-- Because it runs on a daemon thread, an unfinished warmup will not block JVM
-  shutdown if the client disconnects early.
-- Dynamic bindings active when the transport starts are conveyed to the warmup
-  thread via `bound-fn`.
-- Starting a second server in the same JVM warms only its own handlers.
-- Removing or replacing a registration skips its pending warmup. A factory
-  already running is allowed to finish. If another registration still uses the
-  same handler (including in another protocol era), it still warms up.
-
 ## Concurrency, Errors, and Wrappers
 
 - **Single resolution under concurrency:** Resolution uses double-checked
@@ -127,9 +114,9 @@ transitively while loading a target namespace), they are warmed automatically:
   namespace or factory resolves once without duplicate work.
 - **No cache poisoning on failure:** If a resolution fails (for example, a
   transient startup error or a factory throwing), the failure is not cached and
-  a subsequent invocation retries resolution. During background warmup,
+  a subsequent invocation or warmup retries resolution. During `server/warmup!`,
   exceptions from individual handlers are logged with `clojure.tools.logging`
-  and do not prevent the remaining queued handlers from warming up.
+  and do not prevent the remaining handlers from warming up.
 - **Composing with wrappers:**
   - Place lightweight authorization or logging wrappers *outside* a cold lazy
     handler (e.g. `(wrap-admin (server/lazy-handler 'my.app/admin-tool {:warm? false}))`)

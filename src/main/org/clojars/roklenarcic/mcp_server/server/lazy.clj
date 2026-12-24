@@ -1,16 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.server.lazy
-  "Lazy handler wrapper (`lazy-handler`) for deferring namespace loading and
-   handler initialization past MCP server startup, with per-server background
-   warmup when a transport starts.
-
-   Handlers wrapped with `(lazy-handler target)` (default `{:warm? true}`)
-   resolve on a single background daemon thread scoped to the server they are
-   registered on once its transport starts, or immediately on first invocation
-   if called sooner. Pass `{:warm? false}` to resolve only on first invocation."
+  "Defer handler initialization until first use or explicit warmup."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
-            [org.clojars.roklenarcic.mcp-server.util :as util])
-  (:import (java.util.concurrent CompletableFuture)))
+            [org.clojars.roklenarcic.mcp-server.util :as util]))
 
 (defn- validate-target!
   [target]
@@ -92,10 +84,9 @@
    - a 0-arg factory function returning a callable handler.
 
    Options (optional map):
-   - `:warm?` — when `true` (default), registering this handler on a server
-     queues it for sequential background warmup on a daemon thread scoped to
-     that server when its transport starts (or immediately if already started).
-     Set to `false` to resolve strictly on first invocation.
+   - `:warm?` — include this handler in explicit `server/warmup!` calls
+     (default true). Set to false to resolve only on first invocation.
+     Starting a transport never triggers warmup.
 
    The returned function forwards all arities and can be used anywhere a handler
    is accepted (tools, prompts, static resources, completions, legacy
@@ -128,101 +119,19 @@
       (conj retained (assoc entry :method method :eras (set eras)))
       retained)))
 
-(defn make-warmup
-  "Creates a per-server warmup state atom."
-  []
-  (atom {:started? false :entries {} :next-order 0 :future nil}))
-
-(defn- take-warm-batch!
-  [warmup]
-  ;; Release ownership (:future nil) in the same swap that observes an empty queue.
-  (let [[{:keys [entries]}] (swap-vals! warmup
-                                        (fn [{:keys [entries] :as state}]
-                                          (if (seq entries)
-                                            (assoc state :entries {})
-                                            (assoc state :future nil))))]
-    (sort-by :order (vals entries))))
-
-(defn- warm-handler! [{:keys [target resolve!]}]
-  (try
-    (resolve!)
-    (catch Exception t
-      (log/error t "Failed to warm up handler:" target))))
-
-(defn- warm-registration! [server {:keys [path source entries]}]
-  ;; A registration can change while an earlier factory in this batch runs.
-  (doseq [entry entries :while (identical? source (get-in @server path))]
-    (warm-handler! entry)))
-
-(defn- drain-warm-queue!
-  [{:keys [warmup] :as server} ^CompletableFuture fut]
-  (try
-    (let [start-ns (System/nanoTime)]
-      (loop []
-        (when-let [batch (seq (take-warm-batch! warmup))]
-          (run! #(warm-registration! server %) batch)
-          (recur)))
-      (log/debugf "Finished warmup in %.1f ms" (/ (- (System/nanoTime) start-ns) 1e6)))
-    (finally
-      (swap! warmup (fn [state]
-                      (if (identical? (:future state) fut)
-                        (assoc state :future nil)
-                        state)))
-      (.complete fut nil))))
-
-(defn- launch-drain!
-  [{:keys [warmup] :as server} ^CompletableFuture fut]
-  (try
-    (let [runner (bound-fn [] (drain-warm-queue! server fut))]
-      (doto (Thread. ^Runnable runner "mcp-server-warmup")
-        (.setDaemon true)
-        (.start)))
-    (catch Throwable t
-      (swap! warmup assoc :future nil)
-      (.completeExceptionally fut t)
-      (throw t)))
-  (.copy fut))
-
-(defn- try-start-drain!
-  [server prepare-state return-existing?]
-  (when-let [warmup (:warmup server)]
-    (let [fut (CompletableFuture.)
-          new (swap! warmup
-                     (fn [state]
-                       (let [{:keys [started? entries future] :as s} (prepare-state state)]
-                         (if (and started? (seq entries) (nil? future))
-                           (assoc s :future fut)
-                           s))))]
-      (cond
-        (identical? (:future new) fut)
-        (launch-drain! server fut)
-
-        (and return-existing? (:future new))
-        (.copy ^CompletableFuture (:future new))))))
-
-(defn sync-registration!
-  "Reconcile a handler slot with the current definition, even when concurrent
-   registrations finish out of order. Dispatch supplies a group of entries."
-  ([server path]
-   (sync-registration! server path #(when-let [entry (warm-entry %)] [entry])))
-  ([server path entries-fn]
-   (try-start-drain!
-    server
-    (fn [{:keys [next-order] :as state}]
-      (let [source (get-in @server path)
-            entries (entries-fn source)]
-        (if (seq entries)
-          (-> state
-              (assoc-in [:entries path] {:path path :source source :entries entries :order next-order})
-              (update :next-order inc))
-          (update state :entries dissoc path))))
-    false)
-   nil))
-
-(defn start-warmup!
-  "Marks `server`'s warmup as started and drains any queued warm handlers
-   sequentially on a single background daemon thread. Returns nil when no
-   handlers are queued and no warmup is running, or a `CompletableFuture`
-   that completes with nil once the active warmup finishes."
+(defn warmup!
+  "Resolves eligible lazy handlers from a snapshot of `server` on the calling
+   thread, without invoking them. Skips handlers with `:warm? false`. Logs
+   individual failures and continues; a later call or request can retry them.
+   Returns nil. For background warmup, submit this call to your executor."
   [server]
-  (try-start-drain! server #(assoc % :started? true) true))
+  (let [{:keys [handlers dispatch]} @server
+        registered (concat (map :handler (mapcat #(vals (get handlers %)) [:tools :prompts :resources]))
+                           (vals (:completions handlers))
+                           [(:def-completion handlers) (:roots-changed-callback handlers)])]
+    ;; Dispatch retains the original resolvers because middleware wraps its handlers.
+    (doseq [{:keys [target resolve!]} (concat (keep warm-entry registered) (:warm-handlers dispatch))]
+      (try
+        (resolve!)
+        (catch Exception e
+          (log/error e "Failed to warm up handler:" target))))))

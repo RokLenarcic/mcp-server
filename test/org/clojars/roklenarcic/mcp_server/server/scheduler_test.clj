@@ -5,7 +5,9 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.scheduler :as scheduler]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.util.concurrent ArrayBlockingQueue CompletableFuture CountDownLatch ExecutionException
@@ -25,8 +27,9 @@
   (.get (.submit *worker* ^Runnable (fn [])) 2 TimeUnit/SECONDS))
 
 (defn- scheduled [opts handler]
-  (let [scheduler (scheduler/create (merge {:executor *worker* :bucket-fn :user} opts))]
-    (rpc/wrap-async handler (scheduler/submitter scheduler))))
+  (let [execute (scheduler/create (get opts :executor *worker*)
+                                  (merge {:bucket-fn :user} (dissoc opts :executor)))]
+    (fn [ctx meta params] (execute "work" handler ctx meta params))))
 
 (defn- outcome [f]
   (try (deref f 2000 ::timeout)
@@ -34,8 +37,9 @@
 
 (deftest scheduler-options-test
   (are [opts] (thrown? clojure.lang.ExceptionInfo
-                       (server/add-async-to-dispatch (server/make-dispatch) (merge {:executor *worker*} opts)))
-    {:executor nil}
+                       (test-in/test-server {:executor *worker* :scheduling opts}))
+    false
+    {:executor *worker*}
     {:bucket-fn 2}
     {:max-in-flight 0}
     {:max-in-flight-per-bucket -1}
@@ -168,34 +172,37 @@
 
 (deftest shared-era-admission-and-control-bypass-test
   (let [hold (CompletableFuture.)
+        calls (atom [])
         dispatch (-> (server/make-dispatch)
                      (server/assoc-method "hold" (fn [& _] hold) :legacy)
-                     (server/add-async-to-dispatch {:executor *worker* :max-in-flight 1 :queue-capacity 0})
-                     (server/assoc-notification :client-resp (fn [& _] :reply))
-                     (server/assoc-notification "notifications/cancelled" (fn [& _] :cancel)))
-        invoke (fn [era method] ((first (get-in dispatch [era method])) (atom {::mcp/initialized? true}) {} {}))
-        pending (invoke :legacy "hold")]
+                     (server/assoc-notification :client-resp (fn [& _] (swap! calls conj :reply)))
+                     (server/assoc-notification "notifications/cancelled" (fn [& _] (swap! calls conj :cancel))))
+        srv (test-in/test-server {:executor *worker* :dispatch dispatch
+                                  :scheduling {:max-in-flight 1 :queue-capacity 0}})
+        session (runtime/new-session srv {::mcp/initialized? true})
+        invoke (fn [era parsed] (rpc/handle-parsed parsed (get dispatch era)
+                                                   (if (= era :legacy) session srv) {}))
+        pending (invoke :legacy (parse/->request "hold" 1))]
     (try
-      (is (= [429 :reply :cancel :cancel]
-             [(:code (outcome (invoke :modern "tools/list")))
-              (invoke :legacy :client-resp)
-              (invoke :legacy "notifications/cancelled")
-              (invoke :modern "notifications/cancelled")]))
+      (is (= [429 nil nil nil [:reply :cancel :cancel]]
+             [(get-in (outcome (invoke :modern (parse/->request "tools/list" 2))) [:error :code])
+              (invoke :legacy (parse/->notification :client-resp))
+              (invoke :legacy (parse/->notification "notifications/cancelled"))
+              (invoke :modern (parse/->notification "notifications/cancelled"))
+              @calls]))
       (finally (.complete hold {}) (outcome pending)))))
 
 (deftest executor-rejection-response-test
   (let [reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
-        response (fn [opts method]
-                   (let [dispatch (server/add-async-to-dispatch (server/make-dispatch) opts)]
-                     (outcome (rpc/handle-parsed (parse/->request method 7) (:modern dispatch) (atom {}) {}))))]
-    (are [opts method] (= {:jsonrpc "2.0" :id 7
-                           :error {:code 429
-                                   :message "Too many concurrent requests. Retry after outstanding requests finish."
-                                   :data {:reason "executor_rejected" :retryable true}}}
-                          (response opts method))
-      {:executor reject} "tools/list"
-      {:executor reject} "subscriptions/listen"
-      reject "tools/list")))
+        srv (test-in/test-server {:executor reject})
+        response #(outcome (rpc/handle-parsed (parse/->request % 7) (:modern (:dispatch @srv)) srv {}))]
+    (are [method] (= {:jsonrpc "2.0" :id 7
+                      :error {:code 429
+                              :message "Too many concurrent requests. Retry after outstanding requests finish."
+                              :data {:reason "executor_rejected" :retryable true}}}
+                     (response method))
+      "tools/list"
+      "subscriptions/listen")))
 
 (deftest legacy-notification-callback-admission-test
   (let [hold (CompletableFuture.)
@@ -204,13 +211,12 @@
         user (fn [m]
                (swap! seen conj [(:user m) (get-in m [mcp/operation :method])])
                (:user m))
-        dispatch (-> (server/make-dispatch)
-                     (server/assoc-method "hold" (constantly hold) :legacy)
-                     (server/add-async-to-dispatch {:executor *worker* :bucket-fn user
-                                                    :max-in-flight-per-bucket 1}))
-        session (atom {::mcp/initialized? true ::mcp/roots :cached
-                       :handlers {:roots-changed-callback
-                                  #(swap! calls conj (select-keys (c/transport-meta %) [:user ::mcp/submit-callback]))}})
+        dispatch (server/assoc-method (server/make-dispatch) "hold" (constantly hold) :legacy)
+        srv (test-in/test-server {:executor *worker* :dispatch dispatch
+                                  :scheduling {:bucket-fn user :max-in-flight-per-bucket 1}})
+        _ (legacy/set-roots-changed-callback srv
+                                             #(swap! calls conj (select-keys (c/transport-meta %) [:user ::mcp/submit-callback])))
+        session (runtime/new-session srv {::mcp/initialized? true ::mcp/roots :cached})
         handle #(rpc/handle-parsed % (:legacy dispatch) session {:user :alice})
         pending (handle (parse/->request "hold" 1))]
     (try
@@ -225,30 +231,28 @@
 
 (deftest custom-notification-scheduling-test
   (let [methods ["notifications/progress" "notifications/roots/list_changed" "custom"]
-        handler (fn [_ _ _] (Thread/currentThread))
-        register #(reduce (fn [d method] (server/assoc-notification d method handler)) % methods)
-        reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
-        async #(server/add-async-to-dispatch % {:executor reject})]
-    (doseq [dispatch [(async (register (server/make-dispatch)))
-                      (register (async (server/make-dispatch)))]
-            era [:legacy :modern]]
-      (let [session (atom {::mcp/initialized? true})
-            run (fn [method]
-                  (let [result ((rpc/resolve-method (get dispatch era) :notification method) session {} {})]
-                    (if (instance? CompletableFuture result) (outcome result) result)))]
-        (is (= [(Thread/currentThread) (Thread/currentThread) rpc/executor-rejected]
-               (mapv run methods)))))))
+        caller (Thread/currentThread)
+        threads (atom [])
+        handler (fn [& _] (swap! threads conj (identical? caller (Thread/currentThread))))
+        dispatch (reduce #(server/assoc-notification %1 %2 handler) (server/make-dispatch) methods)
+        srv (test-in/test-server {:dispatch dispatch :executor *worker*})
+        session (runtime/new-session srv {::mcp/initialized? true})]
+    (doseq [[era target] [[:legacy session] [:modern srv]]
+            method methods]
+      (when-let [f (rpc/handle-parsed (parse/->notification method) (get dispatch era) target {})]
+        (outcome f)))
+    (is (= [true true false true true false] @threads))))
 
 (deftest rejected-notification-logging-test
   (let [reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))]
     (doseq [[executor reason] [[*worker* "queue_full"] [reject "executor_rejected"]]]
       (let [hold (CompletableFuture.)
-            dispatch (-> (server/make-dispatch)
-                         (server/assoc-method "hold" (constantly hold) :legacy)
-                         (server/add-async-to-dispatch {:executor executor :max-in-flight 1 :queue-capacity 0}))
+            dispatch (server/assoc-method (server/make-dispatch) "hold" (constantly hold) :legacy)
+            srv (test-in/test-server {:dispatch dispatch :executor executor
+                                      :scheduling {:max-in-flight 1 :queue-capacity 0}})
             called? (atom false)
-            session (atom {::mcp/initialized? true
-                           ::mcp/client-progress {"tok" (fn [_] (reset! called? true))}})
+            session (runtime/new-session srv {::mcp/initialized? true
+                                              ::mcp/client-progress {"tok" (fn [_] (reset! called? true))}})
             handle #(rpc/handle-parsed % (:legacy dispatch) session {})
             pending (handle (parse/->request "hold" 1))]
         (try

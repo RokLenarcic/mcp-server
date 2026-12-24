@@ -92,13 +92,15 @@ omitted a progress token or there's no open notification channel.
 
 `core/cancelled-future` returns a `CompletableFuture` that completes with
 the cancellation reason, or `nil` if cancellation tracking is unavailable
-(for example, modern HTTP JSON without `:register-cancel`). The handler
-decides how to stop its work.
+(for example, modern HTTP JSON without `:register-cancel`). When cancellation
+wins, the transport stops waiting for the result and discards any late reply
+or error. It does not cancel the future you returned. Your handler decides
+how to stop its work. With bounded dispatch, a running handler keeps its
+slot until its result settles.
 
-**On stdio**, handlers run on the read loop by default. Until the handler
-returns, the loop can't read the cancellation notification that completes
-the future. [Return a `CompletableFuture` from the cancellable tool or run
-dispatch on a worker](async.md#cancellation-over-stdio).
+**On stdio**, the reader can process cancellation while a handler runs by
+default. With `:executor nil`, [return a `CompletableFuture` promptly](async.md#cancellation-over-stdio)
+so the reader can receive cancellation.
 
 A callback can signal a worker to stop:
 

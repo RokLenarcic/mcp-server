@@ -2,12 +2,10 @@
   "This namespace provides utility functions used throughout the MCP server
    implementation. It includes helper functions for functional programming,
    map manipulation, and async operations."
-  (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-content :as mc]
+  (:require [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
-  (:import (java.lang ReflectiveOperationException)
-           (java.util.concurrent ArrayBlockingQueue CompletableFuture CompletionException ExecutionException Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory ThreadPoolExecutor TimeUnit)
-           (java.util.concurrent.atomic AtomicLong AtomicReference)
+  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)
+           (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks Lock)
            (java.util.function BiConsumer Function)))
 
@@ -200,66 +198,3 @@
 (def ^{:arglists '([p f] [p f a] [p f a b] [p f a b c] [p f a b c & args])} pcatch
   "Adds catch handler to CompletableFuture, non-future value is left alone."
   (cf-op :pcatch :exceptionally false))
-
-(def ^:private virtual-threads-available?
-  (delay
-    (try
-      (Class/forName "java.lang.Thread$Builder$OfVirtual")
-      true
-      (catch ClassNotFoundException _
-        false))))
-
-(defn runtime-vthreads? []
-  (and (not *compile-files*) @virtual-threads-available?))
-
-(defn ^:no-doc new-daemon-task-executor
-  "Creates a virtual-thread executor, or a bounded daemon pool when virtual
-   threads are unavailable. The fallback rejects tasks when its queue is full."
-  ^ExecutorService [^String fallback-thread-prefix fallback-workers fallback-queue-capacity]
-  (or (when (runtime-vthreads?)
-        (try
-          (-> (.getDeclaredMethod Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-              (.invoke nil (make-array Class 0)))
-          (catch ReflectiveOperationException _
-            nil)))
-      (let [n (AtomicLong. 0)
-            workers (int fallback-workers)
-            thread-factory (reify ThreadFactory
-                             (newThread [_ task]
-                               (doto (Thread. ^Runnable task (str fallback-thread-prefix (.incrementAndGet n)))
-                                 (.setDaemon true))))]
-        (doto (ThreadPoolExecutor. workers workers 60 TimeUnit/SECONDS
-                                   (ArrayBlockingQueue. (int fallback-queue-capacity))
-                                   thread-factory)
-          (.allowCoreThreadTimeOut true)))))
-
-(defn ^:no-doc new-daemon-scheduler
-  "Creates a single-threaded daemon ScheduledExecutorService with
-   remove-on-cancel enabled."
-  ^ScheduledExecutorService [^String thread-name]
-  (doto (ScheduledThreadPoolExecutor.
-         1
-         (reify ThreadFactory
-           (newThread [_ r]
-             (doto (Thread. ^Runnable r thread-name) (.setDaemon true)))))
-    (.setRemoveOnCancelPolicy true)))
-
-(defn ^:no-doc cancel-timer!
-  "Best-effort cancels a ScheduledFuture without interrupting, logging any error."
-  [^ScheduledFuture sf label]
-  (when sf
-    (try (.cancel sf false)
-         (catch Exception e (log/error e (str label " timer cancellation failed"))))))
-
-(defn ^:no-doc cancel-timer-atom!
-  "Atomically clears a timer atom and cancels any previously installed ScheduledFuture."
-  [timer-atom label]
-  (cancel-timer! (first (reset-vals! timer-atom nil)) label))
-
-(defn ^:no-doc install-timer!
-  "Publish a scheduled timer, then check for closure that raced installation."
-  [timer-atom sf open? label]
-  (when sf
-    (reset! timer-atom sf)
-    (when-not (open?)
-      (cancel-timer-atom! timer-atom label))))

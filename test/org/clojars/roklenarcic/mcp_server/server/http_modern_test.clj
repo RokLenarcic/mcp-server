@@ -27,11 +27,13 @@
 (def version "2026-07-28")
 (def meta* test-in/modern-meta)
 
-(defn create-template []
+(defn create-template [& [outbound-executor]]
   (doto (server/create-server {:server-info (server/server-info "HTTP Modern" "1.0"
                                                                 :instructions "instr"
                                                                 :logging :debug)
                                :context (atom {})
+                               :executor nil
+                               :outbound-executor outbound-executor
                                :serde (charred/serde {})})
     (server/add-tool (server/tool "weather"
                                   (server/obj-schema nil {:city (server/mcp-header (server/str-schema "City" nil) "City")
@@ -44,8 +46,8 @@
 
 (defmacro ^{:clj-kondo/lint-as (quote clojure.core/let)} with-server
   "Second binding form is async? or a map of ring-handler opts plus :async?."
-  [[template-sym opts] & body]
-  `(let [~template-sym (create-template)
+  [[template-sym opts outbound-executor] & body]
+  `(let [~template-sym (create-template ~outbound-executor)
          o# ~opts
          o# (if (map? o#) o# {:async? o#})
          handler# (http/ring-handler ~template-sym (dissoc o# :async?))]
@@ -261,10 +263,11 @@
       {:sse-replay-capacity 0} {:sse-replay-capacity -1}
       {:sse-keep-alive 0} {:sse-keep-alive -1} {:sse-keep-alive 1.5}
       {:sse-keep-alive-ms 15000}
-      {:sse-executor :not-an-executor}
       {:sse-buffer-size 0} {:sse-buffer-size -5} {:sse-buffer-size "64"}
       {:prefer-sse? "true"} {:register-cancel true}
       {:legacy-sessions :not-a-store})
+    (are [opts] (thrown? clojure.lang.ExceptionInfo (http/ring-handler template opts))
+      {:sse-executor nil} {:outbound-executor nil})
     (are [opts] (fn? (http/ring-handler template opts))
       {:sse-retention nil :sse-queue-capacity nil :sse-replay-capacity nil}
       {:sse-keep-alive nil}
@@ -614,13 +617,14 @@
                  (deliver response resp))
                #(deliver response %)))
     ((first @cancels) "cancel first")
-    (let [before-complete (mapv #(.getNow ^CompletableFuture (c/cancelled-future %) ::pending) @requests)]
+    (let [before-complete (mapv #(.getNow ^CompletableFuture (c/cancelled-future %) ::pending) @requests)
+          cancelled-response (deref (first responses) 1000 ::timeout)]
       (doseq [[result value] (map vector results ["first" "second"])]
         (.complete ^CompletableFuture result value))
       (is (= {:before-complete ["cancel first" ::pending] :first-status 202 :second {:id 1 :text "second"}
               :senders [nil nil] :cancellation-outcomes ["cancel first" ::pending]}
              {:before-complete before-complete
-              :first-status (:status (deref (first responses) 1000 nil))
+              :first-status (:status cancelled-response)
               :second (let [result (body (deref (second responses) 1000 nil))]
                         {:id (:id result) :text (get-in result [:result :content 0 :text])})
               :senders (mapv c/notification-sender @requests)
@@ -646,7 +650,7 @@
 (deftest modern-sse-keep-alive-test
   (let [start! @#'sse/start-keep-alive!
         interval (atom nil)]
-    (with-redefs [sse/start-keep-alive! (fn [mb ms] (reset! interval ms) (start! mb 20))]
+    (with-redefs [sse/start-keep-alive! (fn [srv mb ms] (reset! interval ms) (start! srv mb 20))]
       (with-server [template {:sse-keep-alive 2 :async? true}]
         (let [result (CompletableFuture.)
               req (-> slow-req (assoc-in [:params :name] "nap") (assoc-in [:params :_meta :progressToken] "t"))]
@@ -667,14 +671,14 @@
 
 (deftest modern-subscriptions-listen-test
   (doseq [with-executor? [false true]]
-    (testing (if with-executor? "with SSE executor" "default SSE writer")
+    (testing (if with-executor? "with outbound executor" "default SSE writer")
       (let [executor (when with-executor? (Executors/newFixedThreadPool 2))
             opts (if executor
-                   {:async? true :sse-executor executor :sse-buffer-size 16 :sse-keep-alive 1}
+                   {:async? true :sse-buffer-size 16 :sse-keep-alive 1}
                    {:async? true})
             sub-id (if with-executor? 11 5)]
         (try
-          (with-server [template opts]
+          (with-server [template opts executor]
             (let [resp (post {:jsonrpc "2.0" :id sub-id :method "subscriptions/listen"
                               :params {:_meta (meta*) :notifications {:toolsListChanged true}}}
                              (std-headers "subscriptions/listen") {:as :stream})]

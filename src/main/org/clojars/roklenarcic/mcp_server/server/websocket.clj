@@ -21,13 +21,13 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util Set)
-           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap ScheduledExecutorService Semaphore TimeUnit)
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap Semaphore TimeUnit)
            (java.util.concurrent.atomic AtomicBoolean AtomicReference)))
 
 ;; --- RFC 6455 close codes --------------------------------------------------
@@ -39,15 +39,12 @@
 (def ^:const close-message-too-big 1009)
 (def ^:const close-internal-error 1011)
 
-;; --- defaults & keep-alive scheduler ---------------------------------------
+;; --- defaults -------------------------------------------------------------
 
 (def default-max-message-bytes (* 4 1024 1024))
 (def default-max-subscriptions 16)
 (def default-ping-interval 15)
 (def default-ping-timeout 45)
-
-(def ^:private ^ScheduledExecutorService scheduler
-  (delay (util/new-daemon-scheduler "mcp-ws-keepalive")))
 
 ;; --- connection set for server shutdown ------------------------------------
 
@@ -84,19 +81,18 @@
   conns)
 
 (def ^:private connection-option-keys
-  #{:max-message-bytes :outbound-buffer-size :max-subscriptions :outbound-executor
+  #{:max-message-bytes :outbound-buffer-size :max-subscriptions
     :ping-interval :ping-timeout :connections})
 
 (defn validate-opts
   "Validates and normalizes WebSocket transport options.
    Follows the universal rule: omitted = library default, nil = disabled/unlimited,
    positive integer (>= 1) = active bound/interval, 0 or negative throws."
-  [{:keys [outbound-executor connections] :as opts}]
+  [{:keys [connections] :as opts}]
   (util/check-unknown-keys! opts connection-option-keys "WebSocket" true)
   {:max-message-bytes (bounded/validate-limit-opt opts :max-message-bytes default-max-message-bytes)
    :outbound-buffer-size (bounded/validate-limit-opt opts :outbound-buffer-size mailbox/default-buffer-size)
    :max-subscriptions (bounded/validate-limit-opt opts :max-subscriptions default-max-subscriptions)
-   :outbound-executor (util/check-optional-executor! :outbound-executor outbound-executor)
    :ping-interval (util/seconds-opt opts :ping-interval default-ping-interval)
    :ping-timeout (util/seconds-opt opts :ping-timeout default-ping-timeout)
    :connections (validate-connections! connections)})
@@ -131,18 +127,14 @@
         (send-fn text)))))
 
 (defn- make-outbound-mailbox
-  [{:keys [send-async-fn ping-fn ping-async-fn] :as transport}
-   {:keys [outbound-executor outbound-buffer-size]}
+  [server {:keys [send-async-fn ping-fn ping-async-fn] :as transport}
+   {:keys [outbound-buffer-size]}
    on-close]
   (let [async-write? (or send-async-fn (and ping-async-fn (not ping-fn)))
         writer-opt (if async-write?
                      {:write-async-fn (async-outbound-writer transport)}
                      {:write-fn (sync-outbound-writer transport)})]
-    (mailbox/create
-     (merge {:executor outbound-executor
-             :buffer-size outbound-buffer-size
-             :on-close on-close}
-            writer-opt))))
+    (mailbox/create-outbound server (assoc writer-opt :buffer-size outbound-buffer-size :on-close on-close))))
 
 (defn- start-legacy-session!
   [{:keys [legacy-session session-template send-text!]}]
@@ -159,13 +151,12 @@
 
 (defn- teardown!
   "Request termination. The outbound drain owns socket closure and cancellation."
-  [{:keys [out-mb closed-fut]}
-   code reason notify-socket?]
+  [{:keys [out-mb]} code reason notify-socket?]
   (mailbox/abort! out-mb :connection-close nil [code reason notify-socket?])
-  closed-fut)
+  nil)
 
 (defn- finish-connection!
-  [{:keys [keep-alive ^Set connections conn tracker close-fn] :as ctx}
+  [{:keys [^Set connections conn tracker close-fn] :as ctx}
    {:keys [cause item error]}]
   (let [[code reason notify-socket?]
         (case cause
@@ -175,7 +166,6 @@
           [close-internal-error "Outbound write failed" true])]
     (when (= :write-error cause)
       (log/error error "WebSocket:" reason))
-    (util/cancel-timer-atom! keep-alive "WebSocket keep-alive")
     (when connections (.remove connections conn))
     (try
       (cancel/cancel-all! tracker (or reason "Connection closed"))
@@ -219,15 +209,11 @@
           (throw (CancellationException. "WebSocket closed")))))))
 
 (defn- start-keep-alive!
-  [{:keys [ping-interval ping-capable? open? keep-alive] :as ctx}]
+  [{:keys [session-template ping-interval ping-capable? out-mb] :as ctx}]
   (when (and ping-interval ping-capable?)
-    (let [sf (.scheduleAtFixedRate
-              ^ScheduledExecutorService @scheduler
-              (make-keep-alive-tick ctx)
-              (long ping-interval)
-              (long ping-interval)
-              TimeUnit/SECONDS)]
-      (util/install-timer! keep-alive sf open? "WebSocket keep-alive"))))
+    (background/schedule-periodic-until!
+     session-template (:closed-fut out-mb) ping-interval TimeUnit/SECONDS
+     (make-keep-alive-tick ctx))))
 
 ;; --- inbound messages ------------------------------------------------------
 
@@ -300,7 +286,7 @@
   nil)
 
 (defn- make-conn-handle
-  [{:keys [open? ^AtomicReference ping-since-ns closed-fut] :as ctx}]
+  [{:keys [open? ^AtomicReference ping-since-ns ^CompletableFuture closed-fut] :as ctx}]
   {:on-text #(handle-text-frame! ctx %)
    :on-binary (fn [_data]
                 (teardown! ctx close-unsupported-data "Binary WebSocket frames are not supported" true)
@@ -315,17 +301,20 @@
    :on-close (fn
                ([] (teardown! ctx close-normal "Peer closed" false) nil)
                ([code reason] (teardown! ctx (or code close-normal) (or (not-empty reason) "Peer closed") false) nil))
-   :close! (fn
-             ([] (teardown! ctx close-normal "Normal closure" true))
-             ([code reason] (teardown! ctx code reason true)))
-   :closed closed-fut
+   ;; Keep the shutdown barrier private: orTimeout mutates the caller's future.
+   :close! (fn close!
+             ([] (close! close-normal "Normal closure"))
+             ([code reason]
+              (teardown! ctx code reason true)
+              (.copy closed-fut)))
+   :closed (.copy closed-fut)
    :open? open?})
 
 ;; --- core connection engine ------------------------------------------------
 
 (defn- make-context
   [session-template {:keys [ping-fn ping-async-fn close-fn transport-meta] :as transport} opts on-close]
-  (let [out-mb (make-outbound-mailbox transport opts on-close)]
+  (let [out-mb (make-outbound-mailbox session-template transport opts on-close)]
     (assoc opts
            :session-template session-template
            :transport-meta transport-meta
@@ -338,7 +327,6 @@
            :open? #(mailbox/open? out-mb)
            :send-text! (fn [msg] (mailbox/offer! out-mb msg) nil)
            :closed-fut (.thenApply ^CompletableFuture (:closed-fut out-mb) (constantly nil))
-           :keep-alive (atom nil)
            ;; nanoTime can be zero or negative, so nil means no unanswered ping.
            :ping-since-ns (AtomicReference.))))
 
@@ -351,16 +339,21 @@
     (vreset! self (assoc ctx :conn conn))
     (when-let [^Set conns (:connections opts)]
       (.add conns conn))
-    (start-keep-alive! ctx)
-    (lazy/start-warmup! session-template)
-    conn))
+    (try
+      (start-keep-alive! ctx)
+      conn
+      (catch Throwable t
+        (teardown! ctx close-internal-error "Connection setup failed" true)
+        (throw t)))))
 
 (defn connect
   "Creates a live WebSocket MCP connection bound to `session-template`.
 
    Call `:on-text` serially in wire order. It checks size, parses JSON and
-   dispatches on the calling thread. Use `server/add-async-to-dispatch` to
-   offload handlers and bound unfinished work across connections.
+   resolves the method on the caller. The server's `:executor` offloads
+   ordinary handlers and bounds unfinished work across connections.
+   Text sends and pings use `:outbound-executor`. Set either option to nil
+   at server creation to run that work inline.
 
    Parameters:
    - server: shared server from `server/create-server`
@@ -371,7 +364,7 @@
    - opts: optional configuration map (validated by `validate-opts`; omitted =
      library default, nil = disabled/unlimited, positive integer = active bound):
      :max-message-bytes (4 MiB), :outbound-buffer-size (256),
-     :max-subscriptions (16), :outbound-executor, :ping-interval (15 seconds),
+     :max-subscriptions (16), :ping-interval (15 seconds),
      :ping-timeout (45 seconds including queue time; pass nil without :on-pong),
      :connections (`(connections)`)"
   ([session-template transport] (connect session-template transport {}))

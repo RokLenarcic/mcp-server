@@ -5,7 +5,8 @@
            (java.util UUID)
            (java.util.concurrent ConcurrentHashMap)))
 
-(defrecord Server [definition context session-context-fn subscriptions warmup sessions]
+(defrecord Server [definition context session-context-fn subscriptions sessions
+                   execute-handler scheduled-executor outbound-executor]
   IDeref
   (deref [_] @definition))
 
@@ -13,9 +14,10 @@
 (defmethod print-method Server [server ^java.io.Writer w]
   (.write w (str "#<MCP server " (get-in @server [:server-info :name]) ">")))
 
-(defn create [definition {:keys [context session-context-fn]} subscriptions warmup]
-  (->Server (atom definition) context session-context-fn subscriptions warmup
-            (ConcurrentHashMap.)))
+(defn create [definition {:keys [context session-context-fn scheduled-executor outbound-executor]}
+              subscriptions execute-handler]
+  (->Server (atom definition) context session-context-fn subscriptions
+            (ConcurrentHashMap.) execute-handler scheduled-executor outbound-executor))
 
 (defn server? [target]
   (instance? Server target))
@@ -79,4 +81,4 @@
   (locking session
     (when-let [^ConcurrentHashMap sessions (:sessions (::mcp/server @session))]
       (.remove sessions (::mcp/id @session) session))
-    (swap! session dissoc ::mcp/send-to-client)))
+    (swap! session dissoc ::mcp/send-to-client ::mcp/roots)))

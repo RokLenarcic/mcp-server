@@ -22,9 +22,10 @@
   ([] (test-in/modern-meta))
   ([extra] (test-in/modern-meta {} extra)))
 
-(defn- make-template []
-  (let [ctx (server/create-server {:server-info (server/server-info "Ring WS" "1.0" :logging :debug)
-                                   :serde serde})]
+(defn- make-template [& [opts]]
+  (let [ctx (server/create-server (merge {:executor nil :outbound-executor nil
+                                          :server-info (server/server-info "Ring WS" "1.0" :logging :debug)
+                                          :serde serde} opts))]
     (server/add-resource ctx (server/resource-spec "file:///a" "a" (constantly "x")))
     (server/add-tool ctx (server/tool "greet"
                                       (server/obj-schema nil {:name (server/str-schema "Name" nil)} ["name"])
@@ -122,16 +123,16 @@
 (deftest ring-blocking-socket-and-keep-alive-test
   (let [events (atom [])
         socket (blocking-socket events)
-        handler (ws-ring/ring-handler (make-template) {:ping-interval 1 :ping-timeout 2})
-        listener (::rws/listener (handler (upgrade-req)))
         now (atom 0)
         tick (atom nil)
         scheduler (reify ScheduledExecutorService
                     (scheduleAtFixedRate [_ task _ _ _]
                       (reset! tick task)
-                      nil))]
-    (with-redefs [ws/scheduler (delay scheduler)
-                  ws/mono-ns (fn ^long [] (.toNanos TimeUnit/SECONDS @now))]
+                      nil))
+        ctx (assoc (make-template) :scheduled-executor scheduler)
+        handler (ws-ring/ring-handler ctx {:ping-interval 1 :ping-timeout 2})
+        listener (::rws/listener (handler (upgrade-req)))]
+    (with-redefs [ws/mono-ns (fn ^long [] (.toNanos TimeUnit/SECONDS @now))]
       (wsp/on-open listener socket)
       (try
         (wsp/on-message listener socket (ser/serialize serde {:jsonrpc "2.0" :id 1 :method "ping"}))
@@ -239,19 +240,16 @@
        :close! (fn [] @(.sendClose ws WebSocket/NORMAL_CLOSURE "done"))})))
 
 (deftest jetty-end-to-end-modern-legacy-and-shutdown-test
-  (let [ctx (make-template)
-        conns (ws/connections)
+  (let [out-exec (Executors/newFixedThreadPool 2)
         worker (Executors/newFixedThreadPool 2)
-        _ (server/configure! ctx {:dispatch (server/add-async-to-dispatch (:dispatch @ctx)
-                                                                          {:executor worker :max-in-flight 2})})
-        out-exec (Executors/newFixedThreadPool 2)
+        ctx (make-template {:outbound-executor out-exec :executor worker :scheduling {:max-in-flight 2}})
+        conns (ws/connections)
         wrap-auth (fn [h]
                     (fn
                       ([req] (h (assoc req :identity (get-in req [:headers "x-user"]))))
                       ([req respond raise] (h (assoc req :identity (get-in req [:headers "x-user"])) respond raise))))
         handler (wrap-auth (ws-ring/ring-handler ctx {:allowed-hosts ["localhost"]
                                                       :allowed-origins ["http://localhost"]
-                                                      :outbound-executor out-exec
                                                       :ping-interval nil
                                                       :connections conns}))]
     (try

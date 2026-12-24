@@ -8,7 +8,6 @@
    2-arity `ring.websocket/send` otherwise."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws-conn]
             [org.clojars.roklenarcic.mcp-server.util :as util]
             [ring.websocket :as ws]
@@ -102,7 +101,6 @@
          allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
          supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))
          upgrade #(handle-upgrade % session-template allowed-request? supported require-subprotocol? ws-opts)]
-     (lazy/start-warmup! session-template)
      (fn
        ([req] (upgrade req))
        ([req respond raise] (http-util/respond-async #(upgrade req) respond raise))))))

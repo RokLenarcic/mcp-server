@@ -10,12 +10,13 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.util ArrayDeque)
-           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor Executors ScheduledExecutorService ScheduledThreadPoolExecutor TimeUnit TimeoutException)))
+           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor Executors RejectedExecutionException ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -58,7 +59,8 @@
 (defn- make-template
   ([] (make-template {}))
   ([opts]
-   (let [ctx (server/create-server (merge {:server-info (server/server-info "WS Server" "1.0"
+   (let [ctx (server/create-server (merge {:executor nil :outbound-executor nil
+                                           :server-info (server/server-info "WS Server" "1.0"
                                                                             :instructions "ws instr"
                                                                             :logging :debug)
                                            :serde serde}
@@ -93,6 +95,34 @@
       :pings pings
       :send! #((:on-text conn) (encode %))})))
 
+(deftest default-execution-test
+  (let [caller (Thread/currentThread)
+        virtual? (>= (.feature (Runtime/version)) 21)
+        thread-kind (fn []
+                      (let [thread (Thread/currentThread)]
+                        (cond
+                          (identical? caller thread) :caller
+                          (and virtual? (.isVirtual thread)) :virtual
+                          (.isDaemon thread) :daemon)))
+        probe (fn [opts]
+                (let [srv (server/create-server (merge {:server-info (server/server-info "Threads" "1")
+                                                        :serde serde} opts))
+                      handled (promise)
+                      sent (promise)
+                      {:keys [conn send!]} (harness srv {:send-fn #(deliver sent [(:id (decode %)) (thread-kind)])} {})]
+                  (add-empty-tool! srv "probe" (fn [_ _] (deliver handled (thread-kind)) "ok"))
+                  (try
+                    (send! (tool-req 1 "probe"))
+                    [(deref handled 2000 ::timeout) (deref sent 2000 ::timeout)]
+                    (finally (deref ((:close! conn)) 2000 ::timeout)))))
+        worker (if virtual? :virtual :daemon)]
+    (are [opts expected] (= expected (probe opts))
+      {:scheduling {:max-in-flight 1}} [worker [1 worker]]
+      {:executor nil} [:caller [1 worker]]
+      {:executor nil :outbound-executor nil} [:caller [1 :caller]])
+    (with-redefs [background/virtual-threads (delay nil)]
+      (is (= [:daemon [1 :daemon]] (probe {}))))))
+
 (defn- ping-harness [transport opts]
   (let [tick (atom nil)
         scheduler (reify ScheduledExecutorService
@@ -101,8 +131,7 @@
                                     :initial-ms (.toMillis ^TimeUnit unit initial)
                                     :period-ms (.toMillis ^TimeUnit unit period)})
                       nil))]
-    (with-redefs [ws/scheduler (delay scheduler)]
-      (merge (harness (make-template) transport opts) @tick))))
+    (merge (harness (make-template {:scheduled-executor scheduler}) transport opts) @tick)))
 
 (defn- holding-harness
   ([ctx] (holding-harness ctx {} {}))
@@ -169,18 +198,17 @@
               :tool-text (get-in tool-resp [:result :content 0 :text])
               :template-untouched? (nil? (::mcp/send-to-client @ctx))})))))
 
-(defn- controlled-dispatch []
+(defn- controlled-execution []
   (let [tasks (ArrayDeque.)
         executor (reify Executor (execute [_ task] (.add tasks task)))]
-    [(server/add-async-to-dispatch (server/make-dispatch)
-                                   {:executor executor :max-in-flight 1 :queue-capacity 2})
+    [{:executor executor :scheduling {:max-in-flight 1 :queue-capacity 2}}
      #(.run ^Runnable (.remove tasks))]))
 
 (deftest queued-frames-carry-individual-bindings-test
   (let [serialized-tags (atom [])
-        [dispatch run-next!] (controlled-dispatch)
-        ctx (make-template {:dispatch dispatch :serde (wrap-serde
-                                                       {:on-serialize (fn [_] (swap! serialized-tags conj test-in/*request-tag*))})})
+        [opts run-next!] (controlled-execution)
+        ctx (make-template (assoc opts :serde (wrap-serde
+                                               {:on-serialize (fn [_] (swap! serialized-tags conj test-in/*request-tag*))})))
         pending (CompletableFuture.)
         {:keys [conn decoded send!]} (harness ctx)]
     (add-empty-tool! ctx "wait" (fn [_ _] pending))
@@ -377,7 +405,7 @@
                             (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
                               (deliver middleware-thread (Thread/currentThread)))
                             (handler ctx req-meta params)))]))
-        ctx (make-template {:dispatch (server/add-async-to-dispatch dispatch {:executor worker :max-in-flight 1})})]
+        ctx (make-template {:dispatch dispatch :executor worker :scheduling {:max-in-flight 1}})]
     (try
       (add-empty-tool! ctx "slow"
                        (fn [ex _]
@@ -422,8 +450,8 @@
       (finally ((:close! conn))))))
 
 (deftest cancellation-during-legacy-handshake-test
-  (let [[dispatch run-next!] (controlled-dispatch)
-        ctx (make-template {:dispatch dispatch})
+  (let [[opts run-next!] (controlled-execution)
+        ctx (make-template opts)
         {:keys [conn decoded send!]} (harness ctx)]
     (try
       (send! initialize)
@@ -464,15 +492,14 @@
         last-started (promise)
         worker (Executors/newSingleThreadExecutor)
         dispatch (-> (server/make-dispatch)
-                     (server/add-async-to-dispatch
-                      {:executor worker
-                       :bucket-fn :user :max-in-flight 1 :queue-capacity 9 :queue-capacity-per-bucket 8})
                      (server/assoc-method "work" (fn [_ req-meta _]
                                                    (let [id (::mcp/request-id req-meta)]
                                                      (swap! started conj id)
                                                      (when (= id 8) (deliver last-started @started))
                                                      (if (zero? id) hold {})))))
-        ctx (make-template {:dispatch dispatch})
+        ctx (make-template {:dispatch dispatch :executor worker
+                            :scheduling {:bucket-fn :user :max-in-flight 1
+                                         :queue-capacity 9 :queue-capacity-per-bucket 8}})
         {:keys [conn send! decoded]} (harness ctx)
         message (fn [id] {:jsonrpc "2.0" :id id :method "work" :params {:_meta (modern-meta)}})
         post (http/ring-handler ctx)
@@ -504,45 +531,41 @@
                     ((:open? conn))])))))
       (finally (.complete hold {}) @((:close! conn)) (.shutdownNow worker)))))
 
-(deftest live-dispatch-replacement-test
-  (let [[scheduled run-next!] (controlled-dispatch)
+(deftest live-dispatch-replacement-preserves-scheduling-test
+  (let [[opts run-next!] (controlled-execution)
         pending (CompletableFuture.)
-        started (atom [])
-        plain (server/assoc-method (server/make-dispatch) "work"
-                                   (fn [_ meta _] (swap! started conj (::mcp/request-id meta)) pending))
-        scheduled (server/assoc-method scheduled "work" (fn [_ _ _] {:scheduled true}))
-        ctx (make-template {:dispatch plain})
+        original (server/assoc-method (server/make-dispatch) "work" (constantly pending))
+        replacement (server/assoc-method (server/make-dispatch) "work" (constantly {:version "new"}))
+        ctx (make-template (assoc opts :dispatch original))
         conns (ws/connections)
         connect #(harness ctx {} {:connections conns})
         call (fn [socket id] ((:send! socket) {:jsonrpc "2.0" :id id :method "work" :params {:_meta (modern-meta)}}))
-        replies (fn [socket] (mapv (juxt :id #(or (get-in % [:error :code]) (get-in % [:result :scheduled])))
+        replies (fn [socket] (mapv (juxt :id #(or (get-in % [:error :code]) (get-in % [:result :version])))
                                    ((:decoded socket))))
         a (connect)]
     (try
-      (dotimes [id 8] (call a id))
-      (server/configure! ctx {:dispatch scheduled})
+      (call a 1)
+      (run-next!)
+      (call a 2)
+      (server/configure! ctx {:dispatch replacement})
       (let [b (connect)]
-        ;; Existing work on A cannot prevent A and B sharing the new scheduler.
-        (call a 10)
-        (call b 11)
-        (call a 12)
-        (call b 13)
-        (call a 14)
-        (is (= [[[14 429]] [[13 429]]] [(replies a) (replies b)]))
-        (server/configure! ctx {:dispatch plain})
-        (let [c (connect)]
-          (reset! started [])
-          (doseq [socket [a b c] id (range 12)] (call socket (+ id 20)))
-          (is (= (apply concat (repeat 3 (range 20 32))) @started))
-          ;; Work already submitted or queued still belongs to the old dispatch.
-          (dotimes [_ 3] (run-next!))
-          (is (= [[[14 429] [10 true] [12 true]] [[13 429] [11 true]] []]
-                 (mapv replies [a b c])))))
+        (call a 3)
+        (call b 4)
+        ;; Both connections share the old backlog. Already queued work
+        ;; retains its resolved handler, while later requests use the new one.
+        (let [before (mapv replies [a b])]
+          (.complete pending {:version "old"})
+          (dotimes [_ 2] (run-next!))
+          (call b 5)
+          (run-next!)
+          (is (= [[[] [[4 429]]]
+                  [[1 "old"] [2 "old"] [3 "new"]] [[4 429] [5 "new"]]]
+                 [before (replies a) (replies b)]))))
       (finally (.complete pending {}) @(ws/close-all! conns)))))
 
 (deftest cancel-queued-request-test
-  (let [[dispatch run-next!] (controlled-dispatch)
-        ctx (make-template {:dispatch dispatch})
+  (let [[opts run-next!] (controlled-execution)
+        ctx (make-template opts)
         a (CompletableFuture.)
         started (atom [])
         {:keys [conn decoded send!]} (harness ctx)]
@@ -706,7 +729,7 @@
 
 (deftest connection-cleanup-belongs-to-the-outbound-writer-test
   (let [executor (Executors/newSingleThreadExecutor)
-        ctx (make-template)
+        ctx (make-template {:outbound-executor executor})
         threads (atom [])
         record! #(swap! threads conj [% (Thread/currentThread)])
         callback (promise)
@@ -715,7 +738,7 @@
                                                             (record! :send)
                                                             (deliver callback succeed))
                                            :close-fn (fn [_ _] (record! :close))}
-                                      {:outbound-executor executor})]
+                                      {})]
     (add-empty-tool! ctx "pending"
                      (fn [ex _]
                        (.thenAccept (c/cancelled-future ex) (fn [_] (record! :cancel)))
@@ -835,6 +858,21 @@
       (finally
         ((:close! conn))))))
 
+(deftest close-futures-isolate-caller-timeouts-test
+  (let [conns (ws/connections)
+        {:keys [conn send! drain!]} (holding-harness (make-template) {} {:connections conns})]
+    (send! (tool-req 1 "echo" {:text "held"}))
+    (let [timed-out (unwrap-err (.orTimeout ^CompletableFuture (:closed conn) 0 TimeUnit/MILLISECONDS))
+          cancelled? (.cancel ^CompletableFuture ((:close! conn)) false)
+          retry ((:close! conn))
+          shutdown (ws/close-all! conns)
+          done-before-drain [(.isDone ^CompletableFuture retry) (.isDone ^CompletableFuture shutdown)]]
+      (drain!)
+      (is (= {:closed-error TimeoutException :cancelled? true :done-before-drain [false false]
+              :retry nil :shutdown nil :remaining 0}
+             {:closed-error (class timed-out) :cancelled? cancelled? :done-before-drain done-before-drain
+              :retry (unwrap-err retry) :shutdown (unwrap-err shutdown) :remaining (count conns)})))))
+
 (deftest server-connections-close-all-and-validation-test
   (let [ctx (make-template)
         conns (ws/connections)
@@ -862,7 +900,7 @@
       {:max-subscriptions 0}
       {:max-subscriptions -1}
       {:inbound-executor nil}
-      {:outbound-executor 123}
+      {:outbound-executor nil}
       {:ping-interval 0}
       {:ping-interval -1}
       {:ping-interval "15"}
@@ -900,11 +938,11 @@
               :disabled (select-keys (ws/validate-opts disabled-map) nullable-keys)})))))
 
 (deftest delayed-cancellation-ignores-reused-id-test
-  (let [[dispatch run-next!] (controlled-dispatch)
+  (let [[opts run-next!] (controlled-execution)
         callback (atom nil)
-        dispatch (server/assoc-notification dispatch "notifications/cancelled"
+        dispatch (server/assoc-notification (server/make-dispatch) "notifications/cancelled"
                                             (fn [_ meta _] (reset! callback (::mcp/cancel-request meta))))
-        {:keys [conn decoded send!]} (harness (make-template {:dispatch dispatch}))]
+        {:keys [conn decoded send!]} (harness (make-template (assoc opts :dispatch dispatch)))]
     (try
       (send! (tool-req 1 "echo" {:text "cancel me"}))
       ((:on-text conn) "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\u002Fcancelled\",\"params\":{\"requestId\":1}}")
@@ -916,10 +954,9 @@
       (finally @((:close! conn))))))
 
 (deftest client-reply-unblocks-saturated-dispatch-test
-  (let [[dispatch run-next!] (controlled-dispatch)
+  (let [[opts run-next!] (controlled-execution)
         parsed (atom [])
-        ctx (make-template {:dispatch dispatch
-                            :serde (wrap-serde {:on-deserialize (fn [_] (swap! parsed conj (Thread/currentThread)))})})
+        ctx (make-template (assoc opts :serde (wrap-serde {:on-deserialize (fn [_] (swap! parsed conj (Thread/currentThread)))})))
         {:keys [conn send! decoded]} (harness ctx)]
     (try
       (add-roots-tool! ctx (atom nil))
@@ -966,14 +1003,51 @@
                                     first
                                     :result :content first :text)})))))
 
-(deftest keep-alive-scheduler-removes-cancelled-tasks-test
-  (let [^ScheduledThreadPoolExecutor exec @@#'ws/scheduler
-        before (.size (.getQueue exec))
-        ctx (make-template)]
-    (dotimes [_ 5]
-      (let [{:keys [conn]} (harness ctx {} {:ping-interval 60 :ping-timeout 120})]
-        @((:close! conn))))
-    (is (= {:remove-on-cancel? true
-            :queue-delta 0}
-           {:remove-on-cancel? (.getRemoveOnCancelPolicy exec)
-            :queue-delta (- (.size (.getQueue exec)) before)}))))
+(deftest rejected-keep-alive-releases-connection-test
+  (let [scheduler (doto (ScheduledThreadPoolExecutor. 1) (.shutdown))
+        ctx (make-template {:scheduled-executor scheduler})
+        conns (ws/connections)
+        closes (atom [])]
+    (is (thrown? RejectedExecutionException
+                 (harness ctx {:close-fn #(swap! closes conj [%1 %2])}
+                          {:connections conns :ping-interval 10})))
+    (is (= [0 [[1011 "Connection setup failed"]]] [(count conns) @closes]))))
+
+(deftest rejected-outbound-cleanup-test
+  (let [caller (Thread/currentThread)
+        reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
+        ctx (make-template {:scheduled-executor (doto (ScheduledThreadPoolExecutor. 1) (.shutdown))
+                            :outbound-executor reject})
+        closed (promise)
+        close-fn (fn [code reason]
+                   (deliver closed [code reason (identical? caller (Thread/currentThread))]))
+        {:keys [conn send! sent]} (harness ctx {:close-fn close-fn} {})]
+    (send! (tool-req 1 "echo" {:text "undeliverable"}))
+    (is (= [[1011 "Outbound executor rejected task" false] [] nil]
+           [(deref closed 2000 ::pending) @sent (deref (:closed conn) 2000 ::pending)]))))
+
+(deftest close-during-keep-alive-scheduling-test
+  (let [conns (ws/connections)
+        tick (atom nil)
+        stopped (promise)
+        scheduler (reify ScheduledExecutorService
+                    (scheduleAtFixedRate [_ task _ _ _]
+                      (reset! tick task)
+                      ;; The connection is already published, but scheduling hasn't returned yet.
+                      @(ws/close-all! conns)
+                      (reify ScheduledFuture
+                        (cancel [_ interrupt?] (deliver stopped interrupt?) true))))
+        {:keys [conn pings]} (harness (make-template {:scheduled-executor scheduler})
+                                      {} {:connections conns :ping-interval 60})]
+    (is (thrown? CancellationException (.run ^Runnable @tick)))
+    (is (= [false false 0] [((:open? conn)) (deref stopped 2000 ::timeout) @pings]))))
+
+(deftest connection-close-cancels-keep-alive-test
+  (let [exec (ScheduledThreadPoolExecutor. 1)]
+    (try
+      (let [ctx (make-template {:scheduled-executor exec})
+            {:keys [conn]} (harness ctx {} {:ping-interval 60 :ping-timeout 120})
+            ^ScheduledFuture timer (.peek (.getQueue exec))]
+        @((:close! conn))
+        (is (thrown? CancellationException (.get timer 2 TimeUnit/SECONDS))))
+      (finally (.shutdownNow exec)))))

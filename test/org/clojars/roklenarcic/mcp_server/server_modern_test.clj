@@ -46,7 +46,8 @@
   ([ctx]
    (let [sent (atom [])
          session (server/create-server
-                  (merge {:server-info (server/server-info "Modern" "1.0"
+                  (merge {:executor nil
+                          :server-info (server/server-info "Modern" "1.0"
                                                            :instructions "Use it well"
                                                            :logging :debug)
                           :serde (charred/serde {})}

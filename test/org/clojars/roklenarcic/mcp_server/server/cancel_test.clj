@@ -182,6 +182,12 @@
               :late-cancel? late-cancel?
               :outcome (.getNow ^CompletableFuture @seen-fut ::pending)}))))
 
+  (testing "cancellation before the handler returns its future suppresses the reply immediately"
+    (let [tracker (cancel/make-tracker)
+          pending (CompletableFuture.)
+          reply (cancel/track-dispatch tracker 1 (fn [_] (cancel/cancel-id! tracker 1) pending))]
+      (is (= [nil false {}] [(.getNow ^CompletableFuture reply ::waiting) (.isDone pending) (cancel/in-flight tracker)]))))
+
   (testing "cancel removes entry before invoking callbacks and suppresses async response and errors"
     (let [tracker (cancel/make-tracker)
           pending-ok (CompletableFuture.)
@@ -200,8 +206,11 @@
           c1 (cancel/cancel-id! tracker 10 "user aborted")
           c2 (cancel/cancel-id! tracker 10 "duplicate")
           c3 (cancel/cancel-id! tracker 11)]
-      (.complete pending-ok {:should-be :suppressed})
-      (.completeExceptionally pending-err (ex-info "boom" {}))
+      (is (= [nil nil true true]
+             [(.getNow ^CompletableFuture reply-ok ::waiting)
+              (.getNow ^CompletableFuture reply-err ::waiting)
+              (.complete pending-ok {:should-be :suppressed})
+              (.completeExceptionally pending-err (ex-info "boom" {}))]))
       (is (= {:cancels [true false true]
               :in-flight-during-cb {11 (@futs 11)}
               :in-flight {}
@@ -345,13 +354,13 @@
         sessions (legacy-http/memory-sessions-store)
         handler (http/ring-handler template {:legacy-sessions sessions})
         pending {"sync" (CompletableFuture.) "async" (CompletableFuture.) "delete" (CompletableFuture.)}
-        reasons (atom {})
+        reasons (zipmap (keys pending) (repeatedly promise))
         _ (server/add-tool template
                            (server/tool "wait" (server/obj-schema nil {:key (server/str-schema "k" nil)} [:key])
                                         (fn [exchange {:keys [key]}]
                                           (let [p (CompletableFuture.)]
                                             (.thenAccept (c/cancelled-future exchange)
-                                                         #(swap! reasons assoc key %))
+                                                         #(deliver (reasons key) %))
                                             (.complete ^CompletableFuture (pending key) p)
                                             p))
                                         :description "Waits"))
@@ -380,21 +389,22 @@
                                    (handler req #(.complete response %) #(.completeExceptionally response %))
                                    (.get response 2 TimeUnit/SECONDS)))
                           closes (atom 0)
-                          os (proxy [ByteArrayOutputStream] [] (close [] (swap! closes inc)))
+                          closed (promise)
+                          os (proxy [ByteArrayOutputStream] [] (close [] (deliver closed (swap! closes inc))))
                           writing (future (ring/write-body-to-stream (:body resp) nil os) :done)]
-                      {:writing writing :os os :closes closes
+                      {:writing writing :os os :closes closes :closed closed
                        :result (.get ^CompletableFuture (pending key) 2 TimeUnit/SECONDS)}))]
     (doseq [[id key sync?] [[10 "sync" true] [11 "async" false]]]
       (testing (str "notifications/cancelled releases the " key " POST while the handler is pending")
-        (let [{:keys [writing os closes result]} (start-sse id key sync?)
+        (let [{:keys [writing os closes closed result]} (start-sse id key sync?)
               cancel-resp (handler (post-req sid {:method "notifications/cancelled"
                                                   :params {:requestId id :reason "stop"}}))]
           (try
             (is (= {:cancel-status 202 :reason "stop" :writing :done :pending? true
                     :closes 1 :active-post? false :in-flight {} :watches 0}
-                   {:cancel-status (:status cancel-resp) :reason (@reasons key)
+                   {:cancel-status (:status cancel-resp) :reason (deref (reasons key) 2000 ::timeout)
                     :writing (deref writing 2000 ::timeout) :pending? (not (.isDone ^CompletableFuture result))
-                    :closes @closes :active-post? (sse/active-post-stream? ss)
+                    :closes (deref closed 2000 ::timeout) :active-post? (sse/active-post-stream? ss)
                     :in-flight (cancel/in-flight (:cancel-tracker ss)) :watches @watches}))
             (finally (.complete ^CompletableFuture result "late result")))
           (is (= ["" 1] [(str os) @closes])))))
@@ -404,12 +414,11 @@
             del-resp (handler {:request-method :delete
                                :headers {"mcp-session-id" sid
                                          "mcp-protocol-version" "2025-11-25"}})]
+        (is (= "Session deleted" (deref (reasons "delete") 2000 ::timeout)))
         (.complete ^CompletableFuture result "too late")
         (is (= {:delete-status 200
-                :reason "Session deleted"
                 :writing :done :sse-body ""
                 :in-flight {}}
                {:delete-status (:status del-resp)
-                :reason (@reasons "delete")
                 :writing (deref writing 2000 ::timeout) :sse-body (str os)
                 :in-flight (cancel/in-flight (:cancel-tracker ss))}))))))
