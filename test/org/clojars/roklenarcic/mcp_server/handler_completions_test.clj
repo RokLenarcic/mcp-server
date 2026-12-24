@@ -73,7 +73,7 @@
     (c/completion-result ["a"] :_meta {:trace "t"})
     {:completion {:values ["a"] :total 1 :hasMore false} :_meta {:trace "t"}}
 
-    {:values ["a" "b"]}
+    {:completion {:values ["a" "b"]}}
     {:completion {:values ["a" "b"]}}
 
     {:completion {:values ["a"] :hasMore false} :_meta nil}
@@ -84,24 +84,29 @@
 
   (are [invalid] (thrown? ExceptionInfo (completions/completion-result invalid))
     {:foo 1}
+    {:values ["a" "b"]}
     {:completion nil}
     {:completion {}}
     {:completion {:values "one"}}
     {:completion {:values ["a" nil]}}
-    {:values [1]}
-    {:values [] :total -1}
-    {:values [] :hasMore "yes"}
+    {:completion {:values [1]}}
+    {:completion {:values [] :total -1}}
+    {:completion {:values [] :hasMore "yes"}}
     {:completion {:values []} :_meta false}
     ["a" false]))
 
 (deftest completion-page-limit-test
   (let [page (mapv str (range 100))
-        more (conj page "100")]
+        more (conj page "100")
+        lazy-more #(concat more (lazy-seq (throw (AssertionError. "Read past the page probe"))))]
     (are [result expected] (= expected (completions/completion-result result))
-      {:values page}
+      {:completion {:values page}}
       {:completion {:values page}}
 
-      {:values (concat more (lazy-seq (throw (AssertionError. "Read past the page probe"))))}
+      {:completion {:values (lazy-more)}}
+      {:completion {:values page :hasMore true}}
+
+      (lazy-more)
       {:completion {:values page :hasMore true}}
 
       {:completion {:values more :total 120} :_meta {:trace "t"}}

@@ -1,7 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.tools
-  "This namespace handles tool-related MCP protocol operations.
-  Tools are functions that clients can call with structured parameters.
-  This handler manages tool registration, listing, and execution."
+  "MCP tools/list and tools/call handlers."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
@@ -13,17 +11,8 @@
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn map->tool-message
-  "Converts a tool execution result to outbound MCP tool response format.
-
-   Parameters:
-   - resp: tool execution result. May be a JSONRPCError, an InputRequired
-     record, a plain CallToolResult wire map (containing :content, optional
-     :isError, :structuredContent, :_meta), a content block or resource
-      contents map, a collection of non-nil content values, a non-map scalar,
-     or nil.
-
-   Returns a map in MCP tool response format with :content, :isError, and
-   optional :structuredContent and :_meta keys."
+  "Normalizes a CallToolResult or shorthand content for the wire, passing
+   JSONRPCError and InputRequired through unchanged."
   ([resp] (map->tool-message resp nil))
   ([resp stream-limit]
    (cond
@@ -47,36 +36,11 @@
          {:content (content/->content-vector resp stream-limit)
           :isError false}))))
 
-(defn tools-list
-  "Handles tools/list requests from the client.
-
-   Parameters:
-   - rpc-session: the shared server or legacy session
-   - cursor: optional pagination cursor from params
-
-   Returns a map with :tools key containing the (possibly paginated) list of
-   available tools. :nextCursor is included only when more pages remain."
-  [rpc-session _req-meta {:keys [cursor]}]
-  (log/debug "Client requested tool list")
-  (let [res (common/paginated-handler-list (runtime/definition rpc-session) :tools cursor :tools)]
-    (when-let [tools (:tools res)]
-      (log/trace "Returning" (count tools) "tools"))
-    res))
+(def tools-list (common/list-handler :tools))
 
 (defn tools-call
-  "Handles tools/call requests from the client.
-   
-   Parameters:
-   - rpc-session: the shared server or legacy session
-   - params: request parameters containing :name (tool name) and :arguments (tool arguments)
-   
-   If a SchemaValidator is configured on the server (via `:params-validator`) and
-   the tool has an :inputSchema, arguments are validated before the handler is called.
-   Invalid arguments produce an invalid-params error; the handler is never invoked.
-   Validator exceptions are handled by the JSON-RPC dispatcher as internal errors.
-   
-   Returns the result of tool execution, or an error if the tool is not found
-   or if argument validation fails."
+  "Validates arguments with :params-validator when configured, then calls the tool.
+   Invalid arguments skip execution; validator exceptions become internal errors."
   [rpc-session req-meta {:keys [name arguments] :as params}]
   (log/debug "Client requested tool execution - name:" name)
   (log/trace "Tool arguments:" arguments)
@@ -98,8 +62,3 @@
         (log/warn "Tool not found:" name)
         (log/trace "Available tools:" (keys (get-in session [:handlers :tools])))
         (c/invalid-params (format "Tool %s not found" name))))))
-
-(defn add-tool-handlers [m]
-  (assoc m
-         "tools/list" [tools-list :request]
-         "tools/call" [tools-call :request]))

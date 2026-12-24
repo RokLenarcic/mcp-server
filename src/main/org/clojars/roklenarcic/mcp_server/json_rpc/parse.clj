@@ -44,40 +44,19 @@
 (defrecord Parsed [id result error method params item-type])
 
 (defn ->request
-  "Creates a parsed request message.
-   
-   Parameters:
-   - method: method name string
-   - params: method parameters (optional, defaults to nil)
-   - id: request ID (string or integer)
-   
-   Returns a Parsed record representing a request."
+  "Creates a Parsed request with a string or integer ID."
   ([method id] (->request method nil id))
   ([method params id]
    (->Parsed id nil nil method params :request)))
 
 (defn ->notification
-  "Creates a parsed notification message.
-   
-   Parameters:
-   - method: method name string
-   - params: method parameters (optional, defaults to nil)
-   
-   Returns a Parsed record representing a notification."
+  "Creates a Parsed notification without an ID."
   ([method] (->notification method nil))
   ([method params]
    (->Parsed nil nil nil method params :notification)))
 
 (defn ->error
-  "Creates a parsed error message.
-   
-   Parameters:
-   - error-code: numeric error code
-   - message: error message string
-   - data: additional error data (optional, defaults to nil)
-   - id: request ID that caused the error
-   
-   Returns a Parsed record representing an error."
+  "Creates a Parsed error with optional data."
   ([error-code message id] (->error error-code message nil id))
   ([error-code message data id]
    (->Parsed id nil (?assoc {:code error-code :message message} :data data) nil nil :error)))
@@ -89,13 +68,7 @@
    (->error PARSE_ERROR "Parse error" (when (true? expose-message?) (ex-message e)) nil)))
 
 (defn invalid-request
-  "Creates an invalid request error message.
-   
-   Parameters:
-   - data: error data (optional, defaults to nil)
-   - id: request ID (optional, defaults to nil)
-   
-   Returns a Parsed record representing an invalid request error."
+  "Creates a Parsed Invalid Request error. Use nil for an unknown ID."
   ([id] (invalid-request nil id))
   ([data id]
    (->error INVALID_REQUEST "Invalid Request" data id)))
@@ -147,15 +120,7 @@
         (parse-call msg has-id? response-id)))))
 
 (defn object->requests
-  "Creates a Parsed JSON-RPC message from a parsed JSON payload.
-
-   The MCP 2025-06-18 protocol no longer supports JSON-RPC batches, so any
-   array payload is rejected with an Invalid Request error.
-
-   Parameters:
-   - parsed-json: a parsed JSON value
-
-   Returns a Parsed record."
+  "Parses a decoded JSON value. MCP 2025-06-18 and later reject batches."
   [parsed-json]
   (if (sequential? parsed-json)
     (do

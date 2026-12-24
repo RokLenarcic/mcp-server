@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox])
-  (:import (java.util.concurrent CompletableFuture CompletionException CountDownLatch Executor ExecutorService Executors TimeUnit)))
+  (:import (java.util.concurrent CompletableFuture CompletionException CountDownLatch Executor ExecutorService Executors RejectedExecutionException TimeUnit)))
 
 (defn- with-executor
   ([f] (with-executor (Executors/newSingleThreadExecutor) f))
@@ -72,13 +72,16 @@
 
 (deftest abort-with-shut-down-executor-test
   (let [executor (Executors/newSingleThreadExecutor)
-        new-mailbox #(mailbox/create {:write-fn (constantly nil) :executor executor})
+        caller (Thread/currentThread)
+        cleanups (atom [])
+        new-mailbox #(mailbox/create {:write-fn (constantly nil) :executor executor
+                                      :on-close (fn [_] (swap! cleanups conj (identical? caller (Thread/currentThread))))})
         aborted (new-mailbox)
         rejected (new-mailbox)]
     (.shutdown executor)
     (mailbox/offer! rejected :write)
-    (is (= [nil :executor-rejected]
-           [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected))]))))
+    (is (= [nil :executor-rejected [false false]]
+           [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected)) @cleanups]))))
 
 (deftest batch-yielding-fairness-test
   (doseq [mode [:sync :async-reentrant]]
@@ -129,45 +132,59 @@
                      {:outcome (deref closed 2000 ::timeout)
                       :written @written})))))))))
 
-(deftest overflow-defers-close-and-invokes-on-overflow-immediately-test
+(deftest overflow-is-the-last-drain-step-test
   (with-executor
     (fn [exec]
       (let [{:keys [block! await-entered! release!]} (blocking-gate)
-            in-write? (atom false)
-            overlap? (atom false)
-            on-overflow-called? (atom false)
-            closed-val (promise)
-            mb (mailbox/create {:write-fn (fn [_]
-                                            (reset! in-write? true)
-                                            (try (block!)
-                                                 (finally (reset! in-write? false))))
-                                :on-overflow #(reset! on-overflow-called? true)
+            trace (atom [])
+            caller (Thread/currentThread)
+            mb (mailbox/create {:write-fn (fn [item]
+                                            (block!)
+                                            (swap! trace conj item))
+                                :on-close (fn [{:keys [cause]}]
+                                            (swap! trace conj [cause (identical? caller (Thread/currentThread))]))
                                 :executor exec
                                 :buffer-size 1})]
-        (.whenComplete ^CompletableFuture (:closed-fut mb)
-                       (fn [failure _]
-                         (when @in-write? (reset! overlap? true))
-                         (deliver closed-val failure)))
         (let [s1 (mailbox/offer! mb :in-flight)
               entered? (await-entered!)
               s2 (mailbox/offer! mb :queued-1)
               s3 (mailbox/offer! mb :overflows)
-              ;; :on-overflow fires immediately while :closed-fut waits for the active write.
-              callback-before-release? @on-overflow-called?
-              closed-before-release? (realized? closed-val)]
+              s4 (mailbox/offer! mb :late)
+              closed (mailbox/abort! mb :later-abort)
+              before [@trace (.isDone ^CompletableFuture closed)]]
           (release!)
-          (is (= {:statuses [:ok :ok :overflow]
+          (is (= {:statuses [:ok :ok :overflow :closed]
                   :entered? true
-                  :callback-before-release? true
-                  :closed-before-release? false
+                  :before [[] false]
                   :failure {:cause :overflow :error nil :item nil}
-                  :overlap? false}
-                 {:statuses [s1 s2 s3]
+                  :after [:in-flight [:overflow false]]}
+                 {:statuses [s1 s2 s3 s4]
                   :entered? entered?
-                  :callback-before-release? callback-before-release?
-                  :closed-before-release? closed-before-release?
-                  :failure (deref closed-val 2000 ::timeout)
-                  :overlap? @overlap?})))))))
+                  :before before
+                  :failure (deref closed 2000 ::timeout)
+                  :after @trace})))))))
+
+(deftest deferred-completion-returns-to-the-drain-executor-test
+  (with-executor
+    (fn [exec]
+      (doseq [outcome [:success :failure]]
+        (let [callbacks (promise)
+              trace (atom [])
+              record! #(swap! trace conj [% (Thread/currentThread)])
+              mb (mailbox/create {:executor exec
+                                  :write-async-fn (fn [_ succeed fail]
+                                                    (record! :write)
+                                                    (deliver callbacks [succeed fail]))
+                                  :on-close #(record! (:cause % :closed))})]
+          (mailbox/offer! mb (mailbox/pull-ticket (constantly :event) #(record! :written)))
+          (let [[succeed fail] (deref callbacks 2000 nil)
+                closed (mailbox/close! mb)]
+            (if (= outcome :success) (succeed) (fail (Exception. "broken")))
+            (is (= [(when (= outcome :failure) :write-error)
+                    (if (= outcome :success) [:write :written :closed] [:write :write-error])
+                    1]
+                   [(:cause (deref closed 2000 ::timeout))
+                    (mapv first @trace) (count (set (map second @trace)))]))))))))
 
 (deftest write-error-and-clean-close-outcomes-test
   (let [err (RuntimeException. "boom")
@@ -184,7 +201,51 @@
             :failed-final (deref (mailbox/close! failing-final :final) 2000 ::timeout)
             :clean (deref (mailbox/close! clean) 2000 ::timeout)}))))
 
-(deftest mailbox-closes-before-propagating-errors-test
+(deftest pull-ticket-completion-test
+  (let [err (Exception. "write failed")]
+    (are [mode expected-item expected-trace]
+         (let [trace (atom [])
+               callback (volatile! nil)
+               ticket (mailbox/pull-ticket
+                       #(case mode :pull (throw err) :skip nil :payload)
+                       #(swap! trace conj :written))
+               opts (case mode
+                      :inline {:write-async-fn (fn [_ _ fail] (fail err))}
+                      :deferred {:write-async-fn (fn [_ _ fail] (vreset! callback fail))}
+                      {:write-fn (fn [_] (throw err))})
+               mb (mailbox/create (assoc opts :on-close (fn [_] (swap! trace conj :closed))))]
+           (mailbox/offer! mb ticket)
+           (when (= mode :deferred) (@callback err))
+           (= [(when expected-item {:cause :write-error :error err :item expected-item}) expected-trace]
+              [(deref (mailbox/close! mb) 2000 ::timeout) @trace]))
+      :pull     ticket   [:closed]
+      :skip     nil      [:written :closed]
+      :sync     :payload [:closed]
+      :inline   :payload [:closed]
+      :deferred :payload [:closed])))
+
+(deftest rejected-failure-continuation-preserves-write-error-test
+  (let [first-task (promise)
+        executor (reify Executor
+                   (execute [_ task]
+                     (when-not (deliver first-task task)
+                       (throw (RejectedExecutionException.)))))
+        err (Exception. "disconnected")
+        callback (promise)
+        trace (atom [])
+        mb (mailbox/create {:executor executor
+                            :write-async-fn (fn [item _ fail]
+                                              (swap! trace conj item)
+                                              (deliver callback fail))
+                            :on-close #(swap! trace conj (:cause %))})]
+    (mailbox/offer! mb :active)
+    (mailbox/offer! mb :queued)
+    (.run ^Runnable (deref first-task 2000 nil))
+    ((deref callback 2000 nil) err)
+    (is (= [:closed {:cause :write-error :error err :item :active} [:active :write-error]]
+           [(mailbox/offer! mb :late) (deref (:closed-fut mb) 2000 ::timeout) @trace]))))
+
+(deftest mailbox-stops-accepting-before-propagating-errors-test
   (let [failure (AssertionError. "Write failed")
         direct (reify Executor (execute [_ task] (.run ^Runnable task)))
         broken (reify Executor (execute [_ _] (throw failure)))
@@ -194,7 +255,7 @@
            (let [mb (mailbox/create opts)
                  thrown (try (mailbox/offer! mb :item) (catch AssertionError e e))]
              (= [failure {:cause cause :error failure :item item} :closed]
-                [thrown (deref (:closed-fut mb) 0 ::pending) (mailbox/offer! mb :next)]))
+                [thrown (deref (:closed-fut mb) 2000 ::pending) (mailbox/offer! mb :next)]))
         {:write-fn writer} :write-error :item
         {:write-fn writer :executor direct} :write-error :item
         {:write-fn writer :executor broken} :executor-rejected nil
@@ -356,6 +417,8 @@
 (deftest create-validation-and-unbounded-buffer-test
   (are [opts] (thrown? clojure.lang.ExceptionInfo (mailbox/create opts))
     {}
+    {:write-fn identity :on-close 42}
+    {:write-fn identity :on-overflow identity}
     {:write-fn identity :write-async-fn (fn [_ s _] (s))}
     {:write-fn identity :buffer-size 0}
     {:write-fn identity :buffer-size -1}

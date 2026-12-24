@@ -1,15 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.core
-  "Primary public API for building MCP (Model Context Protocol) servers.
-
-   Provides the unified `Request` protocol received by handlers across protocol
-   eras, Multi Round-Trip Request (MRTR) constructors (`input-required`,
-   `elicitation-input`, `elicitation-url-input`), JSON-RPC error constructors,
-   and plain wire-map content/result constructors (re-exported from
-   `org.clojars.roklenarcic.mcp-content`).
-
-   Legacy 2025-* server-to-client RPC (`sampling`, `elicitation`, `list-roots`)
-   and deprecated SEP-2577 sampling/roots helpers live in
-   `org.clojars.roklenarcic.mcp-server.legacy`."
+  "Handler API: `Request`, multi round-trip requests (MRTR), JSON-RPC errors
+   and content/result builders from `org.clojars.roklenarcic.mcp-content`.
+   See `org.clojars.roklenarcic.mcp-server.legacy` for legacy client RPC."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as rpc]
@@ -94,15 +86,8 @@
      exchanges). This value is attacker-controlled; see the request-state
      namespace.")
   (log-msg [this level logger msg data]
-    "Logs a message to the client if logging is enabled (and requested in
-     2026-07-28). Deprecated in MCP 2026-07-28 (SEP-2577); log to stderr
-     (stdio) or use OpenTelemetry instead.
-
-     Parameters:
-     - level: one of :debug, :info, :notice, :warning, :error, :critical, :alert, :emergency
-     - logger: string identifying the logger
-     - msg: log message string
-     - data: optional additional data to include")
+    "Logs at an MCP level and forwards to clients when enabled (and requested
+      in 2026-07-28). Deprecated by SEP-2577; use stderr (stdio) or OpenTelemetry.")
   (report-progress [this msg]
     "Reports progress to the client, msg is a map with :progress :total :message keys.
      Returns true if the notification was sent (the request carried a
@@ -135,43 +120,25 @@
 (defrecord InputRequired [input-requests request-state])
 
 (defn elicitation-input
-  "Create a form-mode elicitation input request for use with input-required.
-
-   Parameters:
-   - message: human-readable prompt presented to the user
-   - json-schema: JSON Schema (map) describing the expected response shape"
+  "Requests form input for `input-required`. The JSON Schema describes the response."
   [message json-schema]
   (->InputRequest "elicitation/create" {:mode "form" :message message :requestedSchema json-schema}))
 
 (defn elicitation-url-input
-  "Create a URL-mode elicitation input request for use with input-required.
-
-   Parameters:
-   - message: human-readable message explaining why the interaction is needed
-   - url: the URL that the user should navigate to"
+  "Requests that the user visit url. Use message to explain why."
   [message url]
   (->InputRequest "elicitation/create" {:mode "url" :message message :url url}))
 
 (defn input-required
-  "Create an input-required result (Multi Round-Trip Request).
+  "Asks a 2026-07-28 client to retry a tool, prompt or resource read with
+   additional input. Legacy handlers returning this get an internal error.
+   Retries include the original arguments; use `input-responses` and
+   `request-state` to read the client's answers and echoed state.
 
-   Tool, prompt and resource read handlers can return this to request
-   additional input from the client. The client gathers the input and retries
-   the original request with the responses, upon which the handler is called
-   again; use input-responses and request-state to read them. Each retry
-   carries the original request again (including tool/prompt arguments), so
-   they do not need to be stored in request-state.
-
-   Only supported under MCP 2026-07-28; legacy handlers that return this get
-   an internal error.
-
-   Parameters:
-   - input-requests: map of server-assigned string keys to input requests
-     created with elicitation-input or elicitation-url-input (or legacy
-     sampling-input / roots-input). May be nil if request-state is provided.
-   - request-state: optional opaque string that the client echoes back on
-     retry. Treat it as attacker-controlled input on the way back in; see the
-     request-state namespace for integrity protection helpers."
+   Map server-assigned string keys to `elicitation-input`, `elicitation-url-input`
+   or legacy sampling/roots inputs. The map may be nil if request-state is
+   supplied. Treat the echoed string as untrusted; see the request-state
+   namespace for integrity protection."
   ([input-requests] (input-required input-requests nil))
   ([input-requests request-state]
    (when-not (or (nil? input-requests) (map? input-requests))
@@ -191,75 +158,50 @@
 (defrecord JSONRPCError [code message data])
 
 (defn invalid-request
-  "Create an invalid request error response (code -32600).
-
-   Parameters:
-   - message: error message string
-   - data: optional additional error data"
+  "Creates an Invalid Request error (-32600) with optional data."
   ([message] (invalid-request message nil))
   ([message data]
    (->JSONRPCError rpc/INVALID_REQUEST message data)))
 
 (defn method-not-found
-  "Create a method not found error response (code -32601).
-
-   Parameters:
-   - method: the method name that was not found"
+  "Creates a Method Not Found error (-32601)."
   [method]
   (->JSONRPCError rpc/METHOD_NOT_FOUND (format "Method '%s' not found." method) nil))
 
 (defn invalid-params
-  "Create an invalid params error response (code -32602).
-
-   Parameters:
-   - message: error message string
-   - data: optional additional error data"
+  "Creates an Invalid Params error (-32602) with optional data."
   ([message] (invalid-params message nil))
   ([message data]
    (->JSONRPCError rpc/INVALID_PARAMS message data)))
 
 (defn internal-error
-  "Create an internal error response (code -32603).
-
-   Parameters:
-   - message: error message string
-   - data: optional additional error data"
+  "Creates an Internal Error (-32603) with optional data."
   ([message] (internal-error message nil))
   ([message data]
    (->JSONRPCError rpc/INTERNAL_ERROR message data)))
 
 (defn resource-not-found
-  "Creates a resource not found error message.
-   
-   Parameters:
-   - uri: the URI of the resource that was not found"
+  "Creates a Resource Not Found error (-32002) for uri."
   [uri]
   (->JSONRPCError rpc/RESOURCE_NOT_FOUND "Resource Not Found" {:uri uri}))
 
 (defn header-mismatch
-  "Create a HeaderMismatch error (MCP 2026-07-28, code -32020).
-   Takes the required message first, followed by optional error data."
+  "Creates a HeaderMismatch error (MCP 2026-07-28, -32020) with optional data."
   ([message] (header-mismatch message nil))
   ([message data]
    (->JSONRPCError rpc/HEADER_MISMATCH message data)))
 
 (defn missing-client-capability
-  "Create a MissingRequiredClientCapability error (MCP 2026-07-28, code -32021).
-
-   Parameters:
-   - required-capabilities: map of the client capabilities that are required
-     but missing, e.g. {:elicitation {}}"
+  "Creates a MissingRequiredClientCapability error (MCP 2026-07-28, -32021)
+   from a map of missing capabilities, e.g. {:elicitation {}}."
   [required-capabilities]
   (->JSONRPCError rpc/MISSING_REQUIRED_CLIENT_CAPABILITY
                   "Missing required client capability"
                   {:requiredCapabilities required-capabilities}))
 
 (defn unsupported-protocol-version
-  "Create an UnsupportedProtocolVersion error (MCP 2026-07-28, code -32022).
-
-   Parameters:
-   - supported: collection of supported protocol versions
-   - requested: the protocol version the client requested"
+  "Creates an UnsupportedProtocolVersion error (MCP 2026-07-28, -32022)
+   from the supported versions and the client's requested version."
   [supported requested]
   (->JSONRPCError rpc/UNSUPPORTED_PROTOCOL_VERSION
                   "Unsupported protocol version"

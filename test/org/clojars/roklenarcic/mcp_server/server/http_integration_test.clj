@@ -99,12 +99,10 @@
     :id id}))
 
 (defn- sse-resp [response]
-  (let [events (test-in/parse-sse-events (:body response))
-        ids (mapv :event-id events)]
+  (let [events (test-in/parse-sse-events (:body response))]
     {:status (:status response)
      :content-type (get-in response [:headers "content-type"])
-     :event-ids ids
-     :increasing-ids? (and (every? some? ids) (or (< (count ids) 2) (apply < ids)))
+     :event-ids (mapv :event-id events)
      :events (mapv :data events)}))
 
 (defn- json-resp [response]
@@ -237,7 +235,7 @@
         (let [session-id (initialize-session server-info)]
           (is (match? {:status 200
                        :content-type "text/event-stream"
-                       :increasing-ids? true
+                       :event-ids [nil nil]
                        :events [{"jsonrpc" "2.0"
                                  "method" "notifications/message"
                                  "params" {"level" "info" "data" "piggyback"}}
@@ -272,7 +270,7 @@
               expected-for (fn [tag req-id]
                              {:status 200
                               :content-type "text/event-stream"
-                              :increasing-ids? true
+                              :event-ids [nil nil]
                               :events [{"jsonrpc" "2.0" "method" "notifications/message"
                                         "params" {"level" "info" "data" tag}}
                                        {"jsonrpc" "2.0" "id" req-id
@@ -345,7 +343,7 @@
               (is (match? {:status 200
                            :content-type "text/event-stream"
                            :done-before? false
-                           :increasing-ids? true
+                           :event-ids [nil nil]
                            :eof nil
                            :events [{"jsonrpc" "2.0" "method" "notifications/message"
                                      "params" {"level" "info" "data" "starting"}}
@@ -354,7 +352,7 @@
                           {:status (:status response)
                            :content-type (get-in response [:headers "content-type"])
                            :done-before? done-before?
-                           :increasing-ids? (< (:event-id notification) (:event-id reply))
+                           :event-ids (mapv :event-id [notification reply])
                            :eof eof
                            :events (mapv :data [notification reply])})))))
         (finally (.complete result "hello"))))))

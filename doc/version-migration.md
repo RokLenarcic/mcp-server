@@ -37,6 +37,9 @@ rewritten.
 
 Changes from the previous release:
 
+- Completion handlers now return a sequence of strings or a full completion
+  result. Replace `{:values suggestions :total n}` with
+  `(core/completion-result suggestions :total n)`.
 - `server/make-session` is replaced by `(server/create-server opts)` taking a
   single options map with plain `:kebab-case` keys (also exported as documented
   Vars in `org.clojars.roklenarcic.mcp-server`). Use `server/configure!`
@@ -67,6 +70,9 @@ Changes from the previous release:
   `:ping-interval-ms 15000` becomes `:ping-interval 15`). The old names are
   rejected. Keep `:cleanup-interval-ms`, cache hints (`:ttl-ms`) and the wire
   field `:ttlMs` in milliseconds.
+- The [legacy HTTP session store](legacy.md#legacy-http-session-store) now
+  measures `:init-timeout` from session registration rather than last access.
+  Even an active POST-SSE stream cannot extend the handshake deadline.
 - Configure modern [cache hints per method](dispatch-and-middleware.md#cache-hints-for-built-in-methods)
   with `server/make-dispatch`'s `:cache-by-method` option instead of setting
   `:cache` on `server-info`.
@@ -77,7 +83,14 @@ Changes from the previous release:
   and `server/notify-resources-list-changed` are consolidated into
   `(server/notify-list-changed server kind & [opts])` (`kind` in
   `#{:tools :prompts :resources}`), supporting both protocol eras uniformly.
-- `server/add-async-to-dispatch` requires an explicit `Executor` (1-arity removed).
+- `server/add-async-to-dispatch` requires an explicit `Executor` or a
+  [scheduler options map](async.md#fair-scheduling-across-clients) (1-arity removed).
+- Remove `:inbound-executor`, `:inbound-buffer-size` and `:max-in-flight` from
+  `ws/connect` and `ws-ring/ring-handler`. WebSocket dispatches directly on the
+  caller, with no default per-connection limit of 8 or queue of 256. Configure
+  `:executor`, `:max-in-flight` and `:queue-capacity` on the dispatch to bound
+  work across connections. Queue overflow now rejects the individual request
+  with JSON-RPC `429` instead of closing the socket.
 - All transport, server, and `request-state/memory-store` limit/buffer/interval
   options follow one rule: omitted = library default, `nil` =
   disabled/unlimited, positive int = active bound (`0` throws; use
@@ -94,8 +107,11 @@ Changes from the previous release:
   `Resources` (`read-resource`), optional `ResourceListing` (`list-resources`,
   `supports-list-changed?`), optional `ResourceSubscriptions`
   (`supports-subscriptions?`, `filter-subscriptions`), and optional
-  `legacy/LegacyResourceSubscriptions` (`subscribe`, `unsubscribe`,
-  `subscribed?`), installed via `(server/set-resources-provider server provider)`.
+  `legacy/LegacyResourceSubscriptions` (`subscribe`, `unsubscribe`),
+  installed via `(server/set-resources-provider server provider)`.
+  Remove `subscribed?` from existing implementations. The server now tracks
+  subscribed URIs per legacy session across provider changes. Perform admission
+  checks in `subscribe`; delivery no longer calls the provider.
 - All application handlers (tools, prompts, static resources, and both specific
   and default completions) use a uniform 2-arity `(fn [request params] ...)`
   signature.
@@ -120,8 +136,10 @@ Changes from the previous release:
 - `:on-connection-state` and `pagehide`/`pageshow` bfcache suspend/reconnect
   machinery are removed in favor of a single, strictly forward-only lifecycle
   in `@app` and `:on-state-change` (`:stage` progresses `:connecting` ->
-  `:waiting-for-input` -> `:inputs-finalized` -> `:completed` / `:cancelled`,
-  or `:failed` with `:error`, plus `:connected?`).
+  `:waiting-for-input` -> `:inputs-finalized` -> `:completed` / `:cancelled`).
+  Closing enters `:disconnecting` and ends at `:disconnected` after cleanup.
+  Both have `:connected? false`. Check `:error` for handshake failure instead of
+  testing for `:failed`.
 - `apps/initial-tool-result` now rejects with the handshake error if the
   initial handshake fails (instead of remaining pending until `disconnect!`).
 - Optional `:on-teardown` registers `app.onteardown` (`ui/resource-teardown`)
@@ -158,6 +176,10 @@ Changes from the previous release:
   it with `server/make-dispatch`, change it with `server/assoc-method`.
 - `json-rpc/with-middleware` takes an optional era argument (`:legacy` or
   `:modern`) to wrap only one table.
+- Replace `[rpc/wrap-executor executor]` with
+  `[rpc/wrap-async (rpc/executor-submitter executor)]` to offload every
+  handler, including control messages. Prefer `server/add-async-to-dispatch`
+  to keep initialization notifications, cancellations and client replies inline.
 - Dispatch handlers receive `(context req-meta params)`; `params`, results and
   `req-meta` stay wire-shaped.
 

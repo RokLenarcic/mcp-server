@@ -22,7 +22,7 @@
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy])
   (:import (clojure.lang Compiler$CompilerException)
            (java.io StringWriter)
-           (java.util.concurrent CompletableFuture Executors TimeUnit)
+           (java.util.concurrent CompletableFuture TimeUnit)
            (java.util.function Supplier)))
 
 ;; --- harness ---------------------------------------------------------------------
@@ -1149,10 +1149,8 @@
   (let [a (:a (mrtr/=> {:a (input)}))]
     (CompletableFuture/completedFuture [x a])))
 
-(def executor (Executors/newFixedThreadPool 4))
-
 (defn supply-async [f]
-  (CompletableFuture/supplyAsync (reify Supplier (get [_] (f))) executor))
+  (CompletableFuture/supplyAsync (reify Supplier (get [_] (f)))))
 
 (mrtr/defn async-helper-result [req x]
   (supply-async #(helper req x)))
@@ -1522,6 +1520,30 @@
            (select-keys (reload-and-resume 'portable-generated define! nil [{} {}])
                         [:same-ids? :result])))))
 
+(deftest continuation-var-identity-test
+  (binding [*ns* (the-ns test-ns)]
+    (let [svc (gensym "svc")
+          renamed (gensym "renamed")
+          define! (fn [a target]
+                    (ns-unalias *ns* a)
+                    (alias a target)
+                    (eval-in-ns `(mrtr/defn ~'alias-flow [~'_ ~'_]
+                                   (mrtr/=> {})
+                                   (~(symbol (name a) "reverse") "abc"))))
+          resume (fn [a target]
+                   (select-keys (reload-and-resume 'alias-flow
+                                                   #(define! svc 'clojure.string)
+                                                   #(define! a target)
+                                                   nil [{}])
+                                [:same-ids? :result]))]
+      (try
+        (are [a target expected] (= expected (resume a target))
+          renamed 'clojure.string {:same-ids? true :result "cba"}
+          svc 'clojure.core {:same-ids? false :result invalid-state-error})
+        (finally
+          (ns-unalias *ns* svc)
+          (ns-unalias *ns* renamed))))))
+
 (deftest capture-traversal-preserves-layout-test
   (let [capture-var (ns-resolve 'org.clojars.roklenarcic.mcp-server.mrtr.compiler 'capture-info)
         capture-fn @capture-var
@@ -1817,6 +1839,23 @@
 (mrtr/defn shadowing-deferred-fn [_ x]
   ((fn [v] [v (read-outer-x)]) (letfn [(x [] :inner)] (mrtr/=> {}) (x))))
 
+(defmacro read-portable-factor [] 'portable-factor)
+
+(mrtr/defn shadowing-macro-global [_ _]
+  (let [a (let [portable-factor 1] (mrtr/=> {}) portable-factor)]
+    [a (read-portable-factor)]))
+
+(mrtr/defn shadowing-macro-global-letfn [_ _]
+  ((fn [a] [a (read-portable-factor)])
+   (letfn [(portable-factor [] 1)] (mrtr/=> {}) (portable-factor))))
+
+(def ^:const outer-constant 42)
+(defmacro read-outer-constant [] 'outer-constant)
+
+(mrtr/defn shadowing-folded-global [_ _]
+  [(let [outer-constant 1] (mrtr/=> {}) outer-constant)
+   [(read-outer-constant)]])
+
 (mrtr/defn letfn-body [_ x]
   (str (letfn [(g [v] (str "g" v x))] (g (:a (mrtr/=> {:a (input)})))) "!"))
 
@@ -1882,6 +1921,11 @@
   (testing "a macro can reference an outer local without naming it in the source"
     (doseq [f [shadowing-macro shadowing-deferred-fn]]
       (check f :outer [{}] {:rounds [#{}] :result [:inner :outer]})))
+  (testing "a macro can reference a global hidden by a let or letfn binding"
+    (doseq [f [shadowing-macro-global shadowing-macro-global-letfn]]
+      (check f nil [{}] {:rounds [#{}] :result [1 10]})))
+  (testing "the analyzer can fold away the entire collection containing the reference"
+    (check shadowing-folded-global nil [{}] {:rounds [#{}] :result [1 [42]]}))
   (check shadow-let-in-meta nil [{:a 1}]
          {:rounds [#{:a}] :result [:inner {:k :outer} {:deep :outer}]})
   (check shadow-letfn-in-meta nil [{:a 1}]
@@ -1899,7 +1943,7 @@
         r2-round (:round (c/transport-meta req))
         {:keys [b]} (mrtr/=> {:b (input)})]
     (-> (supply-async (fn [] (:round (c/transport-meta req))))
-        (.thenApplyAsync (fn [round] [label [r1-round r2-round round] [a b] req]) executor))))
+        (.thenApplyAsync (fn [round] [label [r1-round r2-round round] [a b] req])))))
 
 (mrtr/defn async-jump-helper [req]
   (mrtr/=> {:a (input)})

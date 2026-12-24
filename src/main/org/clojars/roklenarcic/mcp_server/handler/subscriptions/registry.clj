@@ -2,12 +2,11 @@
   "Indexed subscription listener registry with lock-free reads.
 
    Writes serialize on a single ReentrantLock. Each index bucket stores a single
-   listener directly and promotes to a ConcurrentHashMap keyed by listener `:id`
-   when a second listener joins, so joins/leaves are O(1), 1-listener URI keys
-   incur no bucket allocation, and fan-out reads run lock-free."
+   listener directly and promotes to a persistent map keyed by listener `:id`
+   when a second listener joins. Replacing buckets on write gives publishers
+   a lock-free snapshot of membership with a single index lookup."
   (:import (java.util.concurrent ConcurrentHashMap)
-           (java.util.concurrent.locks ReentrantLock)
-           (java.util.function Consumer)))
+           (java.util.concurrent.locks ReentrantLock)))
 
 (def ^:private list-changed-filters
   {:tools "toolsListChanged"
@@ -25,35 +24,37 @@
     (try (f reg)
          (finally (.unlock lock)))))
 
+(defn- single-listener? [bucket]
+  ;; Both representations are maps, but promoted buckets have only Object keys.
+  (contains? bucket :id))
+
 (defn- add-to-index! [^ConcurrentHashMap index index-key listener]
   (let [existing (.get index index-key)]
     (cond
       (nil? existing)
       (.put index index-key listener)
 
-      (instance? ConcurrentHashMap existing)
-      (.put ^ConcurrentHashMap existing (:id listener) listener)
-
       (identical? existing listener)
       nil
 
+      (single-listener? existing)
+      (.put index index-key {(:id existing) existing (:id listener) listener})
+
       :else
-      (let [bucket (ConcurrentHashMap. 4)]
-        (.put bucket (:id existing) existing)
-        (.put bucket (:id listener) listener)
-        (.put index index-key bucket)))))
+      (.put index index-key (assoc existing (:id listener) listener)))))
 
 (defn- remove-from-index! [^ConcurrentHashMap index index-key listener]
   (when-let [existing (.get index index-key)]
-    (if (instance? ConcurrentHashMap existing)
-      (let [^ConcurrentHashMap bucket existing]
-        (when (some? (.remove bucket (:id listener)))
-          (when (.isEmpty bucket)
-            (.remove index index-key))
-          true))
+    (if (single-listener? existing)
       (when (identical? existing listener)
         (.remove index index-key)
-        true))))
+        true)
+      (when (contains? existing (:id listener))
+        (let [remaining (dissoc existing (:id listener))]
+          (if (empty? remaining)
+            (.remove index index-key)
+            (.put index index-key remaining))
+          true)))))
 
 (defn- update-indexes! [^Registry reg listener index-fn!]
   (let [^ConcurrentHashMap by-list (:by-list-kind reg)
@@ -84,8 +85,7 @@
 (defn- without-subscription [accepted index-name index-key]
   (case index-name
     :by-list-kind (dissoc accepted (list-changed-filters index-key))
-    :by-uri (update accepted "resourceSubscriptions"
-                    (fn [uris] (filterv #(not= index-key %) uris)))))
+    :by-uri (update accepted "resourceSubscriptions" disj index-key)))
 
 ;; Unsubscribe affects future registry matches only. A publisher that already
 ;; matched this listener may still be waiting on its fan-out executor or mailbox.
@@ -108,7 +108,7 @@
   (vec (.values ^ConcurrentHashMap (:entries reg))))
 
 (defn matching-listeners
-  "Returns the matching bucket (a single listener or ConcurrentHashMap) for
+  "Returns a membership snapshot (a single listener or persistent map) for
    `index-name` / `index-key`, or nil."
   [^Registry reg index-name index-key]
   (.get ^ConcurrentHashMap (get reg index-name) index-key))
@@ -118,10 +118,9 @@
    `matching-listeners`. Lock-free and safe under concurrent registry churn."
   [bucket f]
   (when bucket
-    (if (instance? ConcurrentHashMap bucket)
-      (.forEachValue ^ConcurrentHashMap bucket Long/MAX_VALUE
-                     (reify Consumer (accept [_ listener] (f listener))))
-      (f bucket))))
+    (if (single-listener? bucket)
+      (f bucket)
+      (reduce-kv (fn [_ _ listener] (f listener) nil) nil bucket))))
 
 (defn drain-all-locked!
   "Runs optional `before-drain-fn` under the registry lock, snapshots all active

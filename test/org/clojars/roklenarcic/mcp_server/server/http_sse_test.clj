@@ -49,13 +49,14 @@
 (defn- make-cancel-sse [handler {:keys [sync? executor buffer-size]}]
   (let [registered (promise)
         parsed {:id 7 :method "test" :item-type :request :params {}}
-        {:keys [dispatch cancel cancelled]}
+        dispatcher
         (#'http/modern-dispatcher {} parsed (atom {}) true
                                   {:resolved handler
                                    :register-cancel (fn [_ cancel] (deliver registered cancel))})]
-    {:registered registered :cancelled cancelled
-     :response (sse/streaming-response dispatch cancel cancelled 7 (json/serde {})
-                                       (boolean sync?) 0 executor buffer-size)}))
+    {:registered registered :cancelled (:cancelled dispatcher)
+     :response (sse/streaming-response
+                (assoc dispatcher :id 7 :serde (json/serde {}) :sync? sync?
+                       :sse-executor executor :sse-buffer-size buffer-size))}))
 
 (deftest sender-failure-closes-stream-test
   (let [attempts (atom 0)
@@ -88,41 +89,48 @@
 
 (deftest sync-sse-finish-blocks-late-writes-test
   (let [os (ByteArrayOutputStream.)
-        {:keys [mailbox send! closed]} (#'sse/make-sse-stream os (fn [_]) nil nil)]
+        {:keys [mailbox send!]} (#'sse/make-sse-stream os (fn [_]) nil nil)]
     (send! "{\"event\":1}")
     (#'sse/finish-sse! mailbox (json/serde {}) 3 {:jsonrpc "2.0" :id 3 :result {:ok true}} nil)
-    @closed
     (send! "{\"event\":2}")
     (is (= {:keep-alive-after false :events [{:event 1} {:jsonrpc "2.0" :id 3 :result {:ok true}}]}
            {:keep-alive-after (mailbox/offer-if-idle! mailbox) :events (sse-events os)}))))
 
-(deftest sync-sse-on-fail-runs-outside-lock-test
-  (let [reentered? (promise)
-        stream-atom (atom nil)
-        os (test-in/failing-os {:write-error nil :flush-error #(IOException. "Broken pipe")})
-        stream (#'sse/make-sse-stream
-                os
-                (fn [_]
-                  ;; Another thread can acquire the mailbox lock and wait for closure.
-                  (let [other (future (let [{:keys [mailbox closed]} @stream-atom]
-                                        (mailbox/close! mailbox)
-                                        @closed))]
-                    (deliver reentered? (not= ::timeout (deref other 1000 ::timeout)))))
-                nil nil)]
-    (reset! stream-atom stream)
-    (is (thrown? IOException ((:send! stream) "boom")))
-    (is (true? (deref reentered? 1000 ::timeout)))))
+(deftest sync-sse-waits-for-cancellation-callback-test
+  (with-executor [executor 1]
+    (let [attached (promise)
+          entered (promise)
+          release (promise)
+          pending (CompletableFuture.)
+          closed (atom false)
+          os (baos {:on-close #(reset! closed true)})
+          body (sse/sse-resp-body
+                {:sync? true :sse-executor executor
+                 :dispatch (fn [_ mb] (deliver attached mb) pending)
+                 :cancel (fn [reason]
+                           (deliver entered [reason @closed])
+                           (deref release 5000 nil))})
+          writing (future (ring/write-body-to-stream body nil os) :returned)]
+      (try
+        (let [mb (deref attached 2000 nil)]
+          (sse/cancel-stream! mb "Disconnected")
+          ;; The callback holds up Ring completion, but not the mailbox lock.
+          (let [during [(deref entered 2000 ::timeout) (mailbox/offer! mb "{}") (deref writing 100 :waiting)]]
+            (deliver release true)
+            (is (= [[["Disconnected" true] :closed :waiting] :returned]
+                   [during (deref writing 2000 ::timeout)]))))
+        (finally (deliver release true) (.complete pending nil))))))
 
 (deftest async-sse-stream-ordering-and-late-writes-test
   (with-executor [executor 2]
     (let [os (ByteArrayOutputStream.)
-          {:keys [mailbox send! closed]} (#'sse/make-sse-stream os (fn [_]) executor 4)]
+          {:keys [mailbox send!]} (#'sse/make-sse-stream os (fn [_]) executor 4)]
       (send! "{\"n\":1}")
       (send! "{\"n\":2}")
       (#'sse/finish-sse! mailbox (json/serde {}) 7 {:jsonrpc "2.0" :id 7 :result {:done true}} nil)
       ;; Late writes after finish-sse! must be ignored.
       (send! "{\"n\":3}")
-      (.get ^CompletableFuture closed 2 TimeUnit/SECONDS)
+      (.get ^CompletableFuture (:closed-fut mailbox) 2 TimeUnit/SECONDS)
       (is (= [{:n 1} {:n 2} {:jsonrpc "2.0" :id 7 :result {:done true}}]
              (sse-events os))))))
 
@@ -134,8 +142,8 @@
                        (charred/write-json-str (assoc response :tag test-in/*request-tag*)))
                      (deserialize [_ text] (ser/deserialize (json/serde {}) text)))
         response (binding [test-in/*request-tag* "request"]
-                   (sse/streaming-response (fn [_ _] pending) (fn [_]) nil
-                                           7 serializer false nil nil nil))]
+                   (sse/streaming-response {:dispatch (fn [_ _] pending) :cancel (fn [_])
+                                            :id 7 :serde serializer}))]
     (binding [test-in/*request-tag* "attachment"]
       (ring/write-body-to-stream (:body response) nil os))
     (binding [test-in/*request-tag* "worker"]
@@ -161,13 +169,10 @@
               (send! "{\"n\":2}")
               (send! "{\"n\":3}")
               (if direct-offer? (mailbox/offer! mailbox (mailbox/pull-ticket (fn [] "{\"n\":4}"))) (send! "{\"n\":4}"))
-              (let [reason (deref cancelled 2000 ::timeout)
-                    closed-during-write? (realized? closed)]
+              (let [during [(mailbox/open? mailbox) (realized? cancelled) (realized? closed)]]
                 (.countDown release-write)
-                (is (= {:entered? true :reason "SSE buffer overflow"
-                        :closed-during-write? false :closed-after? true}
-                       {:entered? entered? :reason reason :closed-during-write? closed-during-write?
-                        :closed-after? (deref closed 2000 ::timeout)}))))
+                (is (= [true [false false false] "SSE buffer overflow" true]
+                       [entered? during (deref cancelled 2000 ::timeout) (realized? closed)]))))
             (finally (.countDown release-write))))))))
 
 (deftest async-sse-keep-alive-does-not-block-on-stalled-stream-test
@@ -177,19 +182,20 @@
           healthy-pinged (CountDownLatch. 2)
           stalled-os (baos {:on-write (fn [_] (.countDown stalled-entered) (.await release-stalled 5 TimeUnit/SECONDS))})
           healthy-os (baos {:on-flush (fn [_] (.countDown healthy-pinged))})
-          stalled (#'sse/make-sse-stream stalled-os (fn [_]) executor 4)
-          healthy (#'sse/make-sse-stream healthy-os (fn [_]) executor 4)]
-      ((:set-keep-alive! stalled) (#'sse/start-keep-alive! (:mailbox stalled) 10))
-      ((:set-keep-alive! healthy) (#'sse/start-keep-alive! (:mailbox healthy) 10))
+          pending (CompletableFuture.)
+          body (sse/sse-resp-body {:dispatch (fn [_ _] pending)
+                                   :sync? true :sse-executor executor :keep-alive-ms 10})
+          stalled (future (ring/write-body-to-stream body nil stalled-os))
+          healthy (future (ring/write-body-to-stream body nil healthy-os))]
       (try
         (is (= {:stalled-entered? true :healthy-pinged? true}
                {:stalled-entered? (.await stalled-entered 2 TimeUnit/SECONDS)
                 :healthy-pinged? (.await healthy-pinged 2 TimeUnit/SECONDS)}))
         (finally
           (.countDown release-stalled)
-          (doseq [{:keys [mailbox closed]} [stalled healthy]]
-            (mailbox/close! mailbox)
-            @closed))))))
+          (.complete pending nil)
+          (.get stalled 2 TimeUnit/SECONDS)
+          (.get healthy 2 TimeUnit/SECONDS))))))
 
 (deftest modern-dispatcher-early-cancel-before-dispatch-test
   (let [called (atom false)
@@ -308,11 +314,11 @@
         os (ByteArrayOutputStream.)
         thread (Thread/currentThread)
         response (sse/streaming-response
-                  (fn [send! _]
-                    (swap! calls conj (identical? thread (Thread/currentThread)))
-                    (send! "{\"notification\":true}")
-                    {:jsonrpc "2.0" :id 3 :result {}})
-                  (fn [_]) nil 3 (json/serde {}) true 0 nil nil)
+                  {:dispatch (fn [send! _]
+                               (swap! calls conj (identical? thread (Thread/currentThread)))
+                               (send! "{\"notification\":true}")
+                               {:jsonrpc "2.0" :id 3 :result {}})
+                   :cancel (fn [_]) :id 3 :serde (json/serde {}) :sync? true})
         before @calls]
     (ring/write-body-to-stream (:body response) nil os)
     (is (= {:before [] :calls [true] :events [{:notification true} {:jsonrpc "2.0" :id 3 :result {}}]}
@@ -356,6 +362,29 @@
            (= [expected 1 []] [thrown @closes (sse-events os)]))
       (fn [_ _] (throw failure)) failure
       (fn [_ _] (CompletableFuture/failedFuture failure)) nil)))
+
+(deftest sync-sse-handler-error-waits-for-active-write-test
+  (with-executor [executor 1]
+    (let [started (promise)
+          release (promise)
+          closed (promise)
+          failure (AssertionError. "Handler invariant")
+          os (baos {:on-write (fn [_] (deliver started true) (deref release 5000 nil))
+                    :on-close #(deliver closed true)})
+          body (sse/sse-resp-body
+                {:sync? true :sse-executor executor
+                 :dispatch (fn [send! _]
+                             (send! "{}")
+                             (deref started 2000 nil)
+                             (throw failure))})
+          writing (future
+                    (try (ring/write-body-to-stream body nil os)
+                         (catch AssertionError e [e (realized? closed)])))]
+      (try
+        (let [during [(deref started 2000 ::timeout) (deref writing 100 :waiting)]]
+          (deliver release true)
+          (is (= [[true :waiting] [failure true]] [during (deref writing 2000 ::timeout)])))
+        (finally (deliver release true))))))
 
 (deftest sse-cancel-before-dispatch-test
   (are [timing expected]
@@ -519,13 +548,13 @@
                          (send! "{\"n\":1}")
                          (let [s (deref write-started 2000 ::timeout)] (send! "{\"n\":2}") s))
               _ (when-let [cancel! (deref registered 2000 nil)] (cancel! "Disconnected"))
-              closed-during-write? (realized? closed)]
+              during [(realized? closed) (.isDone cancelled)]]
           (.countDown release-write)
-          (let [snapshot {:started? started? :closed-during-write? closed-during-write?
+          (let [snapshot {:started? started? :during during
                           :closed? (deref closed 2000 ::timeout) :body (deref writing 2000 ::timeout)
-                          :reason (.getNow cancelled nil) :dispatch-done? (.isDone pending)}]
+                          :reason (deref cancelled 2000 ::timeout) :dispatch-done? (.isDone pending)}]
             (.complete pending "late result")
-            (is (= {:started? true :closed-during-write? false :closed? true :body :returned
+            (is (= {:started? true :during [false false] :closed? true :body :returned
                     :reason "Disconnected" :dispatch-done? false :output "data: {\"n\":1}\n\n"}
                    (assoc snapshot :output (.toString ^ByteArrayOutputStream os "UTF-8"))))))
         (finally (.countDown release-write) (.complete pending nil))))))

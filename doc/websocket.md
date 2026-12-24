@@ -13,23 +13,31 @@ MCP messages.
 
 To try this with the [Quick Start](../README.md#quick-start) server, add
 `ring/ring-jetty-adapter {:mvn/version "1.15.6"}` to `:deps` and start a REPL.
-This example uses Java 21+ virtual threads for inbound and outbound work.
+This example uses separate Java 21+ virtual thread executors for handlers and socket writes.
+The local demo shares one queue across all connections. For production,
+authenticate the upgrade request and use the [per-user dispatch example](async.md#fair-scheduling-across-clients)
+to cap each user's backlog at 128 operations across their connections.
 
 ```clojure
 (require '[weather :refer [srv]]
+         '[org.clojars.roklenarcic.mcp-server.server :as server]
          '[org.clojars.roklenarcic.mcp-server.server.websocket :as ws]
          '[org.clojars.roklenarcic.mcp-server.server.websocket.ring :as ws-ring]
          '[ring.adapter.jetty :as jetty])
 
 (def conns (ws/connections))
-(def inbound (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor))
+(def workers (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor))
 (def outbound (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor))
+
+(def original-dispatch (:dispatch @srv))
+(server/configure! srv
+  {:dispatch (server/add-async-to-dispatch original-dispatch
+               {:executor workers :max-in-flight 32 :queue-capacity 256})})
 
 (def ws-handler
   (ws-ring/ring-handler srv
                         {:allowed-hosts ["127.0.0.1"]
                          :allowed-origins ["http://127.0.0.1:8080"]
-                         :inbound-executor inbound
                          :outbound-executor outbound
                          :connections conns}))
 
@@ -44,7 +52,8 @@ as a single text message. When you're done, close the connections (status
 ```clojure
 @(ws/close-all! conns)
 (.stop jetty-server)
-(.shutdown inbound)
+(server/configure! srv {:dispatch original-dispatch})
+(.shutdown workers)
 (.shutdown outbound)
 ```
 
@@ -67,51 +76,31 @@ as a single text message. When you're done, close the connections (status
 
 ## Per-Connection Limits & Backpressure
 
-`:on-text` checks the message size and parses JSON on the calling thread.
-If your adapter offloads `:on-text`, preserve wire order with a serial queue
-per connection. `:inbound-executor` controls dispatch after parsing.
+Call `:on-text` serially in wire order. It checks size, parses JSON and
+dispatches on the caller's thread. With plain dispatch, a synchronous handler
+blocks the next frame, including a cancellation or a legacy client reply.
+Returning a `CompletableFuture` frees the caller, but WebSocket puts no limit
+on unfinished ordinary requests or notifications.
 
-The inbound FIFO mailbox queues parsed messages for dispatch. The outbound
-mailbox serializes writes, takes turns serving subscriptions, and coalesces
-keep-alive pings. With `:inbound-executor` configured, a separate mailbox
-handles cancellations and legacy client replies on an internal executor.
-Both incoming queues are independently bounded by `:inbound-buffer-size`.
-When virtual threads are unavailable, the internal executor uses a shared
-daemon pool with up to 16 workers and 256 queued mailbox drains. If it rejects
-a drain because the pool is saturated, the affected connection closes with
-`1011`.
+Use [scheduled dispatch](async.md#fair-scheduling-across-clients) to offload
+handlers and bound outstanding work. Limits apply across all connections and
+transports sharing the dispatch. A full scheduler queue returns JSON-RPC `429`
+for that request and leaves the socket open. Cancellations and legacy client
+replies run inline even when workers are busy. Cancelling a queued request
+skips the handler and suppresses the response.
 
-Each WebSocket connection enforces four independent **per-connection** limits
-(total open connections are left to your HTTP server, proxy, or Ring
-middleware). All limits follow the universal rule: **omitted = default; `nil` =
-disabled / unlimited; positive integer = active bound** (`0` or negative
-throws).
+Replacing `:dispatch` with `server/configure!` affects the next frame on
+existing connections as well as new ones. Already submitted and queued work
+stays with the previous dispatch.
 
-| Option | Default | What it limits | When reached |
-|---|---|---|---|
-| `:max-in-flight` | `8` (`nil` = unlimited) | Concurrent unfinished non-subscription requests and async notifications on one connection | Pauses inbound draining (no thread blocked); further frames queue in `:inbound-buffer-size` until a running handler finishes |
-| `:inbound-buffer-size` | `256` (`nil` = unlimited) | Incoming frames queued waiting to be dispatched | Closes the connection with `1008` |
-| `:outbound-buffer-size` | `256` (`nil` = unlimited) | Outbound frames/events queued waiting to be written to the socket | Closes the connection with `1008` |
-| `:max-subscriptions` | `16` (`nil` = unlimited) | Active modern `subscriptions/listen` streams on one connection | Rejects the new request with JSON-RPC `-32000` (connection stays open) |
-
-A few interactions worth knowing:
-
-- **Sync vs. async handlers:** The inbound mailbox starts frames one at a time.
-  A synchronous handler keeps the drain loop busy so at most 1 request runs per
-  connection while extra frames queue in `:inbound-buffer-size`. An async
-  handler (returning a `CompletableFuture`) lets the mailbox start up to
-  `:max-in-flight` requests concurrently, then pauses draining and queues bursts
-  in `:inbound-buffer-size` instead of failing them—keeping a single client from
-  saturating a shared handler pool.
-- **Cancellation and client replies:** `notifications/cancelled` and legacy
-  client responses bypass the inbound queue even when it is paused or busy.
-  Requests are tracked before queueing. If cancellation takes effect while a
-  request is queued, its handler is skipped and no response is sent.
-- **Subscriptions and `:outbound-buffer-size`:** Each active subscription holds
-  at most one pull-ticket in the outbound mailbox at a time. Updates for the
-  same list kind or resource URI coalesce in the listener's own pending map
-  (bounded by `:max-subscription-uris`), so a burst of subscription
-  notifications does not overflow `:outbound-buffer-size` on its own.
+Each connection has its own subscription limit and outbound mailbox. The
+writer serializes sends and pings. Each subscription queues at most one
+ticket at a time; updates for the same list or resource URI coalesce.
+On outbound overflow, the connection stops accepting frames. After any active
+send, the writer cancels outstanding requests and closes the socket. `:closed`
+completes with `nil` after cleanup. Configure a socket write timeout:
+`:ping-timeout` cannot interrupt a send. Async send and ping callbacks must
+eventually call `succeed` or `fail`, including on disconnect.
 
 ## Options Reference
 
@@ -119,10 +108,8 @@ A few interactions worth knowing:
 
 - `:max-message-bytes` — max UTF-8 bytes per incoming text frame (default: 4 MiB, `nil` disables; violation closes with `1009`). Binary frames close with `1003`.
 - `:outbound-buffer-size` — max queued outbound frames/events per connection (default: 256, `nil` disables; overflow closes with `1008`).
-- `:inbound-buffer-size` — max queued incoming frames waiting to dispatch (default: 256, `nil` disables; overflow closes with `1008`).
-- `:max-in-flight` — max concurrent non-subscription requests and async notifications per connection (default: 8, `nil` disables); when reached, inbound draining pauses and further frames wait in the inbound mailbox up to `:inbound-buffer-size`.
-- `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection, separate from `:max-in-flight` (default: 16, `nil` removes the cap; excess gets `-32000`).
-- `:inbound-executor` / `:outbound-executor` — optional `java.util.concurrent.Executor`s for draining inbound and outbound mailboxes (`nil` by default, drains inline). Set `:outbound-executor` for Ring keep-alive as described above. Use separate pools if using fixed-size executors so outbound stalls cannot starve inbound dispatch.
+- `:max-subscriptions` — max concurrent `subscriptions/listen` streams per connection (default: 16, `nil` removes the cap; excess gets `-32000` and the connection stays open).
+- `:outbound-executor` — optional `java.util.concurrent.Executor` for socket writes (`nil` by default, drains inline). Set it for Ring keep-alive as described above. Use a separate pool from handler dispatch.
 - `:ping-interval` — seconds between keep-alive ticks (default: `15`; `nil` disables pings and timeout checks). Each tick queues a ping in FIFO order unless one is already queued or being written. Pings count toward `:outbound-buffer-size`; queuing one on a full buffer closes the connection with `1008`.
 - `:ping-timeout` — seconds to wait for a pong or inbound text frame (default: `45`; `nil` disables the timeout). The timer starts on the first ping tick after connection or inbound activity, so time spent waiting in the outbound queue counts. Subsequent ticks check the deadline and close unresponsive connections with `1011`. Ring WebSockets wire `on-pong` automatically; custom `ws/connect` callers that do not wire `:on-pong` must set `:ping-timeout nil`.
 - `:connections` — optional set from `(ws/connections)` for tracking connections and graceful `ws/close-all!`.

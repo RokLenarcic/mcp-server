@@ -81,15 +81,18 @@
      Use the elicitationId from the original elicitation/create request."))
 
 (defprotocol LegacyResourceSubscriptions
-  "Optional protocol for custom resource providers that support legacy
-   (2025-11-25 and earlier) per-session `resources/subscribe` and
-   `resources/unsubscribe` requests.
+  "Optional provider hooks for legacy (2025-11-25 and earlier)
+   `resources/subscribe` and `resources/unsubscribe` requests.
+
+   The server tracks URI membership per session, updating it only after
+   the corresponding hook succeeds. Membership survives provider changes.
+   Session teardown discards it without calling `unsubscribe` for each URI.
 
    If a provider also implements `resources/ResourceSubscriptions`, its
    `supports-subscriptions?` result controls whether subscriptions are active
    in both eras."
   (subscribe [this exchange uri]
-    "Subscribes the client to receive notifications when `uri` changes.
+    "Accepts or rejects a subscription to `uri`.
 
      The provider is responsible for existence and authorization checks;
      return `core/resource-not-found` or another `JSONRPCError` on failure.
@@ -97,13 +100,10 @@
      Returns `this` (or any non-error value) on success or a `JSONRPCError` on
      failure, either directly or in a `CompletableFuture`.")
   (unsubscribe [this exchange uri]
-    "Removes the client's subscription to `uri`.
+    "Accepts or rejects removal of the client's subscription to `uri`.
 
      Returns `this` (or any non-error value) on success or a `JSONRPCError` on
-     failure, either directly or in a `CompletableFuture`.")
-  (subscribed? [this exchange uri]
-    "Returns true if the legacy session's client is currently subscribed to
-     notifications for `uri`, false otherwise."))
+     failure, either directly or in a `CompletableFuture`."))
 
 (defn legacy-subscriptions-supported?
   "True if `provider` supports legacy per-session resource subscriptions."
@@ -219,8 +219,7 @@
      (log/debug "Client reported root directory changes")
      (swap! rpc-session dissoc ::mcp/roots)
      (when-let [cb (-> (runtime/definition rpc-session) :handlers :roots-changed-callback)]
-       (cb (create-req-session rpc-session req-meta params)))
-     nil)))
+       (l.client/invoke-callback req-meta #(cb (create-req-session rpc-session req-meta params)))))))
 
 ;; --- Sampling & deprecated SEP-2577 MRTR input constructors --------------
 

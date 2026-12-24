@@ -118,18 +118,24 @@
     {:dispatch (fn dispatch
                  ([send] (dispatch send nil))
                  ([send stream-mailbox]
-                  (when stream-mailbox
-                    (cancel/on-cancel! cancellation #(mailbox/abort! stream-mailbox nil)))
-                  (invoke-register-cancel! register req cancel)
+                  (invoke-register-cancel! register req
+                                           (if stream-mailbox
+                                             (fn disconnect
+                                               ([] (disconnect nil))
+                                               ([reason] (sse/cancel-stream! stream-mailbox reason)))
+                                             cancel))
                   (let [req-meta (?assoc (assoc (dissoc req :body) ::mcp/send-to-client send
                                                 ::mcp/cancelled-future cancelled)
                                          ::mcp/outbound-mailbox stream-mailbox
                                          ::mcp/outbound-batch? (when stream-mailbox true)
                                          ::mcp/validated-meta validated-meta
                                          ::mcp/validated-tools validated-tools)]
-                    (cancel/run-cancellable
-                     cancellation
-                     #(rpc/handle-resolved parsed resolved server-context req-meta)))))
+                    ;; Registration may synchronously report a disconnect,
+                    ;; before the mailbox worker has delivered cancellation.
+                    (when (or (nil? stream-mailbox) (mailbox/open? stream-mailbox))
+                      (cancel/run-cancellable
+                       cancellation
+                       #(rpc/handle-resolved parsed resolved server-context req-meta))))))
      :cancel cancel
      :cancelled cancelled}))
 
@@ -161,14 +167,13 @@
 (defn- dispatch-modern-response
   [req parsed {:keys [session-map server-context sync? ring-opts]} response-type prepared]
   (let [serde (mcp/serde session-map)
-        {:keys [keep-alive-ms buffer-size sse-executor register-cancel]} ring-opts
-        dispatch-opts (assoc prepared :register-cancel register-cancel)
-        {:keys [dispatch cancel cancelled]}
+        dispatch-opts (assoc prepared :register-cancel (:register-cancel ring-opts))
+        {:keys [dispatch] :as dispatcher}
         (modern-dispatcher req parsed server-context (= :sse response-type) dispatch-opts)]
     (case response-type
       :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
-      :sse (sse/streaming-response dispatch cancel cancelled (:id parsed) serde sync?
-                                   keep-alive-ms sse-executor buffer-size)
+      :sse (sse/streaming-response (merge (:sse-opts ring-opts) dispatcher
+                                          {:id (:id parsed) :serde serde :sync? sync?}))
       :json (papply (dispatch nil) json-rpc-resp serde))))
 
 (defn- handle-modern-post
@@ -231,11 +236,12 @@
       (l.http/route-get req sessions session-map sync?)
       (l.http/route-delete req sessions session-map))))
 
-(defn- dispatch-http-request [req allowed-request? sessions {:keys [session-map] :as ctx}]
-  (let [method (:request-method req)]
+(defn- dispatch-http-request [req {:keys [session-map ring-opts] :as ctx}]
+  (let [method (:request-method req)
+        sessions (when (era/legacy-enabled? session-map) @(:legacy-sessions ring-opts))]
     (log/debug "HTTP request - method:" method "origin:" (header req "origin") "sync?:" (:sync? ctx))
     (cond
-      (not (allowed-request? req))
+      (not ((:allowed-request? ring-opts) req))
       (http-util/text-resp 403 "Forbidden")
 
       (= :post method)
@@ -250,13 +256,9 @@
 
 (defn handle-common
   "Dispatches an HTTP request to the appropriate route after the host and origin check."
-  [req allowed-request? sessions session-map server-context sync? ring-opts]
+  [req ctx]
   (try
-    (dispatch-http-request req allowed-request? sessions
-                           {:session-map session-map
-                            :server-context server-context
-                            :sync? sync?
-                            :ring-opts ring-opts})
+    (dispatch-http-request req ctx)
     (catch Exception e
       (log/error e "Error handling HTTP request")
       (throw e))))
@@ -283,22 +285,22 @@
     (util/check-boolean! :prefer-sse? prefer-sse? true)
     (util/check-optional-fn! :register-cancel register-cancel)
     (let [capacity (bounded/validate-limit-opt opts :sse-queue-capacity 1024)
-          replay-cap (if (contains? opts :sse-replay-capacity)
-                       (bounded/validate-limit :sse-replay-capacity (:sse-replay-capacity opts))
-                       capacity)
+          replay-cap (bounded/validate-limit-opt opts :sse-replay-capacity capacity)
           retention (util/seconds-opt opts :sse-retention l.http/default-sse-retention)
           keep-alive (util/seconds-opt opts :sse-keep-alive default-sse-keep-alive)
-          legacy-session-opts {:capacity capacity
-                               :replay-cap replay-cap
-                               :sse-retention-ms (when retention (.toMillis TimeUnit/SECONDS retention))}]
+          writes {:sse-executor sse-executor
+                  :sse-buffer-size (bounded/validate-limit-opt opts :sse-buffer-size mailbox/default-buffer-size)}
+          legacy-session-opts (cond-> {:capacity capacity :replay-cap replay-cap
+                                       :sse-executor sse-executor
+                                       :sse-retention retention}
+                                (contains? opts :sse-buffer-size)
+                                (assoc :sse-buffer-size (:sse-buffer-size writes)))]
       {:legacy-sessions sessions
        :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
        :body-limit (bounded/validate-limit-opt opts :max-request-body-bytes (* 4 1024 1024))
-       :buffer-size (bounded/validate-limit-opt opts :sse-buffer-size mailbox/default-buffer-size)
        :legacy-session-factory #(l.http/create-session-validated % legacy-session-opts)
-       :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive))
+       :sse-opts (assoc writes :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive)))
        :prefer-sse? (boolean prefer-sse?)
-       :sse-executor sse-executor
        :register-cancel register-cancel})))
 
 (defn ring-handler
@@ -315,22 +317,26 @@
      - :allowed-hosts, :allowed-origins, :max-request-body-bytes (4 MiB),
        :sse-retention (120 seconds, legacy queued and replay events), :sse-queue-capacity (1024),
        :sse-replay-capacity, :prefer-sse? (false), :sse-keep-alive (15 seconds),
-       :sse-executor, :sse-buffer-size (256), :register-cancel.
+       :sse-executor, :sse-buffer-size (256 per modern stream, 1024 per legacy
+       session), :register-cancel.
 
    Returns a Ring handler supporting 1-arity (sync) and 3-arity (async) modes.
+   On failure, the sync handler throws the same unwrapped cause that the
+   async handler passes to `raise`.
    See doc/dos-mitigation.md for deployment guidance."
   ([server] (ring-handler server {}))
   ([server opts]
    (log/debug "Creating Ring handler for MCP Streamable HTTP")
-   (let [{:keys [legacy-sessions allowed-request?] :as norm} (normalize-ring-opts @server opts)
+   (let [ctx {:server-context server :ring-opts (normalize-ring-opts @server opts)}
          dispatch! (fn [req sync?]
-                     (let [context @server
-                           sessions (when (era/legacy-enabled? context) @legacy-sessions)]
-                       (handle-common req allowed-request? sessions context server sync? norm)))]
+                     (handle-common req (assoc ctx :session-map @server :sync? sync?)))]
      (lazy/start-warmup! server)
      (fn
        ([req]
-        (let [resp (dispatch! req true)]
-          (if (instance? CompletableFuture resp) @resp resp)))
+        (try
+          (let [resp (dispatch! req true)]
+            (if (instance? CompletableFuture resp) @resp resp))
+          (catch Exception e
+            (throw (rpc/unwrap-exception e)))))
        ([req respond raise]
         (http-util/respond-async #(dispatch! req false) respond raise))))))

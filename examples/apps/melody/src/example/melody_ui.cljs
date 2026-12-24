@@ -37,7 +37,10 @@
     (set! (.-textContent status) (or message
                                      (case stage
                                        :connecting "Connecting to MCP host…"
-                                       :failed (str "Could not connect: " (error-message error))
+                                       :disconnecting "Disconnecting from MCP host…"
+                                       :disconnected (if error
+                                                       (str "Could not connect: " (error-message error))
+                                                       "Disconnected from MCP host.")
                                        "")))
     (set! (.-disabled play-button) (or (nil? app) (nil? melody) (true? busy?)))
     (set! (.-disabled next-button) (or (not connected?) (nil? melody) (true? busy?)))))
@@ -116,7 +119,7 @@
                     :completed (show-result! state output)
                     :cancelled (update! state :message (or reason "The opening tool was cancelled.")))))
         (p/catch #(when-not (or (= "AbortError" (some-> % .-name))
-                                (= :failed (:stage @app)))
+                                (:error @app))
                     (update! state :message (str "Could not get the first phrase: " (error-message %))))))))
 
 (defn init []

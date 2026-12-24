@@ -241,7 +241,9 @@
 (deftest jetty-end-to-end-modern-legacy-and-shutdown-test
   (let [ctx (make-template)
         conns (ws/connections)
-        in-exec (Executors/newFixedThreadPool 2)
+        worker (Executors/newFixedThreadPool 2)
+        _ (server/configure! ctx {:dispatch (server/add-async-to-dispatch (:dispatch @ctx)
+                                                                          {:executor worker :max-in-flight 2})})
         out-exec (Executors/newFixedThreadPool 2)
         wrap-auth (fn [h]
                     (fn
@@ -249,7 +251,6 @@
                       ([req respond raise] (h (assoc req :identity (get-in req [:headers "x-user"])) respond raise))))
         handler (wrap-auth (ws-ring/ring-handler ctx {:allowed-hosts ["localhost"]
                                                       :allowed-origins ["http://localhost"]
-                                                      :inbound-executor in-exec
                                                       :outbound-executor out-exec
                                                       :ping-interval nil
                                                       :connections conns}))]
@@ -308,5 +309,5 @@
                             :tool-text (get-in tool-resp [:result :content 0 :text])
                             :close-code (first (deref closed 2000 [::timeout]))})))))))))
       (finally
-        (.shutdownNow in-exec)
+        (.shutdownNow worker)
         (.shutdownNow out-exec)))))

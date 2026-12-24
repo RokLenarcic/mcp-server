@@ -3,6 +3,7 @@
             ["@modelcontextprotocol/ext-apps/app-bridge" :refer [AppBridge]]
             [cljs.test :refer [are async deftest is]]
             [org.clojars.roklenarcic.mcp-apps :as apps]
+            [org.clojars.roklenarcic.mcp-apps.lifecycle :as lifecycle]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
             [org.clojars.roklenarcic.mcp-content :as content]
             [org.clojars.roklenarcic.mcp-schema :as schema]
@@ -34,7 +35,7 @@
           [[view host] [host view]])
     [view host]))
 
-(defn- with-connected-app [opts f]
+(defn- with-connected-handle [opts f]
   ((^:async fn []
      (let [[view-transport host-transport] (transport-pair)
            ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})]
@@ -43,9 +44,12 @@
          (let [app (apps/connect! {:name "Score Player" :version "1"} (assoc opts :transport view-transport))]
            (try
              (await (timeout (:connection-promise app)))
-             (await (f host))
+             (await (f app host))
              (finally (await (apps/disconnect! app)))))
          (finally (await (.close host))))))))
+
+(defn- with-connected-app [opts f]
+  (with-connected-handle opts (fn [_ host] (f host))))
 
 (defn- rpc-error [result]
   (.then (timeout result) (constantly nil) #(vector (aget % "code") (ex-message %))))
@@ -80,7 +84,7 @@
 
 (defn- with-resize-page
   ([f] (with-resize-page {} f))
-  ([{:keys [document observe]} f]
+  ([{:keys [document observe disconnect]} f]
    (in-page
     (fn [page]
       (let [globals ["ResizeObserver" "requestAnimationFrame" "cancelAnimationFrame" "document"]
@@ -107,14 +111,16 @@
                 #js {:observe (fn [target]
                                 (swap! observed conj target)
                                 (when observe (observe target)))
-                     :disconnect #(swap! disconnected inc)}))
+                     :disconnect (fn []
+                                   (swap! disconnected inc)
+                                   (when disconnect (disconnect)))}))
         (-> (js/Promise.resolve)
             (.then #(f page {:observed observed :disconnected disconnected
                              :frames frames :element element :body body :document doc}))
             (.finally #(run! (fn [[property value]] (restore-global! property value))
                              (map vector globals previous)))))))))
 
-(defn- opening-tool-flow [notifications f]
+(defn- opening-tool-flow [notifications f & {:keys [disconnect-at]}]
   ((^:async fn []
      (let [[view-transport host-transport] (transport-pair)
            initialize (promise/deferred)
@@ -134,14 +140,18 @@
              (fn [message]
                (when (= "ui/initialize" (aget message "method"))
                  ((:resolve initialize) (aget message "id")))))
-       (let [app (apps/connect! {:name "Score Player" :version "1"}
+       (let [handle (volatile! nil)
+             app (apps/connect! {:name "Score Player" :version "1"}
                                 {:transport view-transport
                                  :sdk-options {:autoResize false}
                                  :handlers handlers
                                  :on-state-change (fn [before after]
                                                     (swap! changes conj [before after])
+                                                    (when (= disconnect-at (:stage after))
+                                                      (apps/disconnect! @handle))
                                                     (when (= "dark" (get-in after [:context :theme]))
                                                       ((:resolve context-update))))})]
+         (vreset! handle app)
          (try
            (let [id (await (timeout (:promise initialize)))]
              (run! (fn [[_ method payload]] (notify method payload)) notifications)
@@ -284,6 +294,56 @@
                                 :checked (seq @checked)}))))))))))
           done)))
 
+(deftest queued-app-tool-cancellation-test
+  (let [called (atom [])
+        tool {:name "record"
+              :handler (fn [_ {:keys [id]}]
+                         (swap! called conj id)
+                         (content/tool-result "ok"))}]
+    (async done
+           (finish-test!
+            ((^:async fn []
+               (await
+                (with-connected-handle {:tools [tool]}
+                  (^:async fn [app ^js host]
+                    (let [controller (js/AbortController.)
+                          call (fn [id opts]
+                                 (.callTool host #js {:name "record" :arguments #js {:id id}} opts))
+                          cancelled (promise-outcome (call 1 #js {:signal (.-signal controller)}))]
+                      (.abort controller)
+                      (await (timeout cancelled))
+                      (await (timeout (call 2 nil)))
+                      ;; The transport delivers the request synchronously, but the SDK
+                      ;; dispatches the handler in a later microtask.
+                      (promise-outcome (call 3 nil))
+                      (await (apps/disconnect! app))))))
+               (is (= [2] @called))))
+            done))))
+
+(deftest app-optional-wire-fields-test
+  (let [resource {:uri "file:///test" :text "test" :mimeType nil :_meta nil}
+        tool {:name "read" :title nil :description nil :annotations nil :_meta nil
+              :handler (fn [_ _]
+                         (content/tool-result [{:type "text" :text "ok" :_meta nil}
+                                               {:type "resource" :resource resource :_meta nil}]
+                                              :structured {:missing nil} :_meta {:custom nil}))}]
+    (is (= {:contents [{:uri "file:///test" :text "test"}]}
+           (content/resource-result resource)))
+    (async done
+           (finish-test!
+            (with-connected-app {:tools [tool]}
+              (^:async fn [^js host]
+                (let [listed (await (timeout (.listTools host #js {})))
+                      result (await (timeout (.callTool host #js {:name "read" :arguments #js {}})))
+                      ;; The SDK adds undefined properties that JSON omits, unlike null.
+                      wire (js/JSON.stringify #js [(aget listed "tools") result])]
+                  (is (= [[{:name "read" :inputSchema {:type "object" :properties {}}}]
+                          {:content [{:type "text" :text "ok"}
+                                     {:type "resource" :resource {:uri "file:///test" :text "test"}}]
+                           :isError false :structuredContent {:missing nil} :_meta {:custom nil}}]
+                         (js->clj (js/JSON.parse wire) :keywordize-keys true))))))
+            done))))
+
 (deftest app-binary-tool-result-test
   (let [bytes (.subarray (js/Uint8Array. #js [0 251 255 0]) 1 3)
         image (content/image-content bytes "image/png")
@@ -347,31 +407,38 @@
             done))))
 
 (deftest app-tool-validation-test
-  (let [register-tool! #'apps/register-app-tool!
-        spec {:name "greet" :handler identity}
+  (let [spec {:name "greet" :handler identity}
         app #js {:registerTool (fn [_ config _]
                                  (js->clj ((aget config "inputSchema" "~standard" "jsonSchema" "input"))
-                                          :keywordize-keys true))}]
-    (is (= {:type "object" :properties {}} (register-tool! app nil spec)))
+                                          :keywordize-keys true))}
+        register-tool! (partial #'apps/register-app-tool! app (lifecycle/create nil) nil)]
+    (is (= {:type "object" :properties {}} (register-tool! spec)))
+    (are [bad] (thrown-with-msg? js/Error #"Tool must be a map" (register-tool! bad))
+      nil [:name "greet"])
     (is (thrown-with-msg? js/Error #":name" (tools/tool " \t" {} identity)))
-    (is (thrown-with-msg? js/Error #":inputSchema" (register-tool! app nil (assoc spec :inputSchema nil))))
+    (is (thrown-with-msg? js/Error #":inputSchema" (register-tool! (assoc spec :inputSchema nil))))
     (is (thrown-with-msg? js/Error #":inputSchema" (tools/tool "greet" nil identity)))))
 
 (deftest app-tool-without-request-signal-test
   (async done
          (finish-test!
           ((^:async fn []
-             (let [callback (atom nil)
-                   seen (atom nil)
+             (let [lifecycle (lifecycle/create nil)
+                   callback (atom nil)
+                   seen (atom [])
                    request #js {}
                    app #js {:registerTool (fn [_ _ handler] (reset! callback handler))}
                    result (content/tool-result "ok")
-                   tool (tools/tool "greet" {:type "object"} (fn [context _] (reset! seen context) result))
+                   tool (tools/tool "greet" {:type "object"} (fn [context _] (swap! seen conj context) result))
                    register-tool! #'apps/register-app-tool!]
-               (register-tool! app nil tool)
-               (let [response (await (@callback {} request))]
-                 (is (= [{:app app :signal nil :sdk-context request} result]
-                        [@seen (js->clj response :keywordize-keys true)]))))))
+               (register-tool! app lifecycle nil tool)
+               (lifecycle/connected! lifecycle app {} {})
+               (let [invoke #(@callback {} request)
+                     response (await (invoke))]
+                 (await (lifecycle/disconnect! lifecycle nil (fn [_] (js/Promise.resolve))))
+                 (let [stopped (await (promise-outcome (invoke)))]
+                   (is (= [[{:app app :signal nil :sdk-context request}] result [nil "AbortError"]]
+                          [@seen (js->clj response :keywordize-keys true) stopped])))))))
           done)))
 
 (deftest shared-content-constructors-test
@@ -418,6 +485,8 @@
     (content/text-content "hi" {:annotations []})
     (content/image-content [1 2] "image/png")
     (content/audio-content (js/Uint8Array. 1) nil)
+    (content/resource-desc nil nil)
+    (content/resource-desc "file:///a" "a" :size -1)
     (content/resource-link {:uri "file:///a"})
     (content/embedded-content {:text "hi"})
     (content/tool-result {:blob "AQ=="})
@@ -434,6 +503,31 @@
          (finish-test!
           (.then (js/Promise.all #js [(apps/disconnect! nil) (apps/disconnect! {})])
                  #(is (= [nil nil] (vec %))))
+          done)))
+
+(deftest validate-before-handshake-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             ;; No host replies to ui/initialize. Invalid calls must still reject.
+             (let [[view _] (transport-pair)
+                   app (apps/connect! {:name "Test App" :version "1"} {:transport view})
+                   sdk (:app app)]
+               (try
+                 (are [bad] (thrown-with-msg? cljs.core/ExceptionInfo #"AppHandle"
+                                              (apps/initial-tool-result bad))
+                   nil sdk)
+                 (let [errors (mapv #(.catch % ex-data)
+                                    [(apps/call-server-tool! nil "refresh")
+                                     (apps/call-server-tool! sdk "refresh")
+                                     (apps/call-server-tool! app "  ")
+                                     (apps/call-server-tool! app :refresh)
+                                     (apps/call-server-tool! app "refresh" [])])]
+                   (is (= [{:app nil} {:app sdk}
+                           {:field :name :value "  "} {:field :name :value :refresh}
+                           {:arguments []}]
+                          (vec (await (timeout (js/Promise.all (to-array errors))))))))
+                 (finally (await (apps/disconnect! app)))))))
           done)))
 
 (deftest remote-close-cleans-up-test
@@ -456,6 +550,61 @@
                              [(:connected? @app) outcome call remote-stops @disconnected @frames]))))
                   (finally (await (.close host)))))))
           done)))
+
+(deftest remote-close-during-initialized-test
+  (async done
+         (finish-test!
+          (with-resize-page
+            (^:async fn [_ {:keys [observed]}]
+              (let [[view-transport host-transport] (transport-pair)
+                    ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
+                    send (aget view-transport "send")
+                    changes (atom [])]
+                (aset view-transport "send"
+                      (fn [message]
+                        (let [sent (send message)]
+                          (when (= "ui/notifications/initialized" (aget message "method"))
+                            ((aget view-transport "onclose")))
+                          sent)))
+                (await (.connect host host-transport))
+                (try
+                  (let [app (apps/connect! {:name "Test App" :version "1"}
+                                           {:transport view-transport
+                                            :on-state-change (fn [_ after] (swap! changes conj (:stage after)))})
+                        connection (promise-outcome (:connection-promise app))
+                        initial (promise-outcome (apps/initial-tool-result app))]
+                    (try
+                      (let [result (await (timeout connection))]
+                        (await (timeout (apps/disconnect! app)))
+                        (is (= [[nil "AbortError"] [nil "AbortError"] [:disconnected false nil]
+                                [:disconnecting :disconnected] []]
+                               [result (await (timeout initial))
+                                ((juxt :stage :connected? :error) @app) @changes @observed])))
+                      (finally (await (apps/disconnect! app)))))
+                  (finally (await (.close host)))))))
+          done)))
+
+(deftest resize-teardown-failure-closes-sdk-test
+  (async done
+         (let [failure (js/Error. "Resize teardown failed")]
+           (finish-test!
+            (with-resize-page {:disconnect #(throw failure)}
+              (^:async fn [_ {:keys [disconnected]}]
+                (let [[view-transport host-transport] (transport-pair)
+                      ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
+                      close (aget view-transport "close")
+                      closes (atom 0)]
+                  (aset view-transport "close" (fn [] (swap! closes inc) (close)))
+                  (await (.connect host host-transport))
+                  (try
+                    (let [app (apps/connect! {:name "Test App" :version "1"} {:transport view-transport})]
+                      (await (timeout (:connection-promise app)))
+                      (let [closed (apps/disconnect! app)]
+                        (is (= [failure 1 1 true]
+                               [(await (timeout (.catch closed identity))) @disconnected @closes
+                                (identical? closed (apps/disconnect! app))]))))
+                    (finally (await (.close host)))))))
+            done))))
 
 (deftest remote-close-failure-test
   (async done
@@ -487,31 +636,176 @@
                    ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {:serverTools #js {}})
                    started (promise/deferred)
                    reply (promise/deferred)
+                   reentrant (volatile! nil)
+                   handle (volatile! nil)
                    messages (atom {})
                    send (aget view-transport "send")]
                (aset view-transport "send"
                      (fn [message]
                        (swap! messages assoc (aget message "method") (js->clj message :keywordize-keys true))
+                       ;; Aborting the request can synchronously close the transport.
+                       (when (= "notifications/cancelled" (aget message "method"))
+                         ((aget view-transport "onclose")))
                        (send message)))
                (set! (.-oncalltool host) (fn [params]
                                            ((:resolve started) (aget params "name"))
                                            (:promise reply)))
                (await (.connect host host-transport))
-               (let [app (apps/connect! {:name "Score Player" :version "1"} {:transport view-transport})]
+               (let [app (apps/connect! {:name "Score Player" :version "1"}
+                                        {:transport view-transport
+                                         :on-state-change (fn [_ after]
+                                                            (when-not (:connected? after)
+                                                              (vreset! reentrant (apps/disconnect! @handle))))})]
+                 (vreset! handle app)
                  (try
                    (await (timeout (:connection-promise app)))
                    (let [outcome (promise-outcome (apps/call-server-tool! app "slow"))
-                         name (await (timeout (:promise started)))]
-                     (await (timeout (apps/disconnect! app)))
+                         name (await (timeout (:promise started)))
+                         stopped (apps/disconnect! app)]
+                     (await (timeout stopped))
                      (let [request-id (get-in @messages ["tools/call" :id])
                            cancelled-id (get-in @messages ["notifications/cancelled" :params :requestId])]
-                       (is (= ["slow" [nil "AbortError"] true]
-                              [name (await (timeout outcome)) (and (some? request-id) (= request-id cancelled-id))]))))
+                       (is (= ["slow" [nil "AbortError"] true true]
+                              [name (await (timeout outcome)) (and (some? request-id) (= request-id cancelled-id))
+                               (identical? stopped @reentrant)]))))
                    (finally
                      ((:resolve reply) #js {:content #js []})
                      (await (apps/disconnect! app))
                      (await (.close host))))))))
           done)))
+
+(deftest disconnect-from-state-change-stops-raw-handler-test
+  (async done
+         (let [handle (volatile! nil)
+               raw (atom [])]
+           (finish-test!
+            (with-connected-handle
+              {:handlers {:tool-input #(swap! raw conj %)}
+               :on-state-change (fn [_ {:keys [stage connected?]}]
+                                  (when (and connected? (= :inputs-finalized stage))
+                                    (apps/disconnect! @handle)))}
+              (^:async fn [app ^js host]
+                (vreset! handle app)
+                (await (.sendToolInput host #js {:arguments #js {}}))
+                (is (= [[nil "AbortError"] false []]
+                       [(await (timeout (promise-outcome (apps/initial-tool-result app))))
+                        (:connected? @app) @raw]))))
+            done))))
+
+(deftest asynchronous-transport-close-during-handshake-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (doseq [mode [:failure :disconnect]]
+               (let [[view _] (transport-pair)
+                     initializing (promise/deferred)
+                     closing (promise/deferred)
+                     release (promise/deferred)
+                     closes (atom 0)
+                     failure (js/Error. "Startup failed")
+                     close-error (js/Error. "Close failed")
+                     close (aget view "close")]
+                 (aset view "start" #(if (= mode :failure) (js/Promise.reject failure) (js/Promise.resolve)))
+                 (aset view "send" (fn [_] ((:resolve initializing)) (js/Promise.resolve)))
+                 (aset view "close" (fn []
+                                      (swap! closes inc)
+                                      ((:resolve closing))
+                                      (.then (:promise release) close)))
+                 (let [app (apps/connect! {:name "App" :version "1"} {:transport view})]
+                   (if (= mode :failure)
+                     (is (identical? failure (await (timeout (.catch (:connection-promise app) identity)))))
+                     (await (timeout (:promise initializing))))
+                   (let [stopped (apps/disconnect! app)]
+                     (await (timeout (:promise closing)))
+                     (is (= [:disconnecting false (when (= mode :failure) failure)]
+                            ((juxt :stage :connected? :error) @app)))
+                     (if (= mode :failure)
+                       ((:reject release) close-error)
+                       ((:resolve release)))
+                     (is (= [(when (= mode :failure) close-error) :disconnected (when (= mode :failure) failure) 1]
+                            [(await (timeout (.catch stopped identity))) (:stage @app) (:error @app) @closes])
+                         (name mode))))))))
+          done)))
+
+(deftest disconnect-interrupts-stalled-handshake-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (doseq [phase [:start :initialized]]
+               (let [[view bridge] (transport-pair)
+                     ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})
+                     entered (promise/deferred)
+                     stalled (promise/deferred)
+                     stall! (fn [] ((:resolve entered)) (:promise stalled))
+                     send (aget view "send")
+                     close (aget view "close")
+                     closes (atom 0)]
+                 (if (= :start phase)
+                   (aset view "start" stall!)
+                   (aset view "send" (fn [message]
+                                       (if (= "ui/notifications/initialized" (aget message "method"))
+                                         (stall!)
+                                         (send message)))))
+                 (aset view "close" (fn [] (swap! closes inc) (close)))
+                 (await (.connect host bridge))
+                 (let [app (apps/connect! {:name "App" :version "1"} {:transport view})]
+                   (try
+                     (await (timeout (:promise entered)))
+                     (await (timeout (apps/disconnect! app)))
+                     (is (= [[nil "AbortError"] :disconnected nil 1]
+                            [(await (timeout (promise-outcome (:connection-promise app))))
+                             (:stage @app) (:error @app) @closes])
+                         (name phase))
+                     (finally
+                       ((:resolve stalled))
+                       (await (.close host)))))))))
+          done)))
+
+(deftest disconnecting-blocks-tool-calls-test
+  (let [calls (atom [])
+        tool {:name "record" :handler (fn [_ _] (swap! calls conj :app) (content/tool-result "ok"))}
+        release (promise/deferred)]
+    (async done
+           (finish-test!
+            (with-connected-handle {:tools [tool]}
+              (^:async fn [app ^js host]
+                (let [^js transport (.-transport ^js (:app app))
+                      close (.-close transport)]
+                  (set! (.-close transport) #(.then (:promise release) close))
+                  (set! (.-oncalltool host) (fn [_] (swap! calls conj :server) #js {:content #js []}))
+                  (let [stopped (apps/disconnect! app)]
+                    (try
+                      (let [outbound (await (timeout (promise-outcome (apps/call-server-tool! app "record"))))
+                            inbound (await (timeout (promise-outcome (.callTool host #js {:name "record"}))))]
+                        (is (= [:disconnecting false true [nil "AbortError"] true []]
+                               [(:stage @app) (:connected? @app) (identical? stopped (apps/disconnect! app))
+                                outbound (some? (second inbound)) @calls])))
+                      (finally ((:resolve release))))
+                    (await (timeout stopped))
+                    (is (= :disconnected (:stage @app)))))))
+            done))))
+
+(deftest transport-disconnects-during-failed-handshake-test
+  (async done
+         (let [[view _] (transport-pair)
+               failure (js/Error. "Startup failed")
+               close (aget view "close")
+               reentrant (volatile! nil)
+               closes (atom 0)]
+           (aset view "start" #(js/Promise.reject failure))
+           (aset view "close" (fn [] (swap! closes inc) (close)))
+           (let [app (apps/connect! {:name "App" :version "1"} {:transport view})]
+             (aset view "onclose" #(vreset! reentrant (apps/disconnect! app)))
+             (finish-test!
+              ((^:async fn []
+                 (let [connection (await (timeout (.catch (:connection-promise app) identity)))
+                       opening (await (timeout (.catch (apps/initial-tool-result app) identity)))
+                       stopped (apps/disconnect! app)]
+                   (await (timeout stopped))
+                   (is (= [failure failure :disconnected failure true 1]
+                          [connection opening (:stage @app) (:error @app)
+                           (identical? stopped @reentrant) @closes])))))
+              done)))))
 
 (deftest disconnect-during-handshake-test
   (async done
@@ -573,7 +867,8 @@
                outcome (promise-outcome (:connection-promise handle))]
            (finish-test! (-> stopped
                              (.then (fn [] outcome))
-                             (.then #(is (= [[nil "AbortError"] false] [% @started]))))
+                             (.then #(is (= [[nil "AbortError"] false :disconnected nil]
+                                            [% @started (:stage @handle) (:error @handle)]))))
                          done))))
 
 (deftest failed-connection-cleanup-and-state-test
@@ -599,10 +894,11 @@
                    (await (apps/disconnect! handle))
                    (is (= {:outcome [nil failure]
                            :opening [nil failure]
-                           :snapshot {:stage :failed :connected? false :error failure
+                           :snapshot {:stage :disconnected :connected? false :error failure
                                       :context nil :host-capabilities nil
                                       :input nil :input-final? false :output nil}
-                           :changes [[:connecting :failed failure]]
+                           :changes [[:connecting :disconnecting failure]
+                                     [:disconnecting :disconnected failure]]
                            :delivered []
                            :closes 1}
                           {:outcome outcome
@@ -610,8 +906,43 @@
                            :snapshot @handle
                            :changes @changes
                            :delivered @delivered
-                           :closes @closed})))))
+                           :closes @closed}))
+                   ;; A failed handshake must not leave the public SDK App tied
+                   ;; to the first transport's close operation.
+                   (let [^js sdk-app (:app handle)
+                         [view host-transport] (transport-pair)
+                         ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} #js {})]
+                     (await (.connect host host-transport))
+                     (try
+                       (await (timeout (.connect sdk-app view)))
+                       (await (timeout (.close sdk-app)))
+                       (is (nil? (.-transport sdk-app)))
+                       (finally (await (.close host))))))))
               done)))))
+
+(deftest disconnect-during-buffered-transitions-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (doseq [stage [:waiting-for-input :inputs-finalized :completed :cancelled]]
+               (await
+                (opening-tool-flow
+                 [[:tool-input "tool-input" {:arguments {:id 1}}]
+                  (if (= :cancelled stage)
+                    [:tool-cancelled "tool-cancelled" {:reason "cancelled"}]
+                    [:tool-result "tool-result" {:content []}])]
+                 (^:async fn [app changes _ _]
+                   (let [connected (await (timeout (:connection-promise app)))
+                         outcome (await (timeout (promise-outcome (apps/initial-tool-result app))))
+                         _ (await (timeout (apps/disconnect! app)))
+                         [[before stopping] [previous after]] (take-last 2 @changes)]
+                     (is (= [true stage (assoc before :stage :disconnecting :connected? false)
+                             stopping (assoc stopping :stage :disconnected) after
+                             (if (#{:completed :cancelled} stage) [before nil] [nil "AbortError"])]
+                            [(identical? app connected) (:stage before) stopping previous after @app outcome])
+                         (name stage))))
+                 :disconnect-at stage)))))
+          done)))
 
 (deftest opening-stages-test
   (async done
@@ -721,6 +1052,28 @@
                       [(mapv (fn [[_ after]] ((juxt :stage :input) after)) @changes) outcome])))))
           done)))
 
+(deftest connect-validation-test
+  (are [info expected] (= expected (try (apps/connect! info)
+                                        (catch cljs.core/ExceptionInfo e (ex-data e))))
+    nil {:info nil}
+    {} {:field :name :value nil}
+    {:name " " :version "1"} {:field :name :value " "}
+    {:name "App"} {:field :version :value nil}
+    {:name "App" :version 1} {:field :version :value 1})
+  (are [opts] (= opts (try (apps/connect! {:name "App" :version "1"} opts)
+                           (catch cljs.core/ExceptionInfo e (ex-data e))))
+    {:sdk-options []}
+    {:capabilities false}
+    {:tools {:name "greet" :handler identity}}
+    {:on-state-change "not-a-fn"}
+    {:on-teardown false}
+    {:params-validator identity})
+  (let [app (apps/connect! {:name "App" :version "1"}
+                           {:sdk-options nil :capabilities nil :handlers nil :tools nil
+                            :on-state-change nil :on-teardown nil :params-validator nil})]
+    (is (= :connecting (:stage @app)))
+    (apps/disconnect! app)))
+
 (deftest unknown-event-test
   (is (= {:message "Unknown MCP Apps event" :data {:event :unknown}}
          (try
@@ -762,19 +1115,22 @@
   (async done
          (finish-test!
           ((^:async fn []
-             (doseq [trigger [:on-state-change :initial-tool-result]]
+             (doseq [trigger [:on-state-change :initial-tool-result :remote-close]]
                (let [[view-transport _] (transport-pair)
                      close (aget view-transport "close")
                      failure (js/Error. (str "Handshake failed: " (name trigger)))
                      closed (atom 0)
                      handle-ref (volatile! nil)]
-                 (aset view-transport "start" #(js/Promise.reject failure))
+                 (aset view-transport "start" (fn []
+                                                (when (= trigger :remote-close)
+                                                  ((aget view-transport "onclose")))
+                                                (js/Promise.reject failure)))
                  (aset view-transport "close" (fn [] (swap! closed inc) (close)))
                  (let [handle (apps/connect! {:name "Score Player" :version "1"}
                                              {:transport view-transport
                                               :on-state-change (fn [_ after]
                                                                  (when (and (= trigger :on-state-change)
-                                                                            (= :failed (:stage after)))
+                                                                            (= :disconnected (:stage after)))
                                                                    (apps/disconnect! @handle-ref)))})
                        _ (vreset! handle-ref handle)
                        queued-call (.then (apps/call-server-tool! handle "refresh") #(vector % nil) #(vector nil %))
@@ -791,7 +1147,8 @@
                              :opening [nil failure]
                              :queued [nil failure]
                              :after [nil failure]
-                             :closes 1}
+                              ;; The SDK detaches a remotely closed transport.
+                             :closes (if (= trigger :remote-close) 0 1)}
                             {:connection conn-err
                              :opening opening-err
                              :queued queued-err
@@ -818,7 +1175,7 @@
                                                  (swap! seen conj [(:stage after) (:connected? after)])
                                                  (when (= :waiting-for-input (:stage after))
                                                    (throw (js/Error. "Callback blew up")))
-                                                 (when (and (= :completed (:stage after)) (false? (:connected? after)))
+                                                 (when (= :disconnecting (:stage after))
                                                    (vreset! reentrant-promise (apps/disconnect! @handle-ref))))})]
                     (vreset! handle-ref handle)
                     (await (timeout (:connection-promise handle)))
@@ -830,7 +1187,7 @@
                       (is (= {:stage :completed
                               :input {:n 1}
                               :seen [[:waiting-for-input true] [:inputs-finalized true]
-                                     [:completed true] [:completed false]]
+                                     [:completed true] [:disconnecting false] [:disconnected false]]
                               :same-promise? true
                               :logged-errors 1}
                              {:stage (:stage outcome)
@@ -883,8 +1240,9 @@
                  (try
                    (let [failure (await (timeout (.catch (:connection-promise handle) identity)))
                          opening (await (timeout (.catch (apps/initial-tool-result handle) identity)))]
+                     (await (timeout (apps/disconnect! handle)))
                      (is (re-find #"requires an iframe" (.-message failure)))
-                     (is (= [:failed false failure failure []]
+                     (is (= [:disconnected false failure failure []]
                             [(:stage @handle) (:connected? @handle) (:error @handle) opening @messages])))
                    (finally (await (apps/disconnect! handle))))))))
           done)))

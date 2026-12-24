@@ -74,10 +74,18 @@ in a multi-field prompt.
 ;; => ["Oslo"]
 ```
 
-Return a sequence of strings or use `core/completion-result` for result
-metadata. Handlers can also return `{:values [...]}` or a full
-`{:completion {:values [...]} :_meta {...}}` envelope. The server sends
-at most 100 suggestions and sets `:hasMore` to `true` when it truncates a page.
+Return a sequence of strings or a full `{:completion {:values [...]}}`
+result. Use `core/completion-result` to supply a total or metadata:
+
+```clojure
+(core/completion-result ["Oslo"] :total 12 :_meta {:source "cities"})
+;; => {:completion {:values ["Oslo"] :total 12 :hasMore true} :_meta {:source "cities"}}
+```
+
+The server sends at most 100 suggestions and sets `:hasMore` to `true` when
+it truncates a page. For lazy sequences, the builder and sequence shorthand
+check for a 101st suggestion and omit the total if the sequence continues.
+Pass `:total` if you already know the count.
 
 For a resource template, use `:resource` and the template URI
 instead of `:prompt` and the prompt name:

@@ -1,5 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.resources
-  "Composable protocols for custom dynamic resource providers in an MCP server.
+  "Composable protocols shared by the built-in registry and custom providers.
 
    For static or in-memory resources, use `server/resource-spec` and
    `server/add-resource` directly without implementing a provider.
@@ -10,11 +10,12 @@
      notification support
    - `ResourceSubscriptions` — to advertise and filter modern (2026-07-28)
      `subscriptions/listen` resource URI subscriptions
-   - `legacy/LegacyResourceSubscriptions` — to support legacy (2025-*)
-     per-session `resources/subscribe` and `resources/unsubscribe` requests.")
+   - `legacy/LegacyResourceSubscriptions` — to accept or reject legacy (2025-*)
+     `resources/subscribe` and `resources/unsubscribe` requests. The server
+     tracks subscribed URIs per session.")
 
 (defprotocol Resources
-  "Core protocol for custom resource providers serving `resources/read`.
+  "Core protocol for resource providers serving `resources/read`.
 
    Methods receive a `core/Request` (which also implements `legacy/LegacyExchange`
    under legacy sessions)."

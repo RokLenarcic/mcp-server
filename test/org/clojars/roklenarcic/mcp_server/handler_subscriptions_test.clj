@@ -483,9 +483,9 @@
       (server/stop-subscriptions ctx)
       (is (= {:dave-closed? true
               :carol-still-open? true
-              :remaining-before-stop {1 {"resourceSubscriptions" ["file:///doc"]}
-                                      2 {"resourceSubscriptions" ["file:///doc"]}
-                                      3 {"resourceSubscriptions" []}}
+              :remaining-before-stop {1 {"resourceSubscriptions" #{"file:///doc"}}
+                                      2 {"resourceSubscriptions" #{"file:///doc"}}
+                                      3 {"resourceSubscriptions" #{}}}
               :counts {:alice 3 :bob 2 :carol 1 :dave 1}}
              {:dave-closed? dave-done?
               :carol-still-open? (not carol-done?)
@@ -633,6 +633,33 @@
   (are [bad] (thrown? clojure.lang.ExceptionInfo (context bad))
     {mcp/on-subscribe "not-a-fn"}
     {mcp/can-receive-event? 42}))
+
+(deftest subscription-serialization-preserves-listener-bindings-test
+  (let [seen (atom [])
+        serde (reify ser/Serializer
+                (serialize [_ msg]
+                  (swap! seen conj [(get-in msg [:params :_meta era/meta-subscription-id])
+                                    (:method msg) test-in/*request-tag*])
+                  "{}"))
+        ctx (context {:serde serde})
+        {:keys [mb drain-all!]} (manual-mailbox)]
+    ;; Hold the writer so even the acknowledgements run outside listen.
+    (mailbox/offer! mb "blocker")
+    (doseq [[id tag] [[1 :first] [2 :second]]]
+      (binding [test-in/*request-tag* tag]
+        (subscriptions/listen ctx {::mcp/request-id id ::mcp/outbound-mailbox mb}
+                              {:notifications {:toolsListChanged true}})))
+    (binding [test-in/*request-tag* :producer]
+      (subscriptions/notify-list-changed (:subscriptions ctx) :tools))
+    (binding [test-in/*request-tag* :worker]
+      (drain-all!)
+      (is (= [[[1 "notifications/subscriptions/acknowledged" :first]
+               [2 "notifications/subscriptions/acknowledged" :second]
+               [1 "notifications/tools/list_changed" :first]
+               [2 "notifications/tools/list_changed" :second]]
+              :worker]
+             [@seen test-in/*request-tag*])))
+    (subscriptions/close-all (:subscriptions ctx))))
 
 (deftest multiplexed-outbound-mailbox-test
   (let [{:keys [ctx reg]} (resource-context)
@@ -837,6 +864,31 @@
             :after-stop (server/subscription-listeners ctx)
             :no-reg (server/subscription-listeners (atom {}))}))))
 
+(deftest deferred-fanout-keeps-publication-time-matches-test
+  (let [{:keys [ctx]} (resource-context)
+        queued (atom [])
+        opts {:fanout-executor (reify Executor (execute [_ task] (swap! queued conj task)))}
+        sent (atom {})
+        open! (fn [id]
+                (modern-listen ctx {::mcp/request-id id
+                                    ::mcp/send-to-client #(swap! sent update id (fnil conj []) %)}
+                               {:toolsListChanged true :resourceSubscriptions ["file:///a"]}))]
+    (try
+      (open! 1)
+      (server/notify-list-changed ctx :tools opts)
+      (open! 2)
+      (server/notify-list-changed ctx :tools opts)
+      (server/notify-resource-changed ctx "file:///a" opts)
+      (open! 3)
+      (server/unsubscribe-resource ctx #(= 1 (:subscription-id %)) "file:///a")
+      (doseq [^Runnable task @queued] (.run task))
+      (let [ack "notifications/subscriptions/acknowledged"
+            tools "notifications/tools/list_changed"
+            resource "notifications/resources/updated"]
+        (is (= {1 [ack tools tools resource] 2 [ack tools resource] 3 [ack]}
+               (update-vals @sent #(mapv :method (decode-methods ctx %))))))
+      (finally (server/stop-subscriptions ctx)))))
+
 (deftest unsubscribe-only-affects-future-matches-test
   (let [queued (atom [])
         opts {:fanout-executor (reify Executor (execute [_ task] (swap! queued conj task)))}
@@ -857,7 +909,7 @@
       (server/notify-list-changed ctx :tools opts)
       (doseq [^Runnable task @queued] (.run task))
       (is (= {:queued 3
-              :accepted [{"resourceSubscriptions" ["file:///b"]}]
+              :accepted [{"resourceSubscriptions" #{"file:///b"}}]
               :events [{:method "notifications/subscriptions/acknowledged" :notifications notifications}
                        {:method "notifications/resources/updated" :uri "file:///a"}
                        {:method "notifications/tools/list_changed"}
@@ -885,7 +937,7 @@
       (drain-all!)
       (server/stop-subscriptions ctx)
       (is (= {:done {:_meta {era/meta-subscription-id "pending"}}
-              :accepted [{"resourceSubscriptions" ["file:///public"]}]
+              :accepted [{"resourceSubscriptions" #{"file:///public"}}]
               :events [{:method "notifications/subscriptions/acknowledged"
                         :notifications {:toolsListChanged true
                                         :resourceSubscriptions ["file:///secret" "file:///public"]}}
@@ -933,31 +985,29 @@
                                           ::mcp/send-to-client #(swap! sent update id (fnil conj []) %)}
                                      {:notifications {:toolsListChanged true
                                                       :resourceSubscriptions ["file:///doc"]}}))
-        bucket (fn [index k] (.get ^ConcurrentHashMap (index reg) k))
-        bucket-sizes (fn [] [(.size ^ConcurrentHashMap (bucket :by-list-kind :tools))
-                             (.size ^ConcurrentHashMap (bucket :by-uri "file:///doc"))])
+        buckets (fn [] [(reg/matching-listeners reg :by-list-kind :tools)
+                        (reg/matching-listeners reg :by-uri "file:///doc")])
         reg-counts (fn [] (update-vals (select-keys reg [:entries :by-list-kind :by-uri])
                                        #(.size ^ConcurrentHashMap %)))
         done-1 (open 1)
         l1 (first (subscriptions/listeners reg))
-        single-buckets [(bucket :by-list-kind :tools) (bucket :by-uri "file:///doc")]
+        single-buckets (buckets)
         done-2 (open 2)
         l2 (first (remove #(identical? l1 %) (subscriptions/listeners reg)))
-        multi-buckets [(bucket :by-list-kind :tools) (bucket :by-uri "file:///doc")]
-        promoted-sizes (bucket-sizes)]
+        multi-buckets (buckets)]
     (subscriptions/notify-list-changed reg :tools)
     (subscriptions/notify-resource-updated reg "file:///doc")
     (subscriptions/close-listener! reg l1)
-    (let [after-l1-sizes (bucket-sizes)
+    (let [after-l1-sizes (mapv count (buckets))
           _ (subscriptions/notify-resource-updated reg "file:///doc")
           _ (subscriptions/close-listener! reg l2)
           empty-counts (reg-counts)
           done-3 (open 3)
-          reopened-single? (not (instance? ConcurrentHashMap (bucket :by-uri "file:///doc")))]
+          l3 (first (subscriptions/listeners reg))
+          reopened-single? (every? #(identical? l3 %) (buckets))]
       (subscriptions/close-all reg)
       (is (= {:single-is-listener? [true true]
-              :promoted-to-chm? [true true]
-              :promoted-sizes [2 2]
+              :promoted-ids [#{(:id l1) (:id l2)} #{(:id l1) (:id l2)}]
               :after-l1-sizes [1 1]
               :empty-counts {:entries 0 :by-list-kind 0 :by-uri 0}
               :reopened-single? true
@@ -965,8 +1015,7 @@
               :done-ids [1 2 3]
               :counts {1 3 2 4 3 1}}
              {:single-is-listener? (mapv #(identical? l1 %) single-buckets)
-              :promoted-to-chm? (mapv #(instance? ConcurrentHashMap %) multi-buckets)
-              :promoted-sizes promoted-sizes
+              :promoted-ids (mapv (comp set keys) multi-buckets)
               :after-l1-sizes after-l1-sizes
               :empty-counts empty-counts
               :reopened-single? reopened-single?
@@ -992,11 +1041,11 @@
                                                          (swap! received conj id)))}
                                {:notifications {:resourceSubscriptions ["file:///shared"]}})]))
                    ids)
-        ;; Mutate the ConcurrentHashMap bucket while iterating via unsubscribe-uri.
+        ;; Unsubscribe while traversing the original matches.
         _ (subscriptions/unsubscribe-uri reg #(even? (:subscription-id %)) "file:///shared")
         _ (subscriptions/notify-resource-updated reg "file:///shared")
         after-unsub (capture!)
-        ;; Mutate the ConcurrentHashMap bucket during fan-out via :unsubscribe and :close.
+        ;; Change membership during fan-out via :unsubscribe and :close.
         _ (subscriptions/notify-resource-updated
            reg "file:///shared"
            {:can-receive-event? (fn [{:keys [subscription-id]} _]

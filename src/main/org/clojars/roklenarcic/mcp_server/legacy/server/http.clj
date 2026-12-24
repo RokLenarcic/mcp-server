@@ -30,7 +30,7 @@
   (:import (java.io Closeable)
            (java.security SecureRandom)
            (java.util ArrayList Base64 Iterator Map$Entry)
-           (java.util.concurrent ConcurrentHashMap CountDownLatch TimeUnit)
+           (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch TimeUnit)
            (java.util.concurrent.atomic AtomicLong AtomicReference)
            (java.util.concurrent.locks ReentrantLock)
            (org.clojars.roklenarcic.mcp_server.legacy.server.sse StreamableSession)))
@@ -55,12 +55,12 @@
   (* 30 60))
 
 (def default-init-timeout
-  "Default expiration for half-initialized legacy HTTP sessions (after `initialize`,
-   before `notifications/initialized`) in `memory-sessions-store` (30 seconds)."
+  "Default deadline for `notifications/initialized` in `memory-sessions-store`
+   (30 seconds from session registration)."
   30)
 
 (def default-cleanup-interval-ms
-  "Default minimum interval between automatic idle-session sweeps in `memory-sessions-store`."
+  "Default minimum interval between automatic expiry sweeps in `memory-sessions-store`."
   1000)
 
 (defprotocol Sessions
@@ -80,7 +80,7 @@
 
 (defprotocol CleanableSessions
   (cleanup-sessions! [this]
-    "Evicts and tears down idle expired sessions, returning the number removed."))
+    "Evicts and tears down expired sessions, returning the number removed."))
 
 (defn- run-teardown-step! [step f]
   (try
@@ -88,42 +88,36 @@
     (catch Exception e
       (log/error e (str "Session teardown step failed (" step ")")))))
 
+(defn- finish-session! [{:keys [session cancel-tracker]} reason]
+  (run-teardown-step! "disconnect" #(runtime/disconnect! session))
+  (run-teardown-step! "cancel-requests" #(cancel/cancel-all! cancel-tracker reason))
+  (run-teardown-step! "fail-client-requests" #(l.rpc/fail-session-requests! session reason)))
+
 (defn teardown-session!
-  "Detach a removed StreamableSession from the shared server, fail pending
-   requests and close its streams. Idempotent and best-effort (logs step
-   failures rather than throwing). Call outside store locks."
+  "Stop accepting work immediately. The session writer disconnects the session,
+   fails pending requests and closes streams after any active write. Idempotent;
+   may run inline without an executor. Call outside store locks."
   [ss reason]
-  (when-let [close-streams! (sse/detach-session-streams! ss)]
-    (let [session (:session ss)]
-      (try
-        (run-teardown-step! "disconnect" #(runtime/disconnect! session))
-        (run-teardown-step! "cancel-requests" #(cancel/cancel-all! (:cancel-tracker ss) reason))
-        (run-teardown-step! "fail-client-requests" #(l.rpc/fail-session-requests! session reason))
-        (finally
-          (run-teardown-step! "close-streams" close-streams!)))))
+  (sse/close-session! ss reason)
   nil)
 
-(deftype SessionEntry [ss ^AtomicLong last-access-ns])
+(deftype SessionEntry [ss ^long created-ns ^AtomicLong last-access-ns])
 
 (defn- session-entry [ss]
-  (sse/touch-session! ss)
-  (SessionEntry. ss (:last-access-ns ss)))
-
-(defn- effective-timeout-ns
-  [ss idle-timeout-ns init-timeout-ns]
-  (if (and init-timeout-ns (false? (some-> (:session ss) deref ::mcp/initialized?)))
-    (if idle-timeout-ns
-      (min (long idle-timeout-ns) (long init-timeout-ns))
-      (long init-timeout-ns))
-    idle-timeout-ns))
+  (let [^AtomicLong last-access-ns (:last-access-ns ss)]
+    (sse/touch-session! ss)
+    (SessionEntry. ss (.get last-access-ns) last-access-ns)))
 
 (defn- expired-entry?
   [^SessionEntry entry ^long now-ns idle-timeout-ns init-timeout-ns]
   (let [ss (.-ss entry)]
-    (when-not (sse/active-post-stream? ss)
-      (when-let [timeout-ns (effective-timeout-ns ss idle-timeout-ns init-timeout-ns)]
-        (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
-            (long timeout-ns))))))
+    (or (and init-timeout-ns
+             (>= (unchecked-subtract now-ns (.-created-ns entry)) (long init-timeout-ns))
+             (false? (::mcp/initialized? @(:session ss))))
+        (and idle-timeout-ns
+             (not (sse/active-post-stream? ss))
+             (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
+                 (long idle-timeout-ns))))))
 
 (def ^:private evict-expired-entries!
   (fn evict
@@ -248,7 +242,8 @@
         (do (when (.remove storage session-id entry)
               (teardown-session! (.-ss entry) "Session expired"))
             nil)
-        (doto (.-ss entry) (sse/touch-session!)))))
+        (when-not (sse/closed? (.-ss entry))
+          (doto (.-ss entry) (sse/touch-session!))))))
   (delete-session [_ session-id]
     (log/trace "Deleting session:" session-id)
     (when-let [^SessionEntry entry (.remove storage session-id)]
@@ -272,6 +267,12 @@
             (throw (ex-info "Legacy session store is full"
                             {:type ::session-store-full :limit max-sessions}))
             (teardown-displaced! res ss))))
+      ;; Remove only this session, even if its ID was reused during teardown.
+      (.thenRun ^CompletableFuture (:closed-fut (:mailbox ss))
+                (fn []
+                  (when-let [^SessionEntry entry (.get storage session-id)]
+                    (when (identical? ss (.-ss entry))
+                      (.remove storage session-id entry)))))
       (log/debug "Session registered:" session-id)
       ss))
   (all-sessions [_]
@@ -292,10 +293,12 @@
 (defn memory-sessions-store
   "Creates an in-memory Sessions store backed by ConcurrentHashMap.
 
-   In-flight POST-SSE requests keep a session alive. The idle timeout restarts
-   when the last POST-SSE stream detaches. Passive GET-SSE streams are subject to
-   `:idle-timeout` because Ring does not signal silent client disconnects. Idle
-   expired sessions are evicted lazily on lookup/listing and during automatic
+   In-flight POST-SSE requests suspend idle expiry until the last POST-SSE
+   stream detaches, when the idle timeout restarts. Passive GET-SSE streams
+   do not suspend idle expiry because Ring does not signal silent client
+   disconnects. Neither activity nor open streams extend the handshake deadline.
+
+   Expired sessions are evicted lazily on lookup/listing and during automatic
    sweeps on `add-session`. No background thread is started; call
    `cleanup-sessions!` explicitly to reclaim an idle store.
 
@@ -307,9 +310,9 @@
                             returns HTTP 503.
    - :idle-timeout        - seconds of inactivity before a session expires
                             (default 1800 = 30 minutes; nil disables)
-   - :init-timeout        - additional idle limit in seconds between `initialize`
-                            and `notifications/initialized` (default 30; nil
-                            leaves only `:idle-timeout` in effect)
+   - :init-timeout        - seconds from session registration after `initialize`
+                            to `notifications/initialized` (default 30; nil
+                            disables the handshake deadline)
    - :cleanup-interval-ms - minimum milliseconds between automatic expiry sweeps
                             on `add-session`, including at capacity (default
                             1000; nil disables throttle)."
@@ -343,12 +346,12 @@
 (def default-sse-retention 120)
 
 (defn ^:no-doc create-session-validated
-  "Builds a session using normalized SSE options, with retention in milliseconds."
+  "Builds a session using validated SSE options."
   [server opts]
   (sse/make-streamable-session
    (runtime/new-session server {::mcp/id (new-session-id)
                                 ::mcp/session-creation-time (System/currentTimeMillis)})
-   opts))
+   (assoc opts :on-close finish-session!)))
 
 (defn create-session
   "Builds a fresh StreamableSession referencing `server`, assigning a new
@@ -357,6 +360,9 @@
   decides when (and whether) to register it via `add-session`.
 
   Optional `opts` map:
+  - `:sse-executor` - optional executor for the session writer
+  - `:sse-buffer-size` - maximum queued operations per session (default 1024,
+    nil for unbounded); overflow terminates the session
   - `:sse-retention` - maximum age of queued and replay events in seconds
     (default 120; nil disables age-based eviction)
   - `:capacity` - outbound queue capacity (default 1024, or nil for unbounded);
@@ -367,17 +373,19 @@
     dropped."
   ([server] (create-session server nil))
   ([server opts]
-   (util/check-unknown-keys! opts #{:capacity :replay-cap :sse-retention} "create-session" true)
+   (util/check-unknown-keys! opts #{:capacity :replay-cap :sse-retention :sse-executor :sse-buffer-size}
+                             "create-session" true)
+   (util/check-optional-executor! :sse-executor (:sse-executor opts))
    (let [capacity (bounded/validate-limit-opt opts :capacity 1024)
-         replay-cap (if (contains? opts :replay-cap)
-                      (bounded/validate-limit :replay-cap (:replay-cap opts))
-                      capacity)
+         replay-cap (bounded/validate-limit-opt opts :replay-cap capacity)
          retention (util/seconds-opt opts :sse-retention default-sse-retention)]
      (create-session-validated
       server
       {:capacity capacity
        :replay-cap replay-cap
-       :sse-retention-ms (when retention (.toMillis TimeUnit/SECONDS retention))}))))
+       :sse-executor (:sse-executor opts)
+       :sse-buffer-size (bounded/validate-limit-opt opts :sse-buffer-size sse/default-buffer-size)
+       :sse-retention retention}))))
 
 ;; --- per-method handlers ---------------------------------------------------
 
@@ -408,7 +416,14 @@
 (defn- register-initialized-session [{:keys [sessions ss id serde]} response]
   (try
     (add-session sessions ss)
-    (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @(:session ss)))
+    (let [sid (::mcp/id @(:session ss))]
+      (when-not (instance? MemorySessionStore sessions)
+        (.thenAccept ^CompletableFuture (:closed-fut (:mailbox ss))
+                     (fn [{:keys [cause]}]
+                       (when (and (not= :session-closed cause)
+                                  (identical? ss (get-session sessions sid)))
+                         (delete-session sessions sid)))))
+      (assoc-in response [:headers "Mcp-Session-Id"] sid))
     (catch Throwable t
       (if (and (instance? clojure.lang.ExceptionInfo t)
                (= ::session-store-full (:type (ex-data t))))
@@ -482,7 +497,7 @@
         {:keys [dispatch serde]} (runtime/definition session)
         table (rpc/dispatch-for dispatch false)
         req-base (dissoc req :body)
-        {:keys [item-type method params]} parsed]
+        item-type (:item-type parsed)]
     (if (= :request item-type)
       (let [dispatch (fn [req-meta]
                        (rpc/handle-parsed parsed table session (merge req-base req-meta)))]
@@ -491,9 +506,7 @@
            :headers http-util/sse-headers
            :body body}
           (session-not-found serde)))
-      (let [req-meta (if (and (= :notification item-type) (= "notifications/cancelled" method))
-                       (assoc req-base ::mcp/cancel-request (cancel/cancel-callback tracker (:requestId params)))
-                       req-base)]
+      (let [req-meta (cancel/notification-meta tracker parsed req-base)]
         (if (sse/closed? ss)
           (session-not-found serde)
           (papply (rpc/handle-parsed parsed table session req-meta) post-response item-type serde))))))

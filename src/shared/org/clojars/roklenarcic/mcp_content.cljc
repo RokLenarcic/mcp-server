@@ -35,9 +35,10 @@
      (when-not (map? a)
        (throw (ex-info (str label " :annotations must be a map or nil")
                        {:annotations a})))
-     (if-let [audience (to-role-list (:audience a))]
-       (assoc a :audience audience)
-       (dissoc a :audience)))))
+     (let [a (validate/omit-nil-fields a [:priority :lastModified])]
+       (if-let [audience (to-role-list (:audience a))]
+         (assoc a :audience audience)
+         (dissoc a :audience))))))
 
 (defn ^:no-doc normalize-resource-annotations [label spec]
   (if-some [annotations (annotations->wire label (:annotations spec))]
@@ -86,13 +87,13 @@
            (or (string? blob) (binary-body? blob))))))
 
 (defn- wire-resource [res]
-  (when-not (resource-contents-map? res)
-    (throw (ex-info "Expected a resource contents map with string :text or string or binary :blob"
-                    {:type (type res)})))
-  (wire-binary res :blob))
+  (wire-binary (validate/omit-nil-fields res [:mimeType :_meta]) :blob))
 
 (defn- embedded-resource [res]
   (validate/identifier! "Embedded resource" res :uri)
+  (when-not (resource-contents-map? res)
+    (throw (ex-info "Expected a resource contents map with string :text or string or binary :blob"
+                    {:type (type res)})))
   (wire-resource res))
 
 (defn- wire-media [block]
@@ -111,10 +112,7 @@
              block)
     ("image" "audio") (wire-media block)
     "resource" (update block :resource embedded-resource)
-    "resource_link" (do
-                      (validate/identifier! "Resource link" block :uri)
-                      (validate/identifier! "Resource link" block :name)
-                      block)))
+    "resource_link" (validate/resource-desc! block)))
 
 (defn message-map?
   "True if x is a plain MCP Message wire map (has :role and :content)."
@@ -122,7 +120,7 @@
   (and (map? x) (contains? x :role) (contains? x :content)))
 
 (defn ^:no-doc normalize-block [m]
-  (let [block (wire-block m)]
+  (let [block (wire-block (validate/omit-nil-fields m [:_meta]))]
     (if (contains? block :annotations)
       (normalize-resource-annotations "Content" block)
       block)))
@@ -145,90 +143,67 @@
   (annotations->wire (?assoc {} :audience audience :priority priority :lastModified last-modified)))
 
 (defn text-content
-  "Create a text content block map from a string for Tools and Prompts.
-
-   Use (text-content text) or (text-content text opts), where opts may contain
-   :annotations and :_meta."
+  "Creates a text block from a string. Options: :annotations and :_meta."
   ([text] (text-content text nil))
   ([text opts]
    (content-block "text-content" {:type "text" :text text} opts)))
 
 (defn image-content
-  "Create an image content block map for Tools and Prompts.
-
-   Use (image-content data mime-type) or (image-content data mime-type opts),
-   where data is a base64 string, byte array or InputStream (JVM), or Uint8Array
-   (CLJS, encoded immediately). Options may contain :annotations and :_meta."
+  "Creates an image block from base64, a byte array or InputStream (JVM), or
+   a Uint8Array (CLJS, encoded immediately). Options: :annotations and :_meta."
   ([data mime-type] (image-content data mime-type nil))
   ([data mime-type opts]
    (content-block "image-content" {:type "image" :data data :mimeType mime-type} opts)))
 
 (defn audio-content
-  "Create an audio content block map for Tools and Prompts.
-
-   Use (audio-content data mime-type) or (audio-content data mime-type opts),
-   where data is a base64 string, byte array or InputStream (JVM), or Uint8Array
-   (CLJS, encoded immediately). Options may contain :annotations and :_meta."
+  "Creates an audio block from base64, a byte array or InputStream (JVM), or
+   a Uint8Array (CLJS, encoded immediately). Options: :annotations and :_meta."
   ([data mime-type] (audio-content data mime-type nil))
   ([data mime-type opts]
    (content-block "audio-content" {:type "audio" :data data :mimeType mime-type} opts)))
 
+(defn ^:no-doc coerce-resource-item
+  ([body] (coerce-resource-item body nil))
+  ([body mime-type]
+   (cond
+     (resource-contents-map? body) (wire-resource (?assoc body :mimeType mime-type))
+     (string? body) {:text body :mimeType (or mime-type "text/plain")}
+     (binary-body? body) (wire-binary {:blob body :mimeType (or mime-type "application/octet-stream")} :blob)
+     :else (throw (ex-info "Resource body must be a string, binary data, or resource contents map"
+                           {:type (type body)})))))
+
 (defn resource
-  "Create a resource contents map for a resources/read response or embedded content.
+  "Creates resource contents from a string (default text/plain), binary data
+   (default application/octet-stream) or a contents map. Binary data is a
+   byte array or InputStream on the JVM, or a Uint8Array encoded immediately
+   on CLJS.
 
-   Parameters:
-   - body: a string, binary data (byte[] or InputStream on JVM, Uint8Array
-     encoded immediately on CLJS), or existing resource contents map
-   - mime-type: MIME type of the resource (inherits body's MIME type if nil;
-     defaults to \"text/plain\" for strings and \"application/octet-stream\" for binary)
-   - uri: URI of the resource (inherits body's URI if nil). If neither supplies
-     one, resources/read uses the request URI. Embedded resources require a
-     non-empty URI.
-
-   Optional keyword arguments:
-   - :_meta - metadata map on this content item (nil inherits body's metadata).
-     Keys under :_meta are preserved verbatim on the wire."
+   Nil mime-type, uri and :_meta inherit the map's values. Metadata keys are
+   preserved verbatim. Missing URIs default to the request URI on resources/read;
+   embedded resources require a non-empty URI."
   ([body mime-type uri]
-   (resource body mime-type uri :_meta nil))
+   (?assoc (coerce-resource-item body mime-type) :uri uri))
   ([body mime-type uri & {:keys [_meta] :as opts}]
    (validate/check-unknown-keys! opts #{:_meta} "resource")
-   (let [base (cond
-                (resource-contents-map? body) (?assoc body :mimeType mime-type)
-                (string? body) {:text body :mimeType (or mime-type "text/plain")}
-                (binary-body? body) {:blob body :mimeType (or mime-type "application/octet-stream")}
-                :else (throw (ex-info "Resource body must be a string, binary data, or resource contents map"
-                                      {:type (type body)})))]
-     (?assoc (wire-resource base) :uri uri :_meta _meta))))
+   (?assoc (coerce-resource-item body mime-type) :uri uri :_meta _meta)))
 
 (defn resource-desc
-  "Create a resource descriptor map for resources/list or resource-link.
-
-   Parameters:
-   - uri: URI of the resource
-   - name: programmatic name of the resource
-
-   Optional keyword arguments:
-   - :description - description of the resource
-   - :mime-type - MIME type of the resource
-   - :annotations - MCP annotations map (e.g., :audience, :priority, :lastModified)
-   - :size - size of the raw resource content in bytes
-   - :title - human-readable display name
-   - :_meta - map of arbitrary metadata preserved verbatim on the wire
-   - :icons - vector of icon maps for display in user interfaces"
+  "Describes a resource for resources/list or `resource-link`. URI and name
+   must be non-blank strings. Use :title for display. :size is a non-negative byte count,
+   :icons is a vector of icon maps, :annotations is an MCP annotations map
+   and :_meta is preserved verbatim."
   [uri name & {:keys [description mime-type annotations title _meta icons size] :as opts}]
   (validate/check-unknown-keys! opts #{:description :mime-type :annotations :title :_meta :icons :size} "resource-desc")
-  (normalize-resource-annotations
-   "Resource"
-   (?assoc {:uri uri :name name}
-           :description description :mimeType mime-type :annotations annotations
-           :title title :_meta _meta :icons icons :size size)))
+  (validate/resource-desc!
+   (normalize-resource-annotations
+    "Resource"
+    (?assoc {:uri uri :name name}
+            :description description :mimeType mime-type :annotations annotations
+            :title title :_meta _meta :icons icons :size size))))
 
 (defn embedded-content
-  "Create an embedded resource content block map for Tools and Prompts.
-
-   Use (embedded-content resource) or (embedded-content resource opts), where
-   resource is a resource contents map with a non-empty :uri and opts may
-   contain :annotations and :_meta for the outer block."
+  "Embeds a resource contents map with a non-empty :uri. Options :annotations
+   and :_meta apply to the outer block."
   ([res] (embedded-content res nil))
   ([res opts]
    (content-block "embedded-content" {:type "resource" :resource res} opts)))
@@ -258,11 +233,8 @@
                           {:type (type content)}))))
 
 (defn message
-  "Create a message map with wire string :role and :content block.
-
-   Parameters:
-   - role: message role (:user, :assistant, string, or nil defaulting to \"user\")
-   - content: content block map, resource contents map, or string"
+  "Creates a message from a content block, resource contents or string.
+   The role is a keyword or string, defaulting to \"user\"."
   [role content]
   {:role (normalize-role role)
    :content (coerce-message-content content)})
@@ -288,17 +260,10 @@
      :else [(coerce-item content)])))
 
 (defn tool-result
-  "Create a plain wire CallToolResult map.
-
-   Parameters:
-    - content: a content block map, string/scalar, or collection of non-nil
-      items. Nil alone produces an empty :content vector. Binary payloads stay
-      unencoded until outbound normalization on the JVM.
-
-   Optional keyword arguments:
-   - :structured - map conforming to the tool's :outputSchema (:structuredContent)
-   - :error? - boolean setting :isError (default false)
-   - :_meta - metadata map preserved verbatim on the wire"
+  "Creates a CallToolResult from a block, scalar or collection of non-nil items.
+   Nil alone gives empty content. JVM binary payloads are encoded on output.
+   :structured supplies :structuredContent matching the tool's :outputSchema,
+   :error? sets :isError (default false), and :_meta is preserved verbatim."
   [content & {:keys [structured error? _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:structured :error? :_meta} "tool-result")
   (?assoc {:content (coerce-content-vec content)
@@ -328,14 +293,8 @@
                     {:type (type x)}))))
 
 (defn prompt-result
-  "Create a plain wire GetPromptResult map.
-
-   Parameters:
-   - messages: one message/content/resource/string or a collection of them
-
-   Optional keyword arguments:
-   - :description - optional description of the prompt result
-   - :_meta - metadata map preserved verbatim on the wire"
+  "Creates a GetPromptResult from one or more messages, content blocks,
+   resources or strings. Options: :description and :_meta."
   [messages & {:keys [description _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:description :_meta} "prompt-result")
   (let [items (if (and (coll? messages) (not (map-like? messages)))
@@ -344,13 +303,6 @@
     (?assoc {:messages (mapv coerce-prompt-message items)}
             :description description
             :_meta _meta)))
-
-(defn- coerce-resource-item [x]
-  (cond
-    (resource-contents-map? x) (wire-resource x)
-    (or (string? x) (binary-body? x)) (resource x nil nil)
-    :else (throw (ex-info "Resource content item must be a resource contents map, string, or binary data"
-                          {:type (type x)}))))
 
 (defn ^:no-doc extract-resource-items [contents]
   (cond
@@ -365,38 +317,57 @@
                     {:type (type contents)}))))
 
 (defn resource-result
-  "Create a plain wire ReadResourceResult map.
-
-   Parameters:
-   - contents: one resource contents map/string/binary payload or a collection of them
-
-   Optional keyword arguments:
-   - :_meta - metadata map preserved verbatim on the wire"
+  "Creates a ReadResourceResult from one or more resource contents maps,
+   strings or binary payloads. Optional :_meta is preserved verbatim."
   [contents & {:keys [_meta] :as opts}]
   (validate/check-unknown-keys! opts #{:_meta} "resource-result")
   (?assoc {:contents (mapv coerce-resource-item (extract-resource-items contents))}
           :_meta _meta))
 
+(defn- completion-page [values]
+  (when-not (sequential? values)
+    (throw (ex-info "Completion :values must be a sequence of strings" {})))
+  ;; One extra suggestion detects truncation without counting a lazy source.
+  (let [page (if (vector? values) values (vec (take 101 values)))
+        truncated? (> (count page) 100)
+        items (if truncated? (subvec page 0 100) page)]
+    (when-not (every? string? items)
+      (throw (ex-info "Completion :values must contain only strings" {})))
+    [items truncated?]))
+
+(defn- check-completion-fields! [{:keys [total hasMore] :as completion} result-meta]
+  (when (and (contains? completion :total) (not (nat-int? total)))
+    (throw (ex-info "Completion :total must be a non-negative integer" {})))
+  (when (and (contains? completion :hasMore) (not (boolean? hasMore)))
+    (throw (ex-info "Completion :hasMore must be a boolean" {})))
+  (when-not (or (nil? result-meta) (map? result-meta))
+    (throw (ex-info "Completion result :_meta must be a map" {}))))
+
+(defn ^:no-doc normalize-completion-result [{:keys [completion _meta] :as result}]
+  (when-not (map? completion)
+    (throw (ex-info "Completion result :completion must be a map" {})))
+  (check-completion-fields! completion _meta)
+  (let [[items truncated?] (completion-page (:values completion))]
+    (cond-> (assoc-in result [:completion :values] items)
+      truncated? (assoc-in [:completion :hasMore] true)
+      (nil? (:_meta completion)) (update :completion dissoc :_meta)
+      (nil? _meta) (dissoc :_meta))))
+
 (defn completion-result
-  "Create a plain wire CompleteResult map. Protocol limits :values to 100 items.
-
-   Parameters:
-   - values: collection of completion strings
-
-   Optional keyword arguments:
-   - :total - integer total number of items (defaults to (count values); pass
-     :total nil to omit)
-   - :has-more? - boolean indicating whether more items exist beyond the returned
-     values (defaults to (< (count returned) total) when :total is non-nil)
-   - :_meta - metadata map on the top-level CompleteResult envelope"
+  "Creates a CompleteResult with up to 100 completion strings. Infers :total
+   for counted collections and sequences that fit on one page; pass nil to
+   omit it. Truncation always sets :hasMore. Otherwise :has-more? defaults to
+   whether a known total exceeds the returned count. :_meta goes on the result."
   [values & {:keys [total has-more? _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:total :has-more? :_meta} "completion-result")
-  (let [took (vec (take 100 values))
-        total (if (contains? opts :total) total (count values))
-        has-more? (if (contains? opts :has-more?)
-                    has-more?
-                    (when (some? total) (< (count took) total)))
-        completion (?assoc {:values took}
-                           :total total
-                           :hasMore has-more?)]
-    (?assoc {:completion completion} :_meta _meta)))
+  (check-completion-fields! (?assoc {} :total total :hasMore has-more?) _meta)
+  (let [[items truncated?] (completion-page values)
+        total (cond
+                (contains? opts :total) total
+                (counted? values) (count values)
+                (not truncated?) (count items))
+        more? (cond
+                truncated? true
+                (contains? opts :has-more?) has-more?
+                (some? total) (< (count items) total))]
+    (?assoc {:completion (?assoc {:values items} :total total :hasMore more?)} :_meta _meta)))

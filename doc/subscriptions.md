@@ -32,22 +32,19 @@ automatically notifies matching modern listeners and initialized legacy
 sessions. Installing, replacing, or removing a resource provider also triggers
 `notifications/resources/list_changed`, regardless of provider support for
 list-change notifications.
-Re-registering the same instance sends no notification.
+Re-registering the same instance sends no notification. For changes within
+a provider, see [Wiring a dynamic provider](resource-lookup.md#wiring-a-dynamic-provider)
+for an example that starts and stops an application-owned watch.
 
 For changes originating outside the server (background jobs, database triggers,
-external event buses), pass the server to notify both modern and legacy clients.
-Pass a legacy exchange to target just that client:
+external event buses), pass the server to notify both modern and legacy clients:
 
 ```clojure
-;; Notify subscribers of a resource content update
+;; Notify all modern and legacy clients subscribed to this URI
 (server/notify-resource-changed server "file:///a-resource.txt")
 
 ;; Notify subscribers of a list change (:tools, :prompts, or :resources)
 (server/notify-list-changed server :resources)
-
-;; Notify a single legacy client that subscribed to this URI
-(when-let [exchange (legacy/session-exchange server saved-id)]
-  (server/notify-resource-changed exchange "file:///a-resource.txt"))
 ```
 
 In multi-server deployments where local mutations are broadcast through an
@@ -73,9 +70,13 @@ publications may still be delivered, including updates waiting for asynchronous
 fan-out or a mailbox write. Neither operation can recall a notification already
 being sent.
 
-Both functions take a predicate that receives a listener map with `:request`,
-`:subscription-id`, and `:accepted`. For example, if Ring middleware attaches
-a verified `::principal` to the request:
+Both functions take a predicate that receives the same listener view as
+`server/subscription-listeners` and `:can-receive-event?`: a map with `:request`,
+`:subscription-id`, and `:accepted`. In this view, `"resourceSubscriptions"`
+in `:accepted` is a set of currently subscribed URIs when present. To check
+membership, use `(contains? (get-in listener [:accepted "resourceSubscriptions"]) uri)`.
+
+For example, if Ring middleware attaches a verified `::principal` to the request:
 
 ```clojure
 (let [matches-user? (fn [{:keys [request]}]
@@ -120,7 +121,8 @@ before the subscription is acknowledged.
 - `request` is the incoming `core/Request` (read verified caller identity from
   `core/transport-meta`).
 - `accepted` is the filtered map of accepted notification kinds and resource
-  URIs.
+  URIs. Here and in the acknowledgement, `"resourceSubscriptions"` is an
+  ordered vector when present.
 - Return the (optionally further filtered) `accepted` map to acknowledge, or
   return a `JSONRPCError` to reject the subscription. The hook cannot add
   notification kinds or restore URIs removed by the provider. Invalid returns
@@ -191,10 +193,16 @@ Configure in `server/create-server` (or `server/configure!`):
 
 ## Legacy Resource Subscriptions
 
-Legacy (`2025-*`) clients use per-session `resources/subscribe` and
-`resources/unsubscribe` requests rather than `subscriptions/listen`. Built-in
-static resources handle these automatically; custom providers can opt in by
-implementing `legacy/LegacyResourceSubscriptions` (see
-[Static Resources & Custom Resource Providers](resource-lookup.md) and
-[Legacy 2025 Support](legacy.md)). The modern listener limits above do not
-apply to legacy per-session subscriptions.
+Legacy (`2025-*`) clients use `resources/subscribe` and `resources/unsubscribe`.
+The built-in registry accepts subscriptions to registered URIs. [Custom
+providers](resource-lookup.md#custom-dynamic-resource-providers) can implement
+`legacy/LegacyResourceSubscriptions` to check existence and authorization.
+Both hooks can return a value directly or through a `CompletableFuture`.
+A `JSONRPCError` or exception leaves the subscription unchanged. Any other
+result, including `nil`, accepts the change.
+
+The server tracks subscribed URIs per session. Replacing the provider does
+not reset membership or recheck authorization on delivery. Clients can still
+unsubscribe after a resource or provider is removed. Ending the session
+discards its subscriptions without calling `unsubscribe` for each URI.
+The modern listener limits above do not apply to legacy sessions.

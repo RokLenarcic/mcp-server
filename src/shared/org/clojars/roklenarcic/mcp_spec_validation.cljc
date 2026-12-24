@@ -1,6 +1,7 @@
 (ns ^:no-doc org.clojars.roklenarcic.mcp-spec-validation
   "Checks shared by MCP builders and registration entry points."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [org.clojars.roklenarcic.mcp-schema :as schema]))
 
 (defn unknown-option-keys
   "Returns all unknown option keys in map iteration order, or nil."
@@ -28,6 +29,12 @@
                       {:field k :value value})))
     value))
 
+(defn params-validator! [v]
+  (when (and (some? v) (not (satisfies? schema/SchemaValidator v)))
+    (throw (ex-info ":params-validator must satisfy mcp-schema/SchemaValidator or be nil"
+                    {:params-validator v})))
+  v)
+
 (defn- handler! [label spec]
   (when-not (ifn? (:handler spec))
     (throw (ex-info (str label " must have a callable :handler")
@@ -42,7 +49,7 @@
                     {:field :inputSchema :value (:inputSchema spec)})))
   (handler! "Tool" spec))
 
-(defn- prompt-argument! [argument]
+(defn prompt-argument! [argument]
   (spec-map! "Prompt argument" argument)
   (identifier! "Prompt argument" argument :name)
   (doseq [[k valid?] [[:description string?] [:title string?] [:required boolean?]]
@@ -50,7 +57,8 @@
     (let [value (get argument k)]
       (when-not (valid? value)
         (throw (ex-info (str "Invalid prompt argument " k)
-                        {:field k :value value :name (:name argument)}))))))
+                        {:field k :value value :name (:name argument)})))))
+  argument)
 
 (defn prompt! [spec]
   (spec-map! "Prompt" spec)
@@ -66,11 +74,47 @@
         (assoc spec :arguments arguments)))
     (dissoc spec :arguments)))
 
-(defn resource! [spec]
+(defn string-fields! [spec fields]
+  (doseq [k fields
+          :let [v (get spec k)]
+          :when (and (some? v) (not (string? v)))]
+    (throw (ex-info (str k " must be a string") {k v}))))
+
+(defn icon! [{:keys [sizes theme] :as icon}]
+  (identifier! "Icon" icon :src)
+  (string-fields! icon [:mimeType])
+  (when (and (some? sizes) (not (and (vector? sizes) (every? string? sizes))))
+    (throw (ex-info ":sizes must be a vector of strings" {:sizes sizes})))
+  (when (and (some? theme) (not (#{"light" "dark"} theme)))
+    (throw (ex-info ":theme must be \"light\" or \"dark\"" {:theme theme})))
+  icon)
+
+(defn icons! [icons]
+  (when (some? icons)
+    (when-not (and (vector? icons) (every? map? icons))
+      (throw (ex-info ":icons must be a vector of icon maps" {:icons icons})))
+    (run! icon! icons)))
+
+(defn omit-nil-fields [m fields]
+  (reduce (fn [m k] (if (nil? (get m k ::absent)) (dissoc m k) m)) m fields))
+
+(defn resource-desc! [spec]
   (spec-map! "Resource" spec)
   (identifier! "Resource" spec :uri)
   (identifier! "Resource" spec :name)
-  (handler! "Resource" spec))
+  (string-fields! spec [:title :description :mimeType])
+  (icons! (:icons spec))
+  (doseq [k [:annotations :_meta]
+          :let [v (get spec k)]
+          :when (and (some? v) (not (map? v)))]
+    (throw (ex-info (str "Resource " k " must be a map or nil") {k v})))
+  (when-some [size (:size spec)]
+    (when-not (nat-int? size)
+      (throw (ex-info "Resource :size must be a non-negative integer" {:size size}))))
+  (omit-nil-fields spec [:title :description :mimeType :icons :annotations :_meta :size]))
+
+(defn resource! [spec]
+  (handler! "Resource" (resource-desc! spec)))
 
 (defn resource-template! [spec]
   (spec-map! "Resource template" spec)

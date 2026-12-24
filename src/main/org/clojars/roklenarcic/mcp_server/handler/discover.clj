@@ -3,6 +3,7 @@
   (:require [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
+            [org.clojars.roklenarcic.mcp-server.server.resource-registry :as registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (defn subscriptions-enabled?
@@ -12,20 +13,13 @@
   (not= false (:subscriptions? context)))
 
 (defn- resources-capabilities [handlers modern? sub?]
-  (let [provider (:resources-provider handlers)
-        static-res? (boolean (not-empty (:resources handlers)))
-        templates? (boolean (not-empty (:resource-templates handlers)))]
-    (when (or provider static-res? templates?)
-      (if sub?
-        {:subscribe (boolean (if provider
-                               (if modern?
-                                 (resources/subscriptions-supported? provider)
-                                 (legacy/legacy-subscriptions-supported? provider))
-                               static-res?))
-         :listChanged (boolean (if provider
-                                 (resources/list-changed-supported? provider)
-                                 true))}
-        {}))))
+  (when-let [provider (registry/provider {:handlers handlers})]
+    (if sub?
+      {:subscribe (if modern?
+                    (resources/subscriptions-supported? provider)
+                    (legacy/legacy-subscriptions-supported? provider))
+       :listChanged (resources/list-changed-supported? provider)}
+      {})))
 
 (defn ->capabilities
   "Builds the server capabilities map from server-info and handlers.

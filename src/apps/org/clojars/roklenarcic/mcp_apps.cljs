@@ -1,8 +1,9 @@
 (ns org.clojars.roklenarcic.mcp-apps
   "ClojureScript helpers for the MCP Apps browser SDK."
   (:require ["@modelcontextprotocol/ext-apps" :refer [App]]
-            [org.clojars.roklenarcic.mcp-apps.opening :as opening]
+            [org.clojars.roklenarcic.mcp-apps.lifecycle :as lifecycle]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
+            [org.clojars.roklenarcic.mcp-apps.resize :as resize]
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
 
@@ -19,9 +20,6 @@
 (defn- ->clj [data]
   (js->clj data :keywordize-keys true))
 
-(defn- abort-error []
-  (js/DOMException. "MCP Apps connection stopped" "AbortError"))
-
 (defn- validate-handler! [[event handler]]
   (cond
     (not (contains? events event))
@@ -31,25 +29,40 @@
     (throw (ex-info "MCP Apps event handler must be callable or nil"
                     {:event event :handler handler}))))
 
-(defn- validate-handlers! [handlers]
-  (when (some? handlers)
-    (when-not (map? handlers)
-      (throw (ex-info "MCP Apps :handlers must be a map or nil" {:handlers handlers})))
-    (run! validate-handler! handlers)))
+(defn- optional-map! [k value]
+  (when (and (some? value) (not (map? value)))
+    (throw (ex-info (str "MCP Apps " k " must be a map or nil") {k value}))))
 
-(defn- build-listeners [{:keys [opening ready? early-context ^js signal]} raw-handlers]
+(defn- validate-connection! [info opts]
+  (when-not (map? info)
+    (throw (ex-info "MCP Apps info must be a map" {:info info})))
+  (validate/identifier! "MCP Apps info" info :name)
+  (validate/identifier! "MCP Apps info" info :version)
+  (validate/check-unknown-keys! opts #{:handlers :sdk-options :transport :on-state-change
+                                       :on-teardown :capabilities :tools :params-validator}
+                                "apps/connect!")
+  (doseq [k [:handlers :capabilities :sdk-options]]
+    (optional-map! k (get opts k)))
+  (run! validate-handler! (:handlers opts))
+  (doseq [k [:on-state-change :on-teardown]
+          :let [callback (get opts k)]]
+    (when (and (some? callback) (not (ifn? callback)))
+      (throw (ex-info (str "MCP Apps " k " must be callable or nil") {k callback}))))
+  (when-some [tools (:tools opts)]
+    (when-not (sequential? tools)
+      (throw (ex-info "MCP Apps :tools must be a sequential collection or nil" {:tools tools}))))
+  (validate/params-validator! (:params-validator opts)))
+
+(defn- build-listeners [lifecycle ^js signal raw-handlers]
   (mapv (fn [[event event-name]]
           (let [raw (get raw-handlers event)]
             [event-name
              (fn [js-params]
                (when-not (.-aborted signal)
                  (let [params (->clj js-params)]
-                   (if (= :host-context-changed event)
-                     (if @ready?
-                       (opening/update-context! opening params)
-                       (vswap! early-context merge params))
-                     (opening/receive! opening @ready? event params))
-                   (when raw (raw params)))))]))
+                   (lifecycle/receive! lifecycle event params)
+                   ;; on-state-change can disconnect synchronously.
+                   (when (and raw (not (.-aborted signal))) (raw params)))))]))
         events))
 
 (defn- standard-schema [json-schema validator convert?]
@@ -65,211 +78,146 @@
                               #js {:issues (into-array (map (fn [message] #js {:message message}) errors))}
                               #js {:value v})))}}))
 
-(defn- register-app-tool! [^js app validator spec]
+(defn- invoke-app-tool [app lifecycle handler args request]
+  ;; The SDK queues dispatch. Keep the final cancellation check and invocation synchronous.
+  (let [^js signal (some-> request (aget "mcpReq") (aget "signal"))]
+    (when (or (not (:connected? (lifecycle/snapshot lifecycle))) (some-> signal .-aborted))
+      (throw (lifecycle/abort-error)))
+    (handler {:app app :signal signal :sdk-context request} args)))
+
+(defn- register-app-tool! [^js app lifecycle validator spec]
   ;; Plain app specs may omit the schema. Supply one so the SDK passes even {}.
   (let [{:keys [name inputSchema outputSchema handler]}
-        (validate/tool! (merge {:inputSchema {:type "object" :properties {}}} spec))
-        config (->js (select-keys spec [:title :description :annotations :_meta]))]
+        (validate/tool! (cond-> spec
+                          (and (map? spec) (not (contains? spec :inputSchema)))
+                          (assoc :inputSchema {:type "object" :properties {}})))
+        fields [:title :description :annotations :_meta]
+        config (->js (validate/omit-nil-fields (select-keys spec fields) fields))]
     (aset config "inputSchema" (standard-schema inputSchema validator true))
     (when outputSchema
       (aset config "outputSchema" (standard-schema outputSchema nil false)))
     (.registerTool app name config
-                   (fn [args request]
-                     (let [context {:app app
-                                    :signal (some-> request (aget "mcpReq") (aget "signal"))
-                                    :sdk-context request}]
-                       (.then (js/Promise.resolve (handler context args)) ->js))))))
+                   (^:async fn [args request]
+                     (await (:promise (:connection lifecycle)))
+                     (->js (await (invoke-app-tool app lifecycle handler args request)))))))
 
-(defn- make-app [info {:keys [capabilities sdk-options tools params-validator on-teardown]}]
+(defn- make-app [info {:keys [capabilities sdk-options tools params-validator on-teardown]} lifecycle]
   ;; Set up resizing ourselves so disconnect! can stop the observer.
   (let [^js app (App. (->js info) (->js (or capabilities {})) (->js (assoc sdk-options :autoResize false)))]
-    (run! #(register-app-tool! app params-validator %) tools)
+    (run! #(register-app-tool! app lifecycle params-validator %) tools)
     (when on-teardown
       (set! (.-onteardown app)
-            (fn [params _extra]
-              (.then (js/Promise.resolve (on-teardown (->clj params)))
-                     #(->js (or % {}))))))
+            (^:async fn [params _extra]
+              (let [result (await (on-teardown (->clj params)))]
+                (->js (or result {}))))))
     app))
 
-(deftype AppHandle [conn]
+(deftype AppHandle [sdk-app lifecycle signal close!]
   IDeref
-  (-deref [_] (opening/snapshot (:opening conn)))
+  (-deref [_] (lifecycle/snapshot lifecycle))
   ILookup
   (-lookup [this k] (-lookup this k nil))
   (-lookup [_ k not-found]
     (case k
-      :app (:sdk-app conn)
-      :connection-promise (:promise conn)
+      :app sdk-app
+      :connection-promise (:promise (:connection lifecycle))
       not-found)))
 
-(defn- measure-size [^js element]
-  (let [^js style (.-style element)
-        height (.-height style)]
-    (try
-      (set! (.-height style) "max-content")
-      [(js/Math.ceil (.-innerWidth js/window))
-       (js/Math.ceil (.-height (.getBoundingClientRect element)))]
-      (finally (set! (.-height style) height)))))
-
-(defn- make-resize-runner [^js app ^js element ^js signal frame]
-  (let [previous-size (volatile! [0 0])]
-    (fn []
-      (vreset! frame nil)
-      (when-not (.-aborted signal)
-        (let [[width height :as size] (measure-size element)]
-          (when (not= size @previous-size)
-            (vreset! previous-size size)
-            (.catch (.sendSizeChanged app #js {:width width :height height})
-                    (fn [error]
-                      (when-not (.-aborted signal)
-                        (js/console.error "MCP Apps size notification failed" error))))))))))
-
-(defn- attach-resize-observer! [^js observer ^js doc ^js signal schedule!]
-  (let [element (.-documentElement doc)
-        body (.-body doc)
-        on-ready (when (and (nil? body) (fn? (.-addEventListener doc)))
-                   (fn []
-                     (when-not (.-aborted signal)
-                       (when-let [ready-body (.-body doc)]
-                         (.observe observer ready-body)
-                         (schedule!)))))]
-    (.observe observer element)
-    (when body (.observe observer body))
-    (when on-ready
-      (.addEventListener doc "DOMContentLoaded" on-ready #js {:once true}))
-    on-ready))
-
-(defn- auto-resize-available? [sdk-options]
-  (and (not (false? (:autoResize sdk-options)))
-       (exists? js/ResizeObserver)
-       (exists? js/window)
-       (exists? js/document)
-       (some? (.-documentElement js/document))))
-
-(defn- setup-auto-resize! [^js app ^js signal]
-  (let [^js doc js/document
-        frame (volatile! nil)
-        observer (volatile! nil)
-        on-ready (volatile! nil)
-        resize! (make-resize-runner app (.-documentElement doc) signal frame)
-        schedule! (fn []
-                    (when (and (nil? @frame) (not (.-aborted signal)))
-                      (vreset! frame (js/requestAnimationFrame resize!))))
-        stop! (fn []
-                (when-let [^js obs @observer]
-                  (vreset! observer nil)
-                  (.disconnect obs))
-                (when-let [listener @on-ready]
-                  (vreset! on-ready nil)
-                  (.removeEventListener doc "DOMContentLoaded" listener))
-                (when-some [id @frame]
-                  (js/cancelAnimationFrame id)
-                  (vreset! frame nil)))]
-    (try
-      (let [^js obs (js/ResizeObserver. schedule!)]
-        (vreset! observer obs)
-        (vreset! on-ready (attach-resize-observer! obs doc signal schedule!))
-        (schedule!)
-        stop!)
-      (catch :default error
-        (stop!)
-        (js/console.error "MCP Apps auto-resize setup failed" error)
-        nil))))
-
-(defn- make-cleanup [{:keys [^js sdk-app ^js controller started? stop-resize]} listeners]
-  (delay
-    (.abort controller)
-    (when @started?
-      (run! (fn [[event handler]] (.removeEventListener sdk-app event handler)) listeners))
-    (.then (js/Promise.resolve)
-           (fn []
-             (when @started?
-               (when-let [stop @stop-resize] (stop))
-               (.close sdk-app))))))
-
-(defn- create-connection [sdk-app on-state-change]
-  (let [controller (js/AbortController.)]
-    (merge (promise/deferred)
-           {:sdk-app sdk-app
-            :opening (opening/create on-state-change)
-            :controller controller
-            :signal (.-signal controller)
-            :started? (volatile! false)
-            :stop-resize (volatile! nil)
-            :ready? (volatile! false)
-            :early-context (volatile! nil)
-            :close-promise (volatile! nil)})))
-
-(defn- stop-connection! [{:keys [opening close-promise reject cleanup]}]
-  (or @close-promise
-      (let [clean @cleanup]
-        (vreset! close-promise clean)
-        (opening/stop! opening (abort-error))
-        (reject (abort-error))
-        clean)))
-
-(defn- fail-connection! [{:keys [^js signal opening close-promise reject cleanup]} error]
-  (let [aborted? (.-aborted signal)
-        clean @cleanup]
-    (when-not @close-promise
-      (vreset! close-promise clean))
-    (when-not aborted?
-      (reject error)
-      (opening/fail! opening error))
-    (.catch ^js clean (fn [_] nil))))
+(defn- validate-handle! [app]
+  (when-not (instance? AppHandle app)
+    (throw (ex-info "Expected an AppHandle returned by apps/connect!" {:app app}))))
 
 (defn- in-iframe? []
   (and (exists? js/window)
        (some? (.-parent js/window))
        (not (identical? js/window (.-parent js/window)))))
 
-(defn- start-transport! [{:keys [^js sdk-app ^js signal started?]} listeners transport]
-  (when-not (.-aborted signal)
-    (when-not (or transport (in-iframe?))
-      (throw (js/Error. "The default MCP Apps transport requires an iframe. Supply :transport outside an iframe.")))
-    (vreset! started? true)
-    (run! (fn [[event handler]] (.addEventListener sdk-app event handler)) listeners)
-    (.connect sdk-app (or transport js/undefined) #js {:signal signal})))
+(defn- transport-member [transport k]
+  ;; Class-based transports may use private fields, so preserve the receiver.
+  (let [v (aget transport k)]
+    (if (fn? v) (.bind v transport) v)))
 
-(defn- complete-connection! [{:keys [^js sdk-app ^js signal opening ready? early-context stop-resize resolve]} handle sdk-options]
-  (when-not (.-aborted signal)
-    (when (auto-resize-available? sdk-options)
-      (vreset! stop-resize (setup-auto-resize! sdk-app signal)))
-    (vreset! ready? true)
-    (opening/connected! opening
-                        (merge {} (->clj (.getHostContext sdk-app)) @early-context)
-                        (or (->clj (.getHostCapabilities sdk-app)) {}))
-    (when-not (.-aborted signal)
-      (resolve handle))))
+(defn- ^:async connect-transport! [^js app ^js transport ^js signal]
+  ;; The SDK only passes the signal to the initialize request, not start or
+  ;; the final initialized notification. Make those waits interruptible too.
+  (let [{:keys [promise reject]} (promise/deferred)
+        abort! #(reject (lifecycle/abort-error))
+        interruptible (fn [p] (js/Promise.race #js [p promise]))
+        access #js {:get (fn [target k]
+                           (case k
+                             "start" #(interruptible (.start transport))
+                             "send" (fn [message opts] (interruptible (.send transport message opts)))
+                             ;; ext-apps 2.0.4 calls close without awaiting it on failure.
+                             ;; Leave the actual close to cleanup once connect settles.
+                             "close" #(js/Promise.resolve)
+                             (transport-member target k)))
+                    :set (fn [target k v] (js/Reflect.set target k v))}]
+    (.addEventListener signal "abort" abort!)
+    (try
+      (await (.connect app (js/Proxy. transport access) #js {:signal signal}))
+      (finally
+        (set! (.-get access) transport-member)
+        (.removeEventListener signal "abort" abort!)))))
 
-(defn- start-connection! [conn listeners {:keys [transport sdk-options]}]
-  (let [handle (AppHandle. conn)
-        ^js sdk-app (:sdk-app conn)]
-    (set! (.-onclose sdk-app)
-          (fn []
-            ;; During startup, let connect's rejection preserve the handshake error.
-            (when (:connected? (opening/snapshot (:opening conn)))
-              ;; The SDK ignores this promise. disconnect! still returns the original.
-              (.catch ^js (stop-connection! conn) (fn [_] nil)))))
-    (-> (js/Promise.resolve)
-        (.then #(start-transport! conn listeners transport))
-        (.then #(complete-connection! conn handle sdk-options))
-        (.catch #(fail-connection! conn %)))
+(defn- handshake! [^js app transport signal]
+  (cond
+    transport (connect-transport! app transport signal)
+    (in-iframe?) (.connect app js/undefined #js {:signal signal})
+    :else (throw (js/Error. "The default MCP Apps transport requires an iframe. Supply :transport outside an iframe."))))
+
+(defn- start-connection! [info {:keys [on-state-change handlers transport sdk-options] :as opts}]
+  (let [controller (js/AbortController.)
+        signal (.-signal controller)
+        lifecycle (lifecycle/create on-state-change)
+        ^js app (make-app info opts lifecycle)
+        listeners (build-listeners lifecycle signal handlers)
+        stop-resize (volatile! nil)
+        cleanup! (^:async fn [handshake]
+                   (.abort controller)
+                   (try
+                     (run! (fn [[event handler]] (.removeEventListener app event handler)) listeners)
+                     (when-let [stop @stop-resize] (stop))
+                     (finally
+                       (when handshake (await (.catch handshake (fn [_] nil))))
+                       (when (.-transport app) (await (.close app))))))
+        close! #(lifecycle/disconnect! lifecycle nil cleanup!)
+        handle (AppHandle. app lifecycle signal close!)
+        start! (fn []
+                 (run! (fn [[event handler]] (.addEventListener app event handler)) listeners)
+                 (handshake! app transport signal))
+        ready! (fn []
+                 ;; The transport can close during the final initialized notification.
+                 (when (lifecycle/connecting? lifecycle)
+                   (if-not (.-transport app)
+                     (close!)
+                     (do
+                       (set! (.-onclose app) (fn [] (close!) nil))
+                       (vreset! stop-resize (resize/start! app signal sdk-options))
+                       (lifecycle/connected! lifecycle handle
+                                             (->clj (.getHostContext app))
+                                             (->clj (.getHostCapabilities app))))))
+                 nil)]
+    (-> (lifecycle/start-handshake! lifecycle start!)
+        (.then ready!)
+        (.catch (fn [error]
+                  (lifecycle/disconnect! lifecycle error cleanup!)
+                  nil)))
     handle))
 
 (defn connect!
   "Starts connecting to the MCP Apps host and immediately returns a derefable
-   handle. Pass app info as a map with :name and :version.
+   handle. Pass app info as a map with non-blank strings for :name and :version.
 
    The handle supports:
    - `@app` — current linear lifecycle snapshot. Starts at `:stage :connecting`
      (`:connected? false`), then after the handshake completes moves forward
      through `:waiting-for-input`, `:inputs-finalized`, and `:completed` (or
-     `:cancelled`), or `:failed` (with `:error`) if the handshake fails.
+     `:cancelled`). Closing moves through `:disconnecting` during cleanup
+     to `:disconnected`, with `:error` set if the handshake failed.
    - `(:app handle)` — the underlying JS SDK `App` instance (available
      immediately, before the handshake finishes).
    - `(:connection-promise handle)` — JS promise resolving to the handle once
-     the handshake completes, or rejecting on failure or `disconnect!`.
+     the handshake completes, or rejecting if it fails or disconnects first.
 
    Early tool and host-context notifications arriving before the handshake
    completes are buffered so `@app`, `:on-state-change`, and
@@ -284,62 +232,60 @@
      :tool-result, :tool-cancelled, or :host-context-changed. Installed before
      connecting; callbacks receive keyword-keyed CLJS maps as events arrive.
    - :capabilities and :sdk-options - CLJS maps using the SDK's field names.
-   - :tools - app-provided tool spec maps, registered before connecting.
+   - :tools - sequential collection of app-provided tool spec maps, registered
+     before connecting. Handlers run only while connected.
      Each :handler takes (context arguments) and returns an MCP tool result
      map or a JS promise of one. Schemas are plain JSON Schema maps.
    - :params-validator - optional SchemaValidator for app tool arguments.
    - :transport - SDK transport, required outside an iframe.
 
-   Unknown top-level options throw before connecting."
+   Invalid app info or top-level options throw synchronously before connecting."
   ([info] (connect! info nil))
-  ([info {:keys [handlers on-state-change] :as opts}]
-   (validate/check-unknown-keys! opts #{:handlers :sdk-options :transport :on-state-change
-                                        :on-teardown :capabilities :tools :params-validator}
-                                 "apps/connect!")
-   (validate-handlers! handlers)
-   (let [base (create-connection (make-app info opts) on-state-change)
-         listeners (build-listeners base handlers)
-         conn (assoc base :cleanup (make-cleanup base listeners))]
-     (start-connection! conn listeners opts))))
+  ([info opts]
+   (validate-connection! info opts)
+   (start-connection! info opts)))
 
 (defn initial-tool-result
   "Returns the app's one-time promise for the opening tool snapshot.
    Resolves at :completed or :cancelled (always after the handshake finishes);
    rejects with the handshake error if the handshake fails, or with AbortError
-   if disconnected before either outcome. Later context changes do not change
-   the resolved value."
+   if disconnected before either outcome. Later context changes or disconnection
+   do not change the resolved value."
   [^AppHandle app]
-  (:promise (:outcome (:opening (.-conn app)))))
+  (validate-handle! app)
+  (:promise (:outcome (.-lifecycle app))))
 
 (defn disconnect!
-  "Stops event delivery, cleans up auto-resize, and closes the connection.
-   Safe to call during the handshake or repeatedly; returns the same JS promise
-   on repeated calls."
+  "Enters :disconnecting immediately, stops event delivery, cleans up auto-resize,
+   and closes the connection. Retains published tool and host data. Repeated
+   calls return the same JS promise, which settles at :disconnected and rejects
+   if cleanup failed. Safe to call during the handshake."
   [app]
   (if (instance? AppHandle app)
-    (stop-connection! (.-conn ^AppHandle app))
+    ((.-close! ^AppHandle app))
     (js/Promise.resolve nil)))
 
-(defn- call-tool! [^js app ^js signal tool-name arguments]
-  (let [params (cond-> {:name tool-name}
-                 (some? arguments) (assoc :arguments arguments))]
-    (.then (.callServerTool app (->js params) #js {:signal signal})
-           ->clj
-           (fn [error]
-             ;; The SDK wraps aborts in its own error type.
-             (throw (if (.-aborted signal) (abort-error) error))))))
-
-(defn call-server-tool!
+(defn ^:async call-server-tool!
   "Calls a server tool through an app handle. Waits for the initial handshake
    if it is still in progress. Rejects with the handshake error if connecting
-   failed, or with AbortError if disconnected. Arguments are a CLJS map.
+   failed, or with AbortError if disconnected. The tool name must be a non-blank
+   string and arguments a CLJS map or nil. Invalid calls reject before waiting.
    Returns a JS promise of a keyword-keyed CLJS map. Tool failures resolve
    with :isError true; request failures reject."
   ([app tool-name] (call-server-tool! app tool-name nil))
   ([^AppHandle app tool-name arguments]
-   (let [{:keys [^js sdk-app ^js signal ^js promise]} (.-conn app)]
-     (.then promise
-            (fn [_]
-              (if (.-aborted signal)
-                (js/Promise.reject (abort-error))
-                (call-tool! sdk-app signal tool-name arguments)))))))
+   (validate-handle! app)
+   (let [^js signal (.-signal app)
+         ^js sdk-app (.-sdk-app app)
+         params (cond-> {:name tool-name}
+                  (some? arguments) (assoc :arguments arguments))]
+     (validate/identifier! "Server tool call" params :name)
+     (optional-map! :arguments arguments)
+     ;; A failed handshake keeps its original error even though cleanup aborts the signal.
+     (await (:connection-promise app))
+     (when-not (:connected? @app) (throw (lifecycle/abort-error)))
+     (try
+       (->clj (await (.callServerTool sdk-app (->js params) #js {:signal signal})))
+       (catch :default error
+         ;; The SDK wraps aborts in its own error type.
+         (throw (if (.-aborted signal) (lifecycle/abort-error) error)))))))

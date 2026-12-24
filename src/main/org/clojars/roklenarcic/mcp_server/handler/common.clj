@@ -33,14 +33,11 @@
   {:tools {:sort-key :name :strip-fn tool-registry/tool->wire}
    :prompts {:sort-key :name :strip-fn strip-handler}
    :resources {:sort-key :uri :strip-fn strip-handler}
-   :resource-templates {:sort-key :name :strip-fn nil}})
+   :resource-templates {:sort-key :name :result-key :resourceTemplates}})
 
-(defn- build-wire-list [items-map sort-key strip-fn]
-  (if (empty? items-map)
-    []
-    (let [items (vals items-map)
-          wire-items (if strip-fn (map strip-fn items) items)]
-      (vec (sort-by sort-key wire-items)))))
+(defn- build-wire-list [items-map {:keys [sort-key strip-fn]}]
+  (let [items (vals items-map)]
+    (vec (sort-by sort-key (if strip-fn (map strip-fn items) items)))))
 
 (defn cache-wire-list
   "Attaches a lazy sorted wire-list cache entry for built-in handler map `kind`
@@ -51,9 +48,8 @@
       (if (contains? (::mcp/wire-lists session-map) kind)
         (update session-map ::mcp/wire-lists dissoc kind)
         session-map)
-      (let [{:keys [sort-key strip-fn]} (get handler-list-specs kind)]
-        (assoc-in session-map [::mcp/wire-lists kind]
-                  [items-map (delay (build-wire-list items-map sort-key strip-fn))])))))
+      (assoc-in session-map [::mcp/wire-lists kind]
+                [items-map (delay (build-wire-list items-map (handler-list-specs kind)))]))))
 
 (defn- format-page [result-key res]
   (if (instance? JSONRPCError res)
@@ -64,17 +60,20 @@
   "Paginates built-in handler map `kind` (`:tools`, `:prompts`, `:resources`,
    `:resource-templates`) using its cached sorted wire vector when up to date,
    falling back to building it on demand if `:handlers` was modified directly."
-  [session-map kind cursor result-key]
-  (let [{:keys [sort-key strip-fn]} (get handler-list-specs kind)
+  [session-map kind cursor]
+  (let [{:keys [sort-key result-key] :or {result-key kind} :as spec} (handler-list-specs kind)
         items-map (get-in session-map [:handlers kind])
-        wire-items (if (empty? items-map)
-                     []
-                     (let [[cached-src cached-delay] (get-in session-map [::mcp/wire-lists kind])]
-                       (if (identical? items-map cached-src)
-                         @cached-delay
-                         (build-wire-list items-map sort-key strip-fn))))]
+        [cached-src cached-delay] (get-in session-map [::mcp/wire-lists kind])
+        wire-items (cond
+                     (empty? items-map) []
+                     (identical? items-map cached-src) @cached-delay
+                     :else (build-wire-list items-map spec))]
     (format-page result-key
                  (pagination/paginate wire-items sort-key cursor (mcp/page-size session-map)))))
+
+(defn list-handler [kind]
+  (fn [target _req-meta {:keys [cursor]}]
+    (paginated-handler-list (runtime/definition target) kind cursor)))
 
 (defn- reject-input-required [result]
   (if (c/input-required? result)

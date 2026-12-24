@@ -1,6 +1,10 @@
 # Static Resources & Custom Resource Providers
 
-MCP servers can serve resources either through **built-in static resources** (`server/resource-spec` + `server/add-resource`) or through a **custom dynamic provider** (`server/set-resources-provider`). The two modes are mutually exclusive so static registrations are never silently ignored.
+The built-in registry and custom providers implement the same resource
+protocols. Use `server/add-resource` to register individual URIs with the
+built-in provider, or `server/set-resources-provider` to supply your own.
+Only one provider is active at a time. Remove registered resources before
+installing a custom provider, and pass `nil` to clear it.
 
 ## Built-In Static Resources
 
@@ -52,6 +56,9 @@ Resource handlers and `read-resource` implementations can return:
 ```clojure
 ;; Plain string (defaults to "text/plain" and the request URI)
 "File content here"
+
+;; Resource not found
+nil
 
 ;; String body with explicit MIME type
 (core/resource "File content here" "text/plain" nil)
@@ -114,31 +121,82 @@ For dynamic backends (filesystems, databases, APIs), implement composable protoc
 - **`resources/Resources`** (required): `(read-resource [this request uri])` — returns resource contents (or `nil` for Resource Not Found, a `JSONRPCError`, `core/input-required` under 2026-07-28, or a `CompletableFuture` of any of those).
 - **`resources/ResourceListing`** (optional): `(list-resources [this request cursor])` and `(supports-list-changed? [this])`. Providers that omit `ResourceListing` return `{:resources []}` on `resources/list` and advertise `:listChanged false`.
 - **`resources/ResourceSubscriptions`** (optional): `(supports-subscriptions? [this])` and `(filter-subscriptions [this request uris])` — lets the provider declare modern subscription support and filter or reject requested URIs during `subscriptions/listen`.
-- **`legacy/LegacyResourceSubscriptions`** (optional, in `org.clojars.roklenarcic.mcp-server.legacy`): `(subscribe [this exchange uri])`, `(unsubscribe [this exchange uri])`, and `(subscribed? [this exchange uri])` for legacy 2025-* `resources/subscribe`.
+- **`legacy/LegacyResourceSubscriptions`** (optional, in `org.clojars.roklenarcic.mcp-server.legacy`): `(subscribe [this exchange uri])` and `(unsubscribe [this exchange uri])` accept or reject legacy subscription changes. The server [tracks membership per session](subscriptions.md#legacy-resource-subscriptions).
+
+### Wiring a dynamic provider
+
+Create the server first so notification callbacks can refer to it. This example
+uses the [Quick Start](../README.md#quick-start) dependencies and stores text
+documents in an atom keyed by URI. Add and remove documents in that atom;
+`server/add-resource` and `server/remove-resource` manage the built-in registry.
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-server.core :as core]
+         '[org.clojars.roklenarcic.mcp-server.json.charred :as json]
+         '[org.clojars.roklenarcic.mcp-server.legacy :as legacy]
          '[org.clojars.roklenarcic.mcp-server.resources :as res]
          '[org.clojars.roklenarcic.mcp-server.server :as server])
 
-(def my-provider
+(def docs-server
+  (server/create-server {:server-info (server/server-info "Documents" "1.0")
+                         :serde (json/serde {})}))
+
+(def documents (atom {"docs://intro" "Welcome!"}))
+
+(defn document-provider [docs]
   (reify
     res/Resources
-    (read-resource [_ _request uri]
-      (when (= uri "app://status")
-        (core/resource "ok" "text/plain" uri)))
+    (read-resource [_ _ uri] (get @docs uri))
 
     res/ResourceListing
-    (list-resources [_ _request _cursor]
-      {:resources [(core/resource-desc "app://status" "status"
-                                       :description "Service status"
-                                       :mime-type "text/plain")]})
-    (supports-list-changed? [_] false)
+    (list-resources [_ _ _cursor]
+      {:resources (mapv #(core/resource-desc % % :mime-type "text/plain")
+                        (sort (keys @docs)))})
+    (supports-list-changed? [_] true)
 
     res/ResourceSubscriptions
     (supports-subscriptions? [_] true)
-    (filter-subscriptions [_ _request uris]
-      (filterv #(= "app://status" %) uris))))
+    (filter-subscriptions [_ _ uris]
+      (let [snapshot @docs]
+        (filterv #(contains? snapshot %) uris)))
 
-(server/set-resources-provider srv my-provider)
+    legacy/LegacyResourceSubscriptions
+    (subscribe [_ _ uri]
+      (when-not (contains? @docs uri)
+        (core/resource-not-found uri)))
+    (unsubscribe [_ _ _] nil)))
+
+(server/set-resources-provider docs-server (document-provider documents))
+```
+
+`supports-list-changed?` and `supports-subscriptions?` advertise capabilities.
+The application watches the data source and reports changes **after** the new
+data is available to readers:
+
+- Call `server/notify-list-changed` with `:resources` when a URI is added or
+  removed, or when a descriptor in `resources/list` changes.
+- Call `server/notify-resource-changed` with the URI when its contents change.
+  The server delivers the update to matching modern and legacy subscribers.
+
+```clojure
+(add-watch documents ::notify-clients
+  (fn [_ _ before after]
+    (when (not= (set (keys before)) (set (keys after)))
+      (server/notify-list-changed docs-server :resources))
+    (doseq [[uri text] after
+            :when (and (contains? before uri) (not= (get before uri) text))]
+      (server/notify-resource-changed docs-server uri))))
+
+(swap! documents assoc "docs://faq" "FAQ")       ; list changed
+(swap! documents assoc "docs://intro" "Hello!")  ; content changed
+(swap! documents dissoc "docs://faq")            ; list changed
+```
+
+The application owns the watch. Stop it before replacing or clearing the
+provider and on shutdown. The same applies to filesystem watchers and database
+event listeners. Changing providers does not close them.
+
+```clojure
+(remove-watch documents ::notify-clients)
+(server/set-resources-provider docs-server nil)
 ```

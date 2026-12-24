@@ -1,11 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.server
-  "This namespace provides the main server implementation for MCP (Model Context Protocol).
-   It includes server context management, spec builders, handler registration,
-   and server lifecycle management."
+  "Server configuration, dispatch, handler registration and notifications."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
-            [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
@@ -21,6 +18,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as h.tools]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
             [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
@@ -28,6 +26,7 @@
             [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.server.scheduler :as scheduler]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
@@ -37,11 +36,15 @@
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
-  (-> {"notifications/cancelled" [handler/handle-request-cancelled :notification]
-       "completion/complete" [h.completions/handler :request]}
-      h.resources/add-resources-handlers
-      h.prompts/add-prompt-handlers
-      h.tools/add-tool-handlers))
+  {"notifications/cancelled" [handler/handle-request-cancelled :notification]
+   "completion/complete" [h.completions/do-completion :request]
+   "tools/list" [h.tools/tools-list :request]
+   "tools/call" [h.tools/tools-call :request]
+   "prompts/list" [h.prompts/prompts-list :request]
+   "prompts/get" [h.prompts/prompts-get :request]
+   "resources/list" [h.resources/resources-list :request]
+   "resources/read" [h.resources/resources-read :request]
+   "resources/templates/list" [h.resources/templates-list :request]})
 
 (def mcp-functions
   "Core MCP dispatch: a Dispatch record with a :legacy table (initialize
@@ -66,13 +69,7 @@
       (handler/cache-wire-list kind)))
 
 (defn add-tool
-  "Adds a tool to a server context and notifies subscribed clients.
-
-   Parameters:
-   - server: the shared server
-   - tool-spec: tool specification map created with `tool`
-
-   Returns the server."
+  "Registers a `tool` spec by name, notifies subscribers and returns the server."
   [server tool-spec]
   (validate/tool! tool-spec)
   (mrtr-validation/check-handler! (:handler tool-spec))
@@ -100,24 +97,12 @@
   server)
 
 (defn remove-tool
-  "Removes a tool from a server context and notifies subscribed clients.
-
-   Parameters:
-   - server: the shared server
-   - tool-name: name of the tool to remove
-
-   Returns the server."
+  "Removes a tool if present, notifies subscribers of changes and returns the server."
   [server tool-name]
   (remove-handler! server :tools "tool" tool-name))
 
 (defn add-prompt
-  "Adds a prompt to a server context and notifies subscribed clients.
-
-   Parameters:
-   - server: the shared server
-   - prompt-spec: prompt specification map created with `prompt`
-
-   Returns the server."
+  "Registers a `prompt` spec by name, notifies subscribers and returns the server."
   [server prompt-spec]
   (let [{:keys [name handler] :as spec} (validate/prompt! prompt-spec)]
     (mrtr-validation/check-handler! handler)
@@ -127,29 +112,14 @@
   server)
 
 (defn remove-prompt
-  "Removes a prompt from a server context and notifies subscribed clients.
-
-   Parameters:
-   - server: the shared server
-   - prompt-name: name of the prompt to remove
-
-   Returns the server."
+  "Removes a prompt if present, notifies subscribers of changes and returns the server."
   [server prompt-name]
   (remove-handler! server :prompts "prompt" prompt-name))
 
 (defn add-resource
-  "Adds a static resource to a server context and notifies subscribed clients.
-
-   Built-in static resources work out of the box (advertising `:subscribe true`
-   and `:listChanged true`) without configuring a custom provider. Throws if a
-   custom resources provider is currently configured via `set-resources-provider`.
-
-   Parameters:
-   - server: the shared server
-   - resource-spec: resource specification map created with `resource-spec`
-     (must contain non-blank strings `:uri` and `:name` and a callable `:handler`)
-
-   Returns the server."
+  "Registers a static `resource-spec` by URI, notifies subscribers and returns
+   the server. Static resources support subscriptions and list changes.
+   Throws if a custom resources provider is configured."
   [server resource-spec]
   (let [{:keys [uri handler] :as spec} (mc/normalize-resource-annotations "Resource" (validate/resource! resource-spec))]
     (mrtr-validation/check-handler! handler)
@@ -164,26 +134,14 @@
   server)
 
 (defn remove-resource
-  "Removes a static resource from a server context and notifies subscribed
-   clients if the resource was present.
-
-   Parameters:
-   - server: the shared server
-   - uri: URI of the resource to remove
-
-   Returns the server."
+  "Removes a static resource if present, notifies subscribers of changes and
+   returns the server."
   [server uri]
   (remove-handler! server :resources "resource" uri))
 
 (defn add-resource-template
-  "Adds a resource template to a server context and notifies subscribed clients.
-   A template with the same `:name` as an existing one replaces it.
-
-   Parameters:
-   - server: the shared server
-   - template-spec: template specification map created with `resource-template`
-
-   Returns the server."
+  "Adds or replaces a `resource-template` by name, notifies subscribers and
+   returns the server."
   [server template-spec]
   (let [spec (h.resources/->resource-template template-spec)]
     (log/info "Adding resource template:" (:name spec) "for URI template:" (:uriTemplate spec))
@@ -191,13 +149,7 @@
   server)
 
 (defn remove-resource-template
-  "Removes a resource template from a server context.
-
-   Parameters:
-   - server: the shared server
-   - template-name: name of the template to remove
-
-   Returns the server."
+  "Removes a resource template by name and returns the server."
   [server template-name]
   (remove-handler! server :resource-templates "resource template" template-name))
 
@@ -208,15 +160,7 @@
     (throw (ex-info "Completion ref-kind must be :prompt or :resource" {:ref-kind ref-kind}))))
 
 (defn add-completion
-  "Adds a completion handler specification to a server context.
-
-   Parameters:
-   - server: the shared server
-   - completion-spec: completion specification map created with `completion`
-     (`{:ref {:type \"ref/prompt\" :name ...} :handler fn}` or
-      `{:ref {:type \"ref/resource\" :uri ...} :handler fn}`)
-
-   Returns the server."
+  "Registers a `completion` spec by reference type and target. Returns the server."
   [server spec]
   (let [[type target :as completion-key] (validate/completion-key! spec)
         handler (lazy/for-completion (:handler spec))]
@@ -227,27 +171,14 @@
     server))
 
 (defn remove-completion
-  "Removes a completion handler from a server context.
-
-   Parameters:
-   - server: the shared server
-   - ref-kind: `:prompt` or `:resource`
-   - target: prompt name or resource/template URI
-
-   Returns the server."
+  "Removes a completion handler by `:prompt` name or `:resource` URI and
+   returns the server."
   [server ref-kind target]
   (remove-handler! server :completions "completion handler" [(completion-ref-type ref-kind) target]))
 
 (defn set-completion-handler
-  "Sets (or unsets if nil) a default completion handler called when no specific
-   completion handler matches the incoming ref.
-
-   Parameters:
-   - server: the shared server
-   - handler: 2-arity completion handler
-              `(fn [request {:keys [ref argument context]}] ...)` or nil to unset.
-
-   Returns the server."
+  "Sets the fallback `completion` handler for unmatched refs, or clears it
+   with nil. Returns the server."
   [server handler]
   (if (some? handler)
     (do
@@ -263,21 +194,11 @@
   server)
 
 (defn set-resources-provider
-  "Sets (or unsets if nil) a custom dynamic resources provider for the server.
+  "Installs a `resources/Resources` provider, or clears it with nil. Returns
+   the server. Installing a provider while static resources exist throws.
 
-   The provider must satisfy `resources/Resources` (`read-resource`) and may
-   optionally compose `resources/ResourceListing`, `resources/ResourceSubscriptions`,
-   and/or `legacy/LegacyResourceSubscriptions` to declare and provide listing
-   and subscription features.
-
-   Custom providers are mutually exclusive with built-in static resources
-   (`add-resource`); throws if static resources are currently registered.
-
-   Parameters:
-   - server: the shared server
-   - provider: object satisfying `resources/Resources`, or nil to unset
-
-   Returns the server."
+   Optional protocols: `resources/ResourceListing`, `resources/ResourceSubscriptions`
+   and `legacy/LegacyResourceSubscriptions`."
   [server provider]
   (if (some? provider)
     (do
@@ -295,30 +216,14 @@
       (swap! (runtime/definition-atom server) update :handlers dissoc :resources-provider)))
   server)
 
-(def ^:private async-exempt-methods
-  "Keep handshake ordering and allow replies/cancellations to unblock a saturated executor."
-  #{:client-resp "notifications/cancelled" "notifications/initialized"})
-
-(defn- executor-middleware? [mw]
-  (and (vector? mw) (= rpc/wrap-executor (first mw))))
-
 (defn make-dispatch
-  "Creates a dispatch for JSON-RPC calls with the specified middleware and options.
+  "Creates a Dispatch applying middleware to both protocol eras, including
+   handlers added later with `assoc-method` or `assoc-notification`.
 
-   Parameters:
-   - middleware: (optional) middleware stack to apply
-   - opts: (optional) `:cache-by-method` maps built-in modern method names
-     (`server/discover`, `tools/list`, `prompts/list`, `resources/list`,
-     `resources/templates/list`, `resources/read`) to cache defaults:
-     `:ttl-ms` (non-negative integer, default 0) and `:scope` (\"private\",
-     the default, or \"public\"). Result fields `:ttlMs` and `:cacheScope`
-     override the corresponding defaults.
-
-   The dispatch has a legacy table and a modern table; the middleware is
-   applied to all endpoints in both and retained so handlers added later with
-   `assoc-method` or `assoc-notification` automatically receive it.
-
-   Returns a configured Dispatch."
+   `:cache-by-method` maps modern method names (`server/discover`, `tools/list`,
+   `prompts/list`, `resources/list`, `resources/templates/list`, `resources/read`)
+   to `:ttl-ms` (non-negative integer, default 0) and `:scope` (\"private\" by
+   default or \"public\"). Result fields `:ttlMs` and `:cacheScope` take precedence."
   ([] (make-dispatch []))
   ([middleware] (rpc/with-middleware mcp-functions middleware))
   ([middleware opts]
@@ -335,12 +240,8 @@
                       :legacy (l.dispatch/wrap-init-check method handler)
                       :modern (if (= kind :notification)
                                 handler
-                                (h.modern/wrap-modern-request handler)))
-        era-mw (get dispatch mw-key)
-        mw (if (async-exempt-methods method)
-             (remove executor-middleware? era-mw)
-             era-mw)]
-    (assoc-in dispatch [era method] [(rpc/apply-middleware era-wrapped mw) kind])))
+                                (h.modern/wrap-modern-request handler)))]
+    (assoc-in dispatch [era method] [(rpc/apply-middleware era-wrapped (get dispatch mw-key) method) kind])))
 
 (defn- register-method [dispatch method handler kind eras]
   (when-not (or (string? method) (= :client-resp method))
@@ -356,23 +257,13 @@
     (update registered :warm-handlers lazy/assoc-method method eras handler)))
 
 (defn assoc-method
-  "Adds a custom JSON-RPC request handler to a dispatch. For notifications
-   (messages without an id), use `assoc-notification`.
+  "Returns a Dispatch with a request handler `(fn [target req-meta params] ...)`
+   for the named method. Specify :legacy or :modern to limit it to one era.
+   Use `assoc-notification` for messages without an id.
 
-   The handler is (fn [server-context req-meta params] result). Era specific
-   middleware is applied automatically (legacy session methods require initialization;
-   modern handlers get _meta validation, the shared server,
-   and result decoration), followed by any middleware already configured on
-   `dispatch` via `make-dispatch`, `json-rpc/with-middleware`, or
-   `add-async-to-dispatch`.
-
-   Parameters:
-   - dispatch: Dispatch created with make-dispatch
-   - method: method name string
-   - handler: handler function (may be wrapped with `lazy-handler`)
-   - era: (optional) :legacy or :modern to add to one table only, default both
-
-   Returns the updated Dispatch."
+   The handler inherits dispatch middleware. Legacy methods receive the session
+   and require initialization where applicable. Modern methods receive the
+   shared server, with _meta validation and result decoration."
   ([dispatch method handler]
    (register-method dispatch method handler :request [:legacy :modern]))
   ([dispatch method handler era]
@@ -396,18 +287,28 @@
   ([dispatch method handler era]
    (register-method dispatch method handler :notification [era])))
 
-(defn- wrap-table-async
-  [table executor]
-  (into {}
-        (map (fn [[method entry]]
-               [method (cond-> (rpc/dispatch-entry entry)
-                         (not (async-exempt-methods method)) (update 0 rpc/wrap-executor executor))]))
-        table))
-
 (defn add-async-to-dispatch
-  "Makes handlers in the dispatch table run asynchronously with the provided
-   `Executor` (strongly recommended to be bounded for remote or multi-client
-   servers — see `doc/async.md` and `doc/dos-mitigation.md`).
+  "Run handlers asynchronously. Pass an Executor for direct submission or an
+   options map for bounded, best-effort round-robin scheduling:
+
+   - :executor (required) must offload accepted tasks exactly once and throw
+     RejectedExecutionException on rejection. No inline execution or discards.
+   - :bucket-fn maps request metadata to an immutable key (default one nil
+     bucket). Keys use Java equals/hashCode: (int 1) and (long 1) select
+     different buckets. Use the same key type across requests and transports.
+   - :max-in-flight (32) counts submitted work until handler futures settle.
+   - :queue-capacity (1024) limits waiting work, excluding in-flight work.
+   - :max-in-flight-per-bucket and :queue-capacity-per-bucket default to nil.
+
+   For scheduled dispatch use a dedicated fixed thread pool or a virtual
+   thread per task. A ThreadPoolExecutor needs AbortPolicy or equivalent and
+   its own queue with capacity >= :max-in-flight (unbounded if nil). Keep
+   the executor running until accepted work drains. See doc/async.md.
+
+   Nil limits are unbounded; scheduler queue capacities may be zero to reject
+   instead of waiting. Full queues and executor rejection return JSON-RPC error 429.
+   Both eras and all transports using this dispatch share the scheduler.
+   subscriptions/listen runs on the executor under separate listener limits.
 
    `notifications/initialized` runs inline before subsequent requests.
    Control-plane methods (`:client-resp` and `\"notifications/cancelled\"`) are left
@@ -415,28 +316,25 @@
    saturated bounded executor (matching per-handler `CompletableFuture` mode). Keep
    cancellation callbacks lightweight and use `*Async` with your executor if
    chaining blocking or heavy work onto `sampling`, `elicitation`, or `list-roots`
-   futures. `\"notifications/progress\"` remains wrapped on `executor`.
+   futures. `notifications/roots/list_changed` and `notifications/progress`
+   run inline, including custom replacements. The built-in handlers submit
+   only registered callbacks, using the notification's metadata.
 
-   Retains the executor middleware on `Dispatch` so custom methods added later
-   with `assoc-method` or `assoc-notification` also run on `executor`.
-
-   Parameters:
-   - dispatch: the Dispatch (or plain dispatch table) to modify
-   - executor: a `java.util.concurrent.Executor` (must be non-nil)
-
-   Returns the modified Dispatch."
-  [dispatch executor]
-  (when-not (instance? Executor executor)
-    (throw (ex-info "add-async-to-dispatch requires a java.util.concurrent.Executor"
-                    {:executor executor})))
-  (if (rpc/dispatch? dispatch)
-    (let [mw [[rpc/wrap-executor executor]]]
-      (-> dispatch
-          (update :legacy wrap-table-async executor)
-          (update :modern wrap-table-async executor)
-          (update :legacy-middleware #(into mw %))
-          (update :modern-middleware #(into mw %))))
-    (wrap-table-async dispatch executor)))
+   Returns the updated dispatch. A `Dispatch` also applies the executor to
+   methods added later with `assoc-method` or `assoc-notification`."
+  [dispatch executor-or-opts]
+  (let [scheduler (when-not (instance? Executor executor-or-opts)
+                    (scheduler/create executor-or-opts))
+        direct (rpc/executor-submitter (if scheduler (:executor scheduler) executor-or-opts))
+        submit (if scheduler (scheduler/submitter scheduler) direct)
+        wrap (fn [handler method]
+               (case method
+                 (:client-resp "notifications/cancelled" "notifications/initialized") handler
+                 ("notifications/roots/list_changed" "notifications/progress")
+                 (l.client/wrap-callback-submitter handler submit)
+                 "subscriptions/listen" (rpc/wrap-async handler direct)
+                 (rpc/wrap-async handler submit)))]
+    (rpc/with-middleware dispatch [{::rpc/wrap-method wrap}])))
 
 (defn- normalize-dispatch
   "A plain map dispatch (pre 2026-07-28 API) is used as the legacy table; the
@@ -449,21 +347,6 @@
                         (plain-dispatch dispatch))
     :else (throw (ex-info ":dispatch must be a json-rpc/Dispatch or nil" {:dispatch dispatch}))))
 
-(defn- check-string-fields! [spec fields]
-  (doseq [k fields
-          :let [v (get spec k)]
-          :when (and (some? v) (not (string? v)))]
-    (throw (ex-info (str k " must be a string") {k v}))))
-
-(defn- check-icon! [{:keys [sizes theme] :as icon}]
-  (validate/identifier! "Icon" icon :src)
-  (check-string-fields! icon [:mimeType])
-  (when (and (some? sizes) (not (and (vector? sizes) (every? string? sizes))))
-    (throw (ex-info ":sizes must be a vector of strings" {:sizes sizes})))
-  (when (and (some? theme) (not (#{"light" "dark"} theme)))
-    (throw (ex-info ":theme must be \"light\" or \"dark\"" {:theme theme})))
-  icon)
-
 (defn- check-server-info! [info]
   (when-not (map? info)
     (throw (ex-info ":server-info must be a map created by server/server-info" {:server-info info})))
@@ -471,11 +354,8 @@
           :let [v (get info k)]]
     (when-not (and (string? v) (not (str/blank? v)))
       (throw (ex-info (str ":server-info " k " must be a non-blank string") {k v}))))
-  (check-string-fields! info [:instructions :title :description :websiteUrl])
-  (when-some [icons (:icons info)]
-    (when-not (and (vector? icons) (every? map? icons))
-      (throw (ex-info ":icons must be a vector of icon maps" {:icons icons})))
-    (run! check-icon! icons))
+  (validate/string-fields! info [:instructions :title :description :websiteUrl])
+  (validate/icons! (:icons info))
   (when-some [extensions (:extensions info)]
     (when-not (and (map? extensions)
                    (every? (fn [[id settings]]
@@ -488,19 +368,13 @@
                              (throw (ex-info ":logging must be a valid MCP log level or nil" {:logging level}))))
     info))
 
-(defn- check-params-validator! [v]
-  (when (and (some? v) (not (satisfies? schema/SchemaValidator v)))
-    (throw (ex-info ":params-validator must satisfy mcp-schema/SchemaValidator or be nil"
-                    {:params-validator v})))
-  v)
-
 (def ^:private config-validators
   {mcp/server-info check-server-info!
    mcp/serde #(ser/check-json-serializer! % ":serde")
    mcp/dispatch normalize-dispatch
    mcp/supported-versions era/normalize-supported-versions
    mcp/page-size #(bounded/validate-limit :page-size %)
-   mcp/params-validator check-params-validator!
+   mcp/params-validator validate/params-validator!
    mcp/expose-error-messages? #(util/check-boolean! :expose-error-messages? %)
    mcp/max-content-stream-bytes #(bounded/validate-limit :max-content-stream-bytes %)
    mcp/subscriptions? #(util/check-boolean! :subscriptions? %)
@@ -538,7 +412,8 @@
   v)
 
 (def ^:private default-config
-  {:supported-versions era/supported-versions
+  {:dispatch nil
+   :supported-versions era/supported-versions
    :page-size nil
    :params-validator nil
    :expose-error-messages? false
@@ -551,36 +426,13 @@
    :auto-notify-list-changes? true})
 
 (defn create-server
-  "Creates one server shared across transports and protocol sessions. Deref
-   the server to inspect its current definition. Registration and configuration
-   changes apply to existing sessions as well as future ones.
+  "Creates a server shared across transports and sessions. Deref it to inspect
+   the current definition. Registrations and configuration changes apply live.
 
-   Takes an options map (see `org.clojars.roklenarcic.mcp-server` for documented
-   option vars; plain `:kebab-case` keywords and `mcp/*` vars are identical):
-
-   Required keys:
-   - `:server-info` — map created with `server/server-info`
-   - `:serde`       — JSON `serialization/Serializer` instance
-
-   Optional configuration keys:
-   - `:context`                    — shared application value, passed through as-is
-   - `:session-context-fn`         — zero-argument factory for legacy session context
-   - `:dispatch`                   — `json-rpc/Dispatch` from `make-dispatch`
-   - `:supported-versions`         — non-empty set/seq of implemented version strings
-   - `:page-size`                  — positive int for list pagination, or nil (disabled)
-   - `:params-validator`           — `SchemaValidator` instance, or nil (disabled)
-   - `:expose-error-messages?`     — boolean (default false)
-   - `:max-content-stream-bytes`   — positive int, or nil (unlimited, default)
-   - `:subscriptions?`             — boolean (default true)
-   - `:max-subscription-listeners` — positive int (default 1024), or nil (unlimited)
-   - `:max-subscription-uris`      — positive int (default 1024), or nil (unlimited)
-   - `:on-subscribe`               — admission callback `(fn [request accepted] ...)`
-   - `:can-receive-event?`         — delivery eligibility callback `(fn [listener event] ...)`
-   - `:auto-notify-list-changes?`  — automatically notify modern and legacy clients of list changes (default true)
-
-   Optional initial handler registrations:
-   - `:tools`, `:prompts`, `:resources`, `:resource-templates`, `:completions`,
-     `:default-completion-handler`, `:resources-provider`."
+   Requires `:server-info` from `server-info` and a JSON `:serde`. Supply
+   `:tools`, `:prompts`, etc. to register handlers at creation. See
+   `org.clojars.roklenarcic.mcp-server` for all options and defaults.
+   Option vars and plain keywords are interchangeable."
   [opts]
   (util/check-unknown-keys! opts create-option-keys "create-server")
   (when-not (contains? opts :server-info)
@@ -588,7 +440,7 @@
   (when-not (contains? opts :serde)
     (throw (ex-info "create-server requires :serde" {})))
   (util/check-optional-fn! :session-context-fn (:session-context-fn opts))
-  (let [validated (validate-config-map (merge default-config {:dispatch nil} opts))
+  (let [validated (validate-config-map (merge default-config opts))
         {:keys [server-info serde dispatch]} validated
         definition (merge (rpc/base-session server-info serde dispatch)
                           validated
@@ -610,15 +462,9 @@
     server))
 
 (defn configure!
-  "Updates the shared definition using the same keys and validation as `create-server`.
-
-   Accepts any subset of configuration keys: `:server-info`, `:serde`,
-   `:dispatch`, `:supported-versions`, `:page-size`, `:params-validator`,
-   `:expose-error-messages?`, `:max-content-stream-bytes`, `:subscriptions?`,
-   `:max-subscription-listeners`, `:max-subscription-uris`, `:on-subscribe`,
-   `:can-receive-event?`, `:auto-notify-list-changes?`.
-
-   Returns the server."
+  "Updates supplied `create-server` options and returns the server. Context,
+   session-context factory and initial registrations are creation-only.
+   See `org.clojars.roklenarcic.mcp-server` for option details."
   [server opts]
   (util/check-unknown-keys! opts config-option-keys "configure!")
   (let [validated (validate-config-map opts)
@@ -640,24 +486,7 @@
         (lazy/sync-registration! server [:dispatch] :warm-handlers))))
   server)
 
-(defn start-server-on-streams
-  "Starts the MCP server using the provided input and output streams.
-   Intended for trusted local stdio pipes; use HTTP or WebSocket transports
-   for remote or untrusted peers (lines are unbounded).
-
-   Parameters:
-   - server: the shared server from `create-server`
-   - input-stream: input stream to read JSON-RPC messages from
-   - output-stream: output stream to write JSON-RPC responses to
-   - opts: (optional) options map with optional keys:
-      - :transport-meta: map made available via core/transport-meta
-
-   The server will run until input ends or the thread is interrupted.
-   Interrupting the thread will cause the server to stop gracefully."
-  ([server input-stream output-stream]
-   (start-server-on-streams server input-stream output-stream {}))
-  ([server input-stream output-stream opts]
-   (streams/run server input-stream output-stream opts)))
+(defalias start-server-on-streams streams/run)
 
 (defn- check-resource-uri! [uri]
   (when-not (and (string? uri) (not (str/blank? uri)))
@@ -668,18 +497,9 @@
   (util/check-optional-executor! :fanout-executor (:fanout-executor opts)))
 
 (defn notify-resource-changed
-  "Notifies clients that a resource has changed.
-
-   Modern (2026-07-28) clients receive notifications/resources/updated on their
-   subscriptions/listen streams if they subscribed to the URI. For a legacy
-   session, the client is notified if subscriptions are enabled and the client
-   has subscribed to this URI.
-
-   Parameters:
-   - server: the shared server, or a `legacy/LegacyExchange` to target one client
-   - uri: URI of the resource that changed
-   - opts (optional): map with optional `:meta` and `:fanout-executor` for
-     modern subscription delivery"
+  "Sends notifications/resources/updated to subscribers of uri. Pass the server
+   or a `legacy/LegacyExchange` to target one legacy client. Modern delivery
+   accepts `:meta` and `:fanout-executor`."
   ([server uri] (notify-resource-changed server uri nil))
   ([server uri opts]
    (check-resource-uri! uri)
@@ -687,21 +507,10 @@
    (notify/resource-updated server uri opts)))
 
 (defn notify-list-changed
-  "Notifies clients that the list of `kind` (`:tools`, `:prompts`, or
-   `:resources`) has changed (for events originating outside local `add-*` /
-   `remove-*`, such as a dynamic resource provider or an external event bus in
-   a multi-server deployment).
-
-   Supports both protocol eras uniformly: notifies modern `subscriptions/listen`
-   clients opted into that list change and initialized legacy sessions (for
-   `:resources`, when built-in static resources or the configured provider
-   supports list-changed notifications).
-
-   Parameters:
-   - server: the shared server, or a `legacy/LegacyExchange` to target one client
-   - kind: `:tools`, `:prompts`, or `:resources`
-   - opts (optional): delivery options map (`:meta`, `:fanout-executor`) for
-     modern subscriptions"
+  "Reports external changes to `:tools`, `:prompts` or `:resources` to modern
+   subscribers and initialized legacy sessions. Legacy resource notifications
+   require list-change support. Pass a `legacy/LegacyExchange` instead of the
+   server to target one client. Modern delivery accepts `:meta` and `:fanout-executor`."
   ([server kind] (notify/list-changed server kind))
   ([server kind opts]
    (check-notify-options! opts)
@@ -710,7 +519,8 @@
 (defn subscription-listeners
   "Returns a snapshot vector of active modern `subscriptions/listen` listener
    views (`{:request :subscription-id :accepted}`), or `[]` when the server
-   context has no modern subscription registry.
+   context has no modern subscription registry. In each view, `:accepted`
+   holds the current `\"resourceSubscriptions\"` URIs as a set when present.
 
    Useful for observability and soft per-principal limits in `:on-subscribe`.
    Concurrent requests can exceed those limits because the snapshot is taken
@@ -748,27 +558,13 @@
   (some-> (:subscriptions server) h.subscriptions/close-all))
 
 (defn server-info
-  "Creates server information and capabilities configuration.
+  "Creates server info from non-blank name and version strings. `:icons` is
+   a vector of `icon` maps. `:extensions` maps extension IDs to settings
+   advertised in modern capabilities.
 
-   Parameters:
-   - name: non-blank server name string
-   - version: non-blank server version string
-
-   Optional keyword arguments:
-   - :instructions - instructions string for using the server
-   - :logging      - minimum logging level for messages sent to client (nil
-                     disables; accepts keywords or their string names: :debug,
-                     :info, :notice, :warning, :error, :critical, :alert, :emergency)
-   - :title        - human-readable display name (MCP 2025-11-25)
-   - :description  - description of the server (MCP 2025-11-25)
-   - :icons        - vector of icon maps created with `icon` (MCP 2025-11-25)
-   - :website-url  - URL of the server's website (MCP 2025-11-25)
-   - :extensions   - map of extension identifiers to settings maps advertised in
-                     modern capabilities
-
-   Note: Messages are always logged by the server according to your logging
-   configuration, regardless of :logging. That option only affects messages
-   explicitly sent to the client."
+   `:logging` sets the minimum level sent to clients, independent of local
+   logging. Use nil to disable, or a keyword or string naming an MCP level:
+   debug, info, notice, warning, error, critical, alert or emergency."
   [name version & {:keys [instructions title description icons website-url logging extensions] :as opts}]
   (validate/check-unknown-keys! opts #{:instructions :title :description :icons :website-url :logging :extensions}
                                 "server-info")
@@ -783,49 +579,26 @@
            :extensions extensions)))
 
 (defn icon
-  "Creates an icon specification (MCP 2025-11-25) for use with tools, prompts,
-   resources, resource templates, and `server-info`.
-
-   Parameters:
-   - src: URI pointing to the icon resource (required). Can be an HTTPS URL
-     or a data URI with base64-encoded image data.
-
-   Optional keyword arguments:
-   - :mime-type - MIME type of the icon (e.g., \"image/png\", \"image/svg+xml\")
-   - :sizes - vector of size strings (e.g., [\"48x48\"], [\"any\"] for SVG)
-   - :theme - theme preference (\"light\" or \"dark\")"
+  "Creates an icon from a URI, e.g. an HTTPS URL or base64 data URI.
+   `:sizes` is a vector such as [\"48x48\"] or [\"any\"] for SVG.
+   `:theme` is \"light\" or \"dark\"."
   [src & {:keys [mime-type sizes theme] :as opts}]
   (validate/check-unknown-keys! opts #{:mime-type :sizes :theme} "icon")
-  (check-icon! (?assoc {:src src} :mimeType mime-type :sizes sizes :theme theme)))
+  (validate/icon! (?assoc {:src src} :mimeType mime-type :sizes sizes :theme theme)))
 
 (defn prompt-arg
-  "Creates a wire-shaped PromptArgument map for use in `prompt`'s `:arguments`.
-
-   Parameters:
-   - arg-name: argument name (string or keyword; stored as string)
-
-   Optional keyword arguments:
-   - :description - description of the argument
-   - :required - boolean indicating whether the argument is required
-   - :title - human-readable display name (MCP 2025-06-18)"
+  "Creates a prompt argument. Non-blank string and keyword names are stored as strings.
+   Set `:required true` to reject requests missing this argument."
   [arg-name & {:keys [description required title] :as opts}]
   (validate/check-unknown-keys! opts #{:description :required :title} "prompt-arg")
-  (?assoc {:name (clojure.core/name arg-name)}
-          :description description :required required :title title))
+  (validate/prompt-argument!
+   (?assoc {:name (if (keyword? arg-name) (name arg-name) arg-name)}
+           :description description :required required :title title)))
 
 (defn prompt
-  "Creates a wire-shaped Prompt specification map for `add-prompt`.
-
-   Parameters:
-   - name: non-blank string identifying the prompt
-   - handler: 2-arity function `(fn [request arguments] ...)`
-
-   Optional keyword arguments:
-   - :description - description of what the prompt does
-   - :arguments - vector of PromptArgument maps (see `prompt-arg`)
-   - :title - human-readable display name (MCP 2025-06-18)
-   - :_meta - map of arbitrary metadata preserved verbatim on the wire
-   - :icons - vector of icon maps (see `icon`)"
+  "Creates a spec for `add-prompt` with a non-blank name and handler
+   `(fn [request arguments] ...)`. Supply `:arguments` as `prompt-arg` maps
+   and `:icons` as `icon` maps. `:_meta` is preserved on the wire."
   [name handler & {:keys [description arguments title _meta icons] :as opts}]
   (validate/check-unknown-keys! opts #{:description :arguments :title :_meta :icons} "prompt")
   (validate/prompt!
@@ -835,40 +608,15 @@
            :title title :_meta _meta :icons icons)))
 
 (defn resource-spec
-  "Creates a wire-shaped static resource specification map for `add-resource`.
-
-   Parameters:
-   - uri: non-blank URI string identifying the resource
-   - name: non-blank programmatic name string
-   - handler: 2-arity function `(fn [request {:keys [uri]}] ...)`
-
-   Optional keyword arguments:
-   - :description - description of the resource
-   - :mime-type - MIME type of the resource
-   - :annotations - MCP Annotations map (:audience, :priority, :lastModified)
-   - :title - human-readable display name (MCP 2025-06-18)
-   - :_meta - map of arbitrary metadata preserved verbatim on the wire
-   - :icons - vector of icon maps (see `icon`)
-   - :size - size of the raw resource content in bytes"
+  "Creates a static spec for `add-resource` with a non-blank URI and name,
+   handler `(fn [request {:keys [uri]}] ...)` and `core/resource-desc` options."
   {:arglists '([uri name handler & {:keys [description mime-type annotations title _meta icons size]}])}
   [uri name handler & opts]
   (validate/resource! (assoc (apply c/resource-desc uri name opts) :handler handler)))
 
 (defn resource-template
-  "Creates a wire-shaped resource template specification map for
-   `add-resource-template`.
-
-   Parameters:
-   - uri-template: non-blank URI template string with placeholders (RFC 6570)
-   - name: non-blank programmatic name string for the template
-
-   Optional keyword arguments:
-   - :description - description of what the template provides
-   - :mime-type - MIME type of resources created from this template
-   - :annotations - MCP Annotations map (:audience, :priority, :lastModified)
-   - :title - human-readable display name (MCP 2025-06-18)
-   - :_meta - map of arbitrary metadata preserved verbatim on the wire
-   - :icons - vector of icon maps (see `icon`)"
+  "Creates a named RFC 6570 URI template for `add-resource-template`.
+   Accepts the `core/resource-desc` options except `:size`."
   [uri-template name & {:keys [description mime-type annotations title _meta icons] :as opts}]
   (validate/check-unknown-keys! opts #{:description :mime-type :annotations :title :_meta :icons} "resource-template")
   (h.resources/->resource-template
@@ -877,12 +625,8 @@
            :annotations annotations :title title :_meta _meta :icons icons)))
 
 (defn completion
-  "Creates a wire-shaped completion specification map for `add-completion`.
-
-   Parameters:
-   - ref-kind: `:prompt` or `:resource`
-   - target: non-blank string giving the prompt name or resource/template URI
-   - handler: 2-arity function `(fn [request {:keys [ref argument context]}] ...)`"
+  "Creates a spec for `add-completion` targeting a `:prompt` name or
+   `:resource` URI/template. Handler: `(fn [request {:keys [ref argument context]}] ...)`."
   [ref-kind target handler]
   (let [ref {:type (completion-ref-type ref-kind)
              (if (= :prompt ref-kind) :name :uri) target}

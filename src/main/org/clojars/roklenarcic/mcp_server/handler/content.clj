@@ -12,15 +12,8 @@
            (java.util Base64)))
 
 (defn base64-encode
-  "Encodes binary content to base64 string.
-   
-   Parameters:
-   - c: content to encode: a string (returned unchanged, assumed to be base64
-     already), a byte array, or an InputStream (read fully, then closed).
-     Other types throw ex-info.
-   
-   The optional limit is in raw bytes and applies only to InputStream values.
-   Returns base64 encoded string."
+  "Encodes bytes or an InputStream as base64. Strings pass through unchanged.
+   The raw byte limit applies only to streams, which are always closed."
   ([c] (base64-encode c nil))
   ([c stream-limit]
    (cond
@@ -89,40 +82,15 @@
 
 (defn- encode-resource [res stream-limit]
   (cond-> res
-    (contains? res :blob) (update :blob base64-encode stream-limit)
-    (nil? (:mimeType res)) (dissoc :mimeType)
-    (nil? (:_meta res)) (dissoc :_meta)))
+    (contains? res :blob) (update :blob base64-encode stream-limit)))
 
 (defn normalize-resource
-  "Normalizes a resource contents value (plain wire map, String, byte array, or
-   InputStream) to outbound MCP ResourceContents wire format.
-
-   Parameters:
-   - base-uri: fallback URI when the resource map or primitive does not carry one
-   - o: resource contents map, String, byte array, or InputStream
-   - stream-limit: optional byte limit for InputStream payloads
-
-   Returns a map in MCP wire format. Throws ex-info if neither o nor base-uri
-   supplies a non-empty string URI, or if o is not a valid resource payload."
+  "Encodes resource contents for the wire. Uses base-uri when the item omits
+   its URI; the resulting URI must be a non-empty string."
   ([base-uri o] (normalize-resource base-uri o nil))
   ([base-uri o stream-limit]
-   (cond
-     (string? o)
-     {:uri (require-resource-uri! base-uri nil)
-      :mimeType "text/plain"
-      :text o}
-
-     (mc/binary-body? o)
-     {:uri (require-resource-uri! base-uri nil)
-      :mimeType "application/octet-stream"
-      :blob (base64-encode o stream-limit)}
-
-     (mc/resource-contents-map? o)
-     (encode-resource (assoc o :uri (require-resource-uri! base-uri (:uri o))) stream-limit)
-
-     :else
-     (throw (ex-info "Resource content must be a resource contents map, string, byte array, or InputStream"
-                     {:type (type o)})))))
+   (let [item (mc/coerce-resource-item o)]
+     (encode-resource (assoc item :uri (require-resource-uri! base-uri (:uri item))) stream-limit))))
 
 (defn normalize-content
   "Normalizes a content value to outbound MCP wire format.
@@ -132,8 +100,7 @@
    str). Unrecognized maps and raw binary values throw ex-info."
   ([o] (normalize-content o nil))
   ([o stream-limit]
-   (let [item (mc/coerce-content-item o)
-         block (if (nil? (:_meta item)) (dissoc item :_meta) item)]
+   (let [block (mc/coerce-content-item o)]
      (case (:type block)
        ("image" "audio") (update block :data base64-encode stream-limit)
        "resource" (update block :resource encode-resource stream-limit)

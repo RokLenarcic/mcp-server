@@ -283,13 +283,13 @@
             (is (= {:response nil :logged [[:debug failure]]}
                    {:response reply :logged (logged-exceptions)}))))))))
 
-(deftest wrap-executor-cancellation-test
+(deftest wrap-async-cancellation-test
   (testing "cancelled while queued never invokes handler"
     (let [task (atom nil)
           executor (reify Executor (execute [_ runnable] (reset! task runnable)))
           cancelled (CompletableFuture.)
           called (atom false)
-          handler (rpc/wrap-executor (fn [& _] (reset! called true)) executor)
+          handler (rpc/wrap-async (fn [& _] (reset! called true)) (rpc/executor-submitter executor))
           response (rpc/handle-parsed (parse/->request "mutate" {} 1)
                                       {"mutate" [handler :request]}
                                       (atom {}) {::mcp/cancelled-future cancelled})]
@@ -303,7 +303,7 @@
           called? (atom false)
           executor (reify Executor (execute [_ _] (reset! submitted? true)))
           cancelled (doto (CompletableFuture.) (.complete "disconnected"))
-          handler (rpc/wrap-executor (fn [& _] (reset! called? true)) executor)
+          handler (rpc/wrap-async (fn [& _] (reset! called? true)) (rpc/executor-submitter executor))
           fut (handler (atom {}) {::mcp/cancelled-future cancelled} {})]
       (is (= {:future? true :done? true :result nil :submitted? false :called? false}
              {:future? (instance? CompletableFuture fut)
@@ -313,7 +313,7 @@
               :called? @called?})))))
 
 (deftest cancelled-in-flight-and-nil-result-test
-  (let [inline-exec (reify Executor (execute [_ r] (.run r)))
+  (let [submit (rpc/executor-submitter (reify Executor (execute [_ r] (.run r))))
         ctx (atom {})]
     (testing "pre-cancelled and in-flight sync/async handlers suppress responses"
       (let [pre-called (atom false)
@@ -338,7 +338,7 @@
                                          {"op" [(constantly nil) :request]}
                                          ctx {::mcp/cancelled-future (CompletableFuture.)})
             async-resp (rpc/handle-parsed (parse/->request "op" {} 2)
-                                          {"op" [(rpc/wrap-executor (constantly nil) inline-exec) :request]}
+                                          {"op" [(rpc/wrap-async (constantly nil) submit) :request]}
                                           ctx {::mcp/cancelled-future (CompletableFuture.)})]
         (is (= {:sync {:jsonrpc "2.0" :result nil :id 1}
                 :async {:jsonrpc "2.0" :result nil :id 2}}
@@ -425,6 +425,13 @@
                 :b-pending? (l.rpc/has-pending-requests? session-b)}))
         (finally
           (.cancel fut-b false))))))
+
+(deftest resolve-bare-handler-test
+  (let [handler (constantly :ok)
+        table {"custom" handler}]
+    (are [kind] (identical? handler (rpc/resolve-method table kind "custom"))
+      :request
+      :notification)))
 
 (deftest middleware-test
   (let [base (fn [& _] "original")

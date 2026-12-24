@@ -1,14 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server.streams
-  "This namespace handles the stream-based communication layer for the MCP server.
-   It manages reading JSON-RPC messages from input streams and writing responses
-   to output streams, providing the main server execution loop.
-
-   The caller owns the lifecycle of the input and output streams; this
-   namespace does not close them. When `run` returns the caller can close
-   the streams (or reuse them for another session).
-
-   Each run owns its sender, cancellation tracker and legacy protocol state.
-   The server and its definition can be shared by multiple concurrent runs."
+  "Line-delimited JSON-RPC. Concurrent runs share a server but own their
+   senders, cancellation trackers and legacy session state."
   (:require [clojure.java.io :as io]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
@@ -28,15 +20,11 @@
            (java.util.concurrent CompletableFuture Phaser)))
 
 (defn modern?
-  "Decides whether a parsed message on a stdio connection is served with modern
-   (2026-07-28) or legacy semantics.
-
-   - client responses are legacy (only legacy servers send requests)
-   - server/discover, subscriptions/listen and messages with modern _meta are modern
-   - other notifications are modern unless a legacy session was initialized
-   - everything else (initialize, legacy requests) is legacy"
-  [session-map parsed]
-  (era/modern-connection-message? (some? (::mcp/initialized? session-map)) parsed))
+  "Applies `era/modern-connection-message?` to a stdio connection."
+  ([session-map parsed]
+   (modern? (some-> (::mcp/server session-map) deref) session-map parsed))
+  ([definition session-map parsed]
+   (era/modern-connection-message? definition (some? (::mcp/initialized? session-map)) parsed)))
 
 (defn- recover-process-error [e item-type id]
   (let [cause (rpc/recoverable-cause e)]
@@ -44,32 +32,20 @@
     (when (or (= :request item-type) (= :pre-parse item-type))
       (rpc/internal-error-response id))))
 
-(defn- dispatch-parsed [target parsed table tracker metadata]
-  (let [{:keys [item-type method id params]} parsed
-        dispatch (fn [req-meta]
-                   (pcatch (rpc/handle-parsed parsed table target (merge metadata req-meta))
-                           recover-process-error item-type id))]
-    (cond
-      (and (= :request item-type) (not= "initialize" method) tracker)
-      (cancel/track-dispatch tracker id #(dispatch {::mcp/cancelled-future %}))
-
-      (and (= :notification item-type) (= "notifications/cancelled" method) tracker)
-      (dispatch {::mcp/cancel-request (cancel/cancel-callback tracker (:requestId params))})
-
-      :else
-      (dispatch nil))))
-
 (defn- process-parsed [connection definition parsed tracker]
   (let [{:keys [item-type id]} parsed
         state @connection
-        modern (modern? state parsed)
+        modern (modern? definition state parsed)
         error (era/protocol-version-error definition modern parsed)]
     (if (and error (not= :error item-type))
       (when (= :request item-type) (rpc/make-response error id))
-      (dispatch-parsed (if modern (::mcp/server state) connection)
-                       parsed (rpc/dispatch-for (:dispatch definition) modern) tracker
-                       (cond-> (::transport-meta state)
-                         modern (assoc ::mcp/stream-connection connection))))))
+      (let [target (if modern (::mcp/server state) connection)
+            table (rpc/dispatch-for (:dispatch definition) modern)
+            metadata (cond-> (::transport-meta state)
+                       modern (assoc ::mcp/stream-connection connection))]
+        (cancel/dispatch-message tracker parsed metadata
+                                 #(pcatch (rpc/handle-parsed parsed table target %)
+                                          recover-process-error item-type id))))))
 
 (defn connection
   "Creates a connection for low-level `process` calls. Reuse it for the
@@ -82,14 +58,9 @@
                          ::transport-meta (:transport-meta opts)})))
 
 (defn process
-  "Processes a single JSON-RPC message string.
-
-   Parameters:
-   - conn: the connection created by `connection`
-   - str-msg: the JSON-RPC message string to process
-   - tracker: (optional) cancellation tracker from `server.cancel/make-tracker`
-
-   Returns a JSON-RPC response object or CompletableFuture, or nil for notifications."
+  "Processes one JSON-RPC string on a `connection`, optionally tracking
+   cancellation via `server.cancel/make-tracker`. Returns a response, a
+   CompletableFuture or nil for notifications."
   ([conn str-msg] (process conn str-msg nil))
   ([conn str-msg tracker]
    (try
@@ -185,13 +156,7 @@
         ^BufferedReader reader (io/reader is :encoding "UTF-8")
         {:keys [write-string-fn detach-writer!]} (make-line-writer os)]
     (swap! conn assoc ::mcp/send-to-client write-string-fn)
-    ;; Drain gate: the phaser starts with 1 party — the sentinel for the run
-    ;; loop itself. Each async write future adds a party via .register before
-    ;; it is submitted, and removes it via .arriveAndDeregister in its
-    ;; .whenComplete callback (fired on both success and error, so it never
-    ;; throws). Phase 0 cannot advance until every registered party has
-    ;; arrived, which means the sentinel party prevents premature completion
-    ;; even if all in-flight write futures finish before the loop exits.
+    ;; The read loop holds one party so a gap between writes cannot end phase 0.
     {:server server
      :conn conn
      :read-line! #(.readLine reader)
@@ -201,29 +166,13 @@
      :tracker (cancel/make-tracker)}))
 
 (defn run
-  "Runs the MCP server using the provided streams for reading and writing
-   JSON-RPC messages. Intended for trusted local stdio pipes; use HTTP or
-   WebSocket transports for remote or untrusted peers (lines are unbounded).
+  "Runs the server on trusted local stdio until EOF or interruption. Lines are
+   unbounded; use HTTP or WebSocket for untrusted peers. Pass `:transport-meta`
+   in opts to expose a map via `core/transport-meta` on every request.
 
-   Parameters:
-   - server: shared server from `server/create-server`
-   - is: InputStream to read JSON-RPC messages from
-   - os: OutputStream to write JSON-RPC responses to
-   - opts: (optional) options map containing:
-      - :transport-meta: map available via core/transport-meta on every message
-
-   The server will continue running until:
-   - The input stream is closed (EOF reached)
-   - The thread is interrupted
-   - An unrecoverable error occurs
-
-   An interrupt stops dispatch once the current read or handler returns.
-   On shutdown the loop drains in-flight responses. A further interrupt
-   cancels pending requests, but a write already in progress must finish
-   before return. The caller owns both streams and can reuse them after
-   return; `run` does not close them.
-
-   The function blocks until the server stops."
+   An interrupt stops dispatch after the current read or handler returns.
+   Shutdown drains responses; another interrupt cancels pending requests.
+   Active writes finish before return. Both streams remain open for the caller."
   ([server ^InputStream is ^OutputStream os]
    (run server is os {}))
   ([server ^InputStream is ^OutputStream os opts]

@@ -397,14 +397,12 @@
       {:contents [{}]}
       [{:foo "bar"}])))
 
-(deftest add-resources-handlers-test
-  (let [initial-handlers {"ping" (fn [_ _] {})}
-        enhanced-handlers (-> initial-handlers
-                              resources/add-resources-handlers
-                              l.resources/add-subscription-handlers)]
-    (is (= #{"ping" "resources/list" "resources/read"
-             "resources/subscribe" "resources/unsubscribe" "resources/templates/list"}
-           (set (keys enhanced-handlers))))))
+(deftest resource-dispatch-test
+  (let [{:keys [legacy modern]} (server/make-dispatch)
+        shared #{"resources/list" "resources/read" "resources/templates/list"}
+        methods (fn [table] (set (filter #(.startsWith (str %) "resources/") (keys table))))]
+    (is (= [shared (conj shared "resources/subscribe" "resources/unsubscribe")]
+           [(methods modern) (methods legacy)]))))
 
 (deftest resource-listing-provider-validation-test
   (let [list-with (fn [f cursor]
@@ -445,6 +443,11 @@
             {:resources nil} invalid
             {:resources {}} invalid
             {:resources [nil]} invalid
+            {:resources [{:uri "file:///a"}]} invalid
+            {:resources [{:uri " " :name "a"}]} invalid
+            {:resources [{:uri "file:///a" :name "a" :size -1}]} invalid
+            {:resources [{:uri "file:///a" :name "a" :mimeType nil :_meta {:custom nil}}]}
+            {:resources [{:uri "file:///a" :name "a" :_meta {:custom nil}}]}
             {:resources [] :nextCursor false} invalid
             {:resources [] :nextCursor nil} {:resources []}
             page page))))))
@@ -498,6 +501,41 @@
                 :mrtr-modern r-mrtr-modern
                 :mrtr-legacy r-mrtr-legacy}))))))
 
+(defn- legacy-provider [subscribe-result unsubscribe-result]
+  (reify
+    res/Resources
+    (read-resource [_ _ _] "x")
+    legacy/LegacyResourceSubscriptions
+    (subscribe [_ _ _] subscribe-result)
+    (unsubscribe [_ _ _] unsubscribe-result)))
+
+(deftest legacy-subscriptions-across-provider-changes-test
+  (let [uri "file:///resource"
+        params {:uri uri}
+        spec (server/resource-spec uri "resource" (constantly "x"))
+        provider (legacy-provider nil nil)]
+    (doseq [start-with-provider? [false true]]
+      (testing (if start-with-provider? "unsubscribe via registry" "unsubscribe via custom provider")
+        (let [srv (test-in/test-server {:auto-notify-list-changes? false})
+              sent (atom [])
+              session (runtime/new-session srv {::mcp/initialized? false
+                                                ::mcp/send-to-client #(swap! sent conj (ser/deserialize (:serde @srv) %))})
+              switch! (fn [custom?]
+                        (if custom?
+                          (doto srv (server/remove-resource uri) (server/set-resources-provider provider))
+                          (doto srv (server/set-resources-provider nil) (server/add-resource spec))))]
+          (runtime/initialized! session)
+          (switch! start-with-provider?)
+          (is (= {} (l.resources/subscribe-request session {} params)))
+          (switch! (not start-with-provider?))
+          (server/notify-resource-changed srv uri)
+          (is (= [{:jsonrpc "2.0" :method "notifications/resources/updated" :params params}] @sent))
+          (reset! sent [])
+          (is (= {} (l.resources/unsubscribe-request session {} params)))
+          (switch! start-with-provider?)
+          (server/notify-resource-changed srv uri)
+          (is (empty? @sent)))))))
+
 (deftest legacy-provider-subscriptions-test
   (let [uri "file:///resource"
         denied (c/invalid-params "Denied")
@@ -522,8 +560,7 @@
                        (filter-subscriptions [_ _ uris] uris)
                        legacy/LegacyResourceSubscriptions
                        (subscribe [this _ _] this)
-                       (unsubscribe [this _ _] this)
-                       (subscribed? [_ _ _] true))
+                       (unsubscribe [this _ _] this))
             ctx (test-in/test-server {:resources-provider provider})]
         (is (= {:modern-sub false
                 :legacy-sub false
@@ -534,30 +571,36 @@
 
     (doseq [subscribe? [true false]]
       (testing (if subscribe? "async/error legacy subscribe" "async/error legacy unsubscribe")
-        (let [request (if subscribe? l.resources/subscribe-request l.resources/unsubscribe-request)
-              invoke (fn [operation-result]
-                       (let [provider (reify
-                                        res/Resources
-                                        (read-resource [_ _ _] "x")
-                                        legacy/LegacyResourceSubscriptions
-                                        (subscribe [_ _ _] operation-result)
-                                        (unsubscribe [_ _ _] operation-result)
-                                        (subscribed? [_ _ _] false))
-                             ctx (test-in/test-server {:resources-provider provider})]
-                         (request (runtime/new-session ctx {}) {} {:uri uri})))
-              operation (CompletableFuture.)
-              ^CompletableFuture pending (invoke operation)]
-          (is (not (.isDone pending)))
-          (.complete operation nil)
-          (is (= {} (.get pending 1 TimeUnit/SECONDS)))
-          (are [result expected] (= expected (let [reply (invoke result)]
-                                               (if (instance? CompletableFuture reply)
-                                                 (.get ^CompletableFuture reply 1 TimeUnit/SECONDS)
-                                                 reply)))
+        (let [srv (test-in/test-server)
+              session (runtime/new-session srv {})
+              other "file:///other"
+              before (if subscribe? #{other} #{other uri})
+              after (if subscribe? #{other uri} #{other})
+              request (if subscribe? l.resources/subscribe-request l.resources/unsubscribe-request)
+              invoke (fn [result]
+                       (server/set-resources-provider srv (legacy-provider result result))
+                       (request session {} {:uri uri}))
+              tracked #(::mcp/resource-subscriptions @session)]
+          (doseq [u before]
+            (server/add-resource srv (server/resource-spec u "Test" (constantly "x")))
+            (l.resources/subscribe-request session {} {:uri u})
+            (server/remove-resource srv u))
+          (are [result expected] (= [expected before]
+                                    (let [reply (invoke result)]
+                                      [(if (instance? CompletableFuture reply)
+                                         (.get ^CompletableFuture reply 1 TimeUnit/SECONDS)
+                                         reply)
+                                       (tracked)]))
             denied denied
             (CompletableFuture/completedFuture denied) denied
             input-required unsupported
             (CompletableFuture/completedFuture input-required) unsupported)
           (is (thrown-with-msg? ExecutionException #"Provider failed"
                                 (.get ^CompletableFuture (invoke (CompletableFuture/failedFuture failure))
-                                      1 TimeUnit/SECONDS))))))))
+                                      1 TimeUnit/SECONDS)))
+          (is (= before (tracked)))
+          (let [operation (CompletableFuture.)
+                ^CompletableFuture pending (invoke operation)]
+            (is (= [false before] [(.isDone pending) (tracked)]))
+            (.complete operation nil)
+            (is (= [{} after] [(.get pending 1 TimeUnit/SECONDS) (tracked)]))))))))

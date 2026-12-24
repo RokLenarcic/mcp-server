@@ -887,6 +887,20 @@
             (rpc/resolve-method async :notification "request")
             (rpc/resolve-method wrapped :notification "request")]))))
 
+(deftest async-middleware-registration-test
+  (let [executor (reify Executor (execute [_ task] (.run task)))
+        method "notifications/cancelled"
+        generic (server/make-dispatch [[rpc/wrap-async (rpc/executor-submitter executor)]])
+        managed (server/add-async-to-dispatch (server/make-dispatch) executor)]
+    (doseq [era [:legacy :modern]]
+      (testing (str era " only add-async-to-dispatch exempts cancellation")
+        (let [async? (fn [dispatch]
+                       (let [handler (rpc/resolve-method (get dispatch era) :notification method)]
+                         (instance? CompletableFuture (handler nil {} {}))))
+              replace-handler #(server/assoc-notification % method (constantly nil))]
+          (is (= [true true false false]
+                 (mapv async? [generic (replace-handler generic) managed (replace-handler managed)]))))))))
+
 (deftest add-async-to-dispatch-validation-test
   (let [executor (Executors/newSingleThreadExecutor)
         handled-on (promise)

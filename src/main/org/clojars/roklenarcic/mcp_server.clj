@@ -2,13 +2,17 @@
   "Documented option keys for `server/create-server` and `server/configure!`,
    plus request metadata keys placed in `core/transport-meta`.
 
+   `create-server` requires `:server-info` and `:serde`. `configure!` accepts
+   any subset of options except context, session-context-fn and initial
+   registrations.
+
    Server option vars hold plain `:kebab-case` keywords (so `{mcp/page-size 50}`
    and `{:page-size 50}` are identical — use vars for compile-time typo checks
    and REPL `(doc mcp/...)`, or plain keywords in EDN config). Request metadata
    vars (`request-id`, `operation`) hold namespaced keywords so they never
    collide with Ring request keys.")
 
-;; Required options (create-server / configure!)
+;; Required at creation, configurable at runtime
 
 (def server-info
   "Required server info map created by `server/server-info`."
@@ -85,27 +89,27 @@
   "Send parser and uncaught handler exception messages to clients (default false; dev use only)."
   :expose-error-messages?)
 
-;; Initial registrations (create-server only)
+;; Initial registrations (create-server only; spec collections may be sequential or sets)
 
 (def tools
-  "Initial seq of tool specs from `server/tool`."
+  "Initial tool specs from `server/tool`."
   :tools)
 
 (def prompts
-  "Initial seq of prompt specs from `server/prompt`."
+  "Initial prompt specs from `server/prompt`."
   :prompts)
 
 (def resources
-  "Initial seq of static resource specs from `server/resource-spec`
+  "Initial static resource specs from `server/resource-spec`
    (mutually exclusive with `:resources-provider`)."
   :resources)
 
 (def resource-templates
-  "Initial seq of resource template specs from `server/resource-template`."
+  "Initial resource template specs from `server/resource-template`."
   :resource-templates)
 
 (def completions
-  "Initial seq of completion specs from `server/completion`."
+  "Initial completion specs from `server/completion`."
   :completions)
 
 (def default-completion-handler

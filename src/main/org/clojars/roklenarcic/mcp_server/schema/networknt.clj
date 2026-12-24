@@ -15,9 +15,12 @@
   (:import (clojure.lang BigInt)
            (com.networknt.schema AbsoluteIri Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
                                  SchemaRegistryConfig Specification SpecificationVersion)
+           (com.networknt.schema.dialect Dialect)
+           (com.networknt.schema.keyword Keyword KeywordType RefValidator)
            (com.networknt.schema.path PathType)
            (com.networknt.schema.resource MetaSchemaIdResolver SchemaLoader$Builder)
            (java.math BigDecimal BigInteger)
+           (java.util ArrayDeque)
            (java.util.concurrent.atomic AtomicInteger AtomicLong)
            (java.util.function Consumer Predicate)
            (tools.jackson.databind JsonNode)
@@ -51,6 +54,26 @@
   (reify Consumer
     (accept [_ sl-builder]
       (.allow ^SchemaLoader$Builder sl-builder allow-bundled-metaschema))))
+
+;; NetworkNT defers the entire $dynamicRef until validation. Preload just
+;; the resource through its ordinary offline $ref resolver, after all embedded
+;; IDs have been registered. Keep the original validator for dynamic scope.
+(defn- dynamic-ref-keyword [pending]
+  (reify Keyword
+    (getValue [_] "$dynamicRef")
+    (newValidator [_ loc node parent context]
+      (when-let [^ArrayDeque refs @pending]
+        (let [raw (.asString node)
+              idx (.indexOf raw (int \#))
+              base (if (neg? idx) raw (subs raw 0 idx))]
+          (when (seq base)
+            (.add refs (RefValidator. loc (.stringNode node-factory base) parent context)))))
+      (.newValidator KeywordType/DYNAMIC_REF loc node parent context))))
+
+(defn- with-dynamic-refs [^Dialect dialect pending]
+  (if (= SpecificationVersion/DRAFT_2020_12 (.getSpecificationVersion dialect))
+    (-> (Dialect/builder dialect) (.keyword (dynamic-ref-keyword pending)) .build)
+    dialect))
 
 (defn- error-message [^com.networknt.schema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getMessage error)))
@@ -119,7 +142,9 @@
      (common/validator
       (fn [schema]
         ;; Keep NetworkNT's reference caches scoped to the prepared schema.
-        (let [registry (SchemaRegistry/withDialects dialects configure)
+        (let [refs (ArrayDeque.)
+              pending (volatile! refs)
+              registry (SchemaRegistry/withDialects (mapv #(with-dynamic-refs % pending) dialects) configure)
               schema-node (clj->json-node schema)
               dialect-node (.get schema-node "$schema")
               dialect-id (if (and dialect-node (.isString dialect-node))
@@ -127,8 +152,12 @@
                            (.getDialectId version-flag))
               meta-schema (.getSchema registry (SchemaLocation/of (.getId (.getDialect registry dialect-id))))]
           (common/check-schema! (mapv error-message (.validate meta-schema schema-node)))
-          (doto (.getSchema registry schema-node)
-            (.initializeValidators))))
+          (let [compiled (.getSchema registry schema-node)]
+            (.initializeValidators compiled)
+            (while (not (.isEmpty refs))
+              (.preloadSchema ^RefValidator (.remove refs)))
+            (vreset! pending nil)
+            compiled)))
       (fn [^Schema compiled data]
         (let [errors (.validate compiled (clj->json-node data))]
           (when (seq errors)

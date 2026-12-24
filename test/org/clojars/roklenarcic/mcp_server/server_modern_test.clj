@@ -194,7 +194,7 @@
                     (swap! calls conj
                            {:source source
                             :legacy? (legacy/legacy-exchange? request)
-                            :protocol-version (:protocolVersion (c/client-spec request))
+                            :protocol-version (c/protocol-version request)
                             :notification-sender? (some? (c/notification-sender request))})))
         middleware (fn [handler]
                      (fn [target req-meta params]
@@ -463,6 +463,33 @@
             {:jsonrpc "2.0" :method "notifications/resources/updated"
              :params {:uri "file:///a" :_meta {(keyword "io.modelcontextprotocol" "subscriptionId") 7}}}]
            @sent))))
+
+(deftest cancel-after-disabling-legacy-on-stdio-test
+  (let [cancel-target (atom nil)
+        middleware (fn [handler]
+                     (fn [target req-meta params]
+                       (when (= "notifications/cancelled" (get-in req-meta [::mcp/operation :method]))
+                         (reset! cancel-target target))
+                       (handler target req-meta params)))
+        {:keys [session conn tracker] :as s} (make-stream-fixture {:dispatch (server/make-dispatch [middleware])})
+        listeners #(count (subscriptions/listeners (:subscriptions session)))]
+    (try
+      (call s {:id 1 :method "initialize"
+               :params {:protocolVersion "2025-11-25" :capabilities {}
+                        :clientInfo {:name "legacy" :version "1"}}})
+      (call s {:method "notifications/initialized"})
+      (server/configure! session {:supported-versions [version]})
+      (streams/process conn (json/write-json-str
+                             {:jsonrpc "2.0" :id 7 :method "subscriptions/listen"
+                              :params {:_meta (meta*) :notifications {:toolsListChanged true}}})
+                       tracker)
+      (is (= [1 #{7}] [(listeners) (set (keys (cancel/in-flight tracker)))]))
+      (call s {:method "notifications/cancelled" :params {:requestId 7}})
+      (is (= {:modern? true :listeners 0 :in-flight {}}
+             {:modern? (identical? session @cancel-target)
+              :listeners (listeners)
+              :in-flight (cancel/in-flight tracker)}))
+      (finally (streams/close-connection! conn)))))
 
 (defn- legacy-methods [server]
   (let [methods (atom [])
@@ -733,11 +760,12 @@
         (is (identical? input (if async? @result result)))))))
 
 (deftest warn-deprecated-test
-  (let [logged (atom [])]
+  (let [feature (keyword (gensym "test-feature-"))
+        logged (atom [])]
     (binding [log/*logger-factory* (impl/jul-factory)]
       (with-redefs [log/log* (fn [_ level _ msg] (swap! logged conj [level msg]))]
         (dotimes [_ 2]
-          (c/warn-deprecated ::test-feature "feature is deprecated"))))
+          (c/warn-deprecated feature "feature is deprecated"))))
     (is (= [[:warn "feature is deprecated"]] @logged))))
 
 (deftest request-params-accessors-test

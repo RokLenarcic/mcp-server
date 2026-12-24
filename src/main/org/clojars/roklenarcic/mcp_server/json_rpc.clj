@@ -7,24 +7,17 @@
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (clojure.lang IDeref)
-           (java.util.concurrent CompletableFuture)
+           (java.util.concurrent CompletableFuture RejectedExecutionException)
            (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (defn base-session
-  "Creates a base server context map with core configuration.
-
-   Parameters:
-   - server-info: server information map
-   - serde: JSON serialization implementation
-   - dispatch: Dispatch record for handling requests
-
-   Returns a server context map with all core MCP configuration."
-  ([server-info serde dispatch]
-   {:server-info server-info
-    :serde serde
-    :dispatch dispatch
-    :handlers {}
-    ::mcp/logging-level (:logging server-info)}))
+  "Creates the base server definition with an empty handler registry."
+  [server-info serde dispatch]
+  {:server-info server-info
+   :serde serde
+   :dispatch dispatch
+   :handlers {}
+   ::mcp/logging-level (:logging server-info)})
 
 (defn cancelled-future
   "Returns the request's cancellation future from `req-meta`, or nil when
@@ -48,6 +41,7 @@
           ::mcp/outbound-batch?
           ::mcp/cancelled-future
           ::mcp/cancel-request
+          ::mcp/submit-callback
           ::mcp/validated-meta
           ::mcp/validated-tools))
 
@@ -87,7 +81,7 @@
   [x]
   (instance? Dispatch x))
 
-(defn ^:no-doc dispatch-entry
+(defn ^:no-doc  dispatch-entry
   "A bare legacy handler accepts both requests and notifications."
   [entry]
   (if (vector? entry) entry [entry nil]))
@@ -101,8 +95,9 @@
     (when-not modern? dispatch)))
 
 (defn resolve-method
-  "Resolves a parsed method against a dispatch table map whose values are
-   [handler type] pairs (where type is :request, :notification, or nil for either).
+  "Resolves a parsed method against a dispatch table of bare handlers or
+   [handler type] pairs. Type is :request, :notification, or nil for either.
+   A bare handler is equivalent to [handler nil].
 
    Returns:
    - the handler function when it should be invoked
@@ -110,24 +105,17 @@
      (method not found, or a notification method called with an id)
    - nil when a notification should be ignored without calling a handler"
   [dispatch-table item-type method]
-  (if-let [[handler kind] (get dispatch-table method)]
-    (cond
-      (or (nil? kind) (= kind item-type)) handler
-      (= :request item-type) (c/invalid-request (format "Method '%s' is a notification and must not have an id." method))
-      :else nil)
+  (if-let [entry (get dispatch-table method)]
+    (let [[handler kind] (dispatch-entry entry)]
+      (cond
+        (or (nil? kind) (= kind item-type)) handler
+        (= :request item-type) (c/invalid-request (format "Method '%s' is a notification and must not have an id." method))
+        :else nil))
     (when (= :request item-type)
       (c/method-not-found method))))
 
 (defn make-error-response
-  "Creates a JSON-RPC error response map.
-   
-   Parameters:
-   - error-code: numeric error code
-   - message: error message string
-   - data: (optional) additional error data
-   - id: request ID
-   
-   Returns a JSON-RPC error response map."
+  "Creates a JSON-RPC error response, omitting nil data."
   ([error-code message id] (make-error-response error-code message nil id))
   ([error-code message data id]
    {:jsonrpc "2.0"
@@ -135,13 +123,7 @@
     :id id}))
 
 (defn make-response
-  "Creates a JSON-RPC success response map.
-   
-   Parameters:
-   - result: the result data (or JSONRPCError for error responses)
-   - id: request ID
-   
-   Returns a JSON-RPC response map."
+  "Wraps a result or JSONRPCError in a JSON-RPC response."
   [result id]
   (if (instance? JSONRPCError result)
     (make-error-response (:code result) (:message result) (:data result) id)
@@ -181,27 +163,41 @@
          (util/pcatch (handler context req-meta params) recover)
          (catch Exception e (recover e)))))))
 
-(defn wrap-executor
-  "Runs a handler on the provided executor with the caller's dynamic bindings.
-   
-   Parameters:
-   - handler: the handler function to wrap
-   - executor: executor service to use for async execution
-   
-   Returns a wrapped handler that returns a CompletableFuture."
-  [handler executor]
-  (fn executor-middleware [context req-meta params]
+(defn wrap-async
+  "Calls (submit req-meta cancelled invoke) unless already cancelled. The
+   zero-argument invoke checks cancellation again under the caller's dynamic
+   bindings. submit must return a CompletableFuture for the final result."
+  [handler submit]
+  (fn async-middleware [context req-meta params]
     (let [cancelled (cancelled-future req-meta)]
       (if (cancelled? cancelled)
         (CompletableFuture/completedFuture nil)
-        (-> (bound-fn []
-              (when-not (cancelled? cancelled)
-                (handler context req-meta params)))
-            (CompletableFuture/supplyAsync executor)
-            (.thenCompose (fn [ret]
-                            (if (instance? CompletableFuture ret)
-                              ret
-                              (CompletableFuture/completedFuture ret)))))))))
+        (submit req-meta cancelled
+                (bound-fn []
+                  (when-not (cancelled? cancelled)
+                    (handler context req-meta params))))))))
+
+(defn- busy [reason]
+  (c/->JSONRPCError 429 "Too many concurrent requests. Retry after outstanding requests finish."
+                    {:reason reason :retryable true}))
+
+(def ^:no-doc executor-rejected (busy "executor_rejected"))
+(def ^:no-doc queue-full (busy "queue_full"))
+
+(defn executor-submitter
+  "Returns a submit function for wrap-async that runs invoke on executor
+   and flattens a CompletableFuture returned by the handler. Rejected
+   submissions return a retryable JSON-RPC error."
+  [executor]
+  (fn [_ _ invoke]
+    (try
+      (-> (CompletableFuture/supplyAsync invoke executor)
+          (.thenCompose (fn [ret]
+                          (if (instance? CompletableFuture ret)
+                            ret
+                            (CompletableFuture/completedFuture ret)))))
+      (catch RejectedExecutionException _
+        (CompletableFuture/completedFuture executor-rejected)))))
 
 (defn- prepare-req-meta
   [req-meta {:keys [id method params]}]
@@ -223,18 +219,23 @@
     (when (and (some? id) (not req-cancelled?))
       (make-response (exception-error cause (expose-error-messages? context)) id))))
 
-(defn- finish-response [id cancelled resp]
-  (when (some? id)
-    (cond
-      (cancelled? cancelled)
-      (do (log/debug "Request cancelled, response ignored")
-          nil)
+(defn- finish-response [id method cancelled resp]
+  (cond
+    (nil? id)
+    (do
+      (when (or (identical? resp queue-full) (identical? resp executor-rejected))
+        (log/info "Dropped JSON-RPC notification" method (get-in resp [:data :reason])))
+      nil)
 
-      (and (map? resp) (= "2.0" (:jsonrpc resp)))
-      (assoc resp :id id)
+    (cancelled? cancelled)
+    (do (log/debug "Request cancelled, response ignored")
+        nil)
 
-      :else
-      (make-response resp id))))
+    (and (map? resp) (= "2.0" (:jsonrpc resp)))
+    (assoc resp :id id)
+
+    :else
+    (make-response resp id)))
 
 (defn params-error
   "JSON-RPC allows arrays, but MCP requires params to be an object when present."
@@ -243,9 +244,9 @@
     (c/invalid-params "Params must be an object")))
 
 (defn- invoke-resolved
-  [resolved context req-meta {:keys [id params] :as parsed} cancelled]
+  [resolved context req-meta {:keys [id method params] :as parsed} cancelled]
   (let [recover (fn [e] (recover-dispatch context parsed cancelled e))
-        finish (fn [resp] (finish-response id cancelled resp))]
+        finish (fn [resp] (finish-response id method cancelled resp))]
     (try
       (let [result (or (params-error params) (resolved context req-meta params))]
         (if (instance? CompletableFuture result)
@@ -291,19 +292,10 @@
   (handle-message parsed nil resolved context req-meta))
 
 (defn handle-parsed
-  "Handles a parsed JSON-RPC message.
-   
-   Parameters:
-   - parsed: parsed message object
-   - dispatch-table: function dispatch table
-   - context: shared server (modern) or client session atom (legacy)
-   - req-meta: request-specific metadata passed to dispatch handlers. Transports
-     supply `::mcp/cancelled-future` (a CompletableFuture completed with a
-     reason on cancel, or nil/absent when cancellation is unavailable) on
-     requests, and `::mcp/cancel-request` on `notifications/cancelled` when
-     supporting notification-based cancellation.
-   
-   Returns a JSON-RPC response object or CompletableFuture."
+  "Dispatches to the shared server (modern) or session atom (legacy).
+   Returns a response, CompletableFuture or nil. Transports supporting
+   cancellation pass `::mcp/cancelled-future` in req-meta on requests and
+   `::mcp/cancel-request` on `notifications/cancelled`."
   [parsed dispatch-table context req-meta]
   (handle-message parsed dispatch-table ::unresolved context req-meta))
 
@@ -317,14 +309,17 @@
        (p/parse-error e expose-message?)))))
 
 (defn apply-middleware
-  "Applies middleware to a handler. Middleware is Reitit style vectors."
-  [handler middleware-stack]
-  (reduce (fn [h middleware]
-            (if (vector? middleware)
-              (apply (first middleware) h (rest middleware))
-              (middleware h)))
-          handler
-          (reverse middleware-stack)))
+  "Wraps a handler with functions or Reitit-style [wrap & args] vectors.
+   A {::wrap-method wrap} entry receives (wrap handler method) at registration."
+  ([handler middleware-stack] (apply-middleware handler middleware-stack nil))
+  ([handler middleware-stack method]
+   (reduce (fn [h middleware]
+             (cond
+               (vector? middleware) (apply (first middleware) h (rest middleware))
+               (::wrap-method middleware) ((::wrap-method middleware) h method)
+               :else (middleware h)))
+           handler
+           (reverse middleware-stack))))
 
 (defn- prepend-middleware [existing middleware-stack]
   (into (vec middleware-stack) existing))
@@ -341,7 +336,9 @@
      (-> dispatch-table
          (with-middleware middleware-stack :legacy)
          (with-middleware middleware-stack :modern))
-     (update-vals dispatch-table #(update (dispatch-entry %) 0 apply-middleware middleware-stack))))
+     (into {} (map (fn [[method entry]]
+                     [method (update (dispatch-entry entry) 0 apply-middleware middleware-stack method)]))
+           dispatch-table)))
   ([dispatch-table middleware-stack era]
    (when-not (#{:legacy :modern} era)
      (throw (ex-info "Middleware era must be :legacy or :modern" {:era era})))

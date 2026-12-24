@@ -106,17 +106,23 @@
 
    - client responses are legacy (only legacy servers send requests)
    - server/discover, subscriptions/listen and messages with modern _meta are modern
+   - cancellations are modern when legacy support is disabled
    - other notifications are modern unless a legacy session was initialized
    - everything else (initialize, legacy requests) is legacy"
-  [legacy-initialized? parsed]
-  (cond
-    (= :client-resp (:method parsed)) false
-    (modern-message? parsed) true
-    ;; On legacy-only connections, cancellation is intentionally dropped until
-    ;; initialize establishes the session. Initialize itself cannot be cancelled;
-    ;; this leaves the edge case of a ping still pending during the handshake.
-    (= :notification (:item-type parsed)) (not legacy-initialized?)
-    :else false))
+  ([legacy-initialized? parsed]
+   (modern-connection-message? {} legacy-initialized? parsed))
+  ([context legacy-initialized? parsed]
+   (cond
+     (= :client-resp (:method parsed)) false
+     (modern-message? parsed) true
+     ;; On legacy-only connections, cancellation is intentionally dropped until
+     ;; initialize establishes the session. Initialize itself cannot be cancelled;
+     ;; this leaves the edge case of a ping still pending during the handshake.
+     (= :notification (:item-type parsed))
+     (or (not legacy-initialized?)
+         (and (= "notifications/cancelled" (:method parsed))
+              (not (legacy-enabled? context))))
+     :else false)))
 
 (defn protocol-version-error
   "Validates the protocol era/version of a parsed message on a multiplexed

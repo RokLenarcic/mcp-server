@@ -733,6 +733,18 @@
       {:supported-versions #{version}} {}
       {:supported-versions #{version}} {:legacy-sessions nil})))
 
+(deftest ring-handler-unwraps-failures-test
+  (let [handler (http/ring-handler (atom {}))
+        cause (ex-info "Response failed" {})
+        wrapped (CompletionException. (ExecutionException. cause))]
+    (are [produce] (with-redefs [http/handle-common produce]
+                     (let [thrown (try (handler {}) (catch Exception e e))
+                           raised (atom nil)]
+                       (handler {} identity #(reset! raised %))
+                       (= [cause cause] [thrown @raised])))
+      (fn [& _] (throw wrapped))
+      (constantly (CompletableFuture/failedFuture wrapped)))))
+
 (deftest async-ring-callback-contract-test
   (let [handler (http/ring-handler (atom {}))
         req {:request-method :get :headers {"mcp-protocol-version" version}}]

@@ -22,10 +22,11 @@
         true)
     false))
 
-(defn- attach-progress-token [rpc-session params progress-callback]
-  (if progress-callback
+(defn- attach-progress-token [rpc-session params {:keys [progress-callback progress-waiters]}]
+  (if (or progress-callback progress-waiters)
     (let [token (str (UUID/randomUUID))]
-      (swap! rpc-session assoc-in [::mcp/client-progress token] (bound-fn* progress-callback))
+      (swap! rpc-session assoc-in [::mcp/client-progress token]
+             (or progress-waiters (bound-fn* progress-callback)))
       [(assoc-in params [:_meta :progressToken] token)
        #(swap! rpc-session update ::mcp/client-progress dissoc token)])
     [params nil]))
@@ -48,8 +49,8 @@
    - opts: resolved :timeout in seconds and optional :progress-callback, :transform
 
    Returns a CompletableFuture that will complete with the client's response."
-  [rpc-session sender method params {:keys [progress-callback timeout transform]}]
-  (let [[params cleanup!] (attach-progress-token rpc-session params progress-callback)]
+  [rpc-session sender method params {:keys [timeout transform] :as opts}]
+  (let [[params cleanup!] (attach-progress-token rpc-session params opts)]
     (try
       (l.rpc/send-request rpc-session sender method params timeout
                           {:on-done cleanup! :transform transform})
@@ -81,15 +82,37 @@
   (log/trace "Requesting root list from client")
   (send-request rpc-session sender "roots/list" nil (assoc opts :transform parse-roots)))
 
+(defn ^:no-doc wrap-callback-submitter [handler submit]
+  (fn [context req-meta params]
+    (handler context (assoc req-meta ::mcp/submit-callback submit) params)))
+
+(defn ^:no-doc invoke-callback
+  "Submit a notification callback if async dispatch is enabled. Its return
+   value is ignored; only submission failures and exceptions reach dispatch."
+  [req-meta f]
+  (if-let [submit (::mcp/submit-callback req-meta)]
+    (submit (dissoc req-meta ::mcp/submit-callback) nil (bound-fn [] (f) nil))
+    (do (f) nil)))
+
+(defn- progress-thunk [target params]
+  (if (ifn? target)
+    #(target params)
+    ;; Snapshot the shared roots callbacks before a reply clears the waiters.
+    (when-let [callbacks (not-empty (into [] (keep val) @target))]
+      #(doseq [cb callbacks]
+         (try (cb params)
+              (catch Exception t
+                (log/warn t "Roots progress callback failed")))))))
+
 (def handle-progress
   "Handler for progress notification from the client."
   (wrap-check-init
-   (fn [rpc-session _ params]
+   (fn [rpc-session req-meta params]
      (log/debug "Client reported progress")
      (when-let [token (:progressToken params)]
-       (when-let [cb (get-in @rpc-session [::mcp/client-progress token])]
-         (cb params)))
-     nil)))
+       (when-let [target (get-in @rpc-session [::mcp/client-progress token])]
+         (when-let [thunk (progress-thunk target params)]
+           (invoke-callback req-meta thunk)))))))
 
 (defn- evict-cached-roots! [rpc-session waiters]
   (swap! rpc-session
@@ -101,14 +124,7 @@
 (defn- shared-roots-request [rpc-session sender waiters]
   (try
     ;; Always request progress: callers with callbacks may join after the request is sent.
-    (let [progress (fn [msg]
-                     (run! #(when %
-                              (try (% msg)
-                                   (catch Exception t
-                                     (log/warn t "Roots progress callback failed"))))
-                           (vals @waiters)))
-          ;; The wire request lives until the last caller stops waiting.
-          ^CompletableFuture fut (list-roots-req rpc-session sender {:timeout nil :progress-callback progress})]
+    (let [^CompletableFuture fut (list-roots-req rpc-session sender {:timeout nil :progress-waiters waiters})]
       (.whenComplete fut
                      (fn [roots err]
                        (when err (evict-cached-roots! rpc-session waiters))

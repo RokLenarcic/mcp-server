@@ -467,9 +467,16 @@ testing notes.
   digest distinguishes lists from vectors and preserves the evaluation order
   of expressions in map and set literals after macroexpansion. Changing
   any step, even one the caller has already passed, invalidates outstanding
-  tokens for the whole definition across all arities. Renaming locals or
-  editing code before the first suspension preserves tokens as long as the
-  generated steps stay the same.
+  tokens for the whole definition across all arities. The digest uses the
+  fully qualified names of referenced Vars. Renaming a namespace alias keeps
+  tokens valid; pointing it at a different Var changes the digest. Renaming
+  locals or editing code before the first suspension preserves tokens as long
+  as the generated steps stay the same.
+
+**Upgrade note:** Recompiling with a compiler that qualifies symbols in the
+digest can invalidate tokens issued by earlier builds even when the source
+is unchanged. If those flows must finish, route retries to the original build
+until the tokens expire.
 
 ### Captures & Edge Cases
 

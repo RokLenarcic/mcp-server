@@ -23,11 +23,7 @@
   "Normalizes a legacy dispatch map so every entry is a [handler type] pair,
    applying the legacy initialization check where required."
   [table]
-  (into {}
-        (map (fn [[method entry]]
-               (let [[handler kind] (rpc/dispatch-entry entry)]
-                 [method [(wrap-init-check method handler) kind]])))
-        table))
+  (rpc/with-middleware table [{::rpc/wrap-method (fn [handler method] (wrap-init-check method handler))}]))
 
 (defn legacy-table
   "Builds the legacy dispatch table from the shared (era-neutral) handlers.
@@ -35,13 +31,10 @@
   [shared]
   (-> shared
       resources/add-subscription-handlers
+      (assoc "logging/setLevel" [(logging/wrap-logging-enabled logging/logging-set-level) :request])
       wrap-table
       (assoc "ping" [(fn [_ _ _] {}) :request]
              :client-resp [l.rpc/handle-client-response :notification]
-             "logging/setLevel" [(-> logging/logging-set-level
-                                     logging/wrap-logging-enabled
-                                     client/wrap-check-init)
-                                 :request]
              "notifications/roots/list_changed" [legacy/handle-changed-root :notification]
              "notifications/progress" [client/handle-progress :notification])
       init/add-init-handlers))

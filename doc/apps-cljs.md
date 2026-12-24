@@ -107,14 +107,16 @@ derefable handle:
 - **`@app`** — current lifecycle snapshot.
 - **`(:app app)`** — the underlying JavaScript SDK `App` instance, available
   immediately before the handshake finishes. Call host-bound SDK methods only
-  once `:connected?` is `true` (or after `:connection-promise` resolves).
+  while `:connected?` is `true`.
 - **`(:connection-promise app)`** — JS promise resolving to `app` once the
-  handshake completes, or rejecting on handshake failure or `apps/disconnect!`.
+  handshake completes, or rejecting if it fails or the app disconnects first.
 
-`apps/connect!` rejects unknown top-level options before starting the handshake.
-Pass SDK-specific settings under `:sdk-options` using the SDK's field names.
+Pass `apps/connect!` an info map with non-blank strings for `:name` and
+`:version`. It throws synchronously for invalid app info, unknown top-level
+options, or invalid option types. `:capabilities` and `:sdk-options` are maps
+using the SDK's field names. Optional settings may be `nil`.
 Outside an iframe, supply a custom `:transport`. Otherwise the connection
-enters `:failed` without sending `ui/initialize`.
+enters `:disconnected` with an `:error` without sending `ui/initialize`.
 
 Pass `:on-state-change (fn [before after] ...)` to observe every snapshot
 transition. An app moves strictly forward through one linear lifecycle:
@@ -126,7 +128,16 @@ transition. An app moves strictly forward through one linear lifecycle:
 | `:inputs-finalized` | `true` | `:input` contains the exact arguments (`{}` for no arguments), and `:input-final?` is `true`. |
 | `:completed` | `true` | `:output` contains the full MCP tool result, including tool errors. |
 | `:cancelled` | `true` | Whatever `:input` was available and the host's `:reason`, if provided. |
-| `:failed` | `false` | Handshake failed; `:error` holds the failure error. |
+| `:disconnecting` | `false` | Cleanup is in progress. No new tool handlers run. `:error` holds the handshake failure, or `nil` for a normal close. |
+| `:disconnected` | `false` | Cleanup has finished. Previously published data and `:error` are retained. |
+
+Any active stage can enter `:disconnecting` once, followed by `:disconnected`.
+Each transition updates `@app` before calling `:on-state-change`. The connection
+and opening-tool promises settle before their corresponding callbacks.
+Promise continuations run later, so `@app` can already be
+at a newer stage. For example, disconnecting from the `:waiting-for-input`
+callback leaves `:connection-promise` fulfilled and rejects the pending
+`apps/initial-tool-result` with `AbortError`.
 
 Early tool and host-context notifications that arrive before the handshake
 finishes are buffered, so `@app`, `:on-state-change`, and
@@ -139,7 +150,8 @@ raw `:handlers` remain available if a host omits it.
 snapshot, rejects with the handshake error if the handshake fails, or rejects
 with `AbortError` if `apps/disconnect!` is called first. Later
 `host-context-changed` notifications keep updating `:context` in `@app` without
-changing the resolved promise.
+changing the resolved promise. Disconnecting after completion or cancellation
+also preserves that original outcome.
 
 `:host-capabilities` is a keyword-keyed map of features the host advertised
 (such as `:serverTools` or `:openLinks`), or `{}` if the host advertised none.
@@ -148,8 +160,10 @@ describes what the app itself supports.
 
 ### Calling Server Tools, Teardown & Disconnecting
 
-- **`apps/call-server-tool!`** waits for the initial handshake if called while
-  `:connecting`, then returns a JS promise of a keyword-keyed CLJS map. Tool
+- **`apps/call-server-tool!`** takes the handle returned by `apps/connect!`, a
+  non-blank tool name string, and an optional arguments map. Invalid calls
+  reject before waiting for the handshake. Valid calls wait for the handshake
+  if needed and resolve to a keyword-keyed CLJS map. Tool
   failures resolve with `:isError true`; transport and JSON-RPC failures reject.
   Calls reject with the handshake error if connecting fails, or with
   `AbortError` after `apps/disconnect!`. Arguments and results use MCP wire
@@ -162,15 +176,18 @@ describes what the app itself supports.
 - **`:handlers`** installs raw event callbacks (`:tool-input`,
   `:tool-input-partial`, `:tool-result`, `:tool-cancelled`,
   `:host-context-changed`) before connecting; they see events as they arrive.
-- **`apps/disconnect!`** aborts a pending handshake or closes the active
-  connection, removes listeners, stops the auto-resize `ResizeObserver`, and
-  sets `:connected?` to `false`. Repeated calls return the same promise, which
-  rejects if cleanup fails, even when the host initiated the close.
+- **`apps/disconnect!`** immediately enters `:disconnecting`, aborts pending
+  requests, removes listeners, and stops the auto-resize `ResizeObserver`.
+  Cleanup waits for any pending handshake to settle and closes the transport
+  if still attached. Repeated calls return the same promise. It settles after
+  `@app` reaches `:disconnected` and rejects if cleanup failed, even when the
+  host initiated the close.
 
 ## Tools provided by the app
 
-Pass `:tools` to `apps/connect!` to let the host discover and call tools that
-run in the iframe rather than on the MCP server:
+Pass a sequential collection of tool specs as `:tools` to `apps/connect!`.
+This lets the host discover and call tools that run in the iframe rather
+than on the MCP server:
 
 ```clojure
 (require '[org.clojars.roklenarcic.mcp-tools :as tools]

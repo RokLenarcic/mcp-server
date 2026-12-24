@@ -8,6 +8,7 @@
   (:import (java.lang ReflectiveOperationException)
            (java.util.concurrent ArrayBlockingQueue CompletableFuture CompletionException ExecutionException Executor ExecutorService Executors ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory ThreadPoolExecutor TimeUnit)
            (java.util.concurrent.atomic AtomicLong AtomicReference)
+           (java.util.concurrent.locks Lock)
            (java.util.function BiConsumer Function)))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/def} defalias
@@ -18,6 +19,15 @@
   `(do (def ~sym ~target)
        (alter-meta! (var ~sym) merge (select-keys (meta (var ~target)) [:doc :arglists]))
        (var ~sym)))
+
+(defmacro ^:no-doc with-lock
+  "Evaluate lock once and hold it for body. Keep executor submission,
+   callbacks, future completion and I/O outside the critical section."
+  [lock & body]
+  `(let [^Lock lock# ~lock]
+     (.lock lock#)
+     (try ~@body
+          (finally (.unlock lock#)))))
 
 (defn once-fn
   "Wraps `f` so it runs at most once across threads; subsequent calls return nil.
@@ -245,3 +255,11 @@
   "Atomically clears a timer atom and cancels any previously installed ScheduledFuture."
   [timer-atom label]
   (cancel-timer! (first (reset-vals! timer-atom nil)) label))
+
+(defn ^:no-doc install-timer!
+  "Publish a scheduled timer, then check for closure that raced installation."
+  [timer-atom sf open? label]
+  (when sf
+    (reset! timer-atom sf)
+    (when-not (open?)
+      (cancel-timer-atom! timer-atom label))))

@@ -11,6 +11,7 @@
    - `run-cancellable` to arbitrate sync/async dispatch completion against
      cancellation uniformly across all transports."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.util :refer [wire-id-key]])
   (:import (java.util.concurrent CompletableFuture CompletionException ConcurrentHashMap)
            (java.util.function BiFunction)))
@@ -247,3 +248,18 @@
   (if-let [tracked (track! tracker id)]
     (run-cancellable tracked #(dispatch-fn (:fut tracked)))
     (dispatch-fn nil)))
+
+(defn notification-meta
+  "Capture the cancellation target before notification middleware can defer dispatch."
+  [tracker {:keys [item-type method params]} req-meta]
+  (cond-> req-meta
+    (and tracker (= :notification item-type) (= "notifications/cancelled" method))
+    (assoc ::mcp/cancel-request (cancel-callback tracker (:requestId params)))))
+
+(defn dispatch-message
+  "Dispatch a stdio or WebSocket message with connection-local cancellation
+   metadata. Register before invoking dispatch-fn; initialize is untracked."
+  [tracker {:keys [item-type method id] :as parsed} req-meta dispatch-fn]
+  (if (and tracker (= :request item-type) (not= "initialize" method))
+    (track-dispatch tracker id #(dispatch-fn (assoc req-meta ::mcp/cancelled-future %)))
+    (dispatch-fn (notification-meta tracker parsed req-meta))))

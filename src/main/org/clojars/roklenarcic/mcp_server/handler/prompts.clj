@@ -1,7 +1,5 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.prompts
-  "This namespace handles prompt-related MCP protocol operations.
-  Prompts are reusable message templates that can be parameterized and
-  invoked by clients. This handler manages prompt registration, listing, and execution."
+  "MCP prompts/list and prompts/get handlers."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
@@ -24,14 +22,8 @@
       (prompt-content-like? o)))
 
 (defn ->messages
-  "Extracts messages from a prompt response.
-   
-   Parameters:
-   - resp: prompt response (plain GetPromptResult map with :messages, message
-     map, content block map, resource contents map, string, or collection)
-   
-   Returns a collection of message-like items, or a JSONRPCError when resp is
-   not one of the supported shapes."
+  "Extracts messages from a GetPromptResult or shorthand, returning a
+   JSONRPCError for unsupported shapes."
   [resp]
   (log/trace "Extracting messages from response type:" (type resp))
   (let [msgs (if (and (map? resp) (contains? resp :messages)) (:messages resp) resp)]
@@ -42,14 +34,7 @@
                 (c/internal-error "Prompt handler returned an invalid result")))))
 
 (defn get-prompt-result
-  "Converts a prompt execution result to outbound MCP wire format.
-
-   Parameters:
-   - resp: prompt execution result (plain GetPromptResult map, JSONRPCError,
-     InputRequired, or message/content values)
-
-   Returns a map in MCP prompt response format with :messages and optional
-   :description and :_meta keys."
+  "Normalizes prompt messages for the wire, passing errors and InputRequired through."
   ([resp] (get-prompt-result resp nil))
   ([resp stream-limit]
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
@@ -68,21 +53,7 @@
                  (nil? (:_meta resp)) (dissoc :_meta))
                {:messages normalized}))))))))
 
-(defn prompts-list
-  "Handles prompts/list requests from the client.
-
-   Parameters:
-   - rpc-session: the shared server or legacy session
-   - cursor: optional pagination cursor from params
-
-   Returns a map with :prompts key containing the (possibly paginated) list of
-   available prompts. :nextCursor is included only when more pages remain."
-  [rpc-session _req-meta {:keys [cursor]}]
-  (log/trace "Client requested prompt list")
-  (let [res (common/paginated-handler-list (runtime/definition rpc-session) :prompts cursor :prompts)]
-    (when-let [prompts (:prompts res)]
-      (log/debug "Returning" (count prompts) "prompts"))
-    res))
+(def prompts-list (common/list-handler :prompts))
 
 (defn- argument-present?
   "Whether a prompt argument has a value, under a string or keyword key."
@@ -90,13 +61,7 @@
   (some? (get-key arguments (name arg-name))))
 
 (defn prompts-get
-  "Handles prompts/get requests from the client.
-   
-   Parameters:
-   - rpc-session: the shared server or legacy session
-   - params: request parameters containing :name (prompt name) and :arguments (prompt arguments)
-   
-   Returns the result of prompt execution, or an error if the prompt is not found."
+  "Checks argument values and required arguments before invoking the named prompt."
   [rpc-session req-meta {:keys [name arguments] :as params}]
   (log/debug "Client requested prompt execution - name:" name)
   (log/trace "Prompt arguments:" arguments)
@@ -113,6 +78,9 @@
           (not (map? arguments))
           (c/invalid-params "Prompt arguments must be an object")
 
+          (not (every? string? (vals arguments)))
+          (c/invalid-params "Prompt argument values must be strings")
+
           (seq missing)
           (c/invalid-params "Missing required prompt arguments" {:missing (vec missing)})
 
@@ -124,8 +92,3 @@
       (do (log/info "Prompt not found:" name)
           (log/trace "Available prompts:" (keys (get-in session [:handlers :prompts])))
           (c/invalid-params (format "Prompt %s not found" name))))))
-
-(defn add-prompt-handlers [m]
-  (assoc m
-         "prompts/list" [prompts-list :request]
-         "prompts/get" [prompts-get :request]))

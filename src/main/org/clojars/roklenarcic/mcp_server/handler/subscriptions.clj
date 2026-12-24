@@ -3,10 +3,9 @@
 
    Listeners are indexed by notification kind (:tools, :prompts, :resources)
    and subscribed resource URI so fan-out touches only matching listeners.
-   Registry mutations serialize on a single ReentrantLock; each index bucket
-   stores a single listener directly and promotes to a ConcurrentHashMap on
-   multiple listeners so writes stay O(1) and fan-out reads run lock-free
-   without blocking concurrent publishers or registry churn.
+   Registry mutations serialize on a single ReentrantLock. Immutable index
+   buckets capture membership at publication time, even when an executor
+   defers fan-out and eligibility checks.
 
    Each listener owns a per-listener conflated pending map (`LinkedHashMap`)
    keyed by subscription ([:by-list-kind kind] or [:by-uri uri]) and guarded
@@ -27,6 +26,7 @@
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.resource-registry :as resource-registry]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]])
   (:import (java.util LinkedHashMap Map$Entry)
@@ -165,11 +165,13 @@
   [r {:keys [mailbox own-mailbox? pull-ticket] :as listener}]
   (try
     (let [res (mailbox/offer! mailbox pull-ticket)]
-      (case res
-        :overflow (fail-delivery! r listener)
-        :closed (when-not own-mailbox?
-                  (fail-listener! r listener nil))
-        nil)
+      ;; Completing `done` can run arbitrary response callbacks. Let the
+      ;; transport finish teardown first (own mailboxes already have a watcher).
+      (when (and (not own-mailbox?) (not= :ok res))
+        (.thenRun ^CompletableFuture (:closed-fut mailbox)
+                  #(if (= :overflow res)
+                     (fail-delivery! r listener)
+                     (fail-listener! r listener nil))))
       res)
     (catch Exception e
       (fail-delivery! r listener e)
@@ -384,7 +386,8 @@
 
 (defn- attach-mailbox [r listener mb]
   (let [listener-ref (volatile! nil)
-        ticket (mailbox/pull-ticket #(pull-from-listener! @listener-ref)
+        ;; A shared drain can serialize notifications for several requests.
+        ticket (mailbox/pull-ticket (bound-fn [] (pull-from-listener! @listener-ref))
                                     #(on-write-complete! r @listener-ref))
         listener (assoc listener :mailbox mb :pull-ticket ticket)]
     (vreset! listener-ref listener)
@@ -416,11 +419,14 @@
 
 (defn- make-listener [req-meta shared-mb {:keys [request accepted serde]}]
   (let [sub-id (mcp/request-id req-meta)
+        listener-filter (cond-> accepted
+                          (get accepted "resourceSubscriptions")
+                          (update "resourceSubscriptions" set))
         pending (doto (LinkedHashMap.)
                   (.put ::ack ["notifications/subscriptions/acknowledged" {:notifications accepted}]))]
     {:id (Object.)
      :stream-connection (::mcp/stream-connection req-meta)
-     :accepted (volatile! accepted)
+     :accepted (volatile! listener-filter)
      :request request
      :serde serde
      :subscription-id sub-id
@@ -483,17 +489,16 @@
   (and (sequential? uris) (every? (set allowed) uris)))
 
 (defn- filter-provider-uris [session-map request base-accepted]
-  (let [provider (get-in session-map [:handlers :resources-provider])]
-    (if (and provider
-             (resources/subscriptions-supported? provider)
-             (contains? base-accepted "resourceSubscriptions"))
-      (let [uris (get base-accepted "resourceSubscriptions")
-            res (resources/filter-subscriptions provider request uris)]
-        (cond
-          (instance? JSONRPCError res) res
-          (uri-subset? res uris) (assoc base-accepted "resourceSubscriptions" (into [] (distinct) res))
-          :else (c/internal-error "filter-subscriptions must return a sequential subset of the requested URI strings or a JSONRPCError")))
-      base-accepted)))
+  ;; accepted-filter already checked subscription support on this snapshot.
+  (if-let [uris (get base-accepted "resourceSubscriptions")]
+    (let [provider (resource-registry/provider session-map)
+          res (resources/filter-subscriptions provider request uris)]
+      (cond
+        (instance? JSONRPCError res) res
+        (identical? uris res) base-accepted
+        (uri-subset? res uris) (assoc base-accepted "resourceSubscriptions" (into [] (distinct) res))
+        :else (c/internal-error "filter-subscriptions must return a sequential subset of the requested URI strings or a JSONRPCError")))
+    base-accepted))
 
 (defn- apply-admission-filter [on-subscribe request base-accepted caps]
   (let [res (on-subscribe request base-accepted)

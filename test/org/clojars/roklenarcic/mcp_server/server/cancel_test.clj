@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
+            [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
@@ -390,10 +391,10 @@
                                                   :params {:requestId id :reason "stop"}}))]
           (try
             (is (= {:cancel-status 202 :reason "stop" :writing :done :pending? true
-                    :closes 1 :streams {} :in-flight {} :watches 0}
+                    :closes 1 :active-post? false :in-flight {} :watches 0}
                    {:cancel-status (:status cancel-resp) :reason (@reasons key)
                     :writing (deref writing 2000 ::timeout) :pending? (not (.isDone ^CompletableFuture result))
-                    :closes @closes :streams @(:post-streams ss)
+                    :closes @closes :active-post? (sse/active-post-stream? ss)
                     :in-flight (cancel/in-flight (:cancel-tracker ss)) :watches @watches}))
             (finally (.complete ^CompletableFuture result "late result")))
           (is (= ["" 1] [(str os) @closes])))))

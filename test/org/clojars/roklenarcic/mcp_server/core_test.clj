@@ -1,12 +1,10 @@
 (ns org.clojars.roklenarcic.mcp-server.core-test
   (:require [clojure.test :refer [are deftest is testing]]
-            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.util :as util])
-  (:import (java.io ByteArrayInputStream)
-           (java.util.concurrent CompletableFuture)))
+  (:import (java.io ByteArrayInputStream)))
 
 (deftest input-required-test
   (let [input (c/elicitation-input "Confirm" {:type "object"})]
@@ -27,7 +25,25 @@
       {} "state")))
 
 (deftest resource-desc-test
+  (are [args field] (thrown-with-msg? clojure.lang.ExceptionInfo field (apply c/resource-desc args))
+    [nil nil] #":uri"
+    ["  " "a"] #":uri"
+    ["file:///a" :a] #":name"
+    ["file:///a" " "] #":name"
+    ["file:///a" "a" :title 1] #":title"
+    ["file:///a" "a" :description false] #":description"
+    ["file:///a" "a" :mime-type :text] #":mimeType"
+    ["file:///a" "a" :size -1] #":size"
+    ["file:///a" "a" :size 1.5] #":size"
+    ["file:///a" "a" :annotations []] #":annotations"
+    ["file:///a" "a" :_meta false] #":_meta"
+    ["file:///a" "a" :icons {}] #":icons"
+    ["file:///a" "a" :icons [{:src ""}]] #":src"
+    ["file:///a" "a" :icons [{:src "icon" :sizes [32]}]] #":sizes")
   (are [args expected] (= expected (apply c/resource-desc args))
+    ["file:///a" "a" :size 0 :description nil :_meta {:custom nil}]
+    {:uri "file:///a" :name "a" :size 0 :_meta {:custom nil}}
+
     ["file:///test.txt" "Test File" :description "A test file" :mime-type "text/plain"]
     {:description "A test file"
      :mimeType "text/plain"
@@ -47,6 +63,21 @@
      :name "test_file"
      :title "Friendly Test File"
      :uri "file:///test.txt"}))
+
+(deftest optional-wire-fields-test
+  (let [raw {:uri "file:///a" :text "a" :mimeType nil :_meta nil}
+        clean {:uri "file:///a" :text "a"}]
+    (is (= [{:contents [clean]}
+            {:content [{:type "resource" :resource clean}
+                       {:type "text" :text "a"}
+                       {:type "resource_link" :uri "file:///a" :name "a"}]
+             :isError false :structuredContent {:value nil}}
+            (assoc clean :mimeType "text/plain" :_meta {:value nil})]
+           [(c/resource-result raw)
+            (c/tool-result [raw {:type "text" :text "a" :_meta nil}
+                            {:type "resource_link" :uri "file:///a" :name "a" :mimeType nil :size nil}]
+                           :structured {:value nil})
+            (c/resource raw "text/plain" nil :_meta {:value nil})]))))
 
 (deftest content-annotations-test
   (are [options expected] (= expected (apply c/content-annotations options))
@@ -215,13 +246,24 @@
       {:messages [{:role "user" :content {:type "text" :text "Just a string"}}]})))
 
 (deftest completion-result-test
-  (let [many-items (map str (range 150))
-        many-resp (c/completion-result many-items)]
-    (is (= {:count 100 :total 150 :hasMore true}
-           {:count (count (get-in many-resp [:completion :values]))
-            :total (get-in many-resp [:completion :total])
-            :hasMore (get-in many-resp [:completion :hasMore])}))
+  (let [many-items (mapv str (range 150))
+        page (subvec many-items 0 100)]
     (are [actual expected] (= expected actual)
+      (c/completion-result many-items)
+      {:completion {:values page :total 150 :hasMore true}}
+
+      (c/completion-result many-items :total nil)
+      {:completion {:values page :hasMore true}}
+
+      (c/completion-result (map str (range 150)))
+      {:completion {:values page :hasMore true}}
+
+      (c/completion-result (map str (range 150)) :total 150)
+      {:completion {:values page :total 150 :hasMore true}}
+
+      (c/completion-result (map str (range 2)))
+      {:completion {:values ["0" "1"] :total 2 :hasMore false}}
+
       (c/completion-result ["option1" "option2" "option3"])
       {:completion {:values ["option1" "option2" "option3"] :total 3 :hasMore false}}
 
@@ -375,50 +417,3 @@
             :full (legacy/sampling-request [content] prefs "System prompt" 1000)
             :single-msg (legacy/sampling-request "Hi" {} nil nil)
             :minimal (legacy/sampling-request [] nil nil nil)}))))
-
-(deftest request-exchange-test
-  (testing "Progress reporting functionality"
-    (let [progress-calls (atom [])
-          mock-request (reify c/Request
-                         (server [_] (atom {}))
-                         (context [_] nil)
-                         (transport-meta [_] {})
-                         (notification-sender [_] nil)
-                         (request-meta [_] nil)
-                         (client-spec [_] {:clientInfo {} :capabilities {} :protocolVersion "2026-07-28"})
-                         (input-responses [_] nil)
-                         (request-state [_] nil)
-                         (log-msg [_ _ _ _ _] nil)
-                         (report-progress [_ msg]
-                           (swap! progress-calls conj msg))
-                         (cancelled-future [_] (CompletableFuture/completedFuture nil)))]
-      (c/report-progress mock-request {:progress 25 :total 100 :message "Starting..."})
-      (c/report-progress mock-request {:progress 100 :total 100 :message "Completed!"})
-      (c/report-progress mock-request {:message "Simple update"})
-      (is (= {:version "2026-07-28"
-              :progress [{:progress 25 :total 100 :message "Starting..."}
-                         {:progress 100 :total 100 :message "Completed!"}
-                         {:message "Simple update"}]}
-             {:version (c/protocol-version mock-request)
-              :progress @progress-calls})))))
-
-(deftest request-cancellation-test
-  (testing "Request cancellation functionality"
-    (let [cancelled-future (atom (CompletableFuture/completedFuture nil))
-          mock-request (reify c/Request
-                         (server [_] (atom {}))
-                         (context [_] nil)
-                         (transport-meta [_] {})
-                         (notification-sender [_] nil)
-                         (request-meta [_] nil)
-                         (client-spec [_] {:clientInfo {} :capabilities {} :protocolVersion "2026-07-28"})
-                         (input-responses [_] nil)
-                         (request-state [_] nil)
-                         (log-msg [_ _ _ _ _] nil)
-                         (report-progress [_ _] false)
-                         (cancelled-future [_] @cancelled-future))]
-      (let [f1 (c/cancelled-future mock-request)]
-        (is (= [true nil] [(.isDone f1) (.get f1)])))
-      (reset! cancelled-future (CompletableFuture/completedFuture "User requested cancellation"))
-      (let [f2 (c/cancelled-future mock-request)]
-        (is (= [true "User requested cancellation"] [(.isDone f2) (.get f2)]))))))

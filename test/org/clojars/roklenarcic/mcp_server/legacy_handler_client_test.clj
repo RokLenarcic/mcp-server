@@ -4,15 +4,18 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.notify :as notify]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io IOException InputStream)
-           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException TimeUnit TimeoutException)))
+           (java.util.concurrent CancellationException CompletableFuture CountDownLatch ExecutionException Executor ForkJoinPool TimeUnit TimeoutException)))
 
 (def ^:private serde (charred/serde {}))
 
@@ -353,6 +356,55 @@
         result (legacy/list-roots ex)]
     (l.rpc/handle-client-response session nil {:id (:id (first @sent)) :result {:roots root}})
     (is (= [root] (.get ^CompletableFuture result 1 TimeUnit/SECONDS)))))
+
+(deftest roots-change-invalidates-cache-when-scheduler-full-test
+  (let [{:keys [session sent ex]} (roots-client {:listChanged true})
+        hold (CompletableFuture.)
+        dispatch (-> (server/make-dispatch)
+                     (server/assoc-method "hold" (fn [_ _ _] hold) :legacy)
+                     (server/add-async-to-dispatch {:executor (ForkJoinPool/commonPool)
+                                                    :max-in-flight 1 :queue-capacity 0}))
+        handle #(rpc/handle-parsed % (:legacy dispatch) session {})
+        read-roots (fn [uri]
+                     (let [^CompletableFuture result (legacy/list-roots ex)]
+                       (when-not (.isDone result)
+                         (l.rpc/handle-client-response session nil {:id (:id (peek @sent))
+                                                                    :result {:roots [{:uri uri}]}}))
+                       (.get result 2 TimeUnit/SECONDS)))]
+    (try
+      (let [before (read-roots "file:///old")
+            pending (handle (parse/->request "hold" 1))]
+        ;; No queue space and no JSON-RPC response to tell the client to retry.
+        (when-let [^CompletableFuture notification (handle (parse/->notification "notifications/roots/list_changed"))]
+          (.get notification 2 TimeUnit/SECONDS))
+        (.complete hold {})
+        (.get ^CompletableFuture pending 2 TimeUnit/SECONDS)
+        (is (= [[{:uri "file:///old"}] [{:uri "file:///new"}] ["roots/list" "roots/list"]]
+               [before (read-roots "file:///new") (mapv :method @sent)])))
+      (finally
+        (.complete hold {})
+        (l.rpc/fail-session-requests! session)))))
+
+(deftest queued-progress-survives-inline-client-reply-test
+  (doseq [cached? [false true]]
+    (testing (str "cached roots: " cached?)
+      (let [{:keys [session sent ex]} (roots-client {:listChanged cached?})
+            queue (atom [])
+            executor (reify Executor (execute [_ task] (swap! queue conj task)))
+            dispatch (server/add-async-to-dispatch (server/make-dispatch) {:executor executor})
+            handle #(rpc/handle-parsed % (:legacy dispatch) session {})
+            seen (atom [])
+            result (legacy/list-roots ex {:progress-callback #(swap! seen conj (:progress %))})
+            {:keys [id params]} (first @sent)
+            token (get-in params [:_meta :progressToken])]
+        (try
+          (let [progress (handle (parse/->notification "notifications/progress" {:progressToken token :progress 42}))
+                reply (handle (parse/->notification :client-resp {:id id :result {:roots []}}))
+                before [@seen (count @queue) reply (.getNow ^CompletableFuture result :pending)]]
+            (run! #(.run ^Runnable %) @queue)
+            (is (= [[[] 1 nil []] nil [42]]
+                   [before (.get ^CompletableFuture progress 2 TimeUnit/SECONDS) @seen])))
+          (finally (l.rpc/fail-session-requests! session)))))))
 
 (deftest cached-list-roots-caller-cancellation-test
   (let [{:keys [session sent ex]} (roots-client {:listChanged true})

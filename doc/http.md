@@ -155,8 +155,8 @@ limit or interval, or supply a positive integer.
 | `:max-request-body-bytes` | 4 MiB | Excess POST bodies return `413`. A decoded Ring `Reader` counts UTF-16 code units; enforce wire bytes at the HTTP server. |
 | `:prefer-sse?` | `false` | Choose SSE over JSON for ordinary modern requests when both have positive `Accept` quality, regardless of relative weights. Requests requiring a stream always need an acceptable SSE type. |
 | `:sse-keep-alive` | `15` | Seconds between keep-alive comments on modern SSE streams. |
-| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern SSE writes asynchronously. Recommended for remote deployments: a slow inline write on the shared keep-alive timer can delay keep-alives for all other modern SSE streams. |
-| `:sse-buffer-size` | `256` | Maximum queued events per modern stream, for both inline writes and writes on `:sse-executor`. `nil` removes the limit. Overflow cancels and closes the stream. |
+| `:sse-executor` | `nil` (inline) | `java.util.concurrent.Executor` for draining modern and legacy SSE streams asynchronously. Recommended for remote deployments to isolate slow clients during fan-out and modern keep-alives. |
+| `:sse-buffer-size` | `256` modern, `1024` legacy | Maximum queued operations per modern SSE stream or per legacy session, for inline and asynchronous writes. Overflow closes the modern stream or terminates the legacy session. `nil` removes the limit. The legacy GET backlog has a separate `:sse-queue-capacity` limit. |
 | `:register-cancel` | `nil` | `(fn [ring-request cancel] ...)` lets your adapter register a disconnect callback for modern JSON and SSE requests before the handler runs. |
 
 For `:legacy-sessions`, `:sse-retention`, `:sse-queue-capacity` and

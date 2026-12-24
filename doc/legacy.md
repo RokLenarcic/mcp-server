@@ -235,9 +235,20 @@ client automatically:
 
 ### Out-of-Band Legacy Exchanges
 
-To contact a particular client after the handler returns, save
-`(legacy/session-id exchange)` and look it up on the same server. To reach
-all initialized clients, iterate over `(legacy/session-ids server)`:
+To contact a particular legacy client later, save `(legacy/session-id exchange)`
+as `saved-id` inside the handler. Look up that ID on the same server to notify
+only that client if it's still subscribed to the URI:
+
+```clojure
+(when-let [exchange (legacy/session-exchange server saved-id)]
+  (server/notify-resource-changed exchange "file:///a-resource.txt"))
+```
+
+To [notify all subscribers](subscriptions.md#automatic--manual-notifications),
+pass the server directly to `server/notify-resource-changed`.
+
+To request roots from all initialized legacy clients, iterate over
+`(legacy/session-ids server)`:
 
 ```clojure
 (doseq [id (legacy/session-ids server)]
@@ -268,7 +279,7 @@ supply a custom `legacy-http/Sessions` implementation:
   (legacy-http/memory-sessions-store
     {:max-sessions 50000        ; nil = unlimited; full store returns HTTP 503
      :idle-timeout 1800         ; 30 minutes; nil = unlimited
-     :init-timeout 30           ; 30 seconds; nil = use only :idle-timeout
+     :init-timeout 30           ; 30 seconds; nil = no handshake deadline
      :cleanup-interval-ms 1000}))
 
 (http/ring-handler server {:legacy-sessions sessions})
@@ -277,23 +288,40 @@ supply a custom `legacy-http/Sessions` implementation:
 (legacy-http/cleanup-sessions! sessions)
 ```
 
-- Between `initialize` and `notifications/initialized`, the shorter of
-  `:init-timeout` and `:idle-timeout` applies. Both measure inactivity in
-  seconds. Accessing a session resets its idle timer.
+- `:init-timeout` starts when the store registers a session after a successful
+  `initialize`. The client must send `notifications/initialized` before this
+  deadline. Session access and open streams do not extend it.
+- `:idle-timeout` applies independently, including during the handshake.
+  Accessing a session resets its idle timer. In-flight POST-SSE requests
+  suspend idle expiry until the last POST-SSE stream detaches, when the timer
+  restarts. A passive GET-SSE stream does not prevent idle expiry.
+- The store checks expiry on lookup, listing, and cleanup. Call
+  `cleanup-sessions!` periodically to reclaim sessions without new traffic.
 - `:cleanup-interval-ms` sets the minimum time in milliseconds between automatic
   sweeps when adding sessions. `nil` removes the throttle.
 - Legacy POST-SSE requests can be cancelled before Ring starts writing the
   response. If Ring never starts writing, the reservation expires after
   30 seconds. This deadline does not limit the handler's execution time.
-- In-flight POST-SSE requests keep a session alive. The idle timer restarts
-  when the last POST-SSE stream detaches. A passive GET-SSE stream does not
-  prevent expiration.
 - Use an **async (3-arity) Ring adapter** if legacy clients need live
   server-to-client messages over a long-lived GET-SSE stream. With a sync
   adapter, legacy clients must reconnect to drain queued messages.
+- Each session has one writer for all GET and POST streams. It routes events
+  when it drains the queue, preferring the originating POST, then GET, then
+  another POST. Final responses go only to their originating POST. A stalled
+  write delays the whole session, so set a container write timeout.
+- A failed POST closes that stream, cancels its request if still active, and
+  retries the event on another stream unless it was a final response or the
+  originating POST was cancelled during the write.
+  Cancelling a POST drops its queued request-specific events. Session events
+  can still use another stream. The session writer closes detached streams.
+  A failed GET leaves attempted events available for replay via
+  `Last-Event-ID`. Unattempted events stay in the backlog for the next GET.
+  POST frames omit `id:`; JSON-RPC responses keep the request ID.
 - Legacy HTTP Ring handler options:
-  - `:sse-retention` — maximum age of queued and replay events in seconds, checked on send and GET attachment (default: `120`; `nil` disables age-based eviction). Independent of client request timeouts.
-  - `:sse-queue-capacity` — per-session buffer for server-to-client messages queued while no SSE stream is attached (default: `1024`).
+  - `:sse-executor` — executor for GET and POST writes after the initial header flush. Defaults to inline writes. Use a separate executor for remote clients so a slow write cannot stall the caller sending notifications.
+  - `:sse-buffer-size` — maximum queued operations per session, including events, GET replay/drain requests, stream closes and final responses (default: `1024`; `nil` removes the limit). On overflow, executor rejection or session deletion the session stops accepting work immediately. The writer fails pending client requests and closes the streams after any active write.
+  - `:sse-retention` — maximum age of GET backlog and replay events in seconds (default: `120`; `nil` disables age-based eviction). Independent of client request timeouts.
+  - `:sse-queue-capacity` — separate backlog for events awaiting a GET when no stream is available or a reconnect is awaiting replay (default: `1024`; oldest entries are evicted first).
   - `:sse-replay-capacity` — per-session replay buffer for `Last-Event-ID` resumability on GET reconnect (default: same as `:sse-queue-capacity`).
 - Legacy POSTs require an `Accept` header allowing both `application/json` and
   `text/event-stream`; legacy GET streams require `text/event-stream`.

@@ -185,6 +185,73 @@
               (validate v {:properties {:pattern {:type "string"}}} {:pattern "["})
               (validate v {:const {:$ref "http://[bad"}} {:$ref "http://[bad"})])))))
 
+(deftest referenced-schema-preparation-test
+  (doseq [[adapter v] (validators)]
+    (testing (name adapter)
+      (let [schema-for (fn [target]
+                         {:type "object"
+                          :components {:schemas {:s target}}
+                          :properties {:a {:$ref "#/components/schemas/s"}}})]
+        (are [target] (thrown? Exception (schema/-prepare v (schema-for target)))
+          {:type "string" :pattern "[unclosed"}
+          {:patternProperties {"[" {}}}
+          {:$ref "http://[bad"}
+          {:$ref "#/missing"}
+          {:properties {:nested {:pattern "["}}})
+        (is (thrown? Exception
+                     (schema/-prepare v (assoc-in (schema-for {:$ref "#/components/other"})
+                                                  [:components :other] {:pattern "["}))))
+        (let [p (schema/-prepare v (schema-for {:type "string" :pattern "^a"}))]
+          (is (= [nil true]
+                 [(schema/-validate v p {:a "abc"})
+                  (errors-are-strings? (schema/-validate v p {:a "xyz"}))])))))))
+
+(deftest offline-dynamic-ref-test
+  (let [id "https://schemas.example.invalid/value"
+        resource {:$id id :$dynamicAnchor "node" :type "integer"}
+        remote (str id "#node")]
+    (doseq [[adapter v] (validators)]
+      (testing (name adapter)
+        (are [s] (thrown? Exception (schema/-prepare v s))
+          {:$dynamicRef id}
+          {:properties {:unused {:$dynamicRef remote}}}
+          {:$id "https://schemas.example.invalid/tool" :$dynamicRef "value#node"})
+        (let [p (schema/-prepare v {:properties {:a {:$dynamicRef remote}}
+                                    :$defs {:value resource}})]
+          (is (= [nil true]
+                 [(schema/-validate v p {:a 1})
+                  (errors-are-strings? (schema/-validate v p {:a "hi"}))])))))
+    (doseq [[adapter v] (select-keys (validators) [:harrel :networknt])]
+      (testing (name adapter)
+        (are [s] (thrown? Exception (schema/-prepare v s))
+          {:$defs {:unused {:$dynamicRef remote}}}
+          {:$ref "#/custom" :custom {:$dynamicRef remote}}
+          {:$dynamicRef "classpath:draft/2020-12/schema#node"})
+        (are [s] (nil? (validate v s {}))
+          {:examples [{:$dynamicRef remote}]}
+          {:$dynamicRef "https://json-schema.org/draft/2020-12/meta/validation"}
+          {:$schema "http://json-schema.org/draft-07/schema#" :$dynamicRef remote})
+        (let [s {:$id "https://schemas.example.invalid/tool"
+                 :properties {:a {:$dynamicRef "value#node"}}
+                 :$defs {:value (assoc resource :$id "value")}}
+              overridden (assoc s :$dynamicAnchor "node" :type "object")]
+          (are [schema-map valid invalid]
+               (let [p (schema/-prepare v schema-map)]
+                 (= [nil true]
+                    [(schema/-validate v p {:a valid})
+                     (errors-are-strings? (schema/-validate v p {:a invalid}))]))
+            s 1 {}
+            overridden {} 1))))))
+
+(deftest recursive-ref-preparation-test
+  (doseq [[adapter v] (select-keys (validators) [:harrel :networknt])]
+    (testing (name adapter)
+      (are [ref] (thrown? Exception
+                          (schema/-prepare v {:$schema "https://json-schema.org/draft/2019-09/schema"
+                                              :$recursiveRef ref}))
+        "https://schemas.example.invalid/missing"
+        "#/other"))))
+
 (deftest json-skema-pointer-errors-test
   (let [v (skema/validator)]
     (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
@@ -209,7 +276,22 @@
         {:prefixItems [missing]}
         {:dependentSchemas {:a missing}}
         {:$dynamicRef "http://[bad"}
-        (assoc draft2019 :$recursiveRef "http://[bad")))
+        (assoc draft2019 :$recursiveRef "http://[bad")
+        {:$ref "#/custom" :custom {:$ref false}}
+        {:$ref "#/custom" :custom {:pattern 1}}
+        {:$ref "#/custom" :custom {:patternProperties []}}))
+    (testing "references into arbitrary containers follow encoded pointers, anchors and cycles"
+      (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid regex pattern"
+                                 (schema/-prepare h s))
+        {:$ref "#/custom/0/a%23b" :custom [{"a#b" {:pattern "["}}]}
+        {:$ref "#item" :custom {:$anchor "item" :pattern "["}}
+        {:$ref "#/custom" :custom {:pattern "["} :examples [{:id "literal"}]}
+        (assoc draft7 :$ref "#item" :custom {:$id "#item" :pattern "["})
+        {:$dynamicRef "#item" :custom {:$dynamicAnchor "item" :pattern "["}}
+        {:$ref "https://schemas.example.invalid/part#/item"
+         :custom {:$id "https://schemas.example.invalid/part" :item {:pattern "["}}}
+        {:$ref "#/a" :a {:$ref "#/b"} :b {:$ref "#/a" :pattern "["}})
+      (is (some? (schema/-prepare h {:$ref "#/a" :a {:$ref "#/b"} :b {:$ref "#/a"}}))))
     (testing "inactive keywords, property dependencies and literal data are not schemas"
       (are [s] (nil? (validate h s {}))
         (assoc draft7 :dependencies {:a ["b"]} :prefixItems [missing] :$dynamicRef "#unknown")

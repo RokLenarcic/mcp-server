@@ -79,7 +79,14 @@
       ["code"] {:name "code"}
       [:code :description "Source code" :required true :title "Code"]
       {:name "code" :description "Source code" :required true :title "Code"}
-      ["opt" :required false] {:name "opt" :required false}))
+      ["opt" :required false :description nil] {:name "opt" :required false})
+    (are [args field] (thrown-with-msg? clojure.lang.ExceptionInfo field (apply server/prompt-arg args))
+      [nil] #":name"
+      ['code] #":name"
+      [" " :required "yes"] #":name"
+      [:code :required "yes"] #":required"
+      ["code" :title 1] #":title"
+      ["code" :description []] #":description"))
 
   (testing "Prompt with required and optional arguments"
     (let [complex-prompt (server/prompt "complex-prompt"
@@ -188,6 +195,18 @@
 
       ["London"]
       (c/invalid-params "Prompt arguments must be an object"))))
+
+(deftest prompts-get-rejects-non-string-values-test
+  (let [handler (fn [_ _] (throw (AssertionError. "Invalid arguments reached the prompt handler")))
+        ctx (init-ctx (assoc sample-prompt :handler handler))]
+    (are [arguments] (= (c/invalid-params "Prompt argument values must be strings")
+                        (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments arguments}))
+      {:location ["London"]}
+      {"location" 42}
+      {:location nil}
+      {:location "London" :units false}
+      {:location "London" :units nil}
+      {:location "London" :extra {:key "value"}})))
 
 (deftest prompt-result-element-validation-test
   (testing "elements must be messages, content or resource contents"

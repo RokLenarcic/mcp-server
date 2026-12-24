@@ -49,26 +49,12 @@
          :nextCursor nil}))))
 
 (defn paginate
-  "Paginate a collection of items using cursor-based pagination.
+  "Returns {:items [...] :nextCursor string-or-nil} for maps sorted by sort-key.
+   A string cursor starts the page after the matching item; nil starts at the
+   beginning. Invalid or stale cursors return Invalid Params (-32602).
 
-   Parameters:
-   - items: a seq or vector of maps, already sorted by sort-key
-   - sort-key: keyword to extract the cursor value from each item (e.g. :name, :uri)
-   - cursor: the cursor string from the client (or nil for first page)
-   - page-size: positive int or nil. When nil, returns all items with nextCursor nil.
-
-   Returns: {:items [...] :nextCursor <string-or-nil>}, or a JSON-RPC Invalid
-   Params (-32602) error when cursor is invalid or stale.
-
-   Behaviour:
-   - Throws when page-size is not a positive integer or nil.
-   - When cursor is non-nil and not a string, or pagination is disabled
-     (page-size is nil), returns Invalid Params (-32602).
-   - When page-size is nil and cursor is nil: returns all items, nextCursor nil.
-   - When cursor is nil: returns first page-size items.
-   - When cursor matches a sort-key value: returns page-size items AFTER that item,
-     which may be none when that item was the last one.
-   - When cursor does not match any item: returns Invalid Params (-32602)."
+   page-size must be a positive integer or nil. Nil returns all items and
+   rejects any supplied cursor."
   [items sort-key cursor page-size]
   (cond
     (and (some? page-size) (not (pos-int? page-size)))

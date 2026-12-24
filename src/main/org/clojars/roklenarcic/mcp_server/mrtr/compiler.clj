@@ -17,7 +17,8 @@
    - Steps register at namespace load with a shared digest of the definition's
      continuation graph. References use raw step ids during hashing, including
      loop back edges, so a change to any step invalidates every old entry."
-  (:require [clojure.tools.analyzer.ast :as ast]
+  (:require [clojure.tools.analyzer :as ana]
+            [clojure.tools.analyzer.ast :as ast]
             [clojure.tools.analyzer.jvm :as analyzer]
             [clojure.tools.analyzer.jvm.utils :as analyzer-utils]
             [clojure.tools.analyzer.passes.jvm.emit-form :as emit]
@@ -25,7 +26,8 @@
             [equibytes.core :as eb]
             [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as runtime])
   (:import (clojure.lang Compiler$LocalBinding IObj)
-           (java.security MessageDigest)))
+           (java.security MessageDigest)
+           (java.util IdentityHashMap)))
 
 (def ^:dynamic *compiling* false)
 
@@ -128,7 +130,8 @@
                                (assoc node :name (with-meta canonical (select-keys (meta (:form node)) [:tag]))))
 
                              :else node))]
-    (emit/emit-form (ast/prewalk synthetic-fn rename-or-splice) #{:hygienic})))
+    ;; Hash the resolved Var, independent of how the caller spelled its alias.
+    (emit/emit-form (ast/prewalk synthetic-fn rename-or-splice) #{:hygienic :qualified-symbols})))
 
 (defn- canonical-graph [captures]
   (let [step-asts (::step-asts (meta captures))]
@@ -225,16 +228,18 @@
     (let [value (hinted (gensym "value__mrtr__") node)]
       (emit-join value (k value) context f))))
 
-(defn- symbols [form]
-  (letfn [(form-meta [x] (when (instance? IObj x) (meta x)))
-          (children [x]
-            (let [m (form-meta x)]
-              (cond
-                (and (coll? x) m) (cons m (seq x))
-                (coll? x) (seq x)
-                m [m])))]
-    (into #{} (comp (filter simple-symbol?) (map #(with-meta % nil)))
-          (tree-seq #(or (coll? %) (boolean (form-meta %))) children form))))
+(defn- shadows? [names form ^IdentityHashMap expansions]
+  ;; Raw forms can hide references in macro expansions. Follow expansions from
+  ;; the original analysis, visiting shared arguments only once per scope.
+  (let [seen (IdentityHashMap.)]
+    (letfn [(visit [x]
+              (when (or (coll? x) (instance? IObj x))
+                (when-not (.put seen x true)
+                  (or (and (symbol? x) (names x))
+                      (some-> (meta x) visit)
+                      (some visit (.get expansions x))
+                      (and (coll? x) (some visit x))))))]
+      (visit form))))
 
 (defn- with-scope
   "Calls (f k') for a node binding names around a single path to its value.
@@ -243,13 +248,11 @@
   [k node context f]
   (if (identical? k identity)
     (f k)
-    (let [names (map :form (:bindings node))
+    (let [names (into #{} (map :form) (:bindings node))
           value (hinted (gensym "value__mrtr__") node)
           rest (k value)]
-      ;; Raw forms (including deferred fns) can mention an enclosing local
-      ;; only after macroexpansion, so the source symbols alone aren't enough.
       (if (or (some (get-in node [:env :locals]) names)
-              (some (symbols rest) names))
+              (shadows? names rest (:expansions context)))
         (emit-join value rest context f)
         (f (fn [v] `(let [~value ~v] ~rest)))))))
 
@@ -797,6 +800,16 @@
     (binding [*compiling* true]
       (run! #(check-arity! % local-tags) arities))))
 
+(defn- tracking-expander [^IdentityHashMap expansions]
+  ;; Remember each call site before analyzer optimizations such as constant
+  ;; folding erase the introduced symbols. A macro can splice the same form
+  ;; into multiple scopes with different &env, so retain every expansion.
+  (fn [form env]
+    (let [expanded (analyzer/macroexpand-1 form env)]
+      (when (and (seq? form) (not (identical? form expanded)))
+        (.put expansions form (cons expanded (.get expansions form))))
+      expanded)))
+
 (defn compile-definition
   "Expands mrtr/defn. macro-env is the enclosing macro &env map."
   [name declarations macro-env]
@@ -805,8 +818,11 @@
         definition (macroexpand-1 `(clojure.core/defn ~name ~@declarations))
         _ (check-definition! definition local-tags)
         ;; Analyze the function, not the def: registration stays load-time code.
-        tree (binding [*compiling* true] (analyzer/analyze (last definition) (analysis-env local-tags)))
-        context {:owner owner :counter (atom 0)}
+        expansions (IdentityHashMap.)
+        tree (binding [*compiling* true]
+               (analyzer/analyze (last definition) (analysis-env local-tags)
+                                 {:bindings {#'ana/macroexpand-1 (tracking-expander expansions)}}))
+        context {:owner owner :counter (atom 0) :expansions expansions}
         transformed (form (transform-function tree context))
         ;; Analyze the transformed code to find the locals each callback captures.
         captures (capture-info (analyzer/analyze transformed (analysis-env local-tags)))
