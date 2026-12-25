@@ -32,7 +32,8 @@
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]
             [org.clojars.roklenarcic.mcp-tools :as tools])
-  (:import (java.util.concurrent ScheduledExecutorService)))
+  (:import (java.util.concurrent ScheduledExecutorService)
+           (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
 (def shared-functions
   "Era-neutral MCP handlers, shared by the legacy and modern dispatch tables."
@@ -490,10 +491,14 @@
   "Gracefully ends modern subscriptions/listen streams for which
    `(pred listener)` returns a truthy value (e.g. on user/token revocation).
    `listener` is a map with `:request`, `:subscription-id`, and `:accepted`.
-   Drops pending notifications. Pass `:error` to finish with a JSONRPCError."
+   Drops pending notifications. `:error` must be a JSONRPCError or nil
+   (normal completion)."
   ([server pred] (close-subscriptions server pred nil))
   ([server pred opts]
    (util/check-unknown-keys! opts #{:error} "close-subscriptions" true)
+   (when-some [error (:error opts)]
+     (when-not (instance? JSONRPCError error)
+       (throw (ex-info ":error must be a JSONRPCError or nil" {:error error}))))
    (some-> (:subscriptions server) (h.subscriptions/close-where pred opts))))
 
 (defn unsubscribe-resource

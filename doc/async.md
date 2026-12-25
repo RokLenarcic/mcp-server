@@ -332,6 +332,12 @@ pings, which block in Ring. The
 initial SSE header flush still runs on the Ring body thread. Plain HTTP JSON
 responses and stdio writes do not use this executor.
 
+Stdio subscriptions share one inline mailbox per connection. The thread that
+starts a drain writes one notification per listener per turn, including work
+queued by other threads. A serialization or write failure ends only the
+affected subscription. Graceful closure drops pending updates and lets an
+active write finish before sending that subscription's final response.
+
 - **HTTP Ring adapter (1-arity sync vs. 3-arity async):** `http/ring-handler` supports both. In 1-arity sync mode, open modern SSE streams (including `subscriptions/listen`) and in-flight legacy POSTs pin Ring worker threads. Either disable subscriptions with `{:subscriptions? false}`, run sync Ring on JDK 21+ virtual threads, or switch to a 3-arity async Ring adapter.
 - **[WebSocket](websocket.md#per-connection-limits--backpressure):** With `:executor nil`, synchronous handlers block the caller of `:on-text`.
 - **Subscription fan-out (`:fanout-executor`):** Pass `:fanout-executor` to `server/notify-*` calls when `:can-receive-event?` performs I/O or when fanning out to many listeners from a latency-sensitive producer thread.

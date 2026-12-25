@@ -37,12 +37,13 @@
                          "or core/server on a request")
                     {:target-type (type target)}))))
 
-(defn sender
-  "Resolve a modern sender at use time. A queued stream handler may run after EOF."
+(defn transport-state
+  "Resolve modern transport state at use time. A queued handler may run after disconnect."
   [req-meta]
-  (if-let [conn (::mcp/stream-connection req-meta)]
-    (::mcp/send-to-client @conn)
-    (::mcp/send-to-client req-meta)))
+  (if-let [conn (::mcp/stream-connection req-meta)] @conn req-meta))
+
+(defn sender [req-meta]
+  (::mcp/send-to-client (transport-state req-meta)))
 
 (defn new-session
   "Allocate protocol state only. The handshake supplies the application context."
@@ -81,4 +82,4 @@
   (locking session
     (when-let [^ConcurrentHashMap sessions (:sessions (::mcp/server @session))]
       (.remove sessions (::mcp/id @session) session))
-    (swap! session dissoc ::mcp/send-to-client ::mcp/roots)))
+    (swap! session dissoc ::mcp/send-to-client ::mcp/outbound-mailbox ::mcp/roots)))

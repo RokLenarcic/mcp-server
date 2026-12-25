@@ -5,8 +5,7 @@
    - Modern (2026-07-28): dispatches against the shared server
      without mutating it, attaches handshake `:transport-meta` to every
      message's `req-meta`, and shares the connection's bounded outbound mailbox
-     (`::mcp/outbound-mailbox`) across responses, notifications, and all
-     active `subscriptions/listen` streams.
+     across responses, notifications, and all active `subscriptions/listen` streams.
    - Legacy (2025-06-18, 2025-11-25): each connection owns protocol state
      for `initialize`, server-to-client requests and list change notifications.
      Only `initialize` creates application session context.
@@ -273,9 +272,8 @@
         send-text! (fn [msg] (mailbox/offer! out-mb msg) nil)]
     (assoc opts
            :session-template session-template
-           :session (streams/connection session-template send-text! {:transport-meta transport-meta})
+           :session (streams/connection session-template send-text! {:transport-meta transport-meta} out-mb)
            :process-opts {:open? open?
-                          :outbound-mailbox out-mb
                           :accept-legacy? (legacy-message-filter)
                           :dispatch-subscription (when-let [limit (:max-subscriptions opts)]
                                                    (partial dispatch-subscription (Semaphore. limit) limit))}

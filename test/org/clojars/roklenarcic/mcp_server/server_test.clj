@@ -1505,6 +1505,41 @@
       (.run ^Runnable (peek @tasks))
       (is (= [1 {:tools []}] [(count @tasks) (:result @listing)])))))
 
+(deftest stdio-final-response-follows-active-notification-test
+  (let [base (cheshire/serde {})
+        entered (promise)
+        release (promise)
+        serde (reify ser/Serializer
+                (serialize [_ msg]
+                  ;; A write is active before the line writer's lock is taken.
+                  (when (= "notifications/tools/list_changed" (:method msg))
+                    (deliver entered true)
+                    (deref release 5000 nil))
+                  (ser/serialize base msg))
+                (deserialize [_ s] (ser/deserialize base s)))
+        srv (test-in/test-server {:serde serde :tools [(server/tool "t" {:type "object"} (constantly "ok"))]})
+        {:keys [stdin stdout runner] :as stream} (test-in/create-server srv {})]
+    (try
+      (call-one stream "subscriptions/listen" {:_meta (test-in/modern-meta)
+                                               :notifications {:toolsListChanged true}} 7)
+      ;; Ensure the read loop has attached the subscription response callback.
+      (call-one stream "ping" {} 8)
+      (let [publishing (future (server/notify-list-changed srv :tools))]
+        (is (deref entered 2000 false))
+        (server/notify-list-changed srv :tools)
+        (server/stop-subscriptions srv)
+        (.close stdin)
+        (deliver release true)
+        (is (not= ::timeout (deref publishing 2000 ::timeout)))
+        (is (nil? (deref runner 2000 ::timeout)))
+        (is (match? [{"method" "notifications/tools/list_changed"}
+                     {"id" 7 "result" {"resultType" "complete"}}]
+                    (vec (read-responses stdout)))))
+      (finally
+        (deliver release true)
+        (.close stdin)
+        (.close stdout)))))
+
 (deftest simultaneous-streams-share-definition-but-own-their-listeners-test
   (let [srv (server/create-server {:server-info (server/server-info "Streams" "1")
                                    :serde (cheshire/serde {})

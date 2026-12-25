@@ -58,7 +58,8 @@
 (defn- listen
   ([context sender] (listen context sender nil))
   ([context sender cancelled]
-   (subscriptions/listen context (cond-> {::mcp/request-id 7 ::mcp/send-to-client sender}
+   (subscriptions/listen context (cond-> {::mcp/request-id 7
+                                          ::mcp/stream-connection (streams/connection context sender {})}
                                    cancelled (assoc ::mcp/cancelled-future cancelled))
                          {:notifications {:toolsListChanged true}})))
 
@@ -80,6 +81,57 @@
         (is (= {:result (c/internal-error "Failed to deliver subscription notification")
                 :listeners []}
                {:result (deref done 1000 ::timeout) :listeners (subscriptions/listeners reg)}))))))
+
+(deftest stdio-queued-failure-is-local-to-the-listener-test
+  (doseq [failure [:serialize :write]]
+    (testing (name failure)
+      (let [base (json/serde {})
+            serde (reify ser/Serializer
+                    (serialize [_ msg]
+                      (when (and (= failure :serialize)
+                                 (= 2 (get-in msg [:params :_meta era/meta-subscription-id])))
+                        (throw (ex-info "Cannot serialize" {})))
+                      (ser/serialize base msg))
+                    (deserialize [_ s] (ser/deserialize base s)))
+            ctx (context {:serde serde :executor nil})
+            entered (promise)
+            release (promise)
+            frames (atom [])
+            send! (fn [s]
+                    (let [{:keys [method params]} (ser/deserialize base s)
+                          id (era/meta-get (:_meta params) era/meta-subscription-id)]
+                      (when (= 1 id)
+                        (deliver entered (Thread/currentThread))
+                        (deref release 5000 nil))
+                      (when (and (= failure :write) (= 2 id)) (throw (IOException. "Write failed")))
+                      (swap! frames conj [id method (Thread/currentThread)])))
+            conn (streams/connection ctx send! {})
+            open! #(subscriptions/listen ctx {::mcp/request-id % ::mcp/stream-connection conn}
+                                         {:notifications {:toolsListChanged true}})
+            first-open (future (open! 1))]
+        (try
+          (let [writer (deref entered 2000 nil)
+                broken (open! 2)
+                healthy (open! 3)]
+            ;; Both acks queue behind the first writer. The failed ticket must
+            ;; neither fail the drain owner nor discard the following ticket.
+            (is (= [true []] [(some? writer) @frames]))
+            (deliver release true)
+            (let [first-done (deref first-open 2000 ::timeout)
+                  ack "notifications/subscriptions/acknowledged"
+                  update "notifications/tools/list_changed"]
+              (server/notify-list-changed ctx :tools)
+              (is (= [[[1 ack writer] [3 ack writer]]
+                      #{[1 update (Thread/currentThread)] [3 update (Thread/currentThread)]}]
+                     [(take 2 @frames) (set (drop 2 @frames))]))
+              (streams/close-connection! conn)
+              (is (= [{:_meta {era/meta-subscription-id 1}}
+                      (c/internal-error "Failed to deliver subscription notification")
+                      {:_meta {era/meta-subscription-id 3}}]
+                     (mapv #(deref % 1000 ::timeout) [first-done broken healthy])))))
+          (finally
+            (deliver release true)
+            (streams/close-connection! conn)))))))
 
 (deftest listener-admission-test
   (let [ctx (context {:max-subscription-listeners 1})
@@ -125,7 +177,8 @@
   (let [{:keys [ctx]} (resource-context {:max-subscription-uris 2})
         sent (atom [])
         uri "file:///a"
-        invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/send-to-client (fn [event] (swap! sent conj event))}
+        mb (mailbox/create {:write-fn #(swap! sent conj %)})
+        invoke #(subscriptions/listen ctx {::mcp/request-id 7 ::mcp/outbound-mailbox mb}
                                       {:notifications %})]
     (is (= {:result (c/invalid-params "Too many resource URIs in subscription" {:limit 2}) :sent []}
            {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
@@ -196,7 +249,7 @@
             (subscriptions/notify-list-changed reg :tools)
             (if (= outcome :cancelled)
               (.complete cancelled "Disconnected")
-              (server/close-subscriptions ctx (constantly true) (when (= outcome :error) {:error error})))
+              (server/close-subscriptions ctx (constantly true) {:error (when (= outcome :error) error)}))
             (let [pending? (not (.isDone done))]
               (.countDown ack-release)
               (deref opening 1000 ::timeout)
@@ -205,7 +258,7 @@
                          :closed {:_meta {era/meta-subscription-id 7}}
                          :error error
                          :cancelled nil)
-                       false []]]
+                       true []]]
                      [pending? @calls (deref completed 1000 ::timeout)]))))
           (finally (.countDown ack-release)))))))
 
@@ -358,7 +411,8 @@
 
 (defn- modern-listen [ctx req-meta notifications]
   ((h.modern/wrap-modern-request subscriptions/listen)
-   ctx req-meta {:notifications notifications :_meta (test-in/modern-meta)}))
+   ctx (assoc req-meta ::mcp/outbound-mailbox (mailbox/create {:write-fn (::mcp/send-to-client req-meta)}))
+   {:notifications notifications :_meta (test-in/modern-meta)}))
 
 (defn- decode-methods [ctx messages]
   (let [serde (mcp/serde @ctx)]
@@ -576,7 +630,12 @@
       (server/notify-resource-changed ctx "file:///a" {:metadata {}}) #":metadata"
       (server/notify-list-changed ctx :tools {:fan-out-executor nil}) #":fan-out-executor"
       (server/notify-list-changed ctx :tools {:fanout-executor false}) #":fanout-executor"
-      (server/close-subscriptions ctx identity {:drop-pending? false}) #":drop-pending\?")))
+      (server/close-subscriptions ctx identity {:drop-pending? false}) #":drop-pending\?")
+    (are [error] (thrown-with-msg? clojure.lang.ExceptionInfo #":error must be a JSONRPCError or nil"
+                                   (server/close-subscriptions ctx identity {:error error}))
+      :scheduled
+      false
+      {:code -32603 :message "Revoked"})))
 
 (deftest fanout-executor-test
   (let [fanout-exec (Executors/newSingleThreadExecutor)]
@@ -789,32 +848,6 @@
                       :slot-reused? (instance? CompletableFuture replacement)}))))
           (finally (server/stop-subscriptions ctx)))))))
 
-(deftest closed-own-mailbox-offer-preserves-graceful-close-result-test
-  (let [ctx (context)
-        reg (:subscriptions ctx)
-        ack-entered (promise)
-        ack-release (CountDownLatch. 1)
-        opening (future (listen ctx (fn [_]
-                                      (deliver ack-entered true)
-                                      (.await ack-release 5 TimeUnit/SECONDS))))]
-    (try
-      (is (= true (deref ack-entered 1000 ::timeout)))
-      (let [listener (first (subscriptions/listeners reg))
-            ^CompletableFuture done (:done listener)]
-        ;; Gracefully close while ack is still in flight; mailbox is aborted but :closed-fut waits on ack.
-        (subscriptions/close-listener! reg listener)
-        ;; A racing offer-ticket! sees :closed on the own-mailbox and must not overwrite done with nil.
-        (let [offer-res (#'subscriptions/offer-ticket! reg listener)]
-          (.countDown ack-release)
-          (deref opening 1000 ::timeout)
-          (is (= {:offer-res :closed
-                  :result {:_meta {era/meta-subscription-id 7}}
-                  :listeners []}
-                 {:offer-res offer-res
-                  :result (deref done 1000 ::timeout)
-                  :listeners (subscriptions/listeners reg)}))))
-      (finally (.countDown ack-release)))))
-
 (deftest subscription-listeners-and-per-user-cap-test
   (let [ctx (context {mcp/on-subscribe
                       (fn [request accepted]
@@ -871,6 +904,21 @@
         (is (= {1 [ack tools tools resource] 2 [ack tools resource] 3 [ack]}
                (update-vals @sent #(mapv :method (decode-methods ctx %))))))
       (finally (server/stop-subscriptions ctx)))))
+
+(deftest deferred-fanout-skips-eligibility-during-graceful-close-test
+  (let [checks (atom [])
+        ctx (context {:can-receive-event? (fn [listener _] (swap! checks conj (:subscription-id listener)))})
+        {:keys [mb written drain-all!]} (manual-mailbox)
+        queued (atom nil)
+        done (subscriptions/listen ctx {::mcp/request-id 7 ::mcp/outbound-mailbox mb}
+                                   {:notifications {:toolsListChanged true}})]
+    (server/notify-list-changed ctx :tools {:fanout-executor (reify Executor (execute [_ task] (reset! queued task)))})
+    ;; The acknowledgement is still in flight, so done is pending and the mailbox is open.
+    (server/stop-subscriptions ctx)
+    (.run ^Runnable @queued)
+    (drain-all!)
+    (is (= [[] ["notifications/subscriptions/acknowledged"] {:_meta {era/meta-subscription-id 7}}]
+           [@checks (mapv :method (decode-methods ctx @written)) (deref done 1000 ::timeout)]))))
 
 (deftest unsubscribe-only-affects-future-matches-test
   (let [queued (atom [])
@@ -964,7 +1012,7 @@
         sent (atom {})
         open (fn [id]
                (subscriptions/listen ctx {::mcp/request-id id
-                                          ::mcp/send-to-client #(swap! sent update id (fnil conj []) %)}
+                                          ::mcp/outbound-mailbox (mailbox/create {:write-fn #(swap! sent update id (fnil conj []) %)})}
                                      {:notifications {:toolsListChanged true
                                                       :resourceSubscriptions ["file:///doc"]}}))
         buckets (fn [] [(reg/matching-listeners reg :tools)
@@ -1013,15 +1061,15 @@
         received (atom [])
         capture! #(set (first (reset-vals! received [])))
         ids (range 60)
+        mb (mailbox/create {:write-fn (fn [msg]
+                                        (let [{:keys [method params]} (ser/deserialize serde msg)]
+                                          (when (= "notifications/resources/updated" method)
+                                            (swap! received conj (era/meta-get (:_meta params) era/meta-subscription-id)))))})
         futs (into {}
                    (map (fn [id]
                           [id (subscriptions/listen
                                ctx
-                               {::mcp/request-id id
-                                ::mcp/send-to-client (fn [msg]
-                                                       (when (= "notifications/resources/updated"
-                                                                (:method (ser/deserialize serde msg)))
-                                                         (swap! received conj id)))}
+                               {::mcp/request-id id ::mcp/outbound-mailbox mb}
                                {:notifications {:resourceSubscriptions ["file:///shared"]}})]))
                    ids)
         ;; Unsubscribe while traversing the original matches.
@@ -1108,6 +1156,30 @@
            [(deref done 1000 ::timeout) (deref final-offer 1000 ::timeout) (mailbox/open? mb)
             (mapv #(or (:method %) (when (:final %) :final))
                   (map #(ser/deserialize (:serde @ctx) %) @written))]))))
+
+(deftest rejected-reschedule-preserves-graceful-close-result-test
+  (doseq [outcome [:closed :overflow]]
+    (testing (name outcome)
+      (let [ctx (context)
+            reg (:subscriptions ctx)
+            {:keys [mb step!]} (manual-mailbox 1)
+            done (subscriptions/listen ctx {::mcp/request-id 7 ::mcp/outbound-mailbox mb}
+                                       {:notifications {:toolsListChanged true}})
+            drain! reg/drain-all!]
+        (subscriptions/notify-list-changed reg :tools)
+        ;; Finish the ack after close-all detaches the listener but before it
+        ;; completes done. The pending update must reschedule into a closed or full mailbox.
+        (with-redefs [reg/drain-all! (fn [r]
+                                       (let [detached (drain! r)]
+                                         (case outcome
+                                           :closed (mailbox/abort! mb)
+                                           :overflow (mailbox/offer! mb "queued"))
+                                         (step!)
+                                         detached))]
+          (subscriptions/close-all reg))
+        (is (= [outcome {:_meta {era/meta-subscription-id 7}}]
+               [(get (deref (:closed-fut mb) 1000 {:cause ::timeout}) :cause :closed)
+                (deref done 1000 ::timeout)]))))))
 
 (deftest shared-mailbox-failed-write-awaits-transport-cancellation-test
   (doseq [stage [:ack :notification]]

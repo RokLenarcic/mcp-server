@@ -6,6 +6,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
+            [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.scheduler :as scheduler]
@@ -202,9 +203,10 @@
                                                   (deliver entered true)
                                                   (deref release 5000 nil)
                                                   accepted)})
+        mb (mailbox/create {:write-fn identity})
         listen (fn [id]
                  (rpc/handle-parsed (parse/->request "subscriptions/listen" {:_meta (test-in/modern-meta)} id)
-                                    (:modern (:dispatch @srv)) srv {::mcp/send-to-client identity}))
+                                    (:modern (:dispatch @srv)) srv {::mcp/outbound-mailbox mb}))
         pending (listen 1)]
     (try
       (is (deref entered 2000 false))

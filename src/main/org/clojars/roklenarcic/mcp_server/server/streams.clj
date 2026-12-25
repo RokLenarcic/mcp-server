@@ -10,6 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
@@ -18,15 +19,35 @@
            (java.nio.channels ClosedByInterruptException)
            (java.util.concurrent CompletableFuture Phaser)))
 
+(defn- subscription-mailbox [send!]
+  ;; One reusable ticket per listener. Don't impose a second, smaller limit
+  ;; on the number of listeners when a writer is busy.
+  (mailbox/create {:buffer-size nil :write-fn (fn [write!] (write! send!))}))
+
+(defn- inline-ticket [pull! written! failed!]
+  ;; A stdio pull or write failure belongs to this ticket, even when a
+  ;; different listener's publisher is draining the queue.
+  (fn [send!]
+    (try
+      (when-let [payload (pull!)] (send! payload))
+      (written!)
+      (catch Exception e (failed! (util/recoverable-cause e))))))
+
 (defn connection
   "Creates a connection for low-level `process` calls. Reuse it for the
-   lifetime of one stream pair or WebSocket. `run` manages this automatically."
+   lifetime of one stream pair or WebSocket. WebSocket supplies its shared
+   outbound mailbox; stdio gets an inline mailbox for subscriptions only."
   ([server] (connection server nil {}))
-  ([server send! opts]
+  ([server send! opts] (connection server send! opts nil))
+  ([server send! opts outbound-mailbox]
    (util/check-unknown-keys! opts #{:transport-meta} "stream" true)
    (runtime/new-session server
-                        {::mcp/send-to-client send!
-                         ::transport-meta (:transport-meta opts)})))
+                        (cond-> {::mcp/send-to-client send!
+                                 ::mcp/outbound-mailbox outbound-mailbox
+                                 ::transport-meta (:transport-meta opts)}
+                          (and send! (nil? outbound-mailbox))
+                          (assoc ::mcp/outbound-mailbox (subscription-mailbox send!)
+                                 ::h.subscriptions/ticket-factory inline-ticket)))))
 
 (defn modern?
   "Applies `era/modern-connection-message?` to a connection."
@@ -43,7 +64,7 @@
 
 (defn- dispatch-message
   [conn definition {:keys [item-type method id] :as parsed} req-meta
-   {:keys [outbound-mailbox accept-legacy? dispatch-subscription]}]
+   {:keys [accept-legacy? dispatch-subscription]}]
   (let [state @conn
         modern (modern? definition state parsed)
         error (era/protocol-version-error definition modern parsed)]
@@ -57,11 +78,7 @@
       :else
       (let [target (if modern (::mcp/server state) conn)
             table (rpc/dispatch-for (:dispatch definition) modern)
-            req-meta (cond
-                       (not modern) req-meta
-                       outbound-mailbox (assoc req-meta ::mcp/send-to-client (::mcp/send-to-client state)
-                                               ::mcp/outbound-mailbox outbound-mailbox)
-                       :else (assoc req-meta ::mcp/stream-connection conn))
+            req-meta (cond-> req-meta modern (assoc ::mcp/stream-connection conn))
             invoke #(rpc/handle-parsed parsed table target req-meta)]
         (if (and dispatch-subscription (= :request item-type) (= "subscriptions/listen" method))
           (dispatch-subscription id invoke)
@@ -85,7 +102,7 @@
   "Processes one JSON-RPC string on a `connection`, optionally tracking
    cancellation via `server.cancel/make-tracker`. Returns a response, a
    CompletableFuture or nil for notifications. WebSocket supplies the same
-   definition snapshot it uses for serialization, plus :open?, :outbound-mailbox,
+   definition snapshot it uses for serialization, plus :open?,
    :accept-legacy? (called with the method) and an optional :dispatch-subscription
    function of [id invoke]."
   ([conn str-msg] (process conn str-msg nil))
@@ -157,8 +174,11 @@
 (defn close-connection!
   "Detaches one stream's sender, subscriptions and pending client requests."
   [conn]
-  (runtime/disconnect! conn)
-  (h.subscriptions/close-stream! (:subscriptions (runtime/server conn)) conn)
+  (let [mb (::mcp/outbound-mailbox @conn)]
+    (runtime/disconnect! conn)
+    (when mb
+      (h.subscriptions/close-stream! (:subscriptions (runtime/server conn)) mb)
+      (mailbox/abort! mb)))
   (l.rpc/fail-session-requests! conn "Stream server stopped"))
 
 (defn- await-drain! [^Phaser phaser tracker]

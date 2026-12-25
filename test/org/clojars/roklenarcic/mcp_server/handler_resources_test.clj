@@ -10,6 +10,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.resources :as l.resources]
+            [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
@@ -249,10 +250,11 @@
                                      :serde (charred/serde {})
                                      :resources-provider provider})
           sent (atom [])
+          mb (mailbox/create {:write-fn #(swap! sent conj %)})
           listen (fn [user uris]
                    (subscriptions/listen srv
                                          {::mcp/request-id 1
-                                          ::mcp/send-to-client #(swap! sent conj %)
+                                          ::mcp/outbound-mailbox mb
                                           :user user}
                                          {:notifications {:resourceSubscriptions uris}}))
           banned-res (listen :banned ["file:///public"])
