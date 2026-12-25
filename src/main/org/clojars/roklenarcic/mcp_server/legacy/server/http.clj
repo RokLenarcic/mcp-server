@@ -345,6 +345,17 @@
 
 (def default-sse-retention 120)
 
+(defn ^:no-doc normalize-session-opts
+  "Validate using the caller's option names. Leave an omitted buffer size
+   absent so modern streams and legacy sessions can apply different defaults."
+  [opts capacity-key replay-key]
+  (let [capacity (bounded/validate-limit-opt opts capacity-key 1024)]
+    (cond-> {:capacity capacity
+             :replay-cap (bounded/validate-limit-opt opts replay-key capacity)
+             :sse-retention (util/seconds-opt opts :sse-retention default-sse-retention)}
+      (contains? opts :sse-buffer-size)
+      (assoc :sse-buffer-size (bounded/validate-limit :sse-buffer-size (:sse-buffer-size opts))))))
+
 (defn ^:no-doc create-session-validated
   "Builds a session using validated SSE options."
   [server opts]
@@ -375,15 +386,7 @@
   ([server opts]
    (util/check-unknown-keys! opts #{:capacity :replay-cap :sse-retention :sse-buffer-size}
                              "create-session" true)
-   (let [capacity (bounded/validate-limit-opt opts :capacity 1024)
-         replay-cap (bounded/validate-limit-opt opts :replay-cap capacity)
-         retention (util/seconds-opt opts :sse-retention default-sse-retention)]
-     (create-session-validated
-      server
-      {:capacity capacity
-       :replay-cap replay-cap
-       :sse-buffer-size (bounded/validate-limit-opt opts :sse-buffer-size sse/default-buffer-size)
-       :sse-retention retention}))))
+   (create-session-validated server (normalize-session-opts opts :capacity :replay-cap))))
 
 ;; --- per-method handlers ---------------------------------------------------
 
@@ -409,7 +412,7 @@
   (try
     [(json-resp 200 r serde) (and (map? r) (not (:error r)))]
     (catch Exception e
-      [(json-resp 200 (http-util/internal-error-response id e) serde) false])))
+      [(json-resp 200 (rpc/internal-error-response id e) serde) false])))
 
 (defn- register-initialized-session [{:keys [sessions ss id serde]} response]
   (try
@@ -497,13 +500,16 @@
         req-base (dissoc req :body)
         item-type (:item-type parsed)]
     (if (= :request item-type)
-      (let [dispatch (fn [req-meta]
-                       (rpc/handle-parsed parsed table session (merge req-base req-meta)))]
-        (if-let [body (sse/reserve-post! ss dispatch serde sync? (:id parsed))]
+      (let [id (:id parsed)
+            dispatch (fn [req-meta]
+                       (rpc/handle-parsed parsed table session (merge req-base req-meta)))
+            body (sse/reserve-post! ss dispatch serde sync? id)]
+        (case body
+          nil (session-not-found serde)
+          ::cancel/duplicate (json-resp 400 (rpc/duplicate-id-response id) serde)
           {:status 200
            :headers http-util/sse-headers
-           :body body}
-          (session-not-found serde)))
+           :body body}))
       (let [req-meta (cancel/notification-meta tracker parsed req-base)]
         (if (sse/closed? ss)
           (session-not-found serde)

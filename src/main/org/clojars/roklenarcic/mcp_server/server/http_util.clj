@@ -45,6 +45,19 @@
          (catch Exception e
            (log/debug e msg)))))
 
+(defn await-stream-close!
+  "Wait for the SSE writer to release the stream before returning it to Ring.
+   On interruption, request shutdown and restore the interrupt after closure."
+  [^CompletableFuture closed on-interrupt!]
+  (try
+    @closed
+    (catch InterruptedException _
+      (try
+        (on-interrupt!)
+        (finally
+          (try (.join closed)
+               (finally (.interrupt (Thread/currentThread)))))))))
+
 (defn dispatch-sse!
   "Deliver an immediate or deferred result to finish!. If dispatch cannot
    hand over stream ownership, release it before propagating the failure."
@@ -268,23 +281,6 @@
   {:status status
    :body (ser/serialize serde body)
    :headers {"Content-Type" "application/json"}})
-
-(defn internal-error-response
-  "Builds a minimal internal-error response without retaining exception data."
-  [id error]
-  (let [cause (rpc/recoverable-cause error)]
-    (log/error cause "Failed to produce JSON-RPC response")
-    (rpc/internal-error-response id)))
-
-(defn serialize-response
-  "Serializes a response, falling back to a minimal internal error if result
-   serialization fails. Both attempts happen before any transport write."
-  ([serde response] (serialize-response serde response (:id response)))
-  ([serde response id]
-   (try
-     (ser/serialize serde response)
-     (catch Exception e
-       (ser/serialize serde (internal-error-response id e))))))
 
 (defn empty-resp [status]
   {:status status :body "" :headers {}})

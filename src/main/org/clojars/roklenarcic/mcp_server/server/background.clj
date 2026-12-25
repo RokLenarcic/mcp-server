@@ -6,11 +6,11 @@
                                  ThreadPoolExecutor$AbortPolicy TimeUnit)
            (java.util.concurrent.atomic AtomicLong)))
 
-(defn- daemon-factory ^ThreadFactory [prefix]
+(defn- daemon-factory ^ThreadFactory [name-format]
   (let [n (AtomicLong.)]
     (reify ThreadFactory
       (newThread [_ task]
-        (doto (Thread. ^Runnable task (str prefix (.incrementAndGet n)))
+        (doto (Thread. ^Runnable task (format name-format (.incrementAndGet n)))
           (.setDaemon true))))))
 
 ;; Keep the Java 15 baseline and avoid the preview API on Java 19 and 20.
@@ -22,27 +22,29 @@
                  nil (object-array 0))
         (catch NoSuchMethodException _ nil)))))
 
-(defn- platform-pool [prefix size]
-  ;; Grow on submission before queuing, but retain no idle workers indefinitely.
-  (doto (ThreadPoolExecutor. size size 60 TimeUnit/SECONDS (ArrayBlockingQueue. 4096)
-                             (daemon-factory prefix) (ThreadPoolExecutor$AbortPolicy.))
-    (.allowCoreThreadTimeOut true)))
+(defn bounded-pool
+  "Start daemon workers on demand up to size before queuing. Reject on
+   saturation. Zero idle seconds keeps started workers alive."
+  [name-format size capacity idle-seconds]
+  (doto (ThreadPoolExecutor. size size idle-seconds TimeUnit/SECONDS (ArrayBlockingQueue. capacity)
+                             (daemon-factory name-format) (ThreadPoolExecutor$AbortPolicy.))
+    (.allowCoreThreadTimeOut (pos? idle-seconds))))
 
-(defn- default-executor [prefix size]
+(defn- default-executor [name-format size]
   ;; The fallback belongs to one role on one server. Expose only Executor so
   ;; shutting down an application pool cannot shut down the shared executor.
-  (let [pool (delay (or @virtual-threads (platform-pool prefix size)))]
+  (let [pool (delay (or @virtual-threads (bounded-pool name-format size 4096 60)))]
     (reify Executor
       (execute [_ task] (.execute ^Executor @pool task)))))
 
 (defn with-defaults [opts]
   (cond-> opts
-    (not (contains? opts :executor)) (assoc :executor (default-executor "mcp-handler-" 32))
-    (not (contains? opts :outbound-executor)) (assoc :outbound-executor (default-executor "mcp-outbound-" 50))))
+    (not (contains? opts :executor)) (assoc :executor (default-executor "mcp-handler-%d" 32))
+    (not (contains? opts :outbound-executor)) (assoc :outbound-executor (default-executor "mcp-outbound-%d" 50))))
 
 (def ^:private default-scheduler
   (delay
-    (doto (ScheduledThreadPoolExecutor. 2 (daemon-factory "mcp-background-"))
+    (doto (ScheduledThreadPoolExecutor. 2 (daemon-factory "mcp-background-%d"))
       (.setRemoveOnCancelPolicy true))))
 
 (defn scheduler ^ScheduledExecutorService [server]

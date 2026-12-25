@@ -733,6 +733,12 @@
       (fn [& _] (CompletableFuture/failedFuture failure)) req-msg {:jsonrpc "2.0" :id 1 :error {:code -32603 :message "Internal server error"}}
       (fn [& _] (throw failure)) notif-msg nil
       (fn [& _] (CompletableFuture/failedFuture failure)) notif-msg nil)
+    (testing "cancellation suppresses a synchronous dispatch failure"
+      (let [tracker (cancel/make-tracker)]
+        (with-redefs [rpc/handle-parsed (fn [& _]
+                                          (cancel/cancel-id! tracker 1)
+                                          (throw failure))]
+          (is (nil? (streams/process conn req-msg tracker))))))
     (testing "pre-parse exceptions return internal error with nil id"
       (with-redefs [rpc/parse-string (fn [& _] (throw failure))]
         (is (= {:jsonrpc "2.0" :id nil :error {:code -32603 :message "Internal server error"}}

@@ -15,7 +15,7 @@
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.io ByteArrayInputStream ByteArrayOutputStream IOException)
-           (java.util.concurrent CompletableFuture ConcurrentHashMap CountDownLatch Executor Executors TimeUnit)))
+           (java.util.concurrent CompletableFuture CountDownLatch Executor Executors TimeUnit)))
 
 (defn- context
   ([] (context {}))
@@ -64,8 +64,7 @@
 
 (defn- stale-registry [snapshot]
   (let [reg (subscriptions/registry)]
-    (run! (fn [[i listener]] (reg/index-add-locked! reg i listener))
-          (map-indexed vector snapshot))
+    (run! #(reg/index-add-locked! reg %) snapshot)
     reg))
 
 (deftest failed-delivery-test
@@ -237,23 +236,6 @@
             :sent-count (count @sent)}))
     (subscriptions/close-all reg)))
 
-(deftest cancellation-during-registration-test
-  (let [ctx (context)
-        reg (:subscriptions ctx)
-        cancelled (CompletableFuture.)
-        orig-add reg/index-add-locked!
-        sent (atom [])]
-    (with-redefs-fn {#'reg/index-add-locked!
-                     (fn [r k l]
-                       (.complete cancelled "Disconnected")
-                       (orig-add r k l))}
-      (fn []
-        (let [done (listen ctx #(swap! sent conj %) cancelled)]
-          (is (= {:result nil :listeners [] :sent []}
-                 {:result (deref done 1000 ::timeout)
-                  :listeners (subscriptions/listeners reg)
-                  :sent @sent})))))))
-
 (deftest cancellation-before-registration-never-registers-test
   (testing "request cancelled during on-subscribe never registers or sends an acknowledgement"
     (let [cancelled (CompletableFuture.)
@@ -265,9 +247,9 @@
           reg (:subscriptions ctx)
           sent (atom [])]
       (with-redefs-fn {#'reg/index-add-locked!
-                       (fn [r k l]
+                       (fn [r l]
                          (swap! puts inc)
-                         (orig-add r k l))}
+                         (orig-add r l))}
         (fn []
           (let [done (listen ctx #(swap! sent conj %) cancelled)]
             (is (= {:result nil :puts 0 :listeners [] :sent []}
@@ -362,22 +344,17 @@
             :calls @calls
             :listeners (subscriptions/listeners reg)}))))
 
-(deftest registry-capacity-and-close-hook-test
+(deftest close-all-releases-capacity-before-completion-test
   (let [ctx (context {:max-subscription-listeners 1})
         reg (:subscriptions ctx)
-        events (atom [])
         done (listen ctx identity)
-        _ (.whenComplete ^CompletableFuture done (fn [_ _] (swap! events conj :completed)))
-        rejected (listen ctx identity)]
-    (subscriptions/close-all reg #(swap! events conj [:before-snapshot (count (subscriptions/listeners reg))]))
-    (is (= {:rejected (c/->JSONRPCError -32000 "Subscription listener capacity reached" {:limit 1})
-            :result {:_meta {era/meta-subscription-id 7}}
-            :events [[:before-snapshot 1] :completed]
-            :listeners []}
-           {:rejected rejected
-            :result (deref done 1000 ::timeout)
-            :events @events
-            :listeners (subscriptions/listeners reg)}))))
+        sent (atom [])
+        replacement (.thenApply ^CompletableFuture done (fn [_] (listen ctx #(swap! sent conj %))))]
+    (subscriptions/close-all reg)
+    (subscriptions/notify-list-changed reg :tools)
+    (subscriptions/close-all reg)
+    (is (= [{:_meta {era/meta-subscription-id 7}} 2 []]
+           [(deref @replacement 1000 ::timeout) (count @sent) (subscriptions/listeners reg)]))))
 
 (defn- modern-listen [ctx req-meta notifications]
   ((h.modern/wrap-modern-request subscriptions/listen)
@@ -784,22 +761,33 @@
             :healthy-methods (mapv :method (decode-methods ctx @healthy-sent))}))
     (server/stop-subscriptions ctx)))
 
-(deftest close-before-initial-ack-scheduled-test
-  (let [ctx (context)
-        reg (:subscriptions ctx)
-        sent (atom [])
-        orig-schedule @#'subscriptions/schedule-initial-ack!]
-    (with-redefs [subscriptions/schedule-initial-ack!
-                  (fn [r listener]
-                    (subscriptions/close-listener! r listener)
-                    (orig-schedule r listener))]
-      (let [done (listen ctx #(swap! sent conj %))]
-        (is (= {:result {:_meta {era/meta-subscription-id 7}}
-                :methods []
-                :listeners []}
-               {:result (deref done 1000 ::timeout)
-                :methods (mapv :method (decode-methods ctx @sent))
-                :listeners (subscriptions/listeners reg)}))))))
+(deftest publication-during-registration-test
+  (doseq [action [:cancel :close :keep-open]]
+    (testing (name action)
+      (let [ctx (context {:max-subscription-listeners 1})
+            cancelled (CompletableFuture.)
+            sent (atom [])
+            add! reg/index-add-locked!
+            done (with-redefs [reg/index-add-locked!
+                               (fn [r listener]
+                                 (add! r listener)
+                                 ;; A publisher can see the listener before cancellation is hooked up.
+                                 (when (= action :cancel) (.complete cancelled "Disconnected"))
+                                 (subscriptions/notify-list-changed r :tools)
+                                 (when (= action :close) (subscriptions/close-listener! r listener)))]
+                   (listen ctx #(swap! sent conj %) cancelled))]
+        (try
+          (if (= action :keep-open)
+            (is (= ["notifications/subscriptions/acknowledged" "notifications/tools/list_changed"]
+                   (mapv :method (decode-methods ctx @sent))))
+            (let [result (deref done 1000 ::timeout)
+                  remaining (server/subscription-listeners ctx)
+                  replacement (listen ctx identity)]
+              (is (= {:result (when (= action :close) {:_meta {era/meta-subscription-id 7}})
+                      :sent [] :listeners [] :slot-reused? true}
+                     {:result result :sent @sent :listeners remaining
+                      :slot-reused? (instance? CompletableFuture replacement)}))))
+          (finally (server/stop-subscriptions ctx)))))))
 
 (deftest closed-own-mailbox-offer-preserves-graceful-close-result-test
   (let [ctx (context)
@@ -971,7 +959,7 @@
       (is (= [:write-error false nil []]
              [(:cause failure) before-cancel (deref done 1000 ::timeout) (subscriptions/listeners reg)])))))
 
-(deftest adaptive-bucket-promotion-and-cleanup-test
+(deftest shared-singleton-buckets-and-cleanup-test
   (let [{:keys [ctx reg]} (resource-context)
         sent (atom {})
         open (fn [id]
@@ -979,10 +967,9 @@
                                           ::mcp/send-to-client #(swap! sent update id (fnil conj []) %)}
                                      {:notifications {:toolsListChanged true
                                                       :resourceSubscriptions ["file:///doc"]}}))
-        buckets (fn [] [(reg/matching-listeners reg :by-list-kind :tools)
-                        (reg/matching-listeners reg :by-uri "file:///doc")])
-        reg-counts (fn [] (update-vals (select-keys reg [:entries :by-list-kind :by-uri])
-                                       #(.size ^ConcurrentHashMap %)))
+        buckets (fn [] [(reg/matching-listeners reg :tools)
+                        (reg/matching-listeners reg "file:///doc")])
+        reg-counts (fn [] (update-vals (select-keys reg [:entries :index]) count))
         done-1 (open 1)
         l1 (first (subscriptions/listeners reg))
         single-buckets (buckets)
@@ -998,21 +985,23 @@
           empty-counts (reg-counts)
           done-3 (open 3)
           l3 (first (subscriptions/listeners reg))
-          reopened-single? (every? #(identical? l3 %) (buckets))]
+          reopened-ids (mapv (comp set keys) (buckets))]
       (subscriptions/close-all reg)
-      (is (= {:single-is-listener? [true true]
-              :promoted-ids [#{(:id l1) (:id l2)} #{(:id l1) (:id l2)}]
+      (is (= {:shared-singleton? true
+              :initial-ids #{(:id l1)}
+              :shared-ids [#{(:id l1) (:id l2)} #{(:id l1) (:id l2)}]
               :after-l1-sizes [1 1]
-              :empty-counts {:entries 0 :by-list-kind 0 :by-uri 0}
-              :reopened-single? true
-              :after-close-all-counts {:entries 0 :by-list-kind 0 :by-uri 0}
+              :empty-counts {:entries 0 :index 0}
+              :reopened-ids [#{(:id l3)} #{(:id l3)}]
+              :after-close-all-counts {:entries 0 :index 0}
               :done-ids [1 2 3]
               :counts {1 3 2 4 3 1}}
-             {:single-is-listener? (mapv #(identical? l1 %) single-buckets)
-              :promoted-ids (mapv (comp set keys) multi-buckets)
+             {:shared-singleton? (apply identical? single-buckets)
+              :initial-ids (set (keys (first single-buckets)))
+              :shared-ids (mapv (comp set keys) multi-buckets)
               :after-l1-sizes after-l1-sizes
               :empty-counts empty-counts
-              :reopened-single? reopened-single?
+              :reopened-ids reopened-ids
               :after-close-all-counts (reg-counts)
               :done-ids (mapv #(get-in (deref % 1000 ::timeout) [:_meta era/meta-subscription-id])
                               [done-1 done-2 done-3])
@@ -1059,13 +1048,12 @@
             :after-filter expected-remaining
             :after-second expected-remaining
             :closed-ids expected-closed
-            :remaining-after-close-all {:entries 0 :by-uri 0}}
+            :remaining-after-close-all {:entries 0 :index 0}}
            {:after-unsub after-unsub
             :after-filter after-filter
             :after-second after-second
             :closed-ids closed-ids
-            :remaining-after-close-all {:entries (.size ^ConcurrentHashMap (:entries reg))
-                                        :by-uri (.size ^ConcurrentHashMap (:by-uri reg))}}))))
+            :remaining-after-close-all (update-vals (select-keys reg [:entries :index]) count)}))))
 
 (deftest pull-ticket-reused-across-notifications-and-reschedules-test
   (let [{:keys [ctx reg]} (resource-context)

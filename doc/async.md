@@ -3,7 +3,7 @@
 **No transport requires an application-supplied executor.** By default, the
 server runs ordinary handlers concurrently, even on stdio. Handlers can return
 plain values. Protect shared mutable state and don't rely on request order for
-side effects. [Dispatch limits](#fair-scheduling-across-clients) default to 32
+side effects. [Dispatch limits](#fair-scheduling-across-clients) default to 256
 in flight and 1,024 waiting per server.
 
 See [minimums by transport](#execution-by-transport) before opting into inline
@@ -171,7 +171,7 @@ using your own executor. Return the future immediately.
 
 ## Bounded handler dispatch
 
-By default, one server admits **32 in-flight operations** and
+By default, one server admits **256 in-flight operations** and
 **1,024 waiting operations** across stdio, HTTP and WebSocket. A handler
 that returns a future frees the worker but keeps its slot until the future
 settles. Use `:scheduling` to change the limits.
@@ -205,7 +205,7 @@ using the same `:dispatch` or `:executor` have independent budgets.
 | `:scheduling` option | Default | Meaning |
 |---|---|---|
 | `:bucket-fn` | one shared bucket | Called with `req-meta` before submission. Return a stable key; all `nil` keys share one bucket. |
-| `:max-in-flight` | `32` | Submitted operations, including unfinished handler futures |
+| `:max-in-flight` | `256` | Submitted operations, including unfinished handler futures |
 | `:queue-capacity` | `1024` | Waiting operations across all buckets |
 | `:max-in-flight-per-bucket` | `nil` | Optional ceiling on a single bucket's submitted operations |
 | `:queue-capacity-per-bucket` | `nil` | Optional ceiling on waiting operations per bucket |
@@ -245,9 +245,13 @@ error with application code `429` and `data` containing `retryable: true`
 and `reason: "queue_full"` or `"executor_rejected"`. This is a response to
 that request, not an HTTP status or a WebSocket close. Rejected notifications
 have no response; the server logs the method and rejection reason at `INFO`.
-Executor rejection also returns `429` for `subscriptions/listen` registration.
-Registration bypasses the scheduler;
-[listener limits](subscriptions.md) bound active subscriptions.
+
+`subscriptions/listen` shares the same queue and in-flight limits during
+registration, including provider filtering and `:on-subscribe`. Its slot is
+released when the middleware stack returns, while the response stays open
+until the listener closes. [Listener limits](subscriptions.md) bound active
+subscriptions. If custom middleware defers registration to an asynchronous
+task, that task runs outside the scheduler's limits.
 
 ### Bounded dispatch executor requirements
 
@@ -268,8 +272,7 @@ to `:max-in-flight` so waiting work stays in the scheduler.
   before returning to the pool. A `SynchronousQueue` has no buffer and can
   reject an entire backlog during this handoff. With a finite `:max-in-flight`,
   the scheduler bounds its submissions even if the executor queue is unbounded.
-  Allow extra room for `subscriptions/listen` registration and any other
-  work sharing the pool.
+  Allow extra room for other work sharing the pool.
 - **Keep the executor running until requests drain.** The application owns it.
   Stop accepting requests first, let queued and running work finish, then call
   `.shutdown`. Removing accepted tasks with `.shutdownNow` can strand requests.

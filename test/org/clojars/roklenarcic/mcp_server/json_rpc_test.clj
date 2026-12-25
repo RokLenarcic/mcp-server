@@ -15,6 +15,14 @@
 
 (def test-serde (charred/serde {}))
 
+(deftest internal-error-response-test
+  (let [failure (ex-info "Private serialization detail" {:private true})]
+    (log-test/with-log
+      (is (= {:response {:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}}
+              :logged [[:error failure]]}
+             {:response (rpc/internal-error-response 7 (CompletionException. failure))
+              :logged (mapv (juxt :level :throwable) (log-test/the-log))})))))
+
 (deftest parse-string-test
   (testing "Valid JSON-RPC messages"
     (are [json expected] (= expected (rpc/parse-string json test-serde))

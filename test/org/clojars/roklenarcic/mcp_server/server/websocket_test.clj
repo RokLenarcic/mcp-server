@@ -282,6 +282,41 @@
   (send! initialize)
   (send! {:jsonrpc "2.0" :method "notifications/initialized"}))
 
+(deftest unsolicited-replies-before-legacy-traffic-test
+  (let [replies (atom [])
+        dispatch (server/assoc-notification (server/make-dispatch) :client-resp
+                                            (fn [_ _ params] (swap! replies conj (:id params))))
+        {:keys [conn send!]} (harness (make-template {:dispatch dispatch}))
+        reply! #(send! {:jsonrpc "2.0" :id % :result {}})]
+    (try
+      (send! (tool-req 1 "echo" {:text "modern"}))
+      (reply! 2)
+      (send! {:jsonrpc "2.0" :id 3 :method "ping"})
+      (reply! 4)
+      (is (= [4] @replies))
+      (finally @((:close! conn))))))
+
+(deftest late-handshake-acknowledgement-test
+  (let [[opts run-next!] (controlled-execution)
+        acknowledge! (atom nil)
+        defer-ack (fn [handler method]
+                    (if (= "notifications/initialized" method)
+                      (fn [session meta params]
+                        (reset! acknowledge! #(handler session meta params))
+                        nil)
+                      handler))
+        ctx (make-template (assoc opts :dispatch (server/make-dispatch [{::rpc/wrap-method defer-ack}])))
+        {:keys [conn send! decoded]} (harness ctx)]
+    (send! initialize)
+    ;; initialize is untracked even while queued.
+    (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId (:id initialize)}})
+    (run-next!)
+    (send! {:jsonrpc "2.0" :method "notifications/initialized"})
+    @((:close! conn))
+    (@acknowledge!)
+    (is (= [[era/latest-legacy-version] []]
+           [(mapv #(get-in % [:result :protocolVersion]) (decoded)) (legacy/session-ids ctx)]))))
+
 (deftest websocket-session-context-is-protocol-scoped-test
   (let [created (atom 0)
         context (Object.)
@@ -489,18 +524,23 @@
 (deftest shared-http-websocket-scheduler-test
   (let [started (atom [])
         hold (CompletableFuture.)
-        last-started (promise)
+        acknowledged (promise)
+        replies (atom [])
         worker (Executors/newSingleThreadExecutor)
         dispatch (-> (server/make-dispatch)
                      (server/assoc-method "work" (fn [_ req-meta _]
                                                    (let [id (::mcp/request-id req-meta)]
                                                      (swap! started conj id)
-                                                     (when (= id 8) (deliver last-started @started))
                                                      (if (zero? id) hold {})))))
         ctx (make-template {:dispatch dispatch :executor worker
                             :scheduling {:bucket-fn :user :max-in-flight 1
                                          :queue-capacity 9 :queue-capacity-per-bucket 8}})
-        {:keys [conn send! decoded]} (harness ctx)
+        on-send (fn [payload]
+                  (let [msg (decode payload)]
+                    (swap! replies conj (or (get-in msg [:error :code]) (:method msg) (:id msg)))
+                    (when (= "notifications/subscriptions/acknowledged" (:method msg))
+                      (deliver acknowledged @started))))
+        {:keys [conn send!]} (harness ctx {:send-fn on-send} {})
         message (fn [id] {:jsonrpc "2.0" :id id :method "work" :params {:_meta (modern-meta)}})
         post (http/ring-handler ctx)
         call-http (fn [id user]
@@ -519,13 +559,13 @@
               full (call-http 12 "carol")]
           (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId 2}})
           (send! (sub-req "sub" {:toolsListChanged true}))
-          ;; Let registration run while the only scheduler slot is occupied.
+          ;; Registration takes the freed queue position behind Alice's other calls.
           (.get (.submit worker ^Runnable (fn [])) 2 TimeUnit/SECONDS)
-          (let [before [@started (mapv #(or (get-in % [:error :code]) (:method %)) (decoded))]]
+          (let [before [@started @replies]]
             (.complete hold {})
-            (is (= [[[0] [429 "notifications/subscriptions/acknowledged"]]
+            (is (= [[[0] [429]]
                     [0 1 11 3 4 5 6 7 8] [0 429 11 429] true]
-                   [before (deref last-started 2000 ::timeout)
+                   [before (deref acknowledged 2000 ::timeout)
                     (mapv #(let [r (deref % 2000 nil)] (or (get-in r [:error :code]) (:id r)))
                           [first-call same-user other-user full])
                     ((:open? conn))])))))
@@ -873,6 +913,27 @@
              {:closed-error (class timed-out) :cancelled? cancelled? :done-before-drain done-before-drain
               :retry (unwrap-err retry) :shutdown (unwrap-err shutdown) :remaining (count conns)})))))
 
+(deftest close-all-waits-for-ongoing-teardown-test
+  (let [executor (Executors/newSingleThreadExecutor)
+        ctx (make-template {:outbound-executor executor})
+        conns (ws/connections)
+        entered (promise)
+        release (promise)
+        {:keys [conn]} (harness ctx {:close-fn (fn [_ _] (deliver entered true) @release)}
+                                {:connections conns})]
+    (try
+      (let [closing ((:close! conn))]
+        (is (deref entered 2000 false))
+        (let [shutdown (ws/close-all! conns)]
+          (is (= [1 false false]
+                 [(count conns) (.isDone ^CompletableFuture closing) (.isDone ^CompletableFuture shutdown)]))
+          (deliver release true)
+          (is (= [nil nil 0]
+                 [(unwrap-err closing) (unwrap-err shutdown) (count conns)]))))
+      (finally
+        (deliver release true)
+        (.shutdownNow executor)))))
+
 (deftest server-connections-close-all-and-validation-test
   (let [ctx (make-template)
         conns (ws/connections)
@@ -944,13 +1005,14 @@
                                             (fn [_ meta _] (reset! callback (::mcp/cancel-request meta))))
         {:keys [conn decoded send!]} (harness (make-template (assoc opts :dispatch dispatch)))]
     (try
-      (send! (tool-req 1 "echo" {:text "cancel me"}))
+      (send! (tool-req 1 "echo" {:text "original"}))
       ((:on-text conn) "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\u002Fcancelled\",\"params\":{\"requestId\":1}}")
+      (run-next!)
       (send! (tool-req 1 "echo" {:text "reuse"}))
-      (@callback 1 "stop")
+      (is (false? (@callback 1 "stop")))
       (run-next!)
-      (run-next!)
-      (is (= ["modern:alice:reuse"] (mapv #(get-in % [:result :content 0 :text]) (decoded))))
+      (is (= ["modern:alice:original" "modern:alice:reuse"]
+             (mapv #(get-in % [:result :content 0 :text]) (decoded))))
       (finally @((:close! conn))))))
 
 (deftest client-reply-unblocks-saturated-dispatch-test
@@ -978,30 +1040,21 @@
         (is (= [3 4] (mapv :id (take-last 2 (decoded))))))
       (finally @((:close! conn))))))
 
-(deftest duplicate-wire-id-does-not-leak-subscription-on-disconnect-test
+(deftest duplicate-wire-id-rejects-subscription-before-registration-test
   (let [ctx (make-template)
         slow-started (CountDownLatch. 1)
         slow-gate (CompletableFuture.)
         _ (add-empty-tool! ctx "slow" (fn [_ _] (.countDown slow-started) slow-gate))
         {:keys [conn send! decoded]} (harness ctx)]
-    ;; Start an async request with wire id 1, then a subscriptions/listen with the same wire id 1.
-    (send! (tool-req 1 "slow"))
-    (is (true? (.await slow-started 2 TimeUnit/SECONDS)))
-    (send! (sub-req 1 {:toolsListChanged true}))
-    (let [listeners-while-open (count (server/subscription-listeners ctx))]
-      ;; Finish the first request (id 1); the subscription (also id 1) must stay tracked.
+    (try
+      (send! (tool-req 1 "slow"))
+      (is (true? (.await slow-started 2 TimeUnit/SECONDS)))
+      (send! (sub-req 1 {:toolsListChanged true}))
+      (is (= [[{:jsonrpc "2.0" :id 1 :error {:code -32600 :message "Request ID already in use"}}] 0]
+             [(decoded) (count (server/subscription-listeners ctx))]))
       (.complete slow-gate "slow-done")
-      ((:on-close conn) 1000 "done")
-      @(:closed conn)
-      (is (= {:listeners-while-open 1
-              :listeners-after-close 0
-              :slow-reply-text "slow-done"}
-             {:listeners-while-open listeners-while-open
-              :listeners-after-close (count (server/subscription-listeners ctx))
-              :slow-reply-text (->> (decoded)
-                                    (filter #(and (= 1 (:id %)) (:result %)))
-                                    first
-                                    :result :content first :text)})))))
+      (is (= [1 "slow-done"] [(:id (second (decoded))) (get-in (decoded) [1 :result :content 0 :text])]))
+      (finally @((:close! conn))))))
 
 (deftest rejected-keep-alive-releases-connection-test
   (let [scheduler (doto (ScheduledThreadPoolExecutor. 1) (.shutdown))

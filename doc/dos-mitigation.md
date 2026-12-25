@@ -133,7 +133,7 @@ use these conventions:
 | `:max-request-body-bytes` | `http/ring-handler` | `4 MiB` | Checks declared `Content-Length`, bytes from an `InputStream`, and UTF-8 size of a `String`. For a `Reader`, the read limit is in UTF-16 code units. Returns HTTP `413` without dispatch on overflow. |
 | `:sse-buffer-size` | `http/ring-handler` | `256` modern, `1024` legacy | Bounds queued operations per modern SSE stream or legacy session. Overflow closes the modern stream or terminates the legacy session. |
 | `:max-message-bytes` | `ws/connect` / `ws-ring/ring-handler` | `4 MiB` | Closes connection with WebSocket `1009` (binary frames close with `1003`). |
-| `:max-in-flight` | `server/create-server` → `:scheduling` | `32` | With `:executor`, bounds unfinished work across transports sharing the server. |
+| `:max-in-flight` | `server/create-server` → `:scheduling` | `256` | With `:executor`, bounds unfinished work across transports sharing the server. |
 | `:queue-capacity` | `server/create-server` → `:scheduling` | `1024` | Bounds waiting work; `0` disables waiting. Excess requests get JSON-RPC `429`. |
 | `:outbound-buffer-size` | `ws/connect` / `ws-ring/ring-handler` | `256` | Closes connection with WebSocket `1008` on write queue overflow. |
 | `:max-subscriptions` | `ws/connect` / `ws-ring/ring-handler` | `16` | Rejects excess `subscriptions/listen` on that connection with JSON-RPC `-32000`. |

@@ -15,11 +15,11 @@
    - Graceful close (`close!` drains queued items and an optional final item)
      and `abort!` (immediately drops pending items)."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang ILookup Volatile)
            (java.util ArrayDeque Objects)
-           (java.util.concurrent ArrayBlockingQueue CompletableFuture Executor RejectedExecutionException
-                                 ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit)
+           (java.util.concurrent CompletableFuture Executor RejectedExecutionException)
            (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks ReentrantLock)))
 
@@ -27,13 +27,7 @@
 (def ^:const default-max-batch 16)
 
 (defn- cleanup-pool [capacity]
-  (ThreadPoolExecutor.
-   1 1 0 TimeUnit/MILLISECONDS (ArrayBlockingQueue. capacity)
-   (reify ThreadFactory
-     (newThread [_ task]
-       (doto (Thread. ^Runnable task "mcp-emergency-cleanup")
-         (.setDaemon true))))
-   (ThreadPoolExecutor$AbortPolicy.)))
+  (background/bounded-pool "mcp-emergency-cleanup" 1 capacity 0))
 
 ;; Only a rejected writer needs this worker. Never run transport cleanup on
 ;; the submitting thread (which may be the shared timer or a different writer).

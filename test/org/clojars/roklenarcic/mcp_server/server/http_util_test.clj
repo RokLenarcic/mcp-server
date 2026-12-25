@@ -1,17 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.server.http-util-test
   (:require [clojure.test :refer [are deftest is]]
-            [clojure.tools.logging.test :as log-test]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util])
-  (:import (java.util.concurrent CompletionException)))
-
-(deftest internal-error-response-test
-  (let [failure (ex-info "Private serialization detail" {:private true})]
-    (log-test/with-log
-      (is (= {:response {:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}}
-              :logged [[:error failure]]}
-             {:response (http-util/internal-error-response 7 (CompletionException. failure))
-              :logged (mapv (juxt :level :throwable) (log-test/the-log))})))))
+            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]))
 
 (deftest json-content-type-test
   (are [content-type expected] (= expected (http-util/json-content-type? {:headers {"content-type" content-type}}))

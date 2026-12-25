@@ -47,7 +47,8 @@
 
 (def scheduling
   "Admission limits for :executor, shared across transports and protocol eras
-   (create-server only). :max-in-flight (32) includes unfinished handler futures;
+   (create-server only). :max-in-flight (256) includes unfinished handler futures
+   except for subscriptions/listen, which counts only during registration.
    :queue-capacity (1024) counts waiting operations. :bucket-fn maps request
    metadata to a stable key (default one bucket). :max-in-flight-per-bucket
    and :queue-capacity-per-bucket default to nil. Nil limits are unbounded;

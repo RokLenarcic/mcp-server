@@ -121,18 +121,19 @@
                   :logs (mapv (juxt :level :message) (log-test/the-log))})))))))
 
 (deftest integer-wire-id-test
-  (testing "Cancellation matches integer values across JSON decoders"
+  (testing "Reservation and cancellation match integer values across JSON decoders"
     (are [id other]
          (let [tracker (cancel/make-tracker)
                first-fut (cancel/cancelled-future (cancel/track! tracker id))
                callback (cancel/cancel-callback tracker other)
-               second-fut (cancel/cancelled-future (cancel/track! tracker id))
-               third-fut (cancel/cancelled-future (cancel/track! tracker id))]
-           (callback id "callback")
-           (cancel/cancel-request! tracker other second-fut "single")
-           (cancel/cancel-id! tracker other "remaining")
-           (= [["callback" "single" "remaining"] {}]
-              [(mapv #(.getNow ^CompletableFuture % ::pending) [first-fut second-fut third-fut])
+               duplicate (cancel/track! tracker other)
+               cancelled? (callback id "callback")
+               second-fut (cancel/cancelled-future (cancel/track! tracker id))]
+           (= [::cancel/duplicate true false true "callback" "single" {}]
+              [duplicate cancelled?
+               (cancel/cancel-request! tracker other first-fut "late")
+               (cancel/cancel-request! tracker other second-fut "single")
+               (.getNow first-fut ::pending) (.getNow second-fut ::pending)
                (cancel/in-flight tracker)]))
       (int 1) 1
       1 (int 1)
@@ -265,58 +266,31 @@
               :r2 (cancel/track-dispatch (cancel/make-tracker) nil #(do (swap! seen conj %) :b))
               :seen @seen}))))
 
-  (testing "duplicate wire IDs stay independently tracked until each finishes or is cancelled"
+  (testing "a completion during cancellation cleanup cannot reply or remove a reused ID"
     (let [tracker (cancel/make-tracker)
-          p1 (CompletableFuture.)
-          p2 (CompletableFuture.)
-          p3 (CompletableFuture.)
-          futs (atom [])
-          r1 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p1))
-          r2 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p2))
-          r3 (cancel/track-dispatch tracker 1 (fn [fut] (swap! futs conj fut) p3))
-          [f1 f2 f3] @futs
-          during-all (cancel/in-flight tracker)]
-      ;; Middle request completes normally: only f2 is removed; f1 and f3 stay tracked.
-      (.complete p2 :ok2)
-      (let [after-p2 (cancel/in-flight tracker)]
-        ;; First request completes normally: only f1 is removed; f3 stays tracked as single entry.
-        (.complete p1 :ok1)
-        (let [after-p1 (cancel/in-flight tracker)
-              cancelled? (cancel/cancel-id! tracker 1 "stop remaining")]
-          (.complete p3 :suppressed)
-          (is (= {:during-all {1 [f1 f2 f3]}
-                  :after-p2 {1 [f1 f3]}
-                  :after-p1 {1 f3}
-                  :cancelled? true
-                  :in-flight {}
-                  :replies [:ok1 :ok2 nil]
-                  :outcomes [::pending ::pending "stop remaining"]}
-                 {:during-all during-all
-                  :after-p2 after-p2
-                  :after-p1 after-p1
-                  :cancelled? cancelled?
-                  :in-flight (cancel/in-flight tracker)
-                  :replies [@r1 @r2 @r3]
-                  :outcomes (mapv #(.getNow ^CompletableFuture % ::pending) [f1 f2 f3])}))))))
+          original (cancel/track! tracker 1)
+          pending (CompletableFuture.)
+          reply (cancel/run-cancellable original (constantly pending))]
+      (cancel/on-cancel! original #(do (cancel/track! tracker 1)
+                                       (.complete pending :late)))
+      (cancel/cancel-id! tracker 1)
+      (is (= [nil true {}]
+             [(.getNow ^CompletableFuture reply ::waiting)
+              (cancel/cancel-id! tracker 1)
+              (cancel/in-flight tracker)])))))
 
-  (testing "cancel-id! cancels every concurrent request sharing a duplicate wire ID"
-    (let [tracker (cancel/make-tracker)
-          p1 (CompletableFuture.)
-          p2 (CompletableFuture.)
-          futs (atom [])
-          r1 (cancel/track-dispatch tracker 9 (fn [fut] (swap! futs conj fut) p1))
-          r2 (cancel/track-dispatch tracker 9 (fn [fut] (swap! futs conj fut) p2))
-          cancelled? (cancel/cancel-id! tracker 9 "abort both")]
-      (.complete p1 :v1)
-      (.complete p2 :v2)
-      (is (= {:cancelled? true
-              :in-flight {}
-              :replies [nil nil]
-              :reasons ["abort both" "abort both"]}
-             {:cancelled? cancelled?
-              :in-flight (cancel/in-flight tracker)
-              :replies [@r1 @r2]
-              :reasons (mapv #(.getNow ^CompletableFuture % ::pending) @futs)})))))
+(deftest stdio-duplicate-id-test
+  (let [tracker (cancel/make-tracker)
+        server (server/create-server {:server-info (server/server-info "Test" "1")
+                                      :serde (charred/serde {})})
+        conn (streams/connection server)
+        original (cancel/track! tracker "a")
+        signal (cancel/cancelled-future original)
+        duplicate (streams/process conn (json/write-json-str {:jsonrpc "2.0" :id "a" :method "ping"}) tracker)]
+    (is (= [{:jsonrpc "2.0" :id "a" :error {:code -32600 :message "Request ID already in use"}}
+            {"a" signal} true "stop" {}]
+           [duplicate (cancel/in-flight tracker) (cancel/cancel-id! tracker "a" "stop")
+            (.getNow signal ::pending) (cancel/in-flight tracker)]))))
 
 (deftest delayed-cancellation-after-id-reuse-test
   (let [deferred (atom nil)

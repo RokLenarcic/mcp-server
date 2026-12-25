@@ -192,6 +192,54 @@
               @calls]))
       (finally (.complete hold {}) (outcome pending)))))
 
+(deftest listener-registration-holds-slot-only-until-handler-returns-test
+  (let [entered (promise)
+        release (promise)
+        srv (test-in/test-server {:executor *worker*
+                                  :scheduling {:max-in-flight 1 :queue-capacity 0}
+                                  :max-subscription-listeners 1
+                                  :on-subscribe (fn [_ accepted]
+                                                  (deliver entered true)
+                                                  (deref release 5000 nil)
+                                                  accepted)})
+        listen (fn [id]
+                 (rpc/handle-parsed (parse/->request "subscriptions/listen" {:_meta (test-in/modern-meta)} id)
+                                    (:modern (:dispatch @srv)) srv {::mcp/send-to-client identity}))
+        pending (listen 1)]
+    (try
+      (is (deref entered 2000 false))
+      (let [busy (deref (listen 2) 0 nil)]
+        (deliver release true)
+        (await-worker!)
+        (let [full (outcome (listen 3))
+              open? (not (.isDone ^CompletableFuture pending))]
+          (server/stop-subscriptions srv)
+          (is (= [429 "queue_full" -32000 true "complete"]
+                 [(get-in busy [:error :code]) (get-in busy [:error :data :reason])
+                  (get-in full [:error :code]) open? (get-in (outcome pending) [:result :resultType])]))))
+      (finally
+        (deliver release true)
+        (server/stop-subscriptions srv)))))
+
+(deftest queued-listener-cancellation-test
+  (let [execute (scheduler/create *worker* {:max-in-flight 1 :queue-capacity 1})
+        hold (CompletableFuture.)
+        cancelled (CompletableFuture.)
+        calls (atom [])
+        listen (fn [id cancel]
+                 (execute "subscriptions/listen" (fn [_ _ n] (swap! calls conj n) n)
+                          nil {::mcp/cancelled-future cancel} id))
+        work (execute "work" (constantly hold) nil {} nil)
+        waiting (listen 1 cancelled)]
+    (try
+      (await-worker!)
+      (.complete cancelled :stop)
+      (let [replacement (listen 2 nil)]
+        (.complete hold :ok)
+        (is (= [:ok nil 2 [2]]
+               [(outcome work) (outcome waiting) (outcome replacement) @calls])))
+      (finally (.complete hold :ok)))))
+
 (deftest executor-rejection-response-test
   (let [reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
         srv (test-in/test-server {:executor reject})

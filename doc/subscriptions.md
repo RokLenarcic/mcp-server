@@ -53,8 +53,8 @@ external event bus, pass `:auto-notify-list-changes? false` to
 eras. Call `server/notify-list-changed` once per event on each server, including
 the server where the change originated.
 
-On shutdown, call `(server/stop-subscriptions server)` to close all active
-modern subscription streams gracefully.
+`(server/stop-subscriptions server)` gracefully closes currently registered
+streams. Requests still in admission can register afterward.
 
 ### Revoking Active Subscriptions
 
@@ -178,7 +178,10 @@ keeps SSE and WebSocket writes off the fan-out thread.
 
 ## Subscription Limits
 
-Configure in `server/create-server` (or `server/configure!`):
+Configure in `server/create-server` or `server/configure!`. Each
+`subscriptions/listen` handler uses the configuration it reads when it starts.
+Changes affect subsequent calls, even if an earlier admission hook is still
+running. Lowering the listener limit does not evict existing listeners.
 
 - `:subscriptions?` — boolean enabling modern `subscriptions/listen` (default:
   `true`). Set to `false` on synchronous Ring servers to reject

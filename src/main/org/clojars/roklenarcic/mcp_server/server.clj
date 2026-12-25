@@ -506,8 +506,8 @@
   (some-> (:subscriptions server) (h.subscriptions/unsubscribe-uri pred uri)))
 
 (defn stop-subscriptions
-  "Gracefully ends all modern subscriptions/listen streams on the server
-   context, e.g. on shutdown."
+  "Gracefully ends currently registered modern subscriptions/listen streams.
+   Pending registrations can still complete afterward."
   [server]
   (some-> (:subscriptions server) h.subscriptions/close-all))
 
@@ -516,8 +516,11 @@
    a vector of `icon` maps. `:extensions` maps extension IDs to settings
    advertised in modern capabilities.
 
-   `:logging` sets the minimum level sent to clients, independent of local
-   logging. Use nil to disable, or a keyword or string naming an MCP level:
+   `:logging` controls client notifications independently of local logging.
+   Legacy sessions use it as the default level and can override it with
+   `logging/setLevel`. Modern requests must specify `io.modelcontextprotocol/logLevel`
+   in `_meta`; messages must meet both the server and request thresholds.
+   Use nil to disable client logging, or a keyword or string naming an MCP level:
    debug, info, notice, warning, error, critical, alert or emergency."
   [name version & {:keys [instructions title description icons website-url logging extensions] :as opts}]
   (validate/check-unknown-keys! opts #{:instructions :title :description :icons :website-url :logging :extensions}

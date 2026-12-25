@@ -53,7 +53,7 @@
                                    :max-in-flight-per-bucket :queue-capacity-per-bucket}
                             ":scheduling" true)
   (util/check-optional-fn! :bucket-fn bucket-fn)
-  (let [max-in-flight (bounded/validate-limit-opt opts :max-in-flight 32)]
+  (let [max-in-flight (bounded/validate-limit-opt opts :max-in-flight 256)]
     {:executor (checked-executor executor max-in-flight)
      :bucket-fn (or bucket-fn (constantly nil))
      :max-in-flight max-in-flight
@@ -187,17 +187,16 @@
         :full (.complete result rpc/queue-full))
       result)))
 
-(defn- submit-listener [executor invoke]
-  ;; A listener can live for the whole connection. Its own admission limits
-  ;; apply instead of reserving a request slot for that lifetime.
-  (try
-    (-> (CompletableFuture/supplyAsync invoke executor)
-        (.thenCompose (fn [ret]
-                        (if (instance? CompletableFuture ret)
-                          ret
-                          (CompletableFuture/completedFuture ret)))))
-    (catch RejectedExecutionException _
-      (CompletableFuture/completedFuture rpc/executor-rejected))))
+(defn- submit-listener [submit req-meta cancelled invoke]
+  ;; run-task! waits for one future. Wrap the handler's return value so the
+  ;; slot covers registration, then await the listener only on the transport.
+  (let [^CompletableFuture registration
+        (submit req-meta cancelled #(CompletableFuture/completedFuture (invoke)))]
+    (.thenCompose registration
+                  (fn [ret]
+                    (if (instance? CompletableFuture ret)
+                      ret
+                      (CompletableFuture/completedFuture ret))))))
 
 (defn create
   "Build the server's execution policy for resolved handlers, or nil for inline
@@ -206,8 +205,7 @@
   (when (and (some? opts) (nil? executor))
     (throw (ex-info ":scheduling requires :executor" {:scheduling opts})))
   (when (some? executor)
-    (let [sched (scheduler executor opts)
-          submit (submitter sched)]
+    (let [submit (submitter (scheduler executor opts))]
       (fn execute-handler [method handler context req-meta params]
         (case method
           ;; These must make progress even when every worker is blocked.
@@ -224,5 +222,5 @@
                            (handler context req-meta params)))]
             (cond
               (rpc/cancelled? cancelled) (CompletableFuture/completedFuture nil)
-              (= method "subscriptions/listen") (submit-listener (:executor sched) invoke)
+              (= method "subscriptions/listen") (submit-listener submit req-meta cancelled invoke)
               :else (submit req-meta cancelled invoke))))))))

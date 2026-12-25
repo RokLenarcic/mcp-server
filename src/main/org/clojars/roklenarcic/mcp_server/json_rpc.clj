@@ -129,15 +129,32 @@
     (make-error-response (:code result) (:message result) (:data result) id)
     {:jsonrpc "2.0" :result result :id id}))
 
-(def ^:private internal-error-message "Internal server error")
+(defn duplicate-id-response [id]
+  (make-response (c/invalid-request "Request ID already in use") id))
 
-(defn internal-error-response
-  "Creates a generic JSON-RPC internal error response without exception details."
-  [id]
-  (make-error-response p/INTERNAL_ERROR internal-error-message id))
+(def ^:private internal-error-message "Internal server error")
 
 (util/defalias unwrap-exception util/unwrap-exception)
 (util/defalias ^:no-doc recoverable-cause util/recoverable-cause)
+
+(defn internal-error-response
+  "Creates a generic JSON-RPC internal error response. If supplied, the cause
+   is logged but not included in the response."
+  ([id] (make-error-response p/INTERNAL_ERROR internal-error-message id))
+  ([id error]
+   (let [cause (recoverable-cause error)]
+     (log/error cause "Failed to produce JSON-RPC response")
+     (internal-error-response id))))
+
+(defn serialize-response
+  "Serializes a response, falling back to a minimal internal error if result
+   serialization fails. Both attempts happen before any transport write."
+  ([serde response] (serialize-response serde response (:id response)))
+  ([serde response id]
+   (try
+     (ser/serialize serde response)
+     (catch Exception e
+       (ser/serialize serde (internal-error-response id e))))))
 
 (defn- expose-error-messages? [context]
   (mcp/expose-error-messages? (if (instance? IDeref context) (runtime/definition context) context)))

@@ -196,6 +196,23 @@
            {:status status
             :headers (select-keys headers ["Content-Type" "X-Accel-Buffering" "Transfer-Encoding"])}))))
 
+(deftest sse-option-defaults-test
+  (let [srv (test-in/test-server)
+        settings (fn [ss] [(.-buffer-size ^org.clojars.roklenarcic.mcp_server.mailbox.Mailbox (:mailbox ss))
+                           (:capacity ss) (:replay-cap ss)])]
+    (are [ring-opts direct-opts modern legacy-settings]
+         (let [{:keys [sse-opts legacy-session-factory]} (#'http/normalize-ring-opts @srv ring-opts)]
+           (= [modern legacy-settings legacy-settings]
+              [(:sse-buffer-size sse-opts)
+               (settings (legacy-session-factory srv))
+               (settings (legacy/create-session srv direct-opts))]))
+      {} {} 256 [1024 1024 1024]
+      {:sse-queue-capacity 7} {:capacity 7} 256 [1024 7 7]
+      {:sse-queue-capacity nil :sse-buffer-size 4}
+      {:capacity nil :sse-buffer-size 4} 4 [4 nil nil]
+      {:sse-replay-capacity nil :sse-buffer-size nil}
+      {:replay-cap nil :sse-buffer-size nil} nil [nil 1024 nil])))
+
 (deftest legacy-session-keeps-only-relevant-http-settings-test
   (let [sessions (legacy/memory-sessions-store)
         handler (init-handler sessions
@@ -500,6 +517,28 @@
                 :calls @calls :bytes (.size os) :closes @closes
                 :streams (fixture/post-outputs ss) :in-flight (cancel/in-flight cancel-tracker)}))))))
 
+(deftest duplicate-post-id-before-attachment-test
+  (doseq [sync? [false true]]
+    (let [sessions (legacy/memory-sessions-store)
+          {:keys [session cancel-tracker] :as ss} (legacy/add-session sessions (ready-session))
+          req {:headers {"mcp-session-id" (::mcp/id @session)}}
+          post! #(legacy/route-post req {:item-type :request :method "ping" :id 7}
+                                    sessions (runtime/server session) sync?)
+          original (post!)
+          signal (get (cancel/in-flight cancel-tracker) 7)
+          duplicate (post!)]
+      (is (= {:statuses [200 400]
+              :type "application/json"
+              :body {:jsonrpc "2.0" :id 7 :error {:code -32600 :message "Request ID already in use"}}
+              :tracked {7 signal} :cancelled? true :reason "stop" :streams #{}}
+             {:statuses [(:status original) (:status duplicate)]
+              :type (get-in duplicate [:headers "Content-Type"])
+              :body (ser/deserialize serde (:body duplicate))
+              :tracked (cancel/in-flight cancel-tracker)
+              :cancelled? (cancel/cancel-id! cancel-tracker 7 "stop")
+              :reason (.getNow ^CompletableFuture signal ::pending)
+              :streams (fixture/post-outputs ss)})))))
+
 (deftest post-sse-attachment-deadline-test
   (let [ss (ready-session)
         tracker (:cancel-tracker ss)
@@ -511,8 +550,10 @@
         early (atom nil)
         late (atom nil)
         abandoned (reserve early :abandoned)
+        expired (get (cancel/in-flight tracker) 7)
+        _ (@early)
         active (reserve late :active)
-        [expired running] (get (cancel/in-flight tracker) 7)
+        running (get (cancel/in-flight tracker) 7)
         closes (atom 0)]
     (ring/write-body-to-stream active nil (close-tracking-os closes))
     (@early)
@@ -761,7 +802,7 @@
              (write [_] (when (= 1 (swap! write-count inc)) (throw (IOException. "Broken pipe"))))
              (close [] (swap! close-count inc)))
         {:keys [ss session pending dispatched cancelled writing]}
-        (start-pending-post! os #(cancel/track-dispatch (:cancel-tracker %) 1
+        (start-pending-post! os #(cancel/track-dispatch (:cancel-tracker %) 2
                                                         (fn [^CompletableFuture fut]
                                                           (.thenAccept fut (fn [r] (deliver sibling-cancelled r)))
                                                           sibling)))
@@ -778,7 +819,7 @@
                      (.complete ^CompletableFuture pending {:late true})
                      (.complete sibling {:done true})))]
     (is (= {:dispatched? true :cancelled "POST-SSE stream write failed" :writing :done
-            :still-pending? true :sibling-cancelled? false :in-flight [1]
+            :still-pending? true :sibling-cancelled? false :in-flight [2]
             :streams #{} :queued ["notification"] :writes 1 :closes 1}
            (assoc snapshot :writes @write-count :closes @close-count)))))
 

@@ -11,6 +11,7 @@
    it, so a failed write leaves the unattempted suffix in place."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.background :as background]
@@ -323,21 +324,6 @@
            (dispatch {::mcp/cancelled-future cancelled
                       ::mcp/send-to-client (sender ss stream)})))))))
 
-(defn- await-post-stream-close!
-  [^CompletableFuture stream-closed tracked abort!]
-  (try
-    @stream-closed
-    (catch InterruptedException _
-      (try
-        (cancel/cancel! tracked "POST-SSE stream interrupted")
-        (finally
-          (try
-            (abort!)
-            ;; Ring must not regain ownership while a worker is still writing.
-            (.join stream-closed)
-            (finally
-              (.interrupt (Thread/currentThread)))))))))
-
 (defn- stream-post-sse!
   [^StreamableSession ss ^OutputStream os tracked dispatch! serialize! sync? id]
   (let [stream (make-stream os tracked sync?)
@@ -345,7 +331,7 @@
         finish! (fn [resp error]
                   (try
                     (when ((:posts @(:streams ss)) stream)
-                      (let [resp (if error (http-util/internal-error-response id error) resp)]
+                      (let [resp (if error (rpc/internal-error-response id error) resp)]
                         (mailbox/offer! (:mailbox ss) [:final stream (when resp (serialize! resp))])))
                     (catch Throwable t
                       (abort!)
@@ -357,7 +343,9 @@
       (finally
         ;; A fatal dispatch error can leave the close queued on the writer.
         (when sync?
-          (await-post-stream-close! (stream-completion ss stream) tracked abort!))))
+          (http-util/await-stream-close! (stream-completion ss stream)
+                                         #(try (cancel/cancel! tracked "POST-SSE stream interrupted")
+                                               (finally (abort!)))))))
     nil))
 
 (defn- attachment-deadline ^CompletableFuture [ss tracked]
@@ -373,8 +361,9 @@
     attachment))
 
 (defn reserve-post!
-  "Reserves cancellation tracking for a legacy POST-SSE request and returns a
-   StreamableResponseBody, or nil if the session is already closed.
+  "Reserves cancellation tracking for a legacy POST-SSE request. Returns a
+   StreamableResponseBody, ::cancel/duplicate for an in-flight ID, or nil
+   if the session is already closed.
 
    Lifecycle: reserved -> attached -> finished | cancelled.
    Tracking starts before Ring attaches the stream so `notifications/cancelled`
@@ -386,14 +375,16 @@
   (when-let [tracked (locking (:streams ss)
                        (when-not (closed? ss)
                          (cancel/track! (:cancel-tracker ss) id)))]
-    ;; Stream attachment and future completion may run on other threads.
-    (let [attachment (attachment-deadline ss tracked)
-          dispatch! (bound-fn [stream abort!] (dispatch-post-sse ss stream dispatch abort!))
-          serialize! (bound-fn [resp] (http-util/serialize-response serde resp id))]
-      ;; Only the winner can dispatch or expire this reservation. A late
-      ;; timeout must never cancel an attached stream or a reused request ID.
-      (reify ring/StreamableResponseBody
-        (write-body-to-stream [_ _ os]
-          (if (.complete attachment nil)
-            (stream-post-sse! ss os tracked dispatch! serialize! sync? id)
-            (http-util/close-stream-quietly! os "Error closing unattached POST-SSE stream")))))))
+    (if (= ::cancel/duplicate tracked)
+      tracked
+      ;; Stream attachment and future completion may run on other threads.
+      (let [attachment (attachment-deadline ss tracked)
+            dispatch! (bound-fn [stream abort!] (dispatch-post-sse ss stream dispatch abort!))
+            serialize! (bound-fn [resp] (rpc/serialize-response serde resp id))]
+        ;; Only the winner can dispatch or expire this reservation. A late
+        ;; timeout must never cancel an attached stream or a reused request ID.
+        (reify ring/StreamableResponseBody
+          (write-body-to-stream [_ _ os]
+            (if (.complete attachment nil)
+              (stream-post-sse! ss os tracked dispatch! serialize! sync? id)
+              (http-util/close-stream-quietly! os "Error closing unattached POST-SSE stream"))))))))

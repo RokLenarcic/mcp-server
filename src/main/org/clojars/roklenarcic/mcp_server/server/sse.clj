@@ -57,8 +57,8 @@
   [mailbox serde id response error]
   (when (mailbox/open? mailbox)
     (try
-      (let [response (if error (http-util/internal-error-response id error) response)]
-        (mailbox/close! mailbox (when response (http-util/serialize-response serde response id))))
+      (let [response (if error (rpc/internal-error-response id error) response)]
+        (mailbox/close! mailbox (when response (rpc/serialize-response serde response id))))
       (catch Throwable t
         ;; Rendering can fail before the mailbox starts closing.
         (mailbox/close! mailbox)
@@ -124,18 +124,6 @@
       :else (do (start-keep-alive! server mailbox keep-alive-ms)
                 (dispatch send! mailbox)))))
 
-(defn- await-stream-close!
-  [{:keys [^CompletableFuture closed-fut] :as mailbox}]
-  (try
-    @closed-fut
-    (catch InterruptedException _
-      (try
-        (cancel-stream! mailbox "SSE stream interrupted")
-        ;; Ring must not regain ownership while the writer is active.
-        (.join closed-fut)
-        (finally
-          (.interrupt (Thread/currentThread)))))))
-
 (defn sse-resp-body
   "Streams the response to a modern request as SSE. Notifications produced
    while handling the request are written as events; the final response ends
@@ -156,7 +144,9 @@
                                      #(mailbox/abort! mailbox))
             (finally
               ;; Even fatal dispatch errors can leave an active write behind.
-              (when sync? (await-stream-close! mailbox))))
+              (when sync?
+                (http-util/await-stream-close! (:closed-fut mailbox)
+                                               #(cancel-stream! mailbox "SSE stream interrupted")))))
           nil)))))
 
 (defn streaming-response

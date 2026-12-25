@@ -94,7 +94,7 @@
     (empty-resp 202)
     {:status (if (:error resp) (error-status (:error resp)) 200)
      :headers {"Content-Type" "application/json"}
-     :body (http-util/serialize-response serde resp)}))
+     :body (rpc/serialize-response serde resp)}))
 
 (defn- invoke-register-cancel! [register req cancel]
   (when register
@@ -279,26 +279,18 @@
   (when (and (some? legacy-sessions) (not (satisfies? l.http/Sessions legacy-sessions)))
     (throw (ex-info ":legacy-sessions must implement legacy.server.http/Sessions or be nil"
                     {:legacy-sessions legacy-sessions})))
-  (let [sessions (delay (or legacy-sessions (l.http/memory-sessions-store)))]
-    (util/check-boolean! :prefer-sse? prefer-sse? true)
-    (util/check-optional-fn! :register-cancel register-cancel)
-    (let [capacity (bounded/validate-limit-opt opts :sse-queue-capacity 1024)
-          replay-cap (bounded/validate-limit-opt opts :sse-replay-capacity capacity)
-          retention (util/seconds-opt opts :sse-retention l.http/default-sse-retention)
-          keep-alive (util/seconds-opt opts :sse-keep-alive default-sse-keep-alive)
-          buffer-size (bounded/validate-limit-opt opts :sse-buffer-size mailbox/default-buffer-size)
-          legacy-session-opts (cond-> {:capacity capacity :replay-cap replay-cap
-                                       :sse-retention retention}
-                                (contains? opts :sse-buffer-size)
-                                (assoc :sse-buffer-size buffer-size))]
-      {:legacy-sessions sessions
-       :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
-       :body-limit (bounded/validate-limit-opt opts :max-request-body-bytes (* 4 1024 1024))
-       :legacy-session-factory #(l.http/create-session-validated % legacy-session-opts)
-       :sse-opts {:sse-buffer-size buffer-size
-                  :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive))}
-       :prefer-sse? (boolean prefer-sse?)
-       :register-cancel register-cancel})))
+  (util/check-boolean! :prefer-sse? prefer-sse? true)
+  (util/check-optional-fn! :register-cancel register-cancel)
+  (let [session-opts (l.http/normalize-session-opts opts :sse-queue-capacity :sse-replay-capacity)
+        keep-alive (util/seconds-opt opts :sse-keep-alive default-sse-keep-alive)]
+    {:legacy-sessions (delay (or legacy-sessions (l.http/memory-sessions-store)))
+     :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
+     :body-limit (bounded/validate-limit-opt opts :max-request-body-bytes (* 4 1024 1024))
+     :legacy-session-factory #(l.http/create-session-validated % session-opts)
+     :sse-opts {:sse-buffer-size (get session-opts :sse-buffer-size mailbox/default-buffer-size)
+                :keep-alive-ms (when keep-alive (.toMillis TimeUnit/SECONDS keep-alive))}
+     :prefer-sse? (boolean prefer-sse?)
+     :register-cancel register-cancel}))
 
 (defn ring-handler
   "Creates a Ring handler implementing the MCP Streamable HTTP transport for

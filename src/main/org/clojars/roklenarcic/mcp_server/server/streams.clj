@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.server.streams
-  "Line-delimited JSON-RPC. Concurrent runs share a server but own their
+  "Shared JSON-RPC dispatch for stdio and WebSocket connections, and the
+   line-delimited stdio transport. Connections share a server but own their
    senders, cancellation trackers and legacy session state."
   (:require [clojure.java.io :as io]
             [clojure.tools.logging :as log]
@@ -10,7 +11,6 @@
             [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream InterruptedIOException OutputStream Writer)
@@ -18,8 +18,18 @@
            (java.nio.channels ClosedByInterruptException)
            (java.util.concurrent CompletableFuture Phaser)))
 
+(defn connection
+  "Creates a connection for low-level `process` calls. Reuse it for the
+   lifetime of one stream pair or WebSocket. `run` manages this automatically."
+  ([server] (connection server nil {}))
+  ([server send! opts]
+   (util/check-unknown-keys! opts #{:transport-meta} "stream" true)
+   (runtime/new-session server
+                        {::mcp/send-to-client send!
+                         ::transport-meta (:transport-meta opts)})))
+
 (defn modern?
-  "Applies `era/modern-connection-message?` to a stdio connection."
+  "Applies `era/modern-connection-message?` to a connection."
   ([session-map parsed]
    (modern? (some-> (::mcp/server session-map) deref) session-map parsed))
   ([definition session-map parsed]
@@ -31,50 +41,71 @@
     (when (or (= :request item-type) (= :pre-parse item-type))
       (rpc/internal-error-response id))))
 
-(defn- process-parsed [connection definition parsed tracker]
-  (let [{:keys [item-type id]} parsed
-        state @connection
+(defn- dispatch-message
+  [conn definition {:keys [item-type method id] :as parsed} req-meta
+   {:keys [outbound-mailbox accept-legacy? dispatch-subscription]}]
+  (let [state @conn
         modern (modern? definition state parsed)
         error (era/protocol-version-error definition modern parsed)]
-    (if (and error (not= :error item-type))
+    (cond
+      error
       (when (= :request item-type) (rpc/make-response error id))
-      (let [target (if modern (::mcp/server state) connection)
-            table (rpc/dispatch-for (:dispatch definition) modern)
-            metadata (cond-> (::transport-meta state)
-                       modern (assoc ::mcp/stream-connection connection))]
-        (cancel/dispatch-message tracker parsed metadata
-                                 #(pcatch (rpc/handle-parsed parsed table target %)
-                                          recover-process-error item-type id))))))
 
-(defn connection
-  "Creates a connection for low-level `process` calls. Reuse it for the
-   lifetime of one stream pair. `run` manages this automatically."
-  ([server] (connection server nil {}))
-  ([server send! opts]
-   (util/check-unknown-keys! opts #{:transport-meta} "stream" true)
-   (runtime/new-session server
-                        {::mcp/send-to-client send!
-                         ::transport-meta (:transport-meta opts)})))
+      (and (not modern) accept-legacy? (not (accept-legacy? method)))
+      nil
+
+      :else
+      (let [target (if modern (::mcp/server state) conn)
+            table (rpc/dispatch-for (:dispatch definition) modern)
+            req-meta (cond
+                       (not modern) req-meta
+                       outbound-mailbox (assoc req-meta ::mcp/send-to-client (::mcp/send-to-client state)
+                                               ::mcp/outbound-mailbox outbound-mailbox)
+                       :else (assoc req-meta ::mcp/stream-connection conn))
+            invoke #(rpc/handle-parsed parsed table target req-meta)]
+        (if (and dispatch-subscription (= :request item-type) (= "subscriptions/listen" method))
+          (dispatch-subscription id invoke)
+          (invoke))))))
+
+(defn- process-parsed
+  [conn definition {:keys [item-type id error] :as parsed} tracker {:keys [open?] :as opts}]
+  (if (= :error item-type)
+    {:jsonrpc "2.0" :error error :id id}
+    (cancel/dispatch-message
+     tracker parsed (::transport-meta @conn)
+     (fn [req-meta]
+       ;; Teardown can race parsing and registration. Check after tracking,
+       ;; and recover synchronous errors before cancellation decides the reply.
+       (try
+         (when (or (nil? open?) (open?))
+           (dispatch-message conn definition parsed req-meta opts))
+         (catch Exception e (recover-process-error e item-type id)))))))
 
 (defn process
   "Processes one JSON-RPC string on a `connection`, optionally tracking
    cancellation via `server.cancel/make-tracker`. Returns a response, a
-   CompletableFuture or nil for notifications."
+   CompletableFuture or nil for notifications. WebSocket supplies the same
+   definition snapshot it uses for serialization, plus :open?, :outbound-mailbox,
+   :accept-legacy? (called with the method) and an optional :dispatch-subscription
+   function of [id invoke]."
   ([conn str-msg] (process conn str-msg nil))
   ([conn str-msg tracker]
+   (process conn str-msg tracker (runtime/definition conn) nil))
+  ([conn str-msg tracker {:keys [serde expose-error-messages?] :as definition} opts]
    (try
-     (let [{:keys [serde expose-error-messages?] :as definition} (runtime/definition conn)
-           parsed (rpc/parse-string str-msg serde expose-error-messages?)
-           {:keys [item-type id]} parsed]
+     (let [{:keys [item-type id] :as parsed} (rpc/parse-string str-msg serde expose-error-messages?)]
        (log/trace "Processing message of length:" (count str-msg))
        (try
-         (process-parsed conn definition parsed tracker)
+         (pcatch (process-parsed conn definition parsed tracker opts)
+                 recover-process-error item-type id)
          (catch Exception e (recover-process-error e item-type id))))
      (catch Exception e (recover-process-error e :pre-parse nil)))))
 
+;; --- Line-delimited stdio --------------------------------------------------
+
 (defn- serialize-stdio-response [serde response]
   (try
-    (http-util/serialize-response serde response)
+    (rpc/serialize-response serde response)
     (catch Exception e
       (log/error (rpc/unwrap-exception e) "Failed to serialize stdio internal-error response")
       nil)))
@@ -151,10 +182,9 @@
     (finally (detach-writer!))))
 
 (defn- make-run-context [server ^InputStream is ^OutputStream os opts]
-  (let [conn (connection server nil opts)
-        ^BufferedReader reader (io/reader is :encoding "UTF-8")
-        {:keys [write-string-fn detach-writer!]} (make-line-writer os)]
-    (swap! conn assoc ::mcp/send-to-client write-string-fn)
+  (let [{:keys [write-string-fn detach-writer!]} (make-line-writer os)
+        conn (connection server write-string-fn opts)
+        ^BufferedReader reader (io/reader is :encoding "UTF-8")]
     ;; The read loop holds one party so a gap between writes cannot end phase 0.
     {:server server
      :conn conn

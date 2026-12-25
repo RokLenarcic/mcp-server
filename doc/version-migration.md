@@ -87,7 +87,7 @@ Changes from the previous release:
 - Replace `server/add-async-to-dispatch` with `:executor` on `server/create-server`.
   Move the other [scheduler options](async.md#fair-scheduling-across-clients)
   into `:scheduling`. Ordinary handlers now run concurrently by default,
-  even on stdio, with 32 in flight and 1,024 waiting. Low-level calls to
+  even on stdio, with 256 in flight and 1,024 waiting. Low-level calls to
   `streams/process` and `rpc/handle-parsed` can now return a `CompletableFuture`
   for plain handlers. Set `:executor nil` and omit `:scheduling` for inline
   execution. These settings are creation-only and shared by all transports

@@ -7,24 +7,22 @@
      message's `req-meta`, and shares the connection's bounded outbound mailbox
      (`::mcp/outbound-mailbox`) across responses, notifications, and all
      active `subscriptions/listen` streams.
-   - Legacy (2025-06-18, 2025-11-25): lazily creates a per-connection legacy
-     session atom on the first legacy message, supporting `initialize`,
-     server-to-client requests, and list change notifications.
+   - Legacy (2025-06-18, 2025-11-25): each connection owns protocol state
+     for `initialize`, server-to-client requests and list change notifications.
+     Only `initialize` creates application session context.
 
    Text frames go directly to the current dispatch table in wire order.
    The outbound mailbox serializes writes, serves subscriptions round-robin
    and coalesces keep-alive pings."
   (:require [clojure.tools.logging :as log]
-            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
-            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
-            [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util Set)
            (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap Semaphore TimeUnit)
@@ -108,10 +106,9 @@
 
 (defn- send-async-text!
   [{:keys [send-async-fn send-fn]} item succeed fail]
-  (cond
-    (nil? item) (succeed)
-    send-async-fn (send-async-fn item succeed fail)
-    :else (do (send-fn item) (succeed))))
+  (if send-async-fn
+    (send-async-fn item succeed fail)
+    (do (send-fn item) (succeed))))
 
 (defn- async-outbound-writer [transport]
   (fn [item succeed fail]
@@ -123,8 +120,7 @@
   (fn [item]
     (if (identical? ::ping item)
       (ping-fn)
-      (when-some [text item]
-        (send-fn text)))))
+      (send-fn item))))
 
 (defn- make-outbound-mailbox
   [server {:keys [send-async-fn ping-fn ping-async-fn] :as transport}
@@ -136,19 +132,6 @@
                      {:write-fn (sync-outbound-writer transport)})]
     (mailbox/create-outbound server (assoc writer-opt :buffer-size outbound-buffer-size :on-close on-close))))
 
-(defn- start-legacy-session!
-  [{:keys [legacy-session session-template send-text!]}]
-  ;; Only the serial reader creates sessions. Teardown can close one concurrently.
-  (let [session (runtime/new-session session-template {::mcp/send-to-client send-text!})]
-    (when (compare-and-set! legacy-session nil session) session)))
-
-(defn- close-legacy-session!
-  [{:keys [legacy-session]} reason]
-  (let [[prev] (reset-vals! legacy-session :closed)]
-    (when (and (some? prev) (not= :closed prev))
-      (runtime/disconnect! prev)
-      (l.rpc/fail-session-requests! prev (or reason "WebSocket connection closed")))))
-
 (defn- teardown!
   "Request termination. The outbound drain owns socket closure and cancellation."
   [{:keys [out-mb]} code reason notify-socket?]
@@ -156,7 +139,7 @@
   nil)
 
 (defn- finish-connection!
-  [{:keys [^Set connections conn tracker close-fn] :as ctx}
+  [{:keys [^Set connections conn tracker session close-fn]}
    {:keys [cause item error]}]
   (let [[code reason notify-socket?]
         (case cause
@@ -166,16 +149,18 @@
           [close-internal-error "Outbound write failed" true])]
     (when (= :write-error cause)
       (log/error error "WebSocket:" reason))
-    (when connections (.remove connections conn))
     (try
       (cancel/cancel-all! tracker (or reason "Connection closed"))
-      (close-legacy-session! ctx reason)
+      (runtime/disconnect! session)
+      (l.rpc/fail-session-requests! session (or reason "WebSocket connection closed"))
       (finally
-        (when (and notify-socket? close-fn)
-          (try
-            (close-fn code reason)
-            (catch Exception e
-              (log/debug e "WebSocket close callback failed"))))))))
+        (try
+          (when (and notify-socket? close-fn)
+            (close-fn code reason))
+          (catch Exception e
+            (log/debug e "WebSocket close callback failed"))
+          (finally
+            (when connections (.remove connections conn))))))))
 
 ;; --- keep-alive ------------------------------------------------------------
 
@@ -217,63 +202,32 @@
 
 ;; --- inbound messages ------------------------------------------------------
 
-(defn- dispatch-subscription
-  [{:keys [^Semaphore subscription-permits max-subscriptions]} id invoke]
-  (if-not (.tryAcquire subscription-permits)
-    (rpc/make-error-response -32000 "Subscription listener capacity reached" {:limit max-subscriptions} id)
+(defn- legacy-message-filter []
+  ;; Only the serial reader touches this flag. Unsolicited replies must not
+  ;; reach legacy middleware before the first legacy request on this socket.
+  (let [started? (volatile! false)]
+    (fn [method]
+      (or @started? (and (not= :client-resp method) (vreset! started? true))))))
+
+(defn- dispatch-subscription [^Semaphore permits limit id invoke]
+  (if-not (.tryAcquire permits)
+    (rpc/make-error-response -32000 "Subscription listener capacity reached" {:limit limit} id)
     (try
       (let [result (invoke)]
         (if (instance? CompletableFuture result)
-          (.whenComplete ^CompletableFuture result (fn [_ _] (.release subscription-permits)))
-          (do (.release subscription-permits) result)))
+          (.whenComplete ^CompletableFuture result (fn [_ _] (.release permits)))
+          (do (.release permits) result)))
       (catch Throwable t
-        (.release subscription-permits)
+        (.release permits)
         (throw t)))))
 
-(defn- dispatch-message
-  [{:keys [session-template legacy-session subscription-permits send-text! out-mb] :as ctx}
-   {:keys [dispatch] :as definition} {:keys [item-type method id] :as parsed} req-meta]
-  (let [state @legacy-session
-        session (when-not (= :closed state) state)
-        started? (some? (some-> session deref ::mcp/initialized?))
-        modern? (era/modern-connection-message? definition started? parsed)]
-    (if-let [error (era/protocol-version-error definition modern? parsed)]
-      (when (= :request item-type) (rpc/make-response error id))
-      (when-let [target (cond
-                          modern? session-template
-                          session session
-                          (not= :client-resp method) (start-legacy-session! ctx))]
-        (let [table (rpc/dispatch-for dispatch modern?)
-              req-meta (cond-> req-meta
-                         modern? (assoc ::mcp/send-to-client send-text! ::mcp/outbound-mailbox out-mb))
-              invoke #(rpc/handle-parsed parsed table target req-meta)]
-          (if (and subscription-permits (= :request item-type) (= "subscriptions/listen" method))
-            (dispatch-subscription ctx id invoke)
-            (invoke)))))))
-
-(defn- recover-dispatch [error item-type id]
-  (log/error (rpc/recoverable-cause error) "Error during WebSocket message processing")
-  (when (= :request item-type)
-    (rpc/internal-error-response id)))
-
 (defn- process-frame!
-  [{:keys [session-template open? tracker transport-meta send-text!] :as ctx} msg]
-  (let [{:keys [serde expose-error-messages?] :as definition} @session-template
-        {:keys [item-type id error] :as parsed} (rpc/parse-string msg serde expose-error-messages?)
-        dispatch (fn [req-meta]
-                    ;; Teardown can race parsing and registration. Check after tracking.
-                   (when (open?)
-                     (try
-                       (dispatch-message ctx definition parsed req-meta)
-                       (catch Exception e (recover-dispatch e item-type id)))))
-        result (if (= :error item-type)
-                 {:jsonrpc "2.0" :error error :id id}
-                 (cancel/dispatch-message tracker parsed transport-meta dispatch))]
-    (-> result
-        (util/pcatch recover-dispatch item-type id)
-        (util/papply (fn [response]
-                       (when response
-                         (send-text! (http-util/serialize-response serde response id))))))))
+  [{:keys [session-template session tracker process-opts send-text!]} msg]
+  (let [{:keys [serde] :as definition} @session-template]
+    (util/papply (streams/process session msg tracker definition process-opts)
+                 (fn [response]
+                   (when response
+                     (send-text! (rpc/serialize-response serde response)))))))
 
 (defn- handle-text-frame!
   [{:keys [open? ^AtomicReference ping-since-ns max-message-bytes] :as ctx}
@@ -314,18 +268,23 @@
 
 (defn- make-context
   [session-template {:keys [ping-fn ping-async-fn close-fn transport-meta] :as transport} opts on-close]
-  (let [out-mb (make-outbound-mailbox session-template transport opts on-close)]
+  (let [out-mb (make-outbound-mailbox session-template transport opts on-close)
+        open? #(mailbox/open? out-mb)
+        send-text! (fn [msg] (mailbox/offer! out-mb msg) nil)]
     (assoc opts
            :session-template session-template
-           :transport-meta transport-meta
+           :session (streams/connection session-template send-text! {:transport-meta transport-meta})
+           :process-opts {:open? open?
+                          :outbound-mailbox out-mb
+                          :accept-legacy? (legacy-message-filter)
+                          :dispatch-subscription (when-let [limit (:max-subscriptions opts)]
+                                                   (partial dispatch-subscription (Semaphore. limit) limit))}
            :close-fn close-fn
            :ping-capable? (boolean (or ping-fn ping-async-fn))
            :tracker (cancel/make-tracker)
-           :subscription-permits (when-let [limit (:max-subscriptions opts)] (Semaphore. limit))
-           :legacy-session (atom nil)
            :out-mb out-mb
-           :open? #(mailbox/open? out-mb)
-           :send-text! (fn [msg] (mailbox/offer! out-mb msg) nil)
+           :open? open?
+           :send-text! send-text!
            :closed-fut (.thenApply ^CompletableFuture (:closed-fut out-mb) (constantly nil))
            ;; nanoTime can be zero or negative, so nil means no unanswered ping.
            :ping-since-ns (AtomicReference.))))
