@@ -113,8 +113,8 @@
   :auto-notify-list-changes?)
 
 (def max-content-stream-bytes
-  "Max raw bytes read per `InputStream` in built-in results before base64 encoding
-   (positive int, or nil = unlimited, default)."
+  "Max raw bytes per `InputStream` in built-in results and legacy sampling
+   messages before base64 encoding (positive int, or nil = unlimited, default)."
   :max-content-stream-bytes)
 
 (def expose-error-messages?

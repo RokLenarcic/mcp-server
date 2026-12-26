@@ -38,7 +38,7 @@
   (reduce-kv (fn [m k _] (assoc m k k (name k) k)) {} level-severity))
 
 (defn parse-level
-  "Parses a client supplied level string/keyword, returns level keyword or nil if invalid.
+  "Parses an MCP level string/keyword, returns level keyword or nil if invalid.
    Namespaced keywords are not MCP levels and are rejected."
   [level]
   (when (or (string? level) (keyword? level))
@@ -48,14 +48,14 @@
   "Returns true when msg-level meets or exceeds threshold-level. Unknown levels
    on either side are never loggable."
   [threshold-level msg-level]
-  (let [msg-severity (level-severity msg-level)
-        threshold-severity (level-severity threshold-level)]
+  (let [msg-severity (level-severity (parse-level msg-level))
+        threshold-severity (level-severity (parse-level threshold-level))]
     (boolean (and msg-severity threshold-severity (>= msg-severity threshold-severity)))))
 
 (defn log-locally
   "Logs locally. A level without a tools.logging equivalent logs at :info."
   [level logger msg data]
-  (let [lvl (get clj-logging-level level :info)]
+  (let [lvl (get clj-logging-level (parse-level level) :info)]
     (log/log lvl nil (print-str logger msg (pr-str data)))))
 
 (defn message-params

@@ -77,8 +77,7 @@
   "Handles responses from the client to our requests.
 
    Parameters:
-   - context: the session atom owning the pending client-request map
-   - _req-meta: unused
+   - request: dispatch request with the session owning the pending client-request map
    - params: response parameters containing :error, :result, and :id
 
    The pending future is looked up in this session's map by normalized `:id`.
@@ -89,7 +88,7 @@
      on this session
 
    Returns nil (this is a notification-shaped handler)."
-  [context _ {:keys [id] :as params}]
+  [{context :session} {:keys [id] :as params}]
   (if-not (integer? id)
     (log/debug "Ignoring client response with missing or non-integer id")
     (if-let [finish! (when-let [^ConcurrentHashMap pending (pending-map context)]
@@ -151,6 +150,8 @@
   [server send-to-client encoded ^ConcurrentHashMap pending req-key finish! ^CompletableFuture app timeout]
   (try
     (schedule-timeout! server app timeout #(finish! :cancel true %))
+    ;; Accepted race: teardown may fail the future after the transport check
+    ;; but before this send. Any late response is ignored.
     (send-to-client encoded)
     (log/debug "Request" req-key "queued, pending responses:" (.size pending))
     (catch Throwable e

@@ -6,16 +6,18 @@
    and deterministic stream teardown. Unlike legacy SSE (`legacy.server.sse`),
    there are no sessions, no GET stream, and no replay buffer."
   (:require [clojure.tools.logging :as log]
+            [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.common :as json-common]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.background :as background]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [stream-io]]
             [org.clojars.roklenarcic.mcp-server.util :as util]
             [ring.core.protocols :as ring])
   (:import (java.io IOException OutputStream)
            (java.nio.charset StandardCharsets)
-           (java.util.concurrent CancellationException CompletableFuture TimeUnit)))
+           (java.util.concurrent CancellationException TimeUnit)))
 
 (def default-sse-keep-alive
   "Default interval in seconds of keep-alive comments on modern SSE response streams.
@@ -50,20 +52,27 @@
     (do (run! #(write-sse-data! os %) msg)
         (stream-io (.flush os)))))
 
+(defn- close-sse! [mailbox final-item]
+  (try
+    (mailbox/close! mailbox final-item)
+    ;; Inline writes rethrow after stream-cleanup has handled the failure.
+    ;; Unlike a notification sender, the final writer has no caller to notify.
+    (catch Exception _ nil)))
+
 ;; @CodeScene(disable: "Excess Number of Function Arguments")
 (defn- finish-sse!
   "Closes a live SSE mailbox with the final JSON-RPC event if one can be
-   rendered. Cancellation aborts the mailbox through the dispatcher's hook."
+   rendered. A disconnect aborts the mailbox before notifying the handler."
   [mailbox serde id response error]
   (when (mailbox/open? mailbox)
     (try
       (let [response (if error (rpc/internal-error-response id error) response)]
-        (mailbox/close! mailbox (when response (rpc/serialize-response serde response id))))
+        (close-sse! mailbox (when response (rpc/serialize-response serde response id))))
       (catch Throwable t
         ;; Rendering can fail before the mailbox starts closing.
-        (mailbox/close! mailbox)
+        (close-sse! mailbox nil)
         (let [cause (util/recoverable-cause t)]
-          (log/error cause "Failed to send final SSE response")))))
+          (log/error cause "Failed to render final SSE response")))))
   nil)
 
 (defn- sse-fail-reason [cause item]
@@ -74,35 +83,34 @@
     :write-error (if (identical? mailbox/idle-item item) "SSE keep-alive failed" "Response stream closed")
     "Response stream closed"))
 
-(defn- safe-cancel-sse! [cancel reason]
-  (try (cancel reason)
-       (catch Exception cancellation-error
-         (log/debug cancellation-error "SSE cancellation callback failed"))))
-
 (defn cancel-stream!
   "Stop accepting events now. Notify the handler from the terminal drain."
   [mailbox reason]
   (mailbox/abort! mailbox :cancelled nil (or reason "Client disconnected"))
   nil)
 
-(defn- stream-cleanup [os on-fail]
+(defn- stream-cleanup [os lifecycle]
   (fn [{:keys [cause item error]}]
     (http-util/close-stream-quietly! os "SSE close failed")
     (when cause
       (when (and error (not (instance? IOException error)))
         (log/error error "SSE write failed unexpectedly"))
-      (safe-cancel-sse! on-fail (sse-fail-reason cause item)))))
+      (cancel/cancel! lifecycle (sse-fail-reason cause item)))))
 
 (defn- make-sse-stream
-  "The mailbox owns the output stream and cancellation callback."
-  [^OutputStream os on-fail {:keys [server sse-buffer-size]}]
-  (let [mb (mailbox/create-outbound server
-                                    {:write-fn #(write-sse-frame! os %)
-                                     :on-close (stream-cleanup os on-fail)
-                                     :buffer-size sse-buffer-size
-                                     :rethrow-sync-errors? true})]
-    {:mailbox mb
-     :send! (fn [msg] (mailbox/offer! mb msg) nil)}))
+  [^OutputStream os {:keys [server lifecycle]} buffer-size]
+  (mailbox/create-outbound server
+                           {:write-fn #(write-sse-frame! os %)
+                            :on-close (stream-cleanup os lifecycle)
+                            :buffer-size buffer-size
+                            :rethrow-sync-errors? true}))
+
+(defn- attach-stream [request mailbox]
+  (cancel/observe-transport! (:lifecycle request) #(mailbox/open? mailbox))
+  (assoc request
+         ::mcp/send-to-client (fn [msg] (mailbox/offer! mailbox msg) nil)
+         ::mcp/outbound-mailbox mailbox
+         ::mcp/outbound-batch? true))
 
 (defn- start-keep-alive!
   [server mb interval-ms]
@@ -114,32 +122,35 @@
         (throw (CancellationException. "SSE stream closed"))))))
 
 (defn- start-sse-dispatch!
-  [^OutputStream os {:keys [mailbox send!]}
-   {:keys [server dispatch keep-alive-ms ^CompletableFuture cancelled]}]
-  (let [flush-failed? (and (not (rpc/cancelled? cancelled))
+  [^OutputStream os mailbox {:keys [request dispatch keep-alive-ms register-cancel!]}]
+  (let [{:keys [server lifecycle]} request
+        flush-failed? (and (not (cancel/stop-processing? lifecycle))
                            (not (http-util/flush-initial-sse! os)))]
     (cond
       flush-failed? (cancel-stream! mailbox "SSE response failed")
-      (rpc/cancelled? cancelled) (do (mailbox/abort! mailbox) nil)
-      :else (do (start-keep-alive! server mailbox keep-alive-ms)
-                (dispatch send! mailbox)))))
+      (cancel/stop-processing? lifecycle) (do (mailbox/abort! mailbox) nil)
+      :else (let [attached (attach-stream request mailbox)]
+              (start-keep-alive! server mailbox keep-alive-ms)
+              (when register-cancel! (register-cancel! #(cancel-stream! mailbox %)))
+              (dispatch attached)))))
 
 (defn sse-resp-body
   "Streams the response to a modern request as SSE. Notifications produced
    while handling the request are written as events; the final response ends
    the stream. Write failures cancel the request, and cancellation aborts the
    stream even if dispatch is still pending."
-  [{:keys [cancel serde sync? id] :as opts}]
+  [{:keys [request serde sync? sse-buffer-size] :as opts}]
   ;; Capture Ring request bindings before either body attachment or dispatch
   ;; completion moves response serialization onto another thread.
-  (let [finish! (bound-fn [mailbox response error]
+  (let [id (:id request)
+        start! (bound-fn [os mailbox] (start-sse-dispatch! os mailbox opts))
+        finish! (bound-fn [mailbox response error]
                   (finish-sse! mailbox serde id response error))]
     (reify ring/StreamableResponseBody
       (write-body-to-stream [_ _ os]
-        (let [{:keys [mailbox] :as stream}
-              (make-sse-stream os cancel opts)]
+        (let [mailbox (make-sse-stream os request sse-buffer-size)]
           (try
-            (http-util/dispatch-sse! #(start-sse-dispatch! os stream opts)
+            (http-util/dispatch-sse! #(start! os mailbox)
                                      #(finish! mailbox %1 %2)
                                      #(mailbox/abort! mailbox))
             (finally
@@ -155,4 +166,4 @@
   [opts]
   {:status 200
    :headers http-util/sse-headers
-   :body (sse-resp-body (update opts :dispatch bound-fn*))})
+   :body (sse-resp-body opts)})

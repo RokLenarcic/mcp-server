@@ -32,6 +32,7 @@
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header json-resp empty-resp parse-body]]
             [org.clojars.roklenarcic.mcp-server.server.mcp-headers :as mcp-headers]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.sse :as sse]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc papply]])
   (:import (java.util.concurrent CompletableFuture TimeUnit)
@@ -96,47 +97,27 @@
      :headers {"Content-Type" "application/json"}
      :body (rpc/serialize-response serde resp)}))
 
-(defn- invoke-register-cancel! [register req cancel]
+(defn- disconnect-registrar [register req]
   (when register
-    (try (register req cancel)
-         (catch Exception e (log/warn e "register-cancel delegate failed")))))
+    (fn [disconnect!]
+      (try
+        (register req (fn cancel
+                        ([] (cancel nil))
+                        ([reason] (disconnect! reason) nil)))
+        (catch Exception e (log/warn e "register-cancel delegate failed"))))))
 
-(defn- modern-dispatcher
-  "Returns :dispatch and :cancel functions and the :cancelled future (or nil
-   when cancellation is unavailable, such as notifications or JSON responses
-   without `:register-cancel`) for a validated modern message."
-  [req {:keys [id] :as parsed} server-context sse? {:keys [resolved validated-meta validated-tools register-cancel]}]
-  (let [register (and id register-cancel)
-        cancellation (when (and id (or sse? register))
-                       (cancel/make-cancellation id "Client disconnected"))
-        cancelled (cancel/cancelled-future cancellation)
-        cancel (when (or sse? register)
-                 (fn cancel
-                   ([] (cancel/cancel! cancellation) nil)
-                   ([reason] (cancel/cancel! cancellation reason) nil)))]
-    {:dispatch (fn dispatch
-                 ([send] (dispatch send nil))
-                 ([send stream-mailbox]
-                  (invoke-register-cancel! register req
-                                           (if stream-mailbox
-                                             (fn disconnect
-                                               ([] (disconnect nil))
-                                               ([reason] (sse/cancel-stream! stream-mailbox reason)))
-                                             cancel))
-                  (let [req-meta (?assoc (assoc (dissoc req :body) ::mcp/send-to-client send
-                                                ::mcp/cancelled-future cancelled)
-                                         ::mcp/outbound-mailbox stream-mailbox
-                                         ::mcp/outbound-batch? (when stream-mailbox true)
-                                         ::mcp/validated-meta validated-meta
-                                         ::mcp/validated-tools validated-tools)]
-                    ;; Registration may synchronously report a disconnect,
-                    ;; before the mailbox worker has delivered cancellation.
-                    (when (or (nil? stream-mailbox) (mailbox/open? stream-mailbox))
-                      (cancel/run-cancellable
-                       cancellation
-                       #(rpc/handle-resolved parsed resolved server-context req-meta))))))
-     :cancel cancel
-     :cancelled cancelled}))
+(defn- modern-request
+  [server req parsed cancellable? {:keys [validated-meta validated-tools]}]
+  (-> (request/create server parsed (dissoc req :body))
+      (request/with-lifecycle (when cancellable? (cancel/lifecycle "Client disconnected")))
+      (?assoc ::mcp/validated-meta validated-meta
+              ::mcp/validated-tools validated-tools)))
+
+(defn- dispatch-modern [{:keys [lifecycle] :as request} resolved params]
+  ;; Registration can report a disconnect before the SSE writer has claimed
+  ;; cancellation. Don't let a skipped dispatch claim normal completion.
+  (when-not (cancel/stop-processing? lifecycle)
+    (cancel/run-cancellable lifecycle #(rpc/handle-resolved request resolved params))))
 
 (defn- prepare-modern-post
   "Validates a modern POST and resolves its handler once. For tools/call,
@@ -164,16 +145,20 @@
         {:resolved (rpc/resolve-method dispatch-table item-type method)}))))
 
 (defn- dispatch-modern-response
-  [req parsed {:keys [session-map server-context sync? ring-opts]} response-type prepared]
+  [req {:keys [id params] :as parsed} {:keys [session-map server-context sync? ring-opts]}
+   response-type {:keys [resolved] :as prepared}]
   (let [serde (mcp/serde session-map)
-        dispatch-opts (assoc prepared :register-cancel (:register-cancel ring-opts))
-        {:keys [dispatch] :as dispatcher}
-        (modern-dispatcher req parsed server-context (= :sse response-type) dispatch-opts)]
+        register! (when (some? id) (disconnect-registrar (:register-cancel ring-opts) req))
+        request (modern-request server-context req parsed (or (= :sse response-type) register!) prepared)]
     (case response-type
-      :empty (papply (dispatch nil) (fn [_] (empty-resp 202)))
-      :sse (sse/streaming-response (merge (:sse-opts ring-opts) dispatcher
-                                          {:server server-context :id (:id parsed) :serde serde :sync? sync?}))
-      :json (papply (dispatch nil) json-rpc-resp serde))))
+      :empty (papply (rpc/handle-resolved request resolved params) (fn [_] (empty-resp 202)))
+      :sse (sse/streaming-response (assoc (:sse-opts ring-opts)
+                                          :request request :serde serde :sync? sync?
+                                          :register-cancel! register!
+                                          :dispatch #(dispatch-modern % resolved params)))
+      :json (let [lifecycle (:lifecycle request)]
+              (when register! (register! #(cancel/cancel! lifecycle %)))
+              (papply (dispatch-modern request resolved params) json-rpc-resp serde)))))
 
 (defn- handle-modern-post
   "Validates and dispatches a modern POST, returning a Ring response or future."

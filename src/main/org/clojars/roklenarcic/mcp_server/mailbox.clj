@@ -19,19 +19,12 @@
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang ILookup Volatile)
            (java.util ArrayDeque Objects)
-           (java.util.concurrent CompletableFuture Executor RejectedExecutionException)
+           (java.util.concurrent CompletableFuture Executor)
            (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks ReentrantLock)))
 
 (def ^:const default-buffer-size 256)
 (def ^:const default-max-batch 16)
-
-(defn- cleanup-pool [capacity]
-  (background/bounded-pool "mcp-emergency-cleanup" 1 capacity 0))
-
-;; Only a rejected writer needs this worker. Never run transport cleanup on
-;; the submitting thread (which may be the shared timer or a different writer).
-(defonce ^:private emergency-cleanup (delay (cleanup-pool 4096)))
 
 (def idle-item
   "Sentinel value passed to the write callback by `offer-if-idle!`."
@@ -130,13 +123,16 @@
 (defn- offer-locked!
   "Locked step for `offer!`. Enqueues `item` (evicting any unpopped idle item)
    or transitions to :terminating on overflow. Returns :ok, :drain (claiming
-   `draining`), :closed, or :overflow."
-  [^Mailbox mb item]
+   `draining`), :skipped, :closed, or :overflow."
+  [^Mailbox mb item accept?]
   (let [^ArrayDeque queue (.-queue mb)
         ^Volatile state (.-state mb)
         cap (.-buffer-size mb)]
     (util/with-lock (.-lock mb)
       (cond
+        (and accept? (not (accept?)))
+        :skipped
+
         (not= :open (.deref state))
         :closed
 
@@ -150,9 +146,15 @@
         (do (.addLast queue item)
             (claim-drain! mb))))))
 
-(defn- mark-closed! [^Mailbox mb]
-  (vreset! (.-state mb) :closed)
-  (vreset! (.-draining mb) false))
+(defn- remove-identical!
+  [^ArrayDeque queue item]
+  (let [it (.iterator queue)]
+    (loop []
+      (if (.hasNext it)
+        (if (identical? item (.next it))
+          (do (.remove it) true)
+          (recur))
+        false))))
 
 (defn- next-step!
   "Locked drain step selection. Returns the dequeued item to write, or one of
@@ -166,7 +168,9 @@
       (let [s (.deref state)]
         (cond
           (or (= :terminating s) (and (= :closing s) (.isEmpty queue)))
-          (do (mark-closed! mb) step-closed)
+          (do (.reset state :closed)
+              (.reset draining false)
+              step-closed)
 
           (and yield? (not (.isEmpty queue)))
           step-yield
@@ -195,17 +199,6 @@
 
         :else :open))))
 
-(defn- submit-cleanup! [^Mailbox mb]
-  (try
-    (.execute ^Executor @emergency-cleanup mb)
-    (catch RejectedExecutionException e
-      ;; No drain owner remains. Fail waiters rather than report a clean close
-      ;; or retry potentially blocking I/O on the caller.
-      (util/with-lock (.-lock mb) (mark-closed! mb))
-      (log/error e "Emergency mailbox cleanup queue full; transport cleanup could not run")
-      (.completeExceptionally ^CompletableFuture (.-closed-fut mb) e)
-      (throw e))))
-
 (defn- submit-drain!
   ([mb] (submit-drain! mb mb))
   ([^Mailbox mb ^Runnable task]
@@ -215,8 +208,8 @@
        (catch Throwable t
           ;; A direct executor may propagate an Error after the drain closed.
          (when-not (= :closed (request-abort! mb :executor-rejected t nil))
-            ;; Only run terminal cleanup, never retry a rejected write.
-           (submit-cleanup! mb))
+           ;; Never retry a rejected write or block a timer or another writer on cleanup.
+           (background/submit-cleanup! mb))
          (util/recoverable-cause t)))
      (.run task))))
 
@@ -353,12 +346,12 @@
   "Creates a bounded (or unbounded when `:buffer-size nil`) single-flight FIFO
    mailbox starting in :open state.
 
-   `(:closed-fut mb)` is a CompletableFuture completed after cleanup, with
+   `(:closed-fut mb)` is a CompletableFuture completed normally after cleanup, with
    `nil` on clean close or `{:cause :error :item}` on failure (:overflow,
    :write-error, :executor-rejected or a cause supplied to `abort!`). For
    :write-error, :item is the resolved payload, or the ticket if pulling failed.
-   If both the writer and emergency cleanup reject submission, cleanup cannot
-   run: `:closed-fut` fails exceptionally and the submitter throws.
+   If the writer executor rejects a drain, a shared daemon runs terminal
+   cleanup without retrying the write.
 
    Options:
    - :write-fn             (fn [item]) writes one dequeued item synchronously
@@ -415,13 +408,24 @@
 
 (defn offer!
   "Enqueues non-nil `item` in FIFO order. Evicts any unpopped idle item from
-   `offer-if-idle!`. Returns :ok, :closed, or :overflow."
+   `offer-if-idle!`. Optional zero-arg `accept?` is evaluated under the mailbox
+   lock before state and capacity checks; when falsy, `item` is not enqueued
+   and :skipped is returned. Returns :ok, :skipped, :closed, or :overflow."
+  ([mb item] (offer! mb item nil))
+  ([^Mailbox mb item accept?]
+   (Objects/requireNonNull item "Mailbox item must be non-nil")
+   (let [action (offer-locked! mb item accept?)]
+     (if (= :drain action)
+       (do (submit-drain! mb) :ok)
+       action))))
+
+(defn withdraw!
+  "Removes the first queued item identical to `item` before it is popped for
+   writing. Returns true when an item was removed, false otherwise."
   [^Mailbox mb item]
   (Objects/requireNonNull item "Mailbox item must be non-nil")
-  (let [action (offer-locked! mb item)]
-    (if (= :drain action)
-      (do (submit-drain! mb) :ok)
-      action)))
+  (util/with-lock (.-lock mb)
+    (remove-identical! (.-queue mb) item)))
 
 (defn offer-if-idle!
   "Enqueues `idle-item` (for keep-alive ticks) only when the mailbox is :open,

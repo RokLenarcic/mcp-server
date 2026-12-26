@@ -2,8 +2,7 @@
   "Library-owned execution defaults and timers for keep-alives and legacy deadlines."
   (:require [clojure.tools.logging :as log])
   (:import (java.util.concurrent ArrayBlockingQueue CompletableFuture Executor Executors ScheduledExecutorService
-                                 ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory ThreadPoolExecutor
-                                 ThreadPoolExecutor$AbortPolicy TimeUnit)
+                                 ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory ThreadPoolExecutor TimeUnit)
            (java.util.concurrent.atomic AtomicLong)))
 
 (defn- daemon-factory ^ThreadFactory [name-format]
@@ -22,18 +21,23 @@
                  nil (object-array 0))
         (catch NoSuchMethodException _ nil)))))
 
-(defn bounded-pool
-  "Start daemon workers on demand up to size before queuing. Reject on
-   saturation. Zero idle seconds keeps started workers alive."
-  [name-format size capacity idle-seconds]
-  (doto (ThreadPoolExecutor. size size idle-seconds TimeUnit/SECONDS (ArrayBlockingQueue. capacity)
-                             (daemon-factory name-format) (ThreadPoolExecutor$AbortPolicy.))
-    (.allowCoreThreadTimeOut (pos? idle-seconds))))
+(defn- bounded-pool [name-format size]
+  (doto (ThreadPoolExecutor. size size 60 TimeUnit/SECONDS (ArrayBlockingQueue. 4096)
+                             (daemon-factory name-format))
+    (.allowCoreThreadTimeOut true)))
+
+;; Only a rejected writer needs this worker. Each terminating mailbox queues
+;; at most one cleanup; rejecting it could strand the resources it must release.
+(defonce ^:private emergency-cleanup
+  (delay (Executors/newSingleThreadExecutor (daemon-factory "mcp-emergency-cleanup"))))
+
+(defn submit-cleanup! [^Runnable task]
+  (.execute ^Executor @emergency-cleanup task))
 
 (defn- default-executor [name-format size]
   ;; The fallback belongs to one role on one server. Expose only Executor so
   ;; shutting down an application pool cannot shut down the shared executor.
-  (let [pool (delay (or @virtual-threads (bounded-pool name-format size 4096 60)))]
+  (let [pool (delay (or @virtual-threads (bounded-pool name-format size)))]
     (reify Executor
       (execute [_ task] (.execute ^Executor @pool task)))))
 
@@ -42,7 +46,7 @@
     (not (contains? opts :executor)) (assoc :executor (default-executor "mcp-handler-%d" 32))
     (not (contains? opts :outbound-executor)) (assoc :outbound-executor (default-executor "mcp-outbound-%d" 50))))
 
-(def ^:private default-scheduler
+(defonce ^:private default-scheduler
   (delay
     (doto (ScheduledThreadPoolExecutor. 2 (daemon-factory "mcp-background-%d"))
       (.setRemoveOnCancelPolicy true))))

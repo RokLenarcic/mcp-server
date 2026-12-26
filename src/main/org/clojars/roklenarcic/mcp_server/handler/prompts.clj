@@ -6,7 +6,6 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -39,7 +38,8 @@
   ([resp stream-limit]
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
-     (let [envelope? (and (map? resp) (contains? resp :messages))
+     (let [envelope (when (and (map? resp) (contains? resp :messages))
+                      (mc/normalize-result-meta "Prompt" resp))
            messages (->messages resp)]
        (if (instance? JSONRPCError messages)
          (do (content/close-streams! resp)
@@ -47,10 +47,9 @@
          (do
            (log/trace "Creating prompt result with" (count messages) "messages")
            (let [normalized (mapv #(content/normalize-message % stream-limit) messages)]
-             (if envelope?
-               (cond-> (assoc resp :messages normalized)
-                 (nil? (:description resp)) (dissoc :description)
-                 (nil? (:_meta resp)) (dissoc :_meta))
+             (if envelope
+               (cond-> (assoc envelope :messages normalized)
+                 (nil? (:description resp)) (dissoc :description))
                {:messages normalized}))))))))
 
 (def prompts-list (common/list-handler :prompts))
@@ -62,11 +61,11 @@
 
 (defn prompts-get
   "Checks argument values and required arguments before invoking the named prompt."
-  [rpc-session req-meta {:keys [name arguments] :as params}]
+  [{:keys [server] :as request} {:keys [name arguments] :as params}]
   (log/debug "Client requested prompt execution - name:" name)
   (log/trace "Prompt arguments:" arguments)
 
-  (let [session (runtime/definition rpc-session)]
+  (let [session @server]
     (if-let [{prompt-handler :handler :as prompt} (get-in session [:handlers :prompts name])]
       (let [arguments (if (nil? arguments) {} arguments)
             missing (when (map? arguments)
@@ -87,7 +86,7 @@
           :else
           (do
             (log/trace "Found prompt handler, executing prompt:" name)
-            (-> (common/invoke rpc-session req-meta params #(prompt-handler % arguments))
+            (-> (common/invoke request params prompt-handler arguments)
                 (content/convert-result get-prompt-result (mcp/max-content-stream-bytes session))))))
       (do (log/info "Prompt not found:" name)
           (log/trace "Available prompts:" (keys (get-in session [:handlers :prompts])))

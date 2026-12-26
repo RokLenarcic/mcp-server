@@ -63,16 +63,23 @@
      :title "Friendly Test File"
      :uri "file:///test.txt"}))
 
+(deftest result-builder-metadata-test
+  (doseq [build [c/tool-result c/prompt-result c/resource-result c/completion-result]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":_meta must be a map"
+                          (build ["ok"] :_meta false)))
+    (is (= [(build ["ok"]) {:trace nil}]
+           [(build ["ok"] :_meta nil) (:_meta (build ["ok"] :_meta {:trace nil}))]))))
+
 (deftest optional-wire-fields-test
   (let [raw {:uri "file:///a" :text "a" :mimeType nil :_meta nil}
         clean {:uri "file:///a" :text "a"}]
-    (is (= [{:contents [clean]}
+    (is (= [{:contents [clean {:text "b"}]}
             {:content [{:type "resource" :resource clean}
                        {:type "text" :text "a"}
                        {:type "resource_link" :uri "file:///a" :name "a"}]
              :isError false :structuredContent {:value nil}}
             (assoc clean :mimeType "text/plain" :_meta {:value nil})]
-           [(c/resource-result raw)
+           [(c/resource-result [raw {:uri nil :text "b"}])
             (c/tool-result [raw {:type "text" :text "a" :_meta nil}
                             {:type "resource_link" :uri "file:///a" :name "a" :mimeType nil :size nil}]
                            :structured {:value nil})

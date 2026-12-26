@@ -25,5 +25,5 @@
         sender (volatile! nil)
         dispatch (fn [m] (vreset! sender (::mcp/send-to-client m)) result)
         serde (reify ser/Serializer (serialize [_ value] value))]
-    (ring/write-body-to-stream (sse/reserve-post! ss dispatch serde false (str (random-uuid))) nil os)
+    (ring/write-body-to-stream (sse/reserve-post! ss dispatch serde false {:id (str (random-uuid))}) nil os)
     {:send! @sender :finish! #(.complete result %)}))

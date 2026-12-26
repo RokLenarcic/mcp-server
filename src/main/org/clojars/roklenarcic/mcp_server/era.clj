@@ -48,12 +48,13 @@
   (boolean (some modern-versions (enabled-versions context))))
 
 (defn has-capability?
-  "Whether the client capabilities declare an object at path. Elicitation
+  "Whether the client capabilities declare an object at path. Each key in
+   the capabilities map may be a keyword or string. Elicitation
    modes must be declared explicitly; an empty elicitation object also
    implies form support for backward compatibility."
   [capabilities path]
-  (or (map? (get-in capabilities path))
-      (and (= path [:elicitation :form]) (= {} (:elicitation capabilities)))))
+  (or (map? (reduce get-key capabilities path))
+      (and (= path [:elicitation :form]) (= {} (get-key capabilities :elicitation)))))
 
 (def latest-legacy-version "2025-11-25")
 
@@ -87,10 +88,27 @@
     (get-key m k alt)
     (get-key m k)))
 
+(defn meta-contains?
+  "Whether a reserved `_meta` field is present, including an explicit null."
+  [m k]
+  (and (map? m) (or (contains? m k) (contains? m (alt-meta-keys k)))))
+
+(defn valid-client-info? [client-info]
+  (and (map? client-info)
+       (string? (get-key client-info :name))
+       (string? (get-key client-info :version))))
+
+(defn progress-token-error [_meta]
+  (when (meta-contains? _meta :progressToken)
+    (let [token (meta-get _meta :progressToken)]
+      (when-not (or (string? token) (integer? token))
+        (c/invalid-params "progressToken must be a string or integer"
+                          {:invalidMeta ["progressToken"]})))))
+
 (defn modern-meta?
   "True when a `_meta` map carries a modern protocol version declaration."
   [_meta]
-  (some? (meta-get _meta meta-protocol-version)))
+  (meta-contains? _meta meta-protocol-version))
 
 (defn modern-message?
   "True when a parsed JSON-RPC message should be served with modern semantics:

@@ -55,6 +55,7 @@
    CompletableFuture results work on initial and resumed invocations."
   ([f] (handler f nil))
   ([f opts]
+   (util/check-callable! :handler f)
    (util/check-unknown-keys! opts #{:provider :additional-binding} "mrtr/handler" true)
    (util/check-optional-fn! :additional-binding (:additional-binding opts))
    (validation/check-entry! f)

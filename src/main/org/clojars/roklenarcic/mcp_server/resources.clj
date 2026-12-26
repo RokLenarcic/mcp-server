@@ -55,8 +55,9 @@
      map contains:
       - :resources - sequential collection of resource description maps (see `core/resource-desc`)
      - :nextCursor - optional string cursor for the next page
-     - :_meta - optional result metadata
-     - :ttlMs and :cacheScope - optional cache settings for modern clients")
+     - :_meta - optional result metadata map
+     - :ttlMs - optional non-negative integer cache lifetime in milliseconds (modern clients)
+     - :cacheScope - optional \"public\" or \"private\" cache scope (modern clients)")
 
   (supports-list-changed? [this]
     "Returns true if this provider emits `notifications/resources/list_changed`,

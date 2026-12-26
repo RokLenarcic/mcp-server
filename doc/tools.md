@@ -203,7 +203,7 @@ can read later with `resources/read`.
                     {:annotations {:priority 0.5 :audience [:user :assistant]}})
 (core/audio-content (byte-array [1]) "audio/mpeg")
 
-;; Embedded content requires a non-empty URI.
+;; Embedded content requires a non-blank URI.
 (core/embedded-content (core/resource "Note" "text/plain" "resource://example/note.txt"))
 (core/embedded-content (core/resource (byte-array [1]) "application/octet-stream" "resource://example/bytes"))
 

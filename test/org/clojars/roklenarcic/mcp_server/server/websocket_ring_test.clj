@@ -163,6 +163,15 @@
       (callback listener socket data)
       (is (= [[[:close code reason]] 0] [@events (count conns)])))))
 
+(deftest ring-websocket-nil-close-code-test
+  (let [events (atom [])
+        conns (ws/connections)
+        handler (ws-ring/ring-handler (make-template) {:connections conns :ping-interval nil})
+        listener (::rws/listener (handler (upgrade-req)))]
+    (wsp/on-open listener (blocking-socket events))
+    @(ws/close-all! conns nil "Done")
+    (is (= [[:close ws/close-normal "Done"]] @events))))
+
 (deftest ring-websocket-close-reason-utf8-limit-test
   (let [ctx (make-template)
         ascii-limit (apply str (repeat 123 "a"))

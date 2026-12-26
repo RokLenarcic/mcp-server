@@ -115,6 +115,17 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"JSON integer expansion exceeds limit"
                               (schema/-prepare v {:const 1E10001M})))))))
 
+(deftest json-skema-max-scale-test
+  (let [v (skema/validator)]
+    (are [n] (= [nil true nil true]
+                [(validate v number-schema n)
+                 (errors-are-strings? (validate v {:type "integer"} n))
+                 (validate v {:const n} n)
+                 (errors-are-strings? (validate v {:uniqueItems true} [n n]))])
+      1E-2147483646M
+      1E-2147483647M
+      -9E-2147483647M)))
+
 (deftest number-and-integer-types-test
   (let [int-schema {:type "integer"}
         big-long 9007199254740993
@@ -267,6 +278,20 @@
     (testing "a metaschema reference at the same pointer cannot mask a bad URI"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"#/allOf/0/\$ref: Invalid \$ref URI"
                             (schema/-prepare h {:allOf [{:$ref "http://[bad"}]}))))
+    (testing "a document pointer cannot substitute for an unresolved Draft-07 URI"
+      (let [s (assoc draft7 :$id "https://example.org/root" :$ref "sub#item"
+                     :definitions {:x {:$id "sub#item" :type "integer"}})]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                              #"#/\$ref: Resolution of \$ref https://example\.org/sub#item failed"
+                              (schema/-prepare h s)))))
+    (testing "ordinary references can target both static and dynamic anchors"
+      (are [anchor] (let [p (schema/-prepare h {:$ref "sub#item"
+                                                :custom {:$id "sub" anchor "item" :type "integer"}})]
+                      (= [nil true]
+                         [(schema/-validate h p 1)
+                          (errors-are-strings? (schema/-validate h p "x"))]))
+        :$anchor
+        :$dynamicAnchor))
     (testing "only applicable schema keywords are checked, including in nested resources"
       (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
                                  (schema/-prepare h s))

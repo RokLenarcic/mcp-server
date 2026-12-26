@@ -83,37 +83,26 @@
     (is (= [nil :executor-rejected [false false]]
            [@(mailbox/abort! aborted) (:cause @(:closed-fut rejected)) @cleanups]))))
 
-(deftest emergency-cleanup-saturation-test
-  (with-executor (#'mailbox/cleanup-pool 1)
-    (fn [pool]
-      (with-redefs [mailbox/emergency-cleanup (delay pool)]
-        (let [{:keys [block! await-entered! release!]} (blocking-gate)
-              reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
-              events (atom [])
-              writer (fn [id]
-                       (mailbox/create {:executor reject
-                                        :write-fn #(swap! events conj [:write %])
-                                        :on-close (fn [_]
-                                                    (swap! events conj [id (.isDaemon (Thread/currentThread))])
-                                                    (when (= :active id) (block!)))}))
-              active (writer :active)
-              queued (writer :queued)
-              failed (writer :failed)]
-          (try
-            (mailbox/offer! active :a)
-            (is (await-entered!))
-            (mailbox/offer! queued :b)
-            (log-test/with-log
-              (let [thrown (try (mailbox/offer! failed :c) (catch RejectedExecutionException e e))
-                    failure (try (.join ^CompletableFuture (mailbox/close! failed))
-                                 (catch CompletionException e (ex-cause e)))]
-                (is (= [true true :closed [[:active true]] [:error]]
-                       [(instance? RejectedExecutionException thrown)
-                        (identical? thrown failure)
-                        (mailbox/offer! failed :retry) @events (mapv :level (log-test/the-log))]))))
-            (finally (release!)))
-          (is (= [[:executor-rejected :executor-rejected] [[:active true] [:queued true]]]
-                 [(mapv #(:cause (deref (:closed-fut %) 2000 nil)) [active queued]) @events])))))))
+(deftest emergency-cleanup-backlog-test
+  (let [{:keys [block! await-entered! release!]} (blocking-gate)
+        rejection (RejectedExecutionException.)
+        reject (reify Executor (execute [_ _] (throw rejection)))
+        abort! (fn [cleanup]
+                 (mailbox/abort! (mailbox/create {:executor reject :write-fn identity :on-close cleanup})))
+        daemon? (promise)
+        active (abort! (fn [_] (deliver daemon? (.isDaemon (Thread/currentThread))) (block!)))
+        cleaned (atom 0)
+        n 4097]
+    (try
+      (is (await-entered!))
+      ;; Queue more terminal steps than the old limit while the worker is busy.
+      (let [queued (repeatedly n #(abort! (fn [_] (swap! cleaned inc))))
+            all (CompletableFuture/allOf (into-array CompletableFuture (cons active queued)))
+            before @cleaned]
+        (release!)
+        (is (= [true 0 nil n]
+               [(deref daemon? 1000 ::timeout) before (deref all 5000 ::timeout) @cleaned])))
+      (finally (release!)))))
 
 (deftest batch-yielding-fairness-test
   (doseq [mode [:sync :async-reentrant]]
@@ -311,15 +300,15 @@
   (let [caller-thread (Thread/currentThread)]
     (with-executor
       (fn [exec]
-        (let [abort-thread (promise)
+        (let [abort-off-caller? (promise)
               mb-abort (mailbox/create {:write-fn (fn [_]) :executor exec})]
-          (.whenComplete ^CompletableFuture (:closed-fut mb-abort)
-                         (fn [_ _] (deliver abort-thread (Thread/currentThread))))
+          (.thenRun ^CompletableFuture (:closed-fut mb-abort)
+                    #(deliver abort-off-caller? (not (identical? caller-thread (Thread/currentThread)))))
           (let [abort-res (deref (mailbox/abort! mb-abort :cancelled) 2000 ::timeout)]
             (is (= {:abort-res {:cause :cancelled :error nil :item nil}
                     :abort-off-caller? true}
                    {:abort-res abort-res
-                    :abort-off-caller? (not (identical? caller-thread (deref abort-thread 2000 nil)))}))))))))
+                    :abort-off-caller? (deref abort-off-caller? 2000 ::timeout)}))))))))
 
 (deftest offer-if-idle-test
   (with-executor
@@ -483,3 +472,52 @@
             @(mailbox/close! mb)
             (is (= {:all-ok? true :count n}
                    {:all-ok? (every? #{:ok} statuses) :count (count @written)}))))))))
+
+(deftest withdraw-and-conditional-offer-test
+  (let [written (atom [])
+        cb (atom nil)
+        mb (mailbox/create {:write-async-fn (fn [item succeed _]
+                                              (swap! written conj item)
+                                              (reset! cb succeed))
+                            :buffer-size 1})
+        in-flight (Object.)
+        queued [1]
+        equal-other [1]
+        replacement (Object.)
+        r-in-flight (mailbox/offer! mb in-flight (constantly true))
+        r-queued (mailbox/offer! mb queued)
+        r-skip-full (mailbox/offer! mb replacement (constantly false))
+        still-open? (mailbox/open? mb)
+        w-in-flight (mailbox/withdraw! mb in-flight)
+        w-equal-other (mailbox/withdraw! mb equal-other)
+        w-queued (mailbox/withdraw! mb queued)
+        w-again (mailbox/withdraw! mb queued)
+        r-replacement (mailbox/offer! mb replacement (constantly true))
+        closed (mailbox/close! mb)]
+    (while @cb
+      (let [f (first (reset-vals! cb nil))]
+        (f)))
+    (is (= {:in-flight :ok
+            :queued :ok
+            :skip-on-full :skipped
+            :still-open? true
+            :withdraw-in-flight false
+            :withdraw-equal-other false
+            :withdraw-queued true
+            :withdraw-again false
+            :replacement :ok
+            :closed nil
+            :skip-on-closed :skipped
+            :written [in-flight replacement]}
+           {:in-flight r-in-flight
+            :queued r-queued
+            :skip-on-full r-skip-full
+            :still-open? still-open?
+            :withdraw-in-flight w-in-flight
+            :withdraw-equal-other w-equal-other
+            :withdraw-queued w-queued
+            :withdraw-again w-again
+            :replacement r-replacement
+            :closed (deref closed 2000 ::timeout)
+            :skip-on-closed (mailbox/offer! mb (Object.) (constantly false))
+            :written @written}))))

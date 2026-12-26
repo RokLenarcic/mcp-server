@@ -194,8 +194,32 @@ Changes from the previous release:
   from middleware. The server schedules ordinary handlers **before** dispatch
   middleware. Initialization notifications, cancellations, client replies,
   progress and roots changes run inline, including their middleware.
-- Dispatch handlers receive `(context req-meta params)`; `params`, results and
-  `req-meta` stay wire-shaped.
+- Change custom dispatch handlers and middleware from `[context req-meta params]`
+  to `[request params]`. Use `(:server request)` for the shared server and
+  `(:transport-meta request)` for transport metadata. Call
+  `(handler.common/exchange request params)` for the public `core/Request`
+  interface. See [dispatch middleware](dispatch-and-middleware.md#dispatch-middleware).
+  Application handler signatures and wire-shaped inputs and results are unchanged.
+
+### Low-level JSON-RPC dispatch
+
+If you call `rpc/handle-parsed` or `rpc/handle-resolved` directly, replace
+the four arguments `[parsed table-or-handler target req-meta]` with a dispatch
+request, the table or resolved handler, and the original params. `target` is
+the shared server for modern messages or the session atom for legacy messages.
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+         '[org.clojars.roklenarcic.mcp-server.server.request :as request])
+
+;; Resolve the method using the dispatch table for this protocol era.
+(let [req (request/create target parsed transport-meta)]
+  (rpc/handle-parsed req table (:params parsed)))
+
+;; Alternatively, if you already called rpc/resolve-method:
+(let [req (request/create target parsed transport-meta)]
+  (rpc/handle-resolved req resolved (:params parsed)))
+```
 
 ## Request cancellation
 

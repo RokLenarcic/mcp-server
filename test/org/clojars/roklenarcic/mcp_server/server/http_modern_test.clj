@@ -343,13 +343,13 @@
                               (post {:jsonrpc "2.0" :id 1 :method "tools/call"
                                      :params {:name "context" :arguments {}
                                               :_meta (assoc (meta* {(keyword client-name) {}})
-                                                            "io.modelcontextprotocol/clientInfo" {:name client-name})}}
+                                                            "io.modelcontextprotocol/clientInfo" {:name client-name :version "1"})}}
                                     (std-headers "tools/call" "context"))))
                           ["a" "b"])]
           (try
             (is (= {:arrived [true true] :same-server? true :same-state? true
-                    :clients [{:clientInfo {:name "a"} :capabilities {:a {}} :protocolVersion version}
-                              {:clientInfo {:name "b"} :capabilities {:b {}} :protocolVersion version}]
+                    :clients [{:clientInfo {:name "a" :version "1"} :capabilities {:a {}} :protocolVersion version}
+                              {:clientInfo {:name "b" :version "1"} :capabilities {:b {}} :protocolVersion version}]
                     :methods [:post :post] :request-data {}}
                    {:arrived (mapv #(deref % 5000 ::timeout) (map arrived ["a" "b"]))
                     :same-server? (every? #(identical? template (c/server %)) (vals @requests))
@@ -516,6 +516,21 @@
 
       (meta*) {} 200 {:missing ["location"]}
       (meta*) {:location "unknown"} 200 {:invalid ["location"]})))
+
+(deftest metadata-errors-before-response-negotiation-test
+  (let [handler (http/ring-handler (create-template))
+        headers {"mcp-protocol-version" version "mcp-method" "tools/list" "accept" "application/json"}
+        call #(handler (ring-post "tools/list" {:_meta (meta* {} %)} headers))]
+    (are [field value] (= [400 -32602 {:invalidMeta [field]}]
+                          (let [resp (call {field value})
+                                error (:error (body resp))]
+                            [(:status resp) (:code error) (:data error)]))
+      "progressToken" false
+      "progressToken" 1.5
+      "progressToken" nil
+      "io.modelcontextprotocol/clientInfo" {:name "c"}
+      "io.modelcontextprotocol/protocolVersion" nil)
+    (is (= 406 (:status (call {"progressToken" 0}))))))
 
 (deftest modern-streaming-error-status-test
   (doseq [async? [false true]]
@@ -796,7 +811,7 @@
         (is (= {:status 200 :validate-calls 1 :resolve-calls 1}
                {:status (:status resp) :validate-calls @validate-calls :resolve-calls @resolve-calls}))))
     (testing "middleware replacing params :_meta triggers re-validation"
-      (let [mw (fn [h] (fn [ctx req-meta params] (h ctx req-meta (assoc params :_meta {}))))
+      (let [mw (fn [h] (fn [request params] (h request (assoc params :_meta {}))))
             mw-handler (http/ring-handler
                         (server/create-server {:server-info (server/server-info "MW" "1.0")
                                                :serde (charred/serde {}) :dispatch (server/make-dispatch [mw])

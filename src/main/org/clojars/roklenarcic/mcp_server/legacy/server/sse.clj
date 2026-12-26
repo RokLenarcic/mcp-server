@@ -17,6 +17,7 @@
             [org.clojars.roklenarcic.mcp-server.server.background :as background]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [ring.core.protocols :as ring])
   (:import (java.io OutputStream)
@@ -55,11 +56,6 @@
 
 (defn- make-stream ^Stream [os tracked sync?]
   (Stream. os tracked (when sync? (CompletableFuture.))))
-
-(defn- stream-completion ^CompletableFuture [ss ^Stream stream]
-  ;; Normally the writer closes each stream before completing the mailbox.
-  ;; If emergency cleanup was rejected, only the mailbox can wake Ring.
-  (CompletableFuture/anyOf (into-array CompletableFuture [(.-closed stream) (:closed-fut (:mailbox ss))])))
 
 (defn- close-stream! [^Stream stream]
   (try
@@ -281,7 +277,7 @@
   (locking streams
     (let [tracked (.-tracked stream)
           {old :get :as current} @streams]
-      (when (and (not (closed? ss)) (or (nil? tracked) (cancel/cancelled-future tracked)))
+      (when-not (or (closed? ss) (cancel/stop-processing? tracked))
         (vreset! streams (if tracked
                            (update current :posts conj stream)
                            (cond-> (assoc current :get stream :pending? true)
@@ -310,19 +306,21 @@
       (let [stream (make-stream os nil sync?)]
         (when-let [previous (attach! ss stream)]
           (mailbox/offer! (:mailbox ss) [:get stream last-event-id (:get previous)])
-          (when sync? (.join (stream-completion ss stream))))))))
+          (when sync? (.join (.-closed stream))))))))
 
-(defn- dispatch-post-sse [ss ^Stream stream dispatch abort!]
+(defn- dispatch-post-sse [ss ^Stream stream request dispatch abort!]
   (let [tracked (.-tracked stream)]
     (cancel/run-cancellable
      tracked
      (fn []
        (when (attach! ss stream)
+         ;; A POST can detach independently of its session's shared mailbox.
+         (cancel/observe-transport! tracked #(and (not (closed? ss))
+                                                  (contains? (:posts @(:streams ss)) stream)))
          ;; A cancellation during registration runs this hook immediately.
          (cancel/on-cancel! tracked abort!)
-         (when-let [cancelled (and (not (closed? ss)) (cancel/cancelled-future tracked))]
-           (dispatch {::mcp/cancelled-future cancelled
-                      ::mcp/send-to-client (sender ss stream)})))))))
+         (when-not (cancel/stop-processing? tracked)
+           (dispatch (assoc request ::mcp/send-to-client (sender ss stream)))))))))
 
 (defn- stream-post-sse!
   [^StreamableSession ss ^OutputStream os tracked dispatch! serialize! sync? id]
@@ -343,7 +341,7 @@
       (finally
         ;; A fatal dispatch error can leave the close queued on the writer.
         (when sync?
-          (http-util/await-stream-close! (stream-completion ss stream)
+          (http-util/await-stream-close! (.-closed stream)
                                          #(try (cancel/cancel! tracked "POST-SSE stream interrupted")
                                                (finally (abort!)))))))
     nil))
@@ -371,15 +369,16 @@
    expire after 30 seconds if Ring never starts writing. Writes the final
    response through the session writer and waits for stream
    closure only when `sync?` is true."
-  [^StreamableSession ss dispatch serde sync? id]
+  [^StreamableSession ss dispatch serde sync? {:keys [id] :as request}]
   (when-let [tracked (locking (:streams ss)
                        (when-not (closed? ss)
                          (cancel/track! (:cancel-tracker ss) id)))]
     (if (= ::cancel/duplicate tracked)
       tracked
       ;; Stream attachment and future completion may run on other threads.
-      (let [attachment (attachment-deadline ss tracked)
-            dispatch! (bound-fn [stream abort!] (dispatch-post-sse ss stream dispatch abort!))
+      (let [request (request/with-lifecycle request tracked)
+            attachment (attachment-deadline ss tracked)
+            dispatch! (bound-fn [stream abort!] (dispatch-post-sse ss stream request dispatch abort!))
             serialize! (bound-fn [resp] (rpc/serialize-response serde resp id))]
         ;; Only the winner can dispatch or expire this reservation. A late
         ;; timeout must never cancel an attached stream or a reused request ID.

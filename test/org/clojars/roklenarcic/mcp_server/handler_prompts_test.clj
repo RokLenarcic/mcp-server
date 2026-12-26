@@ -4,6 +4,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.prompts :as prompts]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]))
 
 (def sample-prompt
@@ -43,9 +44,9 @@
                                           :description "Temperature units (optional)"
                                           :required false}]}]}
             :invalid-cursor (c/invalid-params "Invalid cursor")}
-           {:empty (prompts/prompts-list empty-ctx {} {})
-            :one (prompts/prompts-list one-ctx {} {})
-            :invalid-cursor (prompts/prompts-list two-ctx {} {:cursor "page-2"})}))))
+           {:empty (prompts/prompts-list (request/create empty-ctx) {})
+            :one (prompts/prompts-list (request/create one-ctx) {})
+            :invalid-cursor (prompts/prompts-list (request/create two-ctx) {:cursor "page-2"})}))))
 
 (deftest prompts-list-pagination-test
   (testing "prompts sorted and paginated when :page-size is set"
@@ -53,15 +54,15 @@
           ctx (test-in/test-server {:page-size 1})]
       (doseq [n ["zebra" "ant" "monkey"]]
         (server/add-prompt ctx (make-prompt n)))
-      (let [p1 (prompts/prompts-list ctx {} {})
-            p2 (prompts/prompts-list ctx {} {:cursor (:nextCursor p1)})
-            p3 (prompts/prompts-list ctx {} {:cursor (:nextCursor p2)})]
+      (let [p1 (prompts/prompts-list (request/create ctx) {})
+            p2 (prompts/prompts-list (request/create ctx) {:cursor (:nextCursor p1)})
+            p3 (prompts/prompts-list (request/create ctx) {:cursor (:nextCursor p2)})]
         (is (= [["ant" "ant"] ["monkey" "monkey"] ["zebra" nil]]
                (mapv (fn [p] [(-> p :prompts first :name) (:nextCursor p)]) [p1 p2 p3])))))))
 
 (deftest prompts-get-test
   (let [ctx (init-ctx sample-prompt)]
-    (are [params expected] (match? expected (prompts/prompts-get ctx {} params))
+    (are [params expected] (match? expected (prompts/prompts-get (request/create ctx) params))
       {:name "weather-prompt" :arguments {:location "New York" :units "celsius"}}
       {:description "Weather for New York"
        :messages [{:content {:text "It's sunny in New York (units: celsius)" :type "text"}}]}
@@ -102,7 +103,7 @@
                                                     (server/prompt-arg "another-optional" :description "Another optional")])
           ctx (init-ctx complex-prompt)]
       (are [arguments] (match? {:description "Complex response" :messages vector?}
-                               (prompts/prompts-get ctx {} {:name "complex-prompt" :arguments arguments}))
+                               (prompts/prompts-get (request/create ctx) {:name "complex-prompt" :arguments arguments}))
         {:required-param "test"}
         {:required-param "test" :optional-param "optional-value"}))))
 
@@ -134,21 +135,20 @@
                                         :content {:type "resource"
                                                   :resource {:uri "resource://example/data"
                                                              :text "JSON data"}}}]}}
-                {:rich (prompts/prompts-get ctx {} {:name "rich-prompt" :arguments {}})
-                 :resource (prompts/prompts-get ctx {} {:name "resource-prompt" :arguments {}})}))))
+                {:rich (prompts/prompts-get (request/create ctx) {:name "rich-prompt" :arguments {}})
+                 :resource (prompts/prompts-get (request/create ctx) {:name "resource-prompt" :arguments {}})}))))
 
 (deftest prompt-error-handling-test
   (testing "missing name parameter and plain-string prompt result"
     (let [ctx (init-ctx sample-prompt (server/prompt "string-prompt" (fn [_ _] "plain-string")))]
       (is (= {:missing-name (c/invalid-params "Prompt null not found")
               :plain-string {:messages [{:role "user" :content {:type "text" :text "plain-string"}}]}}
-             {:missing-name (prompts/prompts-get ctx {} {:arguments {}})
-              :plain-string (prompts/prompts-get ctx {} {:name "string-prompt" :arguments {}})}))))
+             {:missing-name (prompts/prompts-get (request/create ctx) {:arguments {}})
+              :plain-string (prompts/prompts-get (request/create ctx) {:name "string-prompt" :arguments {}})}))))
 
   (testing "a handler result that is not a message sequence is an internal error"
     (are [ret] (= (c/internal-error "Prompt handler returned an invalid result")
-                  (prompts/prompts-get (init-ctx (server/prompt "bad" (fn [_ _] ret) :description "Bad"))
-                                       {} {:name "bad" :arguments {}}))
+                  (prompts/prompts-get (request/create (init-ctx (server/prompt "bad" (fn [_ _] ret) :description "Bad"))) {:name "bad" :arguments {}}))
       42
       {:not :a-message}
       nil)))
@@ -186,7 +186,7 @@
 
 (deftest prompts-get-validation-test
   (let [ctx (init-ctx sample-prompt)]
-    (are [arguments expected] (match? expected (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments arguments}))
+    (are [arguments expected] (match? expected (prompts/prompts-get (request/create ctx) {:name "weather-prompt" :arguments arguments}))
       {:units "celsius"}
       (c/invalid-params "Missing required prompt arguments" {:missing ["location"]})
 
@@ -200,7 +200,7 @@
   (let [handler (fn [_ _] (throw (AssertionError. "Invalid arguments reached the prompt handler")))
         ctx (init-ctx (assoc sample-prompt :handler handler))]
     (are [arguments] (= (c/invalid-params "Prompt argument values must be strings")
-                        (prompts/prompts-get ctx {} {:name "weather-prompt" :arguments arguments}))
+                        (prompts/prompts-get (request/create ctx) {:name "weather-prompt" :arguments arguments}))
       {:location ["London"]}
       {"location" 42}
       {:location nil}

@@ -8,17 +8,17 @@
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
+            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [get-key]])
   (:import (java.util UUID)
            (java.util.concurrent CompletableFuture)))
 
 (defn notify-progress
   [rpc-session sender progress-token msg]
-  (if (and progress-token (::mcp/send-to-client @rpc-session))
-    (do (log/debugf "Notifying progress on token %s: %s" progress-token msg)
-        (rpc/send-notification rpc-session sender "notifications/progress" (assoc msg :progressToken progress-token))
-        true)
-    false))
+  (boolean
+   (when progress-token
+     (log/debugf "Notifying progress on token %s: %s" progress-token msg)
+     (rpc/send-notification rpc-session sender "notifications/progress" (assoc msg :progressToken progress-token)))))
 
 (defn- attach-progress-token [rpc-session params progress-callback]
   (if progress-callback
@@ -58,9 +58,9 @@
 (defn wrap-check-init
   "Middleware that ensures the session is initialized."
   [handler]
-  (fn check-params [rpc-session req-meta params]
+  (fn check-params [{rpc-session :session :as request} params]
     (if (::mcp/initialized? @rpc-session)
-      (handler rpc-session req-meta params)
+      (handler request params)
       (c/invalid-params "Session not initialized."))))
 
 (defn- parse-roots [{:keys [roots]}]
@@ -73,19 +73,19 @@
 (defn ^:no-doc invoke-callback
   "Submit a notification callback if async dispatch is enabled. Its return
    value is ignored; only submission failures and exceptions reach dispatch."
-  [req-meta f]
-  (if-let [submit (::mcp/submit-callback req-meta)]
-    (submit (dissoc req-meta ::mcp/submit-callback) nil (bound-fn [] (f) nil))
+  [request f]
+  (if-let [submit (::mcp/submit-callback request)]
+    (submit request (bound-fn [] (f) nil))
     (do (f) nil)))
 
 (def handle-progress
   "Handler for progress notification from the client."
   (wrap-check-init
-   (fn [rpc-session req-meta params]
+   (fn [{rpc-session :session :as request} params]
      (log/debug "Client reported progress")
      (when-let [token (:progressToken params)]
        (when-let [callback (get-in @rpc-session [::mcp/client-progress token])]
-         (invoke-callback req-meta #(callback params)))))))
+         (invoke-callback request #(callback params)))))))
 
 (defn- cached-list-roots [rpc-session sender opts]
   ;; Invalidation detaches this atom, so late replies cannot refill the new cache.
@@ -130,9 +130,10 @@
                     (content/close-streams! (:messages sampling-request))
                     (throw t)))]
     (if (supports? rpc-session [:sampling])
-      (do (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
-          (send-request rpc-session sender "sampling/createMessage"
-                        (content/sampling-params sampling-request) opts))
+      (let [stream-limit (mcp/max-content-stream-bytes (runtime/definition rpc-session))]
+        (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
+        (send-request rpc-session sender "sampling/createMessage"
+                      (content/sampling-params sampling-request stream-limit) opts))
       (content/close-streams! (:messages sampling-request)))))
 
 (defn do-elicitation

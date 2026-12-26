@@ -3,6 +3,7 @@
   (:require [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util HashMap LinkedHashSet)
            (java.util.concurrent CompletableFuture Executor ExecutorService RejectedExecutionException
@@ -14,29 +15,21 @@
   (let [n (get opts k default)]
     (if (= 0 n) 0 (bounded/validate-limit k n))))
 
-(defn- check-pool! [^ThreadPoolExecutor pool max-in-flight]
-  (let [policy (.getRejectedExecutionHandler pool)
-        queue (.getQueue pool)
-        ;; Workers can all submit successors before returning to the pool.
-        capacity (+ (.size queue) (.remainingCapacity queue))]
+(defn- check-rejection-policy! [^ThreadPoolExecutor pool]
+  (let [policy (.getRejectedExecutionHandler pool)]
     (when (or (instance? ThreadPoolExecutor$CallerRunsPolicy policy)
               (instance? ThreadPoolExecutor$DiscardPolicy policy)
               (instance? ThreadPoolExecutor$DiscardOldestPolicy policy))
       (throw (ex-info ":executor must throw RejectedExecutionException on rejection; use AbortPolicy"
-                      {:rejection-policy (class policy)})))
-    (when (< capacity (or max-in-flight Integer/MAX_VALUE))
-      (throw (ex-info (if max-in-flight
-                        ":executor queue capacity must be at least :max-in-flight"
-                        ":executor queue must be unbounded when :max-in-flight is nil")
-                      {:executor-queue-capacity capacity :max-in-flight max-in-flight})))))
+                      {:rejection-policy (class policy)})))))
 
-(defn- checked-executor [^Executor executor max-in-flight]
+(defn- checked-executor [^Executor executor]
   (when-not (instance? Executor executor)
     (throw (ex-info ":executor must be a java.util.concurrent.Executor" {:executor executor})))
   (when (and (instance? ExecutorService executor) (.isShutdown ^ExecutorService executor))
     (throw (ex-info ":executor is already shut down" {:executor executor})))
   (when (instance? ThreadPoolExecutor executor)
-    (check-pool! executor max-in-flight))
+    (check-rejection-policy! executor))
   (reify Executor
     (execute [_ task]
       ;; The same worker may legally run its successor after execute returns.
@@ -53,23 +46,22 @@
                                    :max-in-flight-per-bucket :queue-capacity-per-bucket}
                             ":scheduling" true)
   (util/check-optional-fn! :bucket-fn bucket-fn)
-  (let [max-in-flight (bounded/validate-limit-opt opts :max-in-flight 256)]
-    {:executor (checked-executor executor max-in-flight)
-     :bucket-fn (or bucket-fn (constantly nil))
-     :max-in-flight max-in-flight
-     :max-in-flight-per-bucket (bounded/validate-limit-opt opts :max-in-flight-per-bucket nil)
-     :queue-capacity (capacity opts :queue-capacity 1024)
-     :queue-capacity-per-bucket (capacity opts :queue-capacity-per-bucket nil)
-     :lock (ReentrantLock.)
-     :running (volatile! 0)
-     :queued (volatile! 0)
-     :buckets (HashMap.)
-     :ready (LinkedHashSet.)}))
+  {:executor (checked-executor executor)
+   :bucket-fn (or bucket-fn (constantly nil))
+   :max-in-flight (bounded/validate-limit-opt opts :max-in-flight 256)
+   :max-in-flight-per-bucket (bounded/validate-limit-opt opts :max-in-flight-per-bucket nil)
+   :queue-capacity (capacity opts :queue-capacity 1024)
+   :queue-capacity-per-bucket (capacity opts :queue-capacity-per-bucket nil)
+   :lock (ReentrantLock.)
+   :running (volatile! 0)
+   :queued (volatile! 0)
+   :buckets (HashMap.)
+   :ready (LinkedHashSet.)})
 
 ;; Linked sets give FIFO order and constant-time removal on cancellation.
 ;; Both buckets and tasks have identity equality. All mutations are under lock.
 (deftype Bucket [key running ^LinkedHashSet pending])
-(deftype Task [key invoke ^CompletableFuture result])
+(deftype Task [key invoke ^CompletableFuture result registration?])
 
 (defn- pending ^LinkedHashSet [^Bucket bucket] (.-pending bucket))
 (defn- result ^CompletableFuture [^Task task] (.-result task))
@@ -148,26 +140,32 @@
         (vswap! queued dec)
         (reserve! scheduler next-bucket (pop-first! (pending next-bucket)))))))
 
-(defn- run-task! [^Task task finish!]
-  (try
-    (let [ret ((.-invoke task))]
-      (if (instance? CompletableFuture ret)
-        (.whenComplete ^CompletableFuture ret (fn [value error] (finish! value error)))
-        (finish! ret nil)))
-    (catch Throwable t (finish! nil t))))
+(defn- run-task! [^Task task release-slot!]
+  (let [reply (result task)
+        finish! (fn [value error]
+                  ;; Release before response callbacks can block on transport I/O.
+                  (release-slot!)
+                  (if error
+                    (.completeExceptionally reply error)
+                    (.complete reply value)))]
+    (try
+      (let [ret ((.-invoke task))]
+        (if (instance? CompletableFuture ret)
+          (do
+            ;; A subscription occupies a slot only during registration.
+            (when (.-registration? task) (release-slot!))
+            (.whenComplete ^CompletableFuture ret finish!))
+          (finish! ret nil)))
+      (catch Throwable t (finish! nil t)))))
 
 (defn- start! [{:keys [^Executor executor] :as scheduler} task]
   ;; checked-executor never runs accepted work inline. Only submission
   ;; failures can drain the backlog on this stack.
   (loop [^Task task task]
-    (let [finish! (util/fn-once [value error]
-                    ;; Response callbacks can block on transport I/O.
-                                (when-let [next-task (release! scheduler task)]
-                                  (start! scheduler next-task))
-                                (if error
-                                  (.completeExceptionally (result task) error)
-                                  (.complete (result task) value)))
-          failure (try (.execute executor #(run-task! task finish!))
+    (let [release-slot! (util/fn-once []
+                                      (when-let [next-task (release! scheduler task)]
+                                        (start! scheduler next-task)))
+          failure (try (.execute executor #(run-task! task release-slot!))
                        (catch Throwable t t))]
       (when failure
         (let [next-task (release! scheduler task)]
@@ -177,26 +175,14 @@
           (when next-task (recur next-task)))))))
 
 (defn- submitter [{:keys [bucket-fn] :as scheduler}]
-  (fn [req-meta ^CompletableFuture cancelled invoke]
+  (fn [registration? {:keys [transport-meta lifecycle]} invoke]
     (let [result (CompletableFuture.)
-          task (Task. (bucket-fn req-meta) invoke result)]
+          task (Task. (bucket-fn transport-meta) invoke result registration?)]
       (case (admit! scheduler task)
         :start (start! scheduler task)
-        :queued (when cancelled
-                  (.whenComplete cancelled (fn [_ _] (cancel-queued! scheduler task))))
+        :queued (cancel/on-cancel! lifecycle #(cancel-queued! scheduler task))
         :full (.complete result rpc/queue-full))
       result)))
-
-(defn- submit-listener [submit req-meta cancelled invoke]
-  ;; run-task! waits for one future. Wrap the handler's return value so the
-  ;; slot covers registration, then await the listener only on the transport.
-  (let [^CompletableFuture registration
-        (submit req-meta cancelled #(CompletableFuture/completedFuture (invoke)))]
-    (.thenCompose registration
-                  (fn [ret]
-                    (if (instance? CompletableFuture ret)
-                      ret
-                      (CompletableFuture/completedFuture ret))))))
 
 (defn create
   "Build the server's execution policy for resolved handlers, or nil for inline
@@ -205,22 +191,21 @@
   (when (and (some? opts) (nil? executor))
     (throw (ex-info ":scheduling requires :executor" {:scheduling opts})))
   (when (some? executor)
-    (let [submit (submitter (scheduler executor opts))]
-      (fn execute-handler [method handler context req-meta params]
+    (let [submit (submitter (scheduler executor opts))
+          submit-callback (partial submit false)]
+      (fn execute-handler [handler {:keys [method lifecycle] :as request} params]
         (case method
           ;; These must make progress even when every worker is blocked.
           (:client-resp "notifications/cancelled" "notifications/initialized")
-          (handler context req-meta params)
+          (handler request params)
 
           ;; Resolve progress callbacks and invalidate roots before admission.
           ("notifications/roots/list_changed" "notifications/progress")
-          (handler context (assoc req-meta ::mcp/submit-callback submit) params)
+          (handler (assoc request ::mcp/submit-callback submit-callback) params)
 
-          (let [cancelled (rpc/cancelled-future req-meta)
-                invoke (bound-fn []
-                         (when-not (rpc/cancelled? cancelled)
-                           (handler context req-meta params)))]
-            (cond
-              (rpc/cancelled? cancelled) (CompletableFuture/completedFuture nil)
-              (= method "subscriptions/listen") (submit-listener submit req-meta cancelled invoke)
-              :else (submit req-meta cancelled invoke))))))))
+          (let [invoke (bound-fn []
+                         (when-not (cancel/stop-processing? lifecycle)
+                           (handler request params)))]
+            (if (cancel/stop-processing? lifecycle)
+              (CompletableFuture/completedFuture nil)
+              (submit (= method "subscriptions/listen") request invoke))))))))

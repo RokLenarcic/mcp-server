@@ -13,6 +13,8 @@ Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with or
 [![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 
 This checkout uses the **1.0 beta** API and requires Clojure 1.12+ and Java 15+.
+The [MCP Apps browser library](doc/apps-cljs.md#connect-from-clojurescript) requires ClojureScript 1.12.145+ or Shadow CLJS 3.6.0+.
+
 [0.3.61 documentation](https://github.com/RokLenarcic/mcp-server/tree/v0.3.61#readme) · [Upgrading to 1.0](doc/version-migration.md)
 
 ## Table of Contents

@@ -5,20 +5,15 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc get-key]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (def server-protocol-version era/latest-legacy-version)
 
 (def allowed-protocol-versions era/legacy-versions)
 
-(defn- valid-client-info? [client-info]
-  (and (map? client-info)
-       (string? (get-key client-info :name))
-       (string? (get-key client-info :version))))
-
-(defn initialize-handler [rpc-session _req-meta {:keys [protocolVersion capabilities clientInfo]}]
-  (let [{:keys [server-info handlers] :as sess} (runtime/definition rpc-session)
-        enabled (era/enabled-versions sess)
+(defn initialize-handler [{:keys [server session]} {:keys [protocolVersion capabilities clientInfo]}]
+  (let [{:keys [server-info handlers] :as definition} @server
+        enabled (era/enabled-versions definition)
         enabled-legacy (filterv allowed-protocol-versions enabled)]
     (cond
       (empty? enabled-legacy)
@@ -29,7 +24,7 @@
       (not (and (string? protocolVersion) (seq protocolVersion)))
       (c/invalid-params "Param 'protocolVersion' must be a non-empty string")
 
-      (and (era/modern-versions protocolVersion) (era/version-enabled? sess protocolVersion))
+      (and (era/modern-versions protocolVersion) (era/version-enabled? definition protocolVersion))
       (c/invalid-request (format "Protocol version %s does not use the initialize handshake; send requests with per-request _meta instead. Supported versions: %s"
                                  protocolVersion enabled)
                          {:supported enabled :requested protocolVersion})
@@ -37,15 +32,15 @@
       (not (map? capabilities))
       (c/invalid-params "Param 'capabilities' must be an object")
 
-      (not (valid-client-info? clientInfo))
+      (not (era/valid-client-info? clientInfo))
       (c/invalid-params "Param 'clientInfo' must be an object with string 'name' and 'version'")
 
       :else
       (let [negotiated (if (and (allowed-protocol-versions protocolVersion)
-                                (era/version-enabled? sess protocolVersion))
+                                (era/version-enabled? definition protocolVersion))
                          protocolVersion
                          (first enabled-legacy))
-            initialized? (runtime/initialize! rpc-session
+            initialized? (runtime/initialize! session
                                               {::mcp/client-capabilities capabilities
                                                ::mcp/client-info clientInfo
                                                ::mcp/protocol-version negotiated})]
@@ -56,8 +51,8 @@
                    :capabilities (discover/->capabilities server-info handlers)}
                   :instructions (:instructions server-info)))))))
 
-(defn init-notify-handler [rpc-session _ _]
-  (runtime/initialized! rpc-session))
+(defn init-notify-handler [{:keys [session]} _]
+  (runtime/initialized! session))
 
 (defn add-init-handlers [m]
   (assoc m

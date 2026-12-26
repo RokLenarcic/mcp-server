@@ -82,6 +82,6 @@
   [name input-schema handler & {:keys [description title annotations output-schema _meta icons] :as opts}]
   (validate/check-unknown-keys! opts #{:description :title :annotations :output-schema :_meta :icons} "tool")
   (validate/tool!
-   (merge {:name name :inputSchema input-schema :handler handler}
-          (omit-nils {:description description :title title :annotations annotations :outputSchema output-schema
-                      :_meta _meta :icons icons}))))
+   {:name name :inputSchema input-schema :handler handler
+    :description description :title title :annotations annotations
+    :outputSchema output-schema :_meta _meta :icons icons}))

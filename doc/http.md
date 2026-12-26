@@ -89,6 +89,12 @@ of either era received while legacy versions are enabled.
 - **Legacy:** Clients initialize a session and send its `Mcp-Session-Id`
   on subsequent requests. See [legacy HTTP session stores](legacy.md#legacy-http-session-store).
 
+In both eras, `params._meta.progressToken` must be a string or integer if
+present. Modern requests may include `io.modelcontextprotocol/clientInfo`
+in `_meta` with string `name` and `version` fields. Modern HTTP rejects
+invalid metadata with HTTP 400 and JSON-RPC `-32602` before choosing JSON
+or SSE.
+
 ## Host and origin checks
 
 By default, `ring-handler` does not filter destination hosts or origins.

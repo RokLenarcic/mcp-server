@@ -12,6 +12,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.json-rpc :as l.rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply pcatch]])
   (:import (java.io BufferedReader InputStream InterruptedIOException OutputStream Writer)
@@ -62,41 +63,53 @@
     (when (or (= :request item-type) (= :pre-parse item-type))
       (rpc/internal-error-response id))))
 
-(defn- dispatch-message
-  [conn definition {:keys [item-type method id] :as parsed} req-meta
-   {:keys [accept-legacy? dispatch-subscription]}]
+(defn- stream-request [conn definition parsed]
   (let [state @conn
         modern (modern? definition state parsed)
-        error (era/protocol-version-error definition modern parsed)]
-    (cond
-      error
+        target (if modern (::mcp/server state) conn)]
+    (cond-> (request/create target parsed (::transport-meta state))
+      modern (assoc ::mcp/stream-connection conn))))
+
+(defn- dispatch-message
+  [{:keys [id item-type method] :as request} table params dispatch-subscription]
+  (if (and dispatch-subscription (= :request item-type) (= "subscriptions/listen" method))
+    (dispatch-subscription id #(rpc/handle-parsed request table params))
+    (rpc/handle-parsed request table params)))
+
+(defn- admit-message
+  [{:keys [session item-type method id] :as request} definition parsed
+   {:keys [accept-legacy? dispatch-subscription]}]
+  (let [modern (nil? session)]
+    (if-let [error (era/protocol-version-error definition modern parsed)]
       (when (= :request item-type) (rpc/make-response error id))
-
-      (and (not modern) accept-legacy? (not (accept-legacy? method)))
-      nil
-
-      :else
-      (let [target (if modern (::mcp/server state) conn)
-            table (rpc/dispatch-for (:dispatch definition) modern)
-            req-meta (cond-> req-meta modern (assoc ::mcp/stream-connection conn))
-            invoke #(rpc/handle-parsed parsed table target req-meta)]
-        (if (and dispatch-subscription (= :request item-type) (= "subscriptions/listen" method))
-          (dispatch-subscription id invoke)
-          (invoke))))))
+      (when (or modern (nil? accept-legacy?) (accept-legacy? method))
+        (dispatch-message request (rpc/dispatch-for (:dispatch definition) modern)
+                          (:params parsed) dispatch-subscription)))))
 
 (defn- process-parsed
-  [conn definition {:keys [item-type id error] :as parsed} tracker {:keys [open?] :as opts}]
-  (if (= :error item-type)
-    {:jsonrpc "2.0" :error error :id id}
-    (cancel/dispatch-message
-     tracker parsed (::transport-meta @conn)
-     (fn [req-meta]
-       ;; Teardown can race parsing and registration. Check after tracking,
-       ;; and recover synchronous errors before cancellation decides the reply.
-       (try
-         (when (or (nil? open?) (open?))
-           (dispatch-message conn definition parsed req-meta opts))
-         (catch Exception e (recover-process-error e item-type id)))))))
+  [conn definition {:keys [item-type method id error] :as parsed} tracker {:keys [open?] :as opts}]
+  (let [lifecycle (when (and (= :request item-type) (not= "initialize" method))
+                    (cancel/track! tracker id))]
+    (cond
+      (= :error item-type) {:jsonrpc "2.0" :error error :id id}
+      (= ::cancel/duplicate lifecycle) (rpc/duplicate-id-response id)
+      :else
+      (cancel/run-cancellable
+       lifecycle
+       (fn []
+         ;; Teardown can race parsing and registration. Check after tracking,
+         ;; and recover synchronous errors before cancellation decides the reply.
+         (try
+           (when (or (nil? open?) (open?))
+             ;; WebSocket supplies a connection-wide predicate. Stdio drains
+             ;; ordinary requests at EOF even after its subscription mailbox closes.
+             (when open?
+               (cancel/observe-transport! lifecycle open?))
+             (-> (stream-request conn definition parsed)
+                 (request/with-lifecycle lifecycle)
+                 (request/with-cancel-target tracker (:params parsed))
+                 (admit-message definition parsed opts)))
+           (catch Exception e (recover-process-error e item-type id))))))))
 
 (defn process
   "Processes one JSON-RPC string on a `connection`, optionally tracking

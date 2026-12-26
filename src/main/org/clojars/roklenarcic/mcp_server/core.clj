@@ -57,7 +57,8 @@
   (notification-sender [this]
     "Returns a notification sender (fn [method params] ...), or nil when this
      request has no notification channel. The library builds and serializes the
-     JSON-RPC notification envelope. Sending failures propagate as exceptions;
+     JSON-RPC notification envelope. Serialization and inline write failures
+     can throw to the caller. Queued writes can fail after the call returns;
      the return value is not a delivery acknowledgement.
 
      On modern HTTP the sender writes only to this request's SSE response stream
@@ -86,12 +87,14 @@
      exchanges). This value is attacker-controlled; see the request-state
      namespace.")
   (log-msg [this level logger msg data]
-    "Logs at an MCP level and forwards to clients when enabled (and requested
-      in 2026-07-28). Deprecated by SEP-2577; use stderr (stdio) or OpenTelemetry.")
+    "Logs at an MCP level (keyword or string) and forwards to clients when enabled
+     (and requested in 2026-07-28). Unknown levels log locally at :info only.
+     Returns nil. Forwarding can throw as described in `notification-sender`.
+     Deprecated by SEP-2577; use stderr (stdio) or OpenTelemetry.")
   (report-progress [this msg]
     "Reports progress to the client, msg is a map with :progress :total :message keys.
-     Returns true if the notification was sent (the request carried a
-     progressToken and the transport can stream notifications).")
+     Returns true if the request carried a progressToken and a sender was
+     available. Sending can throw as described in `notification-sender`.")
   (^CompletableFuture cancelled-future [this]
     "Returns a CompletableFuture that completes with a cancellation reason if
      the request is cancelled, or nil when cancellation tracking is unavailable

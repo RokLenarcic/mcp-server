@@ -7,7 +7,8 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (java.io InputStream)
            (java.util Base64)))
 
@@ -73,24 +74,19 @@
   ([result convert a b & args]
    (papply result convert-response #(apply convert % a b args))))
 
-(defn- require-resource-uri! [base-uri item-uri]
-  (let [uri (if (nil? item-uri) base-uri item-uri)]
-    (when-not (and (string? uri) (seq uri))
-      (log/error "Embedded or read resource is missing required :uri")
-      (throw (ex-info "Resource contents must have a non-empty string :uri" {:uri uri})))
-    uri))
-
 (defn- encode-resource [res stream-limit]
   (cond-> res
     (contains? res :blob) (update :blob base64-encode stream-limit)))
 
 (defn normalize-resource
   "Encodes resource contents for the wire. Uses base-uri when the item omits
-   its URI; the resulting URI must be a non-empty string."
+   its URI; the resulting URI must be a non-blank string."
   ([base-uri o] (normalize-resource base-uri o nil))
   ([base-uri o stream-limit]
-   (let [item (mc/coerce-resource-item o)]
-     (encode-resource (assoc item :uri (require-resource-uri! base-uri (:uri item))) stream-limit))))
+   (let [item (mc/coerce-resource-item o)
+         item (if (contains? item :uri) item (assoc item :uri base-uri))]
+     (validate/identifier! "Resource contents" item :uri)
+     (encode-resource item stream-limit))))
 
 (defn normalize-content
   "Normalizes a content value to outbound MCP wire format.
@@ -128,12 +124,14 @@
 (defn sampling-params
   "Normalizes a wire-shaped sampling/createMessage params map, converting
    `:messages` items via `normalize-message` and preserving all other wire keys."
-  [{:keys [messages modelPreferences] :as req}]
-  (try
-    (cond-> (assoc req :messages (mapv normalize-message (if (sequential? messages) messages [messages])))
-      (empty? modelPreferences) (dissoc :modelPreferences)
-      (nil? (:systemPrompt req)) (dissoc :systemPrompt)
-      (nil? (:maxTokens req)) (dissoc :maxTokens))
-    (catch Throwable t
-      (close-streams! messages)
-      (throw t))))
+  ([req] (sampling-params req nil))
+  ([{:keys [messages modelPreferences] :as req} stream-limit]
+   (try
+     (let [items (if (sequential? messages) messages [messages])]
+       (cond-> (assoc req :messages (mapv #(normalize-message % stream-limit) items))
+         (empty? modelPreferences) (dissoc :modelPreferences)
+         (nil? (:systemPrompt req)) (dissoc :systemPrompt)
+         (nil? (:maxTokens req)) (dissoc :maxTokens)))
+     (catch Throwable t
+       (close-streams! messages)
+       (throw t)))))

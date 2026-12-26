@@ -39,11 +39,8 @@
 
 (defn transport-state
   "Resolve modern transport state at use time. A queued handler may run after disconnect."
-  [req-meta]
-  (if-let [conn (::mcp/stream-connection req-meta)] @conn req-meta))
-
-(defn sender [req-meta]
-  (::mcp/send-to-client (transport-state req-meta)))
+  [request]
+  (if-let [conn (::mcp/stream-connection request)] @conn request))
 
 (defn new-session
   "Allocate protocol state only. The handshake supplies the application context."

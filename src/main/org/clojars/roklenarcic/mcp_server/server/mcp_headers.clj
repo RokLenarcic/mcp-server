@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.schema.common :as schema]
             [org.clojars.roklenarcic.mcp-server.server.http-util :refer [header]]
             [org.clojars.roklenarcic.mcp-server.util :refer [get-key]])
   (:import (java.math BigDecimal)
@@ -93,19 +94,33 @@
                   properties)
        []))))
 
-(defn- count-all-annotations
-  "Counts x-mcp-header keys anywhere in the schema."
-  [schema]
-  (cond
-    (map? schema) (reduce-kv (fn [n k v]
-                               ;; Keys in a properties map are argument names; its values are schemas.
-                               (+ n (if (and (#{"properties" :properties} k) (map? v))
-                                      (count-all-annotations (vals v))
-                                      (count-all-annotations v))))
-                             (if (annotation-present? schema) 1 0)
-                             schema)
-    (sequential? schema) (reduce + 0 (map count-all-annotations schema))
-    :else 0))
+(defn- subschemas [k v]
+  ;; Only schema positions can carry annotations. Names, literal data and
+  ;; extension metadata may contain arbitrary keys, including x-mcp-header.
+  (case (schema/key->string k)
+    ("properties" "patternProperties" "$defs" "definitions" "dependentSchemas" "dependencies")
+    (when (map? v) (vals v))
+
+    ("allOf" "anyOf" "oneOf" "prefixItems")
+    (when (schema/array-like? v) v)
+
+    ;; Before Draft 2020-12, items also accepted a tuple of schemas.
+    "items" (if (schema/array-like? v) v [v])
+
+    ("additionalProperties" "additionalItems" "unevaluatedProperties" "unevaluatedItems"
+                            "propertyNames" "contains" "contentSchema" "not" "if" "then" "else")
+    [v]
+
+    nil))
+
+(defn- count-all-annotations [schema]
+  (letfn [(visit [n node]
+            (if (map? node)
+              (reduce-kv (fn [n k v] (reduce visit n (subschemas k v)))
+                         (if (annotation-present? node) (inc n) n)
+                         node)
+              n))]
+    (visit 0 schema)))
 
 (defn- header-annotation-errors [schema anns]
   (let [names (->> anns (map :name) (filter string?) (map lower-header-name))]

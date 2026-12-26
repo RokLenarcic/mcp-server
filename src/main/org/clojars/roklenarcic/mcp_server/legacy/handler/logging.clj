@@ -18,11 +18,11 @@
    notifications.
 
    Parameters:
-   - rpc-session: the session atom
+   - request: the dispatch request with its legacy session
    - params: request parameters containing :level (string log level name)
 
    Returns an empty map on success, or an error for invalid levels."
-  [rpc-session _ {:keys [level]}]
+  [{rpc-session :session} {:keys [level]}]
   (log/debug "Client requesting logging level change to:" level)
   (if-let [lvl (h.logging/parse-level level)]
     (do
@@ -37,9 +37,9 @@
   "Middleware that answers logging/setLevel with method not found unless the
    server declares logging in its server-info."
   [handler]
-  (fn [rpc-session req-meta params]
-    (if (get-in (runtime/definition rpc-session) [mcp/server-info :logging])
-      (handler rpc-session req-meta params)
+  (fn [{:keys [server] :as request} params]
+    (if (get-in @server [mcp/server-info :logging])
+      (handler request params)
       (c/method-not-found "logging/setLevel"))))
 
 (defn do-log
@@ -51,4 +51,5 @@
     (when (h.logging/loggable? (or (::mcp/logging-level @rpc-session) server-level) level)
       (log/debug "Forwarding log message to client - level:" level "logger:" logger)
       (rpc/send-notification rpc-session sender "notifications/message"
-                             (h.logging/message-params level logger msg data)))))
+                             (h.logging/message-params level logger msg data))))
+  nil)

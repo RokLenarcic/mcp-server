@@ -61,8 +61,8 @@ to the dispatch:
 
 (def custom-dispatch
   (-> (server/make-dispatch)
-      (server/assoc-method "x/hello" (fn [rpc-session req-meta params] {:hi true}))
-      (server/assoc-notification "x/updated" (fn [_ _ params] (reset! last-update params)))))
+      (server/assoc-method "x/hello" (fn [_ _] {:hi true}))
+      (server/assoc-notification "x/updated" (fn [_ params] (reset! last-update params)))))
 
 (server/create-server
   {:server-info info
@@ -131,15 +131,25 @@ as the handler it calls. Control messages, including cancellations, client
 replies, initialization acknowledgments, progress and roots changes, still
 run inline. Keep their middleware lightweight.
 
-Dispatch handlers and dispatch middleware follow a Ring-like pattern with three
-arguments:
+Dispatch handlers and middleware take **`[request params]`**. `params` is the
+wire-shaped JSON-RPC input. The dispatch request is associative and provides:
 
-- `rpc-session`: the shared server (modern) or per-client protocol session atom (legacy).
-  Use `handler.common/exchange` with the three dispatch arguments to get a
-  `core/Request` in middleware or notification handlers, then use `core/server`
-  on that request to access the shared server in either era.
-- `req-meta`: transport metadata (e.g. the Ring request map), `mcp/operation`, and `mcp/request-id` for requests
-- `params`: parsed JSON-RPC method params (wire-shaped)
+- `:server` — the shared server in either protocol era.
+- `:method`, `:item-type`, `:id` — method, message kind and request ID (`nil`
+  for notifications).
+- `:transport-meta` — transport metadata, including `mcp/operation` and, on
+  requests, `mcp/request-id`.
+
+Pass the request along with `assoc` or `update` so downstream handlers keep
+the same lifecycle. Use your own namespaced keys for middleware data. The
+concrete record type and other library fields are internal.
+
+Tool, prompt, completion and resource handlers receive a `core/Request` view.
+To pass a value to them, put it in `:transport-meta`, for example
+`(handler (assoc-in request [:transport-meta ::tenant] tenant) params)`.
+In a dispatch handler or middleware, call
+`(org.clojars.roklenarcic.mcp-server.handler.common/exchange request params)`
+to get that same public interface, including legacy capabilities when applicable.
 
 Dispatch middleware also sees legacy client replies to server requests such
 as `sampling/createMessage`, `elicitation/create`, and `roots/list`. These
@@ -148,11 +158,8 @@ and `params` contains `:id` and either `:result` or `:error`. Guard string
 operations on method names, for example:
 
 ```clojure
-(require '[org.clojars.roklenarcic.mcp-server :as mcp])
-
-(defn extension-method? [req-meta]
-  (let [method (get-in req-meta [mcp/operation :method])]
-    (and (string? method) (re-find #"^x/" method))))
+(defn extension-method? [{:keys [method]}]
+  (and (string? method) (re-find #"^x/" method)))
 ```
 
 Wrap a dispatch with `json-rpc/with-middleware` (or pass middleware directly to
@@ -182,9 +189,9 @@ request map by your authentication middleware:
 
 ```clojure
 (defn wrap-check-credentials [handler]
-  (fn check-credentials [rpc-session req-meta params]
-    (if (:user-id req-meta)
-      (handler rpc-session req-meta params)
+  (fn check-credentials [request params]
+    (if (get-in request [:transport-meta :user-id])
+      (handler request params)
       (core/invalid-params "Wrong access."))))
 
 (def dispatch (server/make-dispatch [[wrap-check-credentials]]))

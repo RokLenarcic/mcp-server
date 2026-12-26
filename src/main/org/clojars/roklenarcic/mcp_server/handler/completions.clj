@@ -4,7 +4,6 @@
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -59,8 +58,8 @@
 (defn do-completion
   "Looks up the handler by prompt name or resource URI, falling back to the
    default handler. Both receive the request and wire params without :_meta."
-  [server-context req-meta {:keys [ref argument context] :as params}]
-  (let [{:keys [completions def-completion]} (:handlers (runtime/definition server-context))
+  [{:keys [server] :as request} {:keys [ref argument context] :as params}]
+  (let [{:keys [completions def-completion]} (:handlers @server)
         supported? (or (some? def-completion) (boolean (seq completions)))]
     (or
      (when-not supported?
@@ -75,7 +74,7 @@
 
        (if-let [handler (or (get completions [type target]) def-completion)]
          (do (log/trace "Invoking completion handler for" type "/" target)
-             (-> (common/invoke server-context req-meta params #(handler % input))
+             (-> (common/invoke request params handler input)
                  (papply completion-result)))
          (do (log/info "No completion handler found for" type "/" target)
              (log/trace "Available specific completions:" (keys completions))

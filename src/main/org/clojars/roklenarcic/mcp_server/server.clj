@@ -18,6 +18,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as h.subscriptions]
             [org.clojars.roklenarcic.mcp-server.handler.tools :as h.tools]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch :as l.dispatch]
             [org.clojars.roklenarcic.mcp-server.mrtr.validation :as mrtr-validation]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
@@ -72,10 +73,9 @@
 (defn add-tool
   "Registers a `tool` spec by name, notifies subscribers and returns the server."
   [server tool-spec]
-  (validate/tool! tool-spec)
-  (mrtr-validation/check-handler! (:handler tool-spec))
-  (log/info "Adding tool:" (:name tool-spec))
-  (let [tool (mcp-headers/validate-tool! tool-spec)]
+  (let [tool (mcp-headers/validate-tool! (validate/tool! tool-spec))]
+    (mrtr-validation/check-handler! (:handler tool))
+    (log/info "Adding tool:" (:name tool))
     (swap! (runtime/definition-atom server) #(assoc-cached-handler % :tools (:name tool)
                                                                    (tool-registry/with-preparation (mcp/params-validator %) tool))))
   server)
@@ -231,7 +231,7 @@
                  :modern :modern-middleware
                  (throw (ex-info "Era must be :legacy or :modern" {:era era})))
         era-wrapped (case era
-                      :legacy (l.dispatch/wrap-init-check method handler)
+                      :legacy (l.dispatch/wrap-legacy-method method handler kind)
                       :modern (if (= kind :notification)
                                 handler
                                 (h.modern/wrap-modern-request handler)))]
@@ -251,13 +251,15 @@
     (update registered :warm-handlers lazy/assoc-method method eras handler)))
 
 (defn assoc-method
-  "Returns a Dispatch with a request handler `(fn [target req-meta params] ...)`
+  "Returns a Dispatch with a request handler `(fn [request params] ...)`
    for the named method. Specify :legacy or :modern to limit it to one era.
    Use `assoc-notification` for messages without an id.
 
-   The handler inherits dispatch middleware. Legacy methods receive the session
-   and require initialization where applicable. Modern methods receive the
-   shared server, with _meta validation and result decoration."
+   The handler inherits dispatch middleware. The associative dispatch request
+   provides :server, :id, :method, :item-type and :transport-meta. Use
+   `handler.common/exchange` with both arguments to get a `core/Request`.
+   Legacy methods require initialization where applicable. Modern methods
+   get _meta validation and result decoration."
   ([dispatch method handler]
    (register-method dispatch method handler :request [:legacy :modern]))
   ([dispatch method handler era]
@@ -267,7 +269,7 @@
   "Adds a custom JSON-RPC notification handler to both dispatch tables or
    just the specified era (:legacy or :modern). A call with an id is rejected.
 
-   As with `assoc-method`, the handler takes [server-context req-meta params]
+   As with `assoc-method`, the handler takes [request params]
    and inherits dispatch middleware, including the legacy initialization check
    where applicable.
    The method is a string or :client-resp for legacy client replies.
@@ -308,10 +310,11 @@
                                   (map? settings)))
                            extensions))
       (throw (ex-info ":extensions must map extension identifiers to settings maps" {:extensions extensions}))))
-  (if-some [level (:logging info)]
-    (assoc info :logging (or (h.logging/parse-level level)
-                             (throw (ex-info ":logging must be a valid MCP log level or nil" {:logging level}))))
-    info))
+  (let [info (validate/normalize-descriptor info [:title :description :icons :websiteUrl :instructions :logging :extensions])]
+    (if-some [level (:logging info)]
+      (assoc info :logging (or (h.logging/parse-level level)
+                               (throw (ex-info ":logging must be a valid MCP log level or nil" {:logging level}))))
+      info)))
 
 (def ^:private config-validators
   {mcp/server-info check-server-info!
@@ -449,7 +452,10 @@
   (when-not (and (string? uri) (not (str/blank? uri)))
     (throw (ex-info "Resource URI must be a non-blank string" {:uri uri}))))
 
-(defn- check-notify-options! [opts]
+(defn- check-notification! [target opts]
+  (when-not (or (runtime/server? target) (legacy/legacy-exchange? target))
+    (throw (ex-info "Notification target must be a server or a legacy/LegacyExchange"
+                    {:target-type (type target)})))
   (util/check-unknown-keys! opts #{:meta :fanout-executor} "Notification" true)
   (util/check-optional-executor! :fanout-executor (:fanout-executor opts)))
 
@@ -460,7 +466,7 @@
   ([server uri] (notify-resource-changed server uri nil))
   ([server uri opts]
    (check-resource-uri! uri)
-   (check-notify-options! opts)
+   (check-notification! server opts)
    (notify/resource-updated server uri opts)))
 
 (defn notify-list-changed
@@ -468,9 +474,9 @@
    subscribers and initialized legacy sessions. Legacy resource notifications
    require list-change support. Pass a `legacy/LegacyExchange` instead of the
    server to target one client. Modern delivery accepts `:meta` and `:fanout-executor`."
-  ([server kind] (notify/list-changed server kind))
+  ([server kind] (notify-list-changed server kind nil))
   ([server kind opts]
-   (check-notify-options! opts)
+   (check-notification! server opts)
    (notify/list-changed server kind opts)))
 
 (defn subscription-listeners
@@ -495,6 +501,7 @@
    (normal completion)."
   ([server pred] (close-subscriptions server pred nil))
   ([server pred opts]
+   (util/check-callable! :pred pred)
    (util/check-unknown-keys! opts #{:error} "close-subscriptions" true)
    (when-some [error (:error opts)]
      (when-not (instance? JSONRPCError error)
@@ -507,6 +514,7 @@
    Future publications no longer match. Earlier or concurrent publications
    may still deliver notifications after this function returns."
   [server pred uri]
+  (util/check-callable! :pred pred)
   (check-resource-uri! uri)
   (some-> (:subscriptions server) (h.subscriptions/unsubscribe-uri pred uri)))
 

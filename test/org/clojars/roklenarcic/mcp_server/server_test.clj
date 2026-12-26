@@ -19,6 +19,7 @@
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
@@ -203,12 +204,13 @@
                 (vec (read-responses stdout))))))
 
 (deftest resources-test
-  (testing "When no resources are configured, list and read return method-not-found"
+  (testing "Without the resources capability, all three resource methods return method-not-found"
     (with-stdio-server [s {}]
       (are [method params expected-msg]
            (match? {"jsonrpc" "2.0" "error" {"code" -32601 "message" expected-msg} "id" int?}
                    (call-one s method params))
         "resources/list" {} "Method 'resources/list' not found."
+        "resources/templates/list" {} "Method 'resources/templates/list' not found."
         "resources/read" {:uri "file:///nonexistent.txt"} "Method 'resources/read' not found.")))
 
   (testing "When resources and templates are configured, list, read, miss, and templates/list work"
@@ -421,7 +423,7 @@
 (deftest server-mutations-require-shared-server-test
   (let [srv (test-in/test-server)
         session (runtime/new-session srv {})
-        request (legacy/create-req-session session nil nil)
+        request (legacy/create-req-session (request/create session) nil)
         tool (server/tool "tool" {:type "object"} (constantly "ok"))]
     (doseq [target [nil {} (atom {}) session request]]
       (are [mutate!] (= {:target-type (type target)}
@@ -756,7 +758,7 @@
                         (throw (ex-info "Serialization failure detail" {})))
                       (ser/serialize delegate response))
                     (deserialize [_ text] (ser/deserialize delegate text)))
-            handler (fn [_ _ _]
+            handler (fn [_ _]
                       (if async? (CompletableFuture/completedFuture {}) {}))
             session (server/create-server {:server-info (server/server-info "Serialize" "1")
                                            :executor nil
@@ -778,7 +780,7 @@
         session (server/create-server {:server-info (server/server-info "Log" "1")
                                        :executor nil
                                        :serde (cheshire/serde {})
-                                       :dispatch {"ping" (fn [_ _ _] pending)}})
+                                       :dispatch {"ping" (fn [_ _] pending)}})
         input (ByteArrayInputStream. (.getBytes "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" "UTF-8"))
         failing-os (test-in/failing-os {:write-error failure :flush-error failure})]
     (log-test/with-log
@@ -902,13 +904,58 @@
               :sent (vec (read-responses stdout))})))))
 
 (deftest plain-dispatch-middleware-test
-  (let [handler (fn [_ _ params] params)
+  (let [handler (fn [_ params] params)
         table {"custom" handler "notifications/cancelled" handler "request" [handler :request]}
-        middleware (fn [h] (fn [ctx meta params] (h ctx meta (assoc params :wrapped true))))
+        middleware (fn [h] (fn [request params] (h request (assoc params :wrapped true))))
         wrapped (rpc/with-middleware table [middleware])]
-    (are [kind] (= {:wrapped true} ((rpc/resolve-method wrapped kind "custom") nil nil {}))
+    (are [kind] (= {:wrapped true} ((rpc/resolve-method wrapped kind "custom") nil {}))
       :request :notification)
     (is (nil? (rpc/resolve-method wrapped :notification "request")))))
+
+(deftest dispatch-request-and-application-view-test
+  (doseq [legacy? [true false]]
+    (let [tracker (cancel/make-tracker)
+          pending (CompletableFuture.)
+          seen (atom nil)
+          middleware (fn [handler]
+                       (fn [request params]
+                         (handler (-> request
+                                      (assoc ::private :dispatch-only)
+                                      (update :transport-meta assoc :user :alice
+                                              ::mcp/submit-callback :internal
+                                              ::mcp/validated-meta :internal
+                                              ::mcp/validated-tools :internal))
+                                  (assoc-in params [:_meta :trace] "updated"))))
+          srv (test-in/test-server {:dispatch (server/make-dispatch [middleware])})
+          conn (streams/connection srv nil
+                                   {:transport-meta {:source :stream ::tenant "acme"
+                                                     ::mcp/stream-connection :internal
+                                                     ::mcp/send-to-client :internal
+                                                     ::mcp/outbound-mailbox :internal
+                                                     ::mcp/outbound-batch? true
+                                                     ::mcp/cancellation :internal
+                                                     ::rpc/application-signal :internal
+                                                     ::mcp/cancel-request :internal}})
+          params (cond-> {:name "probe" :arguments {}}
+                   (not legacy?) (assoc :_meta (test-in/modern-meta)))]
+      (swap! conn assoc ::mcp/initialized? true)
+      (server/add-tool srv (server/tool "probe" (server/obj-schema nil {} [])
+                                        (fn [request _] (reset! seen request) pending)))
+      (let [reply (streams/process conn (json/write-json-str {:jsonrpc "2.0" :id 42
+                                                              :method "tools/call" :params params}) tracker)
+            view @seen]
+        (is (= {:public? true :associative? false :legacy? legacy? :scoped? legacy?
+                :shared? true :trace "updated"
+                :transport {:source :stream ::tenant "acme" :user :alice mcp/request-id 42
+                            mcp/operation {:method "tools/call" :name "probe"}}}
+               {:public? (satisfies? c/Request view) :associative? (associative? view)
+                :legacy? (legacy/legacy-exchange? view) :scoped? (satisfies? c/SessionScoped view)
+                :shared? (identical? srv (c/server view)) :trace (get (c/request-meta view) "trace")
+                :transport (c/transport-meta view)}))
+        (cancel/cancel-id! tracker 42 "stop")
+        (is (= ["stop" nil {} true]
+               [(deref (c/cancelled-future view) 1000 ::timeout) (deref reply 1000 ::timeout)
+                (cancel/in-flight tracker) (.complete pending "late")]))))))
 
 (deftest execution-outside-dispatch-middleware-test
   (let [executor (Executors/newSingleThreadExecutor)
@@ -917,9 +964,9 @@
         record! #(swap! seen conj [% (identical? caller (Thread/currentThread))])
         middleware (fn [k]
                      (fn [handler]
-                       (fn [ctx meta params]
+                       (fn [request params]
                          (record! k)
-                         (handler ctx meta params))))
+                         (handler request params))))
         dispatch (-> (server/make-dispatch [(middleware :inner)])
                      (server/assoc-method "test/async" (fn [& _] (record! :handler) {}) :legacy)
                      (rpc/with-middleware [(middleware :outer)]))
@@ -1000,7 +1047,7 @@
   (let [srv (server/create-server {:server-info (server/server-info "Interrupt" "1")
                                    :executor nil
                                    :serde (cheshire/serde {})
-                                   :dispatch {"ping" (fn [_ _ _]
+                                   :dispatch {"ping" (fn [_ _]
                                                        (.interrupt (Thread/currentThread))
                                                        {})}})]
     (testing "An interrupted pipe read stops normally"
@@ -1042,11 +1089,11 @@
                        (do (.countDown read-blocked) (.await release-read) -1)
                        n)))))
         output (ByteArrayOutputStream.)
-        dispatch {"ping" (fn [conn req-meta _]
+        dispatch {"ping" (fn [{conn :session :as request} _]
                            (add-watch conn ::draining (fn [_ _ old new]
                                                         (when (and (::mcp/send-to-client old) (not (::mcp/send-to-client new)))
                                                           (deliver draining true))))
-                           (when-let [^CompletableFuture cf (rpc/cancelled-future req-meta)]
+                           (when-let [^CompletableFuture cf (:signal request)]
                              (.thenAccept cf #(deliver cancel-reason %)))
                            result)}
         session (server/create-server {:server-info (server/server-info "Drain" "1")
@@ -1171,6 +1218,28 @@
                                                "required" []}}]}
         "prompts/list" {"prompts" [{"name" "prompt"}]}
         "resources/templates/list" {"resourceTemplates" [{"uriTemplate" "file:///{path}" "name" "files"}]}))))
+
+(deftest plain-spec-optional-fields-test
+  (let [icon {:src "file:///icon" :mimeType nil :sizes nil :theme nil}
+        base {:title nil :description nil :icons [icon] :_meta nil}
+        handler (constantly nil)]
+    (with-stdio-server [s {:setup (fn [srv]
+                                    (server/add-tool srv (assoc base :name "tool" :handler handler
+                                                                :inputSchema {:type "object" :default nil}
+                                                                :outputSchema nil :_meta {:custom nil}
+                                                                :annotations {:title nil :readOnlyHint false}))
+                                    (server/add-prompt srv (assoc base :name "prompt" :handler handler
+                                                                  :arguments [{:name "arg" :title nil :required false}]))
+                                    (server/add-resource-template srv (assoc base :name "files" :uriTemplate "file:///{path}"
+                                                                             :mimeType nil :annotations nil)))}]
+      (are [method expected] (= expected (get (call-one s method {}) "result"))
+        "tools/list" {"tools" [{"name" "tool" "icons" [{"src" "file:///icon"}]
+                                "inputSchema" {"type" "object" "default" nil}
+                                "annotations" {"readOnlyHint" false} "_meta" {"custom" nil}}]}
+        "prompts/list" {"prompts" [{"name" "prompt" "icons" [{"src" "file:///icon"}]
+                                    "arguments" [{"name" "arg" "required" false}]}]}
+        "resources/templates/list" {"resourceTemplates" [{"name" "files" "uriTemplate" "file:///{path}"
+                                                          "icons" [{"src" "file:///icon"}]}]}))))
 
 (deftest spec-validation-test
   (let [handler (constantly "ok")
@@ -1464,20 +1533,20 @@
         open! (fn []
                 (let [ss (l.http/create-session srv)
                       session (:session ss)]
-                  (init/initialize-handler session {} init-params)
+                  (init/initialize-handler (request/create session) init-params)
                   (is (nil? (legacy/session-exchange srv (::mcp/id @session))))
-                  (init/init-notify-handler session {} {})
+                  (init/init-notify-handler (request/create session) {})
                   ss))
         a (open!)
         b (open!)
         sessions [(:session a) (:session b)]
         requests (mapv #(legacy/session-exchange srv (::mcp/id @%)) [(:session a) (:session a) (:session b)])]
-    (init/initialize-handler (:session a) {} init-params)
+    (init/initialize-handler (request/create (:session a)) init-params)
     (swap! (c/session-context (first requests)) + 10)
     (is (thrown? clojure.lang.ExceptionInfo (server/configure! (:session a) {:page-size 1})))
     (server/add-tool srv (server/tool "new" {:type "object"} (constantly "ok")))
-    (let [list-tools #(rpc/handle-parsed {:item-type :request :id 1 :method "tools/list"}
-                                         (rpc/dispatch-for (:dispatch @srv) false) % {})]
+    (let [list-tools #(test-in/dispatch % (rpc/dispatch-for (:dispatch @srv) false)
+                                        {:item-type :request :id 1 :method "tools/list"})]
       (is (= {:created 2 :session-values [11 11 2] :shared true
               :listed [["new"] ["new"]] :queued [1 1]}
              {:created @created
@@ -1634,10 +1703,10 @@
 (deftest custom-notification-test
   (let [calls (atom [])
         tag (fn [handler era]
-              (fn [ctx req-meta params]
-                (handler ctx (assoc req-meta :era era) params)))
-        handler (fn [_ req-meta params]
-                  (swap! calls conj [(:era req-meta) (mcp/operation req-meta) params])
+              (fn [request params]
+                (handler (assoc request :era era) params)))
+        handler (fn [request params]
+                  (swap! calls conj [(:era request) (mcp/operation (:transport-meta request)) params])
                   {:ignored true})
         dispatch (-> (server/make-dispatch)
                      (rpc/with-middleware [[tag :legacy]] :legacy)
@@ -1650,15 +1719,15 @@
                                    :dispatch dispatch})
         session (streams/connection srv)
         notify (fn [era method]
-                 (rpc/handle-parsed (parse/->notification method {:value 42})
-                                    (get dispatch era) (if (= era :modern) srv session) {}))]
+                 (test-in/dispatch (if (= era :modern) srv session) (get dispatch era)
+                                   (parse/->notification method {:value 42})))]
     (testing "legacy handlers require initialization"
       (is (nil? (notify :legacy "x/updated")))
       (is (empty? @calls))
       (swap! session assoc ::mcp/initialized? true))
     (testing "requests are rejected without invoking the notification handler"
-      (are [era target] (= -32600 (get-in (rpc/handle-parsed (parse/->request "x/updated" 1)
-                                                             (get dispatch era) target {})
+      (are [era target] (= -32600 (get-in (test-in/dispatch target (get dispatch era)
+                                                            (parse/->request "x/updated" 1))
                                           [:error :code]))
         :legacy session
         :modern srv)
@@ -1677,9 +1746,9 @@
 (deftest dispatch-middleware-retention-test
   (let [tag (fn [label]
               (fn [handler]
-                (fn [ctx req-meta params]
-                  (update (handler ctx req-meta params) :trace (fnil conj []) label))))
-        base-handler (fn [_ _ _] {:trace [:handler]})
+                (fn [request params]
+                  (update (handler request params) :trace (fnil conj []) label))))
+        base-handler (fn [_ _] {:trace [:handler]})
         call-era (fn [dispatch era]
                    (let [srv (server/create-server {:server-info (server/server-info "MW" "1.0")
                                                     :executor nil
@@ -1688,8 +1757,8 @@
                          target (if (= era :modern) srv (atom {::mcp/server srv ::mcp/initialized? true}))
                          table (rpc/dispatch-for (:dispatch @srv) (= era :modern))
                          params (if (= era :modern) {:_meta (test-in/modern-meta)} {})]
-                     (:trace (get-in (rpc/handle-parsed {:item-type :request :id 1 :method "x/op" :params params}
-                                                        table target {})
+                     (:trace (get-in (test-in/dispatch target table
+                                                       {:item-type :request :id 1 :method "x/op" :params params})
                                      [:result]))))]
     (testing "assoc-method automatically receives middleware passed to make-dispatch and with-middleware in identical order"
       (let [before (-> (server/make-dispatch [(tag :m1) (tag :m2)])

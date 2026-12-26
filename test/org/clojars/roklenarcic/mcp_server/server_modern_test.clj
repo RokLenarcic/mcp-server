@@ -19,9 +19,11 @@
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.util.concurrent CompletableFuture)))
+  (:import (java.io ByteArrayInputStream)
+           (java.util.concurrent CompletableFuture)))
 
 (def version "2026-07-28")
 
@@ -70,6 +72,14 @@
         r (if (instance? CompletableFuture r) (.get ^CompletableFuture r) r)]
     (when r (json/read-json (json/write-json-str r) :key-fn keyword))))
 
+(defn- initialized-stream-fixture []
+  (let [s (make-stream-fixture)]
+    (call s {:id 1 :method "initialize"
+             :params {:protocolVersion "2025-11-25" :capabilities {}
+                      :clientInfo {:name "legacy" :version "1"}}})
+    (call s {:method "notifications/initialized"})
+    s))
+
 (defn- call-tool
   ([s name args] (call-tool s name args (meta*) nil))
   ([s name args meta-map] (call-tool s name args meta-map nil))
@@ -116,6 +126,9 @@
       (meta* {} {"io.modelcontextprotocol/protocolVersion" "2025-11-25"})
       {:code -32022}
 
+      (meta* {} {"io.modelcontextprotocol/protocolVersion" nil})
+      {:code -32602 :data {:invalidMeta ["io.modelcontextprotocol/protocolVersion"]}}
+
       (dissoc (meta*) "io.modelcontextprotocol/clientCapabilities")
       {:code -32602 :data {:missingMeta ["io.modelcontextprotocol/clientCapabilities"]}}
 
@@ -128,16 +141,44 @@
       (meta* {} {"io.modelcontextprotocol/logLevel" "loud"})
       {:code -32602})))
 
+(deftest optional-client-info-test
+  (let [key "io.modelcontextprotocol/clientInfo"
+        validate #(h.modern/validate-meta (meta* {} %))]
+    (are [info] (= {:code -32602 :data {:invalidMeta [key]}}
+                   (select-keys (validate {key info}) [:code :data]))
+      nil false [] {:name "client"} {:name 1 :version "1"} {:name "client" :version 1})
+    (is (= [nil nil]
+           [(validate {}) (validate {(keyword key) {"name" "client" :version "1"}})]))))
+
+(deftest progress-token-validation-test
+  (let [{:keys [session sent] :as s} (initialized-stream-fixture)
+        calls (atom [])
+        handler (fn [req _]
+                  (swap! calls conj (c/report-progress req {:progress 1}))
+                  "ok")]
+    (server/add-tool session (server/tool "progress" (server/obj-schema nil {} []) handler))
+    (doseq [metadata [{} (meta*)]]
+      (let [invoke #(call-tool s "progress" {} (assoc metadata :progressToken %))]
+        (reset! calls [])
+        (reset! sent [])
+        (are [token] (= {:code -32602 :data {:invalidMeta ["progressToken"]}}
+                        (select-keys (:error (invoke token)) [:code :data]))
+          false true nil 1.5 [] {})
+        (is (= [[] []] [@calls @sent]))
+        (run! invoke [0 "token"])
+        (is (= [[true true] [0 "token"]]
+               [@calls (mapv #(get-in % [:params :progressToken]) @sent)]))))))
+
 (deftest modern-retry-params-validation-test
   (let [ctx (test-in/test-server)
         metadata (meta*)]
-    (doseq [req-meta [{} {::mcp/validated-meta metadata}]]
+    (doseq [dispatch-request [{} {::mcp/validated-meta metadata}]]
       (let [calls (atom [])
             handler (h.modern/wrap-modern-request
-                     (fn [_ _ params]
+                     (fn [_ params]
                        (swap! calls conj (dissoc params :_meta))
                        {}))
-            invoke #(handler ctx req-meta (assoc % :_meta metadata))]
+            invoke #(handler (assoc dispatch-request :server ctx) (assoc % :_meta metadata))]
         (are [params] (= -32602 (:code (invoke params)))
           {:inputResponses false}
           {:inputResponses []}
@@ -179,7 +220,7 @@
 
 (deftest versionless-notifications-on-stdio-test
   (let [calls (atom [])
-        handler (fn [_ _ params] (swap! calls conj params))
+        handler (fn [_ params] (swap! calls conj params))
         dispatch (server/assoc-notification (server/make-dispatch) "x/updated" handler :modern)
         s (make-stream-fixture {:supported-versions ["2025-11-25"] :dispatch dispatch})
         notify #(call s {:method "x/updated" :params {:value %}})]
@@ -190,17 +231,17 @@
 
 (deftest exchange-in-modern-dispatch-test
   (let [calls (atom [])
-        observe (fn [source target req-meta params]
-                  (let [request (common/exchange target req-meta params)]
+        observe (fn [source request params]
+                  (let [request (common/exchange request params)]
                     (swap! calls conj
                            {:source source
                             :legacy? (legacy/legacy-exchange? request)
                             :protocol-version (c/protocol-version request)
                             :notification-sender? (some? (c/notification-sender request))})))
         middleware (fn [handler]
-                     (fn [target req-meta params]
-                       (observe :middleware target req-meta params)
-                       (handler target req-meta params)))
+                     (fn [request params]
+                       (observe :middleware request params)
+                       (handler request params)))
         dispatch (-> (server/make-dispatch [middleware])
                      (server/assoc-notification "x/updated" (partial observe :handler) :modern))
         s (make-stream-fixture {:dispatch dispatch})]
@@ -285,6 +326,41 @@
               :mrtr {:error {:code -32603 :message "resources/list does not support input-required"}}}
              {:ok (select-keys (call-list result async?) [:result :error])
               :mrtr (select-keys (call-list input-required async?) [:result :error])})))))
+
+(deftest invalid-result-metadata-test
+  (doseq [async? [false true]]
+    (let [{:keys [session] :as s} (initialized-stream-fixture)
+          streams (atom [])
+          handler (fn [field metadata]
+                    (fn [_ _]
+                      (let [in (proxy [ByteArrayInputStream] [(byte-array [1])]
+                                 (close [] (swap! streams conj (.available this))))
+                            item (if (= field :contents) {:blob in} (c/image-content in "image/png"))
+                            result {field [item] :_meta metadata}]
+                        (if async? (CompletableFuture/completedFuture result) result))))]
+      (server/add-tool session (server/tool "t" (server/obj-schema nil {} []) (handler :content "bad")))
+      (server/add-prompt session (server/prompt "p" (handler :messages false)))
+      (server/add-resource session (server/resource-spec "test://r" "r" (handler :contents [])))
+      (doseq [metadata [{} (meta*)]
+              [method params] [["tools/call" {:name "t"}]
+                               ["prompts/get" {:name "p"}]
+                               ["resources/read" {:uri "test://r"}]]]
+        (testing (str [method metadata async?])
+          (reset! streams [])
+          (is (= [{:jsonrpc "2.0" :id 2 :error {:code -32603 :message "Internal server error"}} [1]]
+                 [(call s {:id 2 :method method :params (assoc params :_meta metadata)}) @streams])))))))
+
+(deftest invalid-resource-list-page-test
+  (let [{:keys [session] :as s} (initialized-stream-fixture)
+        error {:code -32603 :message "Resource listing provider returned an invalid result"}]
+    (doseq [async? [false true]
+            page [{:resources [] :_meta "bad"} {:resources [] :ttlMs -1}]]
+      (server/set-resources-provider
+       session (listing-provider #(if async? (CompletableFuture/completedFuture page) page) false))
+      (is (= [{:error error} {:error error}]
+             (mapv #(select-keys (call s %) [:error :result])
+                   [{:id 2 :method "resources/list"}
+                    {:id 3 :method "resources/list" :params {:_meta (meta*)}}]))))))
 
 (deftest legacy-resource-cache-fields-test
   (doseq [async? [false true]]
@@ -441,7 +517,7 @@
                                                                   :resourceSubscriptions ["file:///a"]
                                                                   :unknownThing true}}})
                              tracker)
-        outcome (get (cancel/in-flight tracker) 7)]
+        outcome (cancel/cancelled-future (get (cancel/in-flight tracker) 7))]
     (server/add-prompt session (server/prompt "p" (fn [_ _] "x") :description "d"))
     (server/add-tool session (server/tool "t" (server/obj-schema nil {} []) (fn [_ _] "x") :description "d"))
     (server/notify-resource-changed session "file:///a")
@@ -468,10 +544,10 @@
 (deftest cancel-after-disabling-legacy-on-stdio-test
   (let [cancel-target (atom nil)
         middleware (fn [handler]
-                     (fn [target req-meta params]
-                       (when (= "notifications/cancelled" (get-in req-meta [::mcp/operation :method]))
-                         (reset! cancel-target target))
-                       (handler target req-meta params)))
+                     (fn [request params]
+                       (when (= "notifications/cancelled" (:method request))
+                         (reset! cancel-target (or (:session request) (:server request))))
+                       (handler request params)))
         {:keys [session conn tracker] :as s} (make-stream-fixture {:dispatch (server/make-dispatch [middleware])})
         listeners #(count (subscriptions/listeners (:subscriptions session)))]
     (try
@@ -655,7 +731,7 @@
         (is (= (assoc response :id 1)
                (call {:session session} {:id 1 :method "x/raw" :params {:_meta (meta*)}}))))))
   (testing "assoc-method adds to both tables with era middleware"
-    (let [dispatch (server/assoc-method (server/make-dispatch) "x/hello" (fn [_ _ params] {:hi (:who params)}))
+    (let [dispatch (server/assoc-method (server/make-dispatch) "x/hello" (fn [_ params] {:hi (:who params)}))
           session (server/create-server {:server-info (server/server-info "S" "1")
                                          :serde (charred/serde {})
                                          :dispatch dispatch})]
@@ -667,7 +743,7 @@
   (testing "plain map dispatch is the legacy table, modern gets the default table"
     (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                          :serde (charred/serde {})
-                                         :dispatch {"custom" (fn [_ _ _] {:custom true})}})]
+                                         :dispatch {"custom" (fn [_ _] {:custom true})}})]
       (testing "legacy entries require initialization"
         (is (match? {:error {:code -32602 :message "Session not initialized."}}
                     (call {:session session} {:id 1 :method "custom"}))))
@@ -748,16 +824,17 @@
 (deftest invoke-request-constructor-test
   (let [context (test-in/test-server)
         params {:_meta {"permission" "write"}}
-        req-meta {:permissions #{:write}}
+        transport {:permissions #{:write}}
         input (c/input-required nil "state")]
     (doseq [async? [false true]]
-      (let [result (common/invoke context req-meta params
-                                  (fn [request]
+      (let [result (common/invoke {:server context :transport-meta transport} params
+                                  (fn [request value]
                                     (is (= {:server? true :permissions #{:write} :meta {"permission" "write"}}
                                            {:server? (identical? context (c/server request))
                                             :permissions (:permissions (c/transport-meta request))
                                             :meta (c/request-meta request)}))
-                                    (if async? (CompletableFuture/completedFuture input) input)))]
+                                    (if async? (CompletableFuture/completedFuture value) value))
+                                  input)]
         (is (identical? input (if async? @result result)))))))
 
 (deftest warn-deprecated-test
@@ -775,11 +852,10 @@
         params {:name "t" :arguments {:a 1} :_meta {"x/y" 1 :progressToken "tok" :com.example/nested {:a 1}}
                 :inputResponses {:k {:action "accept"}} :requestState "st"}]
     (testing "untracked request returns nil for cancelled-future"
-      (let [req-meta {:ring :req ::mcp/request-id 5
-                      ::mcp/cancel-request (fn [_ _])}
-            r (h.modern/create-exchange session req-meta params)
-            explicit-nil (h.modern/create-exchange
-                          session (assoc req-meta ::mcp/cancelled-future nil) params)]
+      (let [dispatch-request {:server session :transport-meta {:ring :req ::mcp/request-id 5}
+                              ::mcp/cancel-request (fn [_ _])}
+            r (common/exchange dispatch-request params)
+            explicit-nil (common/exchange (assoc dispatch-request :lifecycle nil) params)]
         (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
                 :_meta {"x/y" 1 "progressToken" "tok" "com.example/nested" {:a 1}}
                 :input-responses {:k {:action "accept"}}
@@ -793,18 +869,19 @@
                 :cancelled-fut (c/cancelled-future r)
                 :explicit-nil (c/cancelled-future explicit-nil)}))))
     (testing "handlers observe cancellation through a copy and transport-meta hides the original"
-      (let [cancelled (CompletableFuture.)
-            req-meta {:ring :req ::mcp/request-id 5
-                      ::mcp/outbound-mailbox :internal-mailbox
-                      ::mcp/outbound-batch? true
-                      ::mcp/cancelled-future cancelled}
-            r (h.modern/create-exchange session req-meta params)
+      (let [cancellation (cancel/lifecycle)
+            cancelled (cancel/cancelled-future cancellation)
+            dispatch-request {:server session :transport-meta {:ring :req ::mcp/request-id 5}
+                              ::mcp/outbound-mailbox :internal-mailbox
+                              ::mcp/outbound-batch? true
+                              :lifecycle cancellation :signal cancelled}
+            r (common/exchange dispatch-request params)
             ^CompletableFuture copy (c/cancelled-future r)
-            other (h.modern/create-exchange session req-meta params)
+            other (common/exchange dispatch-request params)
             seen (promise)]
         (.thenAccept (c/cancelled-future other) #(deliver seen %))
         (.complete copy "handler value")
-        (.complete cancelled "client disconnected")
+        (cancel/cancel! cancellation "client disconnected")
         (is (= {:transport-meta {:ring :req ::mcp/request-id 5}
                 :same-copy? true
                 :handler-value "handler value"
@@ -821,10 +898,8 @@
                        ::mcp/send-to-client (fn [_] (throw (ex-info "Wrong sender" {})))})
         sent (atom [])
         sender #(swap! sent conj %)
-        request (h.modern/create-exchange
-                 context {::mcp/send-to-client sender} {})
-        without-channel (h.modern/create-exchange
-                         context {::mcp/send-to-client nil} {})
+        request (common/exchange {:server context ::mcp/send-to-client sender} {})
+        without-channel (common/exchange {:server context ::mcp/send-to-client nil} {})
         notification (ser/serialize (charred/serde {})
                                     {:jsonrpc "2.0" :method "notifications/progress"
                                      :params {:progressToken "t" :progress 1}})]
@@ -832,7 +907,7 @@
     (is (= {:sent [notification] :no-channel nil}
            {:sent @sent :no-channel (c/notification-sender without-channel)}))
     (let [failure (ex-info "Send failed" {})
-          failing (h.modern/create-exchange context {::mcp/send-to-client (fn [_] (throw failure))} {})]
+          failing (common/exchange {:server context ::mcp/send-to-client (fn [_] (throw failure))} {})]
       (is (identical? failure
                       (try ((c/notification-sender failing) "notifications/custom" {})
                            (catch Exception e e)))))))
@@ -845,8 +920,8 @@
   (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                        :serde (charred/serde {})})]
     (are [x expected] (= expected (legacy/legacy-exchange? x))
-      (legacy/create-req-session (streams/connection session) nil nil) true
-      (h.modern/create-exchange session {} {}) false
+      (common/exchange (request/create (streams/connection session)) nil) true
+      (common/exchange (request/create session) {}) false
       {} false
       nil false)))
 
@@ -887,11 +962,11 @@
 (deftest request-lazy-caching-and-validated-meta-stripping-test
   (let [session (server/create-server {:server-info (server/server-info "S" "1")
                                        :serde (charred/serde {})})
-        req-meta {:ring :req ::mcp/request-id 7 ::mcp/validated-meta {:checked true}
-                  ::mcp/validated-tools {"weather" {:handler identity}}}
+        dispatch-request {:server session :transport-meta {:ring :req ::mcp/request-id 7} ::mcp/validated-meta {:checked true}
+                          ::mcp/validated-tools {"weather" {:handler identity}}}
         params {:_meta {:progressToken "tok"}}
-        modern-req (h.modern/create-exchange session req-meta params)
-        legacy-req (legacy/create-req-session session req-meta params)]
+        modern-req (common/exchange dispatch-request params)
+        legacy-req (common/exchange (assoc dispatch-request :session (streams/connection session)) params)]
     (are [req] (= {:tm {:ring :req ::mcp/request-id 7}
                    :tm-cached? true
                    :rm {"progressToken" "tok"}

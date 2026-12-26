@@ -86,8 +86,9 @@ For long operations, report progress from inside the handler:
 (core/report-progress request {:progress 50 :total 100 :message "Halfway there"})
 ```
 
-This returns `true` if the server sent a notification, `false` if the client
-omitted a progress token or there's no open notification channel.
+This returns `true` when the request has a progress token and a sender is
+available, `false` otherwise. It does not confirm delivery. Serialization and
+[inline writes](async.md#transport-level-async-options) can throw to the caller.
 [Try it over HTTP](../examples/README.md#modern-discover-and-call-without-a-session).
 
 `core/cancelled-future` returns a `CompletableFuture` that completes with
@@ -167,8 +168,9 @@ encode as `"namespace/name"`. For **values**, `json.clj-data` (including
 becomes `"open"`. Use an explicit string such as `"order/open"` when the
 namespace matters.
 
-`json.babashka` selects the native adapter for `babashka.json`'s provider
-when you construct the serializer. `:key-fn` controls decoding (`nil` or
+`json.babashka` selects the native adapter for Cheshire, Charred, Jsonista
+or data.json when you construct the serializer. Other `babashka.json` providers
+such as `com.s-exp/oda` are rejected at construction. `:key-fn` controls decoding (`nil` or
 `false` keeps string keys). Use `:encode-key-fn` for writing keys with
 Cheshire, Jsonista or data.json. Other options follow the selected adapter.
 For `json.clj-data`, a `nil` `:encode-key-fn` uses the default key encoder.
@@ -181,8 +183,9 @@ that overflow when converted to doubles.
 ## Titles and metadata
 
 Function options use kebab-case (`:output-schema`). Data maps use the MCP
-field names (`:outputSchema`), with no case conversion. `:_meta` entries
-are preserved on the wire.
+field names (`:outputSchema`), with no case conversion. Result envelopes
+accept a `:_meta` map or `nil`. The server preserves map entries, omits
+`nil` metadata, and returns `-32603` for other metadata values.
 
 | Spec or result | Helper | `:title` | `:_meta` |
 |---|---|---|---|

@@ -21,10 +21,10 @@
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
             [org.clojars.roklenarcic.mcp-server.handler.modern.request :as modern-request]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions.registry :as reg]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.resource-registry :as resource-registry]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc get-key]])
@@ -57,12 +57,18 @@
                         :params (assoc-in (or params {}) [:_meta era/meta-subscription-id] subscription-id)}))
 
 (defn- clear-listener!
-  "Discard pending events. Leave a graceful result for an active writer,
-   otherwise return :closed so the caller can complete outside the lock."
-  [{:keys [lock ^LinkedHashMap pending state]} graceful-result]
+  "Discard pending events and withdraw any queued pull ticket. Leave a graceful
+   result for an active writer, otherwise return :closed so the caller can
+   complete outside the lock."
+  [{:keys [lock ^LinkedHashMap pending state mailbox pull-ticket]} graceful-result]
   (util/with-lock lock
     (.clear pending)
-    (vreset! state (if (and graceful-result (= :writing @state)) graceful-result :closed))))
+    (let [prev @state
+          next-state (if (and graceful-result (= :writing prev)) graceful-result :closed)]
+      (vreset! state next-state)
+      (when (and (= :scheduled prev) mailbox pull-ticket)
+        (mailbox/withdraw! mailbox pull-ticket))
+      next-state)))
 
 (defn- fail-listener!
   [r {:keys [id ^CompletableFuture done] :as listener} result]
@@ -71,12 +77,17 @@
   (.complete done result)
   nil)
 
-(defn- fail-delivery!
-  ([r listener] (fail-delivery! r listener nil))
-  ([r listener err]
-   (when err
-     (log/debug err "Failed to deliver subscription notification"))
-   (fail-listener! r listener (c/internal-error "Failed to deliver subscription notification"))))
+(def ^:private delivery-error (c/internal-error "Failed to deliver subscription notification"))
+
+(defn- fail-delivery! [r listener err]
+  (log/debug err "Failed to deliver subscription notification")
+  (fail-listener! r listener delivery-error))
+
+(defn- finish-rejected-offer! [r id outcome]
+  ;; A detached listener already has a close in progress.
+  (when-let [{:keys [^CompletableFuture done] :as listener} (reg/remove-listener! r id)]
+    (clear-listener! listener nil)
+    (.complete done (when (= :overflow outcome) delivery-error))))
 
 (declare offer-ticket!)
 
@@ -128,18 +139,16 @@
       (.complete done action))))
 
 (defn- offer-ticket!
-  [r {:keys [mailbox pull-ticket] :as listener}]
+  [r {:keys [id mailbox pull-ticket state] :as listener}]
   (try
-    (let [res (mailbox/offer! mailbox pull-ticket)]
+    ;; Runs under the mailbox lock: keep the predicate lock-free so
+    ;; clear-listener! can safely hold listener lock -> mailbox lock.
+    (let [res (mailbox/offer! mailbox pull-ticket #(= :scheduled @state))]
       ;; Completing `done` can run arbitrary response callbacks. Let the
       ;; transport finish teardown first.
-      (when (not= :ok res)
+      (when (or (= :closed res) (= :overflow res))
         (.thenRun ^CompletableFuture (:closed-fut mailbox)
-                  #(when (reg/remove-listener! r (:id listener))
-                     ;; A detached listener already has a close in progress.
-                     (if (= :overflow res)
-                       (fail-delivery! r listener)
-                       (fail-listener! r listener nil)))))
+                  #(finish-rejected-offer! r id res)))
       res)
     (catch Exception e
       (fail-delivery! r listener e)
@@ -158,11 +167,22 @@
     (when schedule?
       (offer-ticket! r listener))))
 
+(defn- completion-result [{:keys [subscription-id]}]
+  {:_meta {era/meta-subscription-id subscription-id}})
+
 (defn- finish-close-listener!
-  [{:keys [subscription-id ^CompletableFuture done] :as listener} error]
-  (let [result (or error {:_meta {era/meta-subscription-id subscription-id}})]
-    (when (= :closed (clear-listener! listener result))
-      (.complete done result))))
+  [{:keys [^CompletableFuture done mailbox lock state] :as listener} error]
+  (let [result (or error (completion-result listener))]
+    (if (= :closed (clear-listener! listener result))
+      (.complete done result)
+      ;; A failed write skips on-write-complete! and an untracked transport
+      ;; has no cancellation hook. Race teardown with done so a successful
+      ;; write doesn't leave the listener attached to a long-lived mailbox.
+      (.thenRun (CompletableFuture/anyOf (into-array CompletableFuture [done (:closed-fut mailbox)]))
+                #(when (util/with-lock lock
+                         (when (identical? result @state)
+                           (vreset! state :closed)))
+                   (.complete done result))))))
 
 (defn close-listener!
   "End a listener, discarding notifications that have not been pulled for writing."
@@ -306,13 +326,19 @@
     (vreset! listener-ref listener)
     listener))
 
-(defn- register-listener [r req-meta listener limit]
+(defn- register-listener [r dispatch listener limit]
   (util/with-lock (:lock r)
-    (let [{mb ::mcp/outbound-mailbox ticket-factory ::ticket-factory} (runtime/transport-state req-meta)]
+    (let [{mb ::mcp/outbound-mailbox ticket-factory ::ticket-factory :as transport}
+          (runtime/transport-state dispatch)]
       (cond
-        (or (rpc/cancelled? (rpc/cancelled-future req-meta))
+        (or (cancel/stop-processing? (:lifecycle dispatch))
             (and mb (not (mailbox/open? mb))))
         {:status :cancelled}
+
+        ;; A stream starts with a mailbox key (possibly nil). Disconnect removes
+        ;; it before closing registered listeners; finish late arrivals likewise.
+        (and (::mcp/stream-connection dispatch) (not (contains? transport ::mcp/outbound-mailbox)))
+        {:status :disconnected}
 
         (not mb)
         {:status :error :error (c/internal-error "Subscriptions are not available on this transport")}
@@ -325,8 +351,8 @@
           (reg/index-add-locked! r listener)
           {:status :ok :listener listener})))))
 
-(defn- make-listener [req-meta {:keys [request accepted serde]}]
-  (let [sub-id (mcp/request-id req-meta)
+(defn- make-listener [dispatch {:keys [request accepted serde]}]
+  (let [sub-id (:id dispatch)
         listener-filter (cond-> accepted
                           (get accepted "resourceSubscriptions")
                           (update "resourceSubscriptions" set))
@@ -338,22 +364,22 @@
      :serde serde
      :subscription-id sub-id
      :done (CompletableFuture.)
-     :batch? (boolean (::mcp/outbound-batch? req-meta))
+     :batch? (boolean (::mcp/outbound-batch? dispatch))
      :lock (ReentrantLock.)
      :pending pending
      ;; Reserve the first ticket before indexing. Publishers may append events
      ;; but cannot start delivery until open-listener has wired cancellation.
      :state (volatile! :scheduled)}))
 
-(defn- open-listener [r req-meta opts]
-  (let [initial (make-listener req-meta opts)
-        {:keys [status error listener]} (register-listener r req-meta initial (:limit opts))]
+(defn- open-listener [r dispatch opts]
+  (let [initial (make-listener dispatch opts)
+        {:keys [status error listener]} (register-listener r dispatch initial (:limit opts))]
     (case status
       :cancelled (CompletableFuture/completedFuture nil)
+      :disconnected (completion-result initial)
       :error error
       :ok (do
-            (when-let [cancelled (rpc/cancelled-future req-meta)]
-              (.whenComplete cancelled (fn [_ _] (fail-listener! r listener nil))))
+            (cancel/on-cancel! (:lifecycle dispatch) #(fail-listener! r listener nil))
             (when (= :scheduled @(:state listener))
               (offer-ticket! r listener))
             (:done listener)))))
@@ -430,16 +456,16 @@
    by server/discover) are acknowledged and delivered. When `:on-subscribe`
    is configured on the server, it filters or rejects the accepted notifications
    before acknowledgement."
-  [rpc-session req-meta {:keys [notifications] :as params}]
-  (let [subscriptions (:subscriptions rpc-session)
-        {:keys [serde server-info handlers max-subscription-listeners] :as session-map} @rpc-session]
+  [{:keys [server] :as dispatch} {:keys [notifications] :as params}]
+  (let [subscriptions (:subscriptions server)
+        {:keys [serde server-info handlers max-subscription-listeners] :as session-map} @server]
     (or (validate-listen-params subscriptions session-map notifications)
         (let [caps (discover/->capabilities server-info handlers true
                                             (discover/subscriptions-enabled? session-map))
-              request (modern-request/create-exchange rpc-session req-meta params)
+              request (modern-request/create-exchange dispatch params)
               accepted (resolve-accepted-filter session-map request notifications caps)]
           (if (instance? JSONRPCError accepted)
             accepted
-            (open-listener subscriptions req-meta
+            (open-listener subscriptions dispatch
                            {:request request :accepted accepted
                             :serde serde :limit max-subscription-listeners}))))))

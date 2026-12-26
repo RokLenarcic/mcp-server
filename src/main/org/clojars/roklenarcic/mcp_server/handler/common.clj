@@ -1,10 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.common
   "Functionality shared by handlers of both protocol eras.
 
-  Shared handlers (tools, prompts, resources, completions) get the right request
-  type for their dispatch target: the shared server in the modern era or a
-  protocol session in the legacy era.
-
   User handlers always receive a `core/Request`. Under the legacy era the
   request object also implements `legacy/LegacyExchange`; check
   `legacy/legacy-exchange?` when calling legacy server-to-client RPC."
@@ -13,7 +9,6 @@
             [org.clojars.roklenarcic.mcp-server.handler.modern.request :as modern-request]
             [org.clojars.roklenarcic.mcp-server.handler.pagination :as pagination]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
@@ -21,10 +16,10 @@
 (defn exchange
   "Creates the `core/Request` for the incoming request, appropriate for its
    protocol era (also implementing `legacy/LegacyExchange` under legacy eras)."
-  [rpc-session req-meta params]
-  (if (runtime/server? rpc-session)
-    (modern-request/create-exchange rpc-session req-meta params)
-    (legacy/create-req-session rpc-session req-meta params)))
+  [request params]
+  (if (:session request)
+    (legacy/create-req-session request params)
+    (modern-request/create-exchange request params)))
 
 (defn- strip-handler [m]
   (dissoc m :handler))
@@ -72,32 +67,32 @@
                  (pagination/paginate wire-items sort-key cursor (mcp/page-size session-map)))))
 
 (defn list-handler [kind]
-  (fn [target _req-meta {:keys [cursor]}]
-    (paginated-handler-list (runtime/definition target) kind cursor)))
+  (fn [{:keys [server]} {:keys [cursor]}]
+    (paginated-handler-list @server kind cursor)))
 
 (defn- reject-input-required [result]
   (if (c/input-required? result)
     (c/internal-error "input-required is only supported under MCP 2026-07-28")
     result))
 
-(defn invoke
-  "Invokes a user handler via `call` (fn [request] result).
+(defn- handler-result [request result]
+  (if (:session request)
+    (papply result reject-input-required)
+    result))
 
-   Returns the result (possibly a CompletableFuture). Under MCP 2026-07-28 an
-   input-required result is returned as-is (converted to the wire by the era
-   middleware); under the legacy era it is turned into an internal error."
-  ([request call]
-   (let [result (call request)]
-     (if (legacy/legacy-exchange? request)
-       (papply result reject-input-required)
-       result)))
-  ([rpc-session req-meta params call]
-   (invoke (exchange rpc-session req-meta params) call)))
+(defn invoke
+  "Calls a handler with the application request and input, or a resource
+   method with the provider first. Rejects input-required results on legacy
+   sessions, including asynchronous results."
+  ([request params handler input]
+   (handler-result request (handler (exchange request params) input)))
+  ([request params method provider input]
+   (handler-result request (method provider (exchange request params) input))))
 
 (defn handle-request-cancelled
   "Handles notifications/cancelled from the client by delegating to the
-   transport's `::mcp/cancel-request` callback in `req-meta`."
-  [_rpc-session req-meta {:keys [requestId reason]}]
-  (when-let [cancel! (::mcp/cancel-request req-meta)]
+   transport's `::mcp/cancel-request` callback on the request."
+  [request {:keys [requestId reason]}]
+  (when-let [cancel! (::mcp/cancel-request request)]
     (cancel! requestId (or reason "Client cancelled")))
   nil)

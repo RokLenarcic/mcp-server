@@ -5,6 +5,7 @@
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as logging]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as modern-handler]
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
@@ -12,6 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]))
 
 ;; ---------------------------------------------------------------------------
@@ -67,13 +69,30 @@
     [{:method "notifications/message"
       :params {:level "error" :logger "svc" :data {:message "something failed" :details {:detail "x"}}}}]))
 
+(deftest request-log-msg-test
+  (let [serde (cheshire/serde {})
+        srv (server/create-server {:server-info (server/server-info "test" "1" :logging :warning)
+                                   :serde serde})]
+    (doseq [era [:modern :legacy]]
+      (testing (name era)
+        (let [sent (atom [])
+              transport {::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))}
+              request (if (= era :modern)
+                        (common/exchange (assoc transport :server srv) {:_meta {"io.modelcontextprotocol/logLevel" "warning"}})
+                        (common/exchange (request/create (runtime/new-session srv transport)) {}))]
+          (is (= {:returns [nil nil nil]
+                  :sent [{:jsonrpc "2.0" :method "notifications/message"
+                          :params {:level "error" :logger "svc" :data {:message "boom" :details nil}}}]}
+                 {:returns (mapv #(c/log-msg request % "svc" "boom" nil) ["info" "error" :other/error])
+                  :sent @sent})))))))
+
 (deftest legacy-logging-reconfiguration-test
   (let [info (server/server-info "test" "1" :logging :info)
         serde (cheshire/serde {})
         srv (server/create-server {:server-info info :serde serde})
         sent (atom [])
         session (runtime/new-session srv {::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})]
-    (l.logging/logging-set-level session nil {:level "debug"})
+    (l.logging/logging-set-level (request/create session) {:level "debug"})
     (l.logging/do-log session nil :debug nil "before" nil)
     (server/configure! srv {:server-info (dissoc info :logging)})
     (l.logging/do-log session nil :info nil "disabled" nil)
@@ -87,7 +106,7 @@
 (deftest logging-set-level-test
   (are [input expected]
        (let [session (atom {})
-             result (l.logging/logging-set-level session nil {:level input})]
+             result (l.logging/logging-set-level (request/create session) {:level input})]
          (= expected {:result result :level (::mcp/logging-level @session)}))
     "warning" {:result {} :level :warning}
     "debug"   {:result {} :level :debug}
@@ -154,7 +173,7 @@
     (binding [log/*logger-factory* factory]
       (with-redefs [pr-str (fn [x] (swap! pr-calls inc) (str "PR:" x))]
         (logging/log-locally :debug "app" "ignored" {:heavy true})
-        (logging/log-locally :critical "app" "boom" {:k 1})
+        (logging/log-locally "critical" "app" "boom" {:k 1})
         (is (= {:pr-calls 1
                 :writes [{:level :error :throwable nil :msg "app boom PR:{:k 1}"}]}
                {:pr-calls @pr-calls
@@ -176,7 +195,7 @@
                                          nil)))))
 
 (deftest wrap-logging-enabled-test
-  (let [handler (l.logging/wrap-logging-enabled (fn [_ _ _] {}))]
-    (are [logging expected] (= expected (handler (atom {:server-info {:logging logging}}) nil {:level "debug"}))
+  (let [handler (l.logging/wrap-logging-enabled (fn [_ _] {}))]
+    (are [logging expected] (= expected (handler (request/create (atom {:server-info {:logging logging}})) {:level "debug"}))
       :info {}
       nil (c/->JSONRPCError -32601 "Method 'logging/setLevel' not found." nil))))

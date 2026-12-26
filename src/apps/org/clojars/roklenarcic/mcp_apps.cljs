@@ -87,12 +87,11 @@
 
 (defn- register-app-tool! [^js app lifecycle validator spec]
   ;; Plain app specs may omit the schema. Supply one so the SDK passes even {}.
-  (let [{:keys [name inputSchema outputSchema handler]}
+  (let [{:keys [name inputSchema outputSchema handler] :as tool}
         (validate/tool! (cond-> spec
                           (and (map? spec) (not (contains? spec :inputSchema)))
                           (assoc :inputSchema {:type "object" :properties {}})))
-        fields [:title :description :annotations :_meta]
-        config (->js (validate/omit-nil-fields (select-keys spec fields) fields))]
+        config (->js (select-keys tool [:title :description :annotations :_meta]))]
     (aset config "inputSchema" (standard-schema inputSchema validator true))
     (when outputSchema
       (aset config "outputSchema" (standard-schema outputSchema nil false)))

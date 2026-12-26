@@ -4,7 +4,7 @@
    Serves both protocol eras on a single multiplexed bidirectional connection:
    - Modern (2026-07-28): dispatches against the shared server
      without mutating it, attaches handshake `:transport-meta` to every
-     message's `req-meta`, and shares the connection's bounded outbound mailbox
+     dispatch request, and shares the connection's bounded outbound mailbox
      across responses, notifications, and all active `subscriptions/listen` streams.
    - Legacy (2025-06-18, 2025-11-25): each connection owns protocol state
      for `initialize`, server-to-client requests and list change notifications.
@@ -258,7 +258,7 @@
    :close! (fn close!
              ([] (close! close-normal "Normal closure"))
              ([code reason]
-              (teardown! ctx code reason true)
+              (teardown! ctx (or code close-normal) reason true)
               (.copy closed-fut)))
    :closed (.copy closed-fut)
    :open? open?})
@@ -317,7 +317,7 @@
    - transport: map of WebSocket I/O callbacks:
      :send-async-fn (fn [text succeed fail]), :send-fn (fn [text]),
      optional :ping-async-fn / :ping-fn, :close-fn (fn [code reason]),
-     and :transport-meta (merged into every message's `req-meta`)
+     and :transport-meta (included on every dispatch request)
    - opts: optional configuration map (validated by `validate-opts`; omitted =
      library default, nil = disabled/unlimited, positive integer = active bound):
      :max-message-bytes (4 MiB), :outbound-buffer-size (256),

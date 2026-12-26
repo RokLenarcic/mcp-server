@@ -6,8 +6,7 @@
             [clojure.walk :as walk]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.handler.modern :as handler]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+            [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.mrtr :as mrtr]
             [org.clojars.roklenarcic.mcp-server.mrtr.analysis :as analysis]
@@ -19,7 +18,8 @@
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server-modern-test :as stream-test]
-            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy])
+            [org.clojars.roklenarcic.mcp-server.server.lazy :as lazy]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (clojure.lang Compiler$CompilerException)
            (java.io StringWriter)
            (java.util.concurrent CompletableFuture TimeUnit)
@@ -39,8 +39,9 @@
   ([] (request nil nil {::mcp/operation default-operation}))
   ([token responses] (request token responses {::mcp/operation default-operation}))
   ([token responses metadata]
-   (handler/create-exchange (atom {}) metadata {:_meta (stream-test/meta* {:elicitation {}})
-                                                :requestState token :inputResponses responses})))
+   (common/exchange {:server (atom {}) :transport-meta metadata}
+                    {:_meta (stream-test/meta* {:elicitation {}})
+                     :requestState token :inputResponses responses})))
 
 (def hmac-key (state/hmac-key "0123456789abcdef0123456789abcdef"))
 (defn edn-provider [] (state/hmac-provider hmac-key {:serializer (edn/serde)}))
@@ -272,6 +273,8 @@
              {:rounds [#{:x}] :result [q {:x nil}]}))))
 
 (deftest handler-options-test
+  (are [f] (thrown-with-msg? clojure.lang.ExceptionInfo #":handler must be callable" (mrtr/handler f))
+    nil false 42)
   (are [opts] (thrown? clojure.lang.ExceptionInfo (mrtr/handler portable-capture opts))
     :not-a-map
     {:unknown true}
@@ -1484,9 +1487,9 @@
 (deftest operation-metadata-test
   (are [method params expected]
        (let [seen (atom nil)]
-         (rpc/handle-parsed {:id 1 :method method :params params :item-type :request}
-                            {method [(fn [_ metadata _] (reset! seen (::mcp/operation metadata)) {}) :request]}
-                            (atom {}) {::mcp/operation {:method "forged"}})
+         (test-in/dispatch (atom {}) {method [(fn [{:keys [transport-meta]} _] (reset! seen (::mcp/operation transport-meta)) {}) :request]}
+                           {:id 1 :method method :params params :item-type :request}
+                           {:transport-meta {::mcp/operation {:method "forged"}}})
          (= expected @seen))
     "tools/call" {:name "tool"} {:method "tools/call" :name "tool"}
     "prompts/get" {:name "prompt"} {:method "prompts/get" :name "prompt"}

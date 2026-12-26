@@ -100,13 +100,12 @@
 
 (defn validate-ms
   "Validates an optional millisecond setting and converts it to a long."
-  ([option v] (validate-ms option v 1))
-  ([option v minimum]
-   (when (some? v)
-     (when-not (and (integer? v) (<= minimum v Long/MAX_VALUE))
-       (throw (ex-info (str option " must be an integer from " minimum " to " Long/MAX_VALUE " or nil")
-                       {option v})))
-     (long v))))
+  [option v]
+  (when (some? v)
+    (when-not (and (integer? v) (<= 1 v Long/MAX_VALUE))
+      (throw (ex-info (str option " must be an integer from 1 to " Long/MAX_VALUE " or nil")
+                      {option v})))
+    (long v)))
 
 (defn validate-ms-opt
   "Validates an optional millisecond setting from `opts`, defaulting to `default`."

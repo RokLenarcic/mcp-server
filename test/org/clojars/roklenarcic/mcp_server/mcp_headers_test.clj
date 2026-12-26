@@ -24,9 +24,11 @@
       "=?base64?%%%?=" ::mcp-headers/invalid)))
 
 (deftest annotation-errors-test
-  (testing "property names are not annotations"
+  (testing "names in schema maps are not annotations"
     (are [schema] (= [] (mcp-headers/annotation-errors schema))
       {"properties" {"x-mcp-header" {"type" "string"}}}
+      {:patternProperties {"x-mcp-header" {:type "string"}}}
+      {"dependentSchemas" {"x-mcp-header" true}}
       {:properties {:nested {:properties {:x-mcp-header {:type "string" :x-mcp-header "Header"}}}}}))
   (testing "a present annotation must have a valid header name"
     (are [property] (= ["x-mcp-header values must be non-empty HTTP field-name tokens"]
@@ -38,8 +40,25 @@
       true
       "not a map"
       [{:type "string" :x-mcp-header "Header"}])
-    (is (= ["x-mcp-header may only be used on properties statically reachable via `properties` from the schema root"]
-           (mcp-headers/annotation-errors {:properties {:field {:items {:type "string" :x-mcp-header "Header"}}}})))))
+    (let [field {:type "string" :x-mcp-header "Header"}]
+      (are [schema] (= ["x-mcp-header may only be used on properties statically reachable via `properties` from the schema root"]
+                       (mcp-headers/annotation-errors schema))
+        field
+        {:properties {:field {:items field}}}
+        {"$defs" {"x-mcp-header" field}}
+        {:anyOf [{:properties {:field field}}]}
+        {:items [field]}
+        {:if true :then {:additionalProperties field}}))))
+
+(deftest tool-registration-ignores-header-like-data-test
+  (let [srv (test-in/test-server)
+        literal {"x-mcp-header" "sample"}]
+    (are [schema] (identical? srv (server/add-tool srv {:name "example" :handler (constantly "ok")
+                                                        :inputSchema (assoc schema :type "object")}))
+      {:examples [literal]}
+      {:$defs {"x-mcp-header" {:type "integer"}}}
+      {:properties {:field {:type "object" :default literal :const literal :enum [literal]}}}
+      {:x-ui {:properties {:field {:x-mcp-header "sample"}}}})))
 
 (deftest header-names-use-root-locale-test
   (let [default-locale (Locale/getDefault)

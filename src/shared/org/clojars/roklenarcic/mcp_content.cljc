@@ -87,7 +87,7 @@
            (or (string? blob) (binary-body? blob))))))
 
 (defn- wire-resource [res]
-  (wire-binary (validate/omit-nil-fields res [:mimeType :_meta]) :blob))
+  (wire-binary (validate/omit-nil-fields res [:uri :mimeType :_meta]) :blob))
 
 (defn- embedded-resource [res]
   (validate/identifier! "Embedded resource" res :uri)
@@ -180,7 +180,7 @@
 
    Nil mime-type, uri and :_meta inherit the map's values. Metadata keys are
    preserved verbatim. Missing URIs default to the request URI on resources/read;
-   embedded resources require a non-empty URI."
+   embedded resources require a non-blank URI."
   ([body mime-type uri]
    (?assoc (coerce-resource-item body mime-type) :uri uri))
   ([body mime-type uri & {:keys [_meta] :as opts}]
@@ -202,7 +202,7 @@
             :title title :_meta _meta :icons icons :size size))))
 
 (defn embedded-content
-  "Embeds a resource contents map with a non-empty :uri. Options :annotations
+  "Embeds a resource contents map with a non-blank :uri. Options :annotations
    and :_meta apply to the outer block."
   ([res] (embedded-content res nil))
   ([res opts]
@@ -259,13 +259,23 @@
      (and (coll? content) (not (map-like? content))) (mapv coerce-item content)
      :else [(coerce-item content)])))
 
+(defn- check-result-meta! [label result-meta]
+  (when-not (or (nil? result-meta) (map? result-meta))
+    (throw (ex-info (str label " result :_meta must be a map") {}))))
+
+(defn ^:no-doc normalize-result-meta [label result]
+  (let [result-meta (:_meta result)]
+    (check-result-meta! label result-meta)
+    (if (nil? result-meta) (dissoc result :_meta) result)))
+
 (defn tool-result
   "Creates a CallToolResult from a block, scalar or collection of non-nil items.
    Nil alone gives empty content. JVM binary payloads are encoded on output.
    :structured supplies :structuredContent matching the tool's :outputSchema,
-   :error? sets :isError (default false), and :_meta is preserved verbatim."
+   :error? sets :isError (default false), and :_meta is an optional map."
   [content & {:keys [structured error? _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:structured :error? :_meta} "tool-result")
+  (check-result-meta! "Tool" _meta)
   (?assoc {:content (coerce-content-vec content)
            :isError (boolean error?)}
           :structuredContent structured
@@ -294,9 +304,10 @@
 
 (defn prompt-result
   "Creates a GetPromptResult from one or more messages, content blocks,
-   resources or strings. Options: :description and :_meta."
+   resources or strings. Options: :description and a :_meta map."
   [messages & {:keys [description _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:description :_meta} "prompt-result")
+  (check-result-meta! "Prompt" _meta)
   (let [items (if (and (coll? messages) (not (map-like? messages)))
                 messages
                 [messages])]
@@ -318,9 +329,10 @@
 
 (defn resource-result
   "Creates a ReadResourceResult from one or more resource contents maps,
-   strings or binary payloads. Optional :_meta is preserved verbatim."
+   strings or binary payloads. Optional :_meta is a map."
   [contents & {:keys [_meta] :as opts}]
   (validate/check-unknown-keys! opts #{:_meta} "resource-result")
+  (check-result-meta! "Resource" _meta)
   (?assoc {:contents (mapv coerce-resource-item (extract-resource-items contents))}
           :_meta _meta))
 
@@ -335,23 +347,21 @@
       (throw (ex-info "Completion :values must contain only strings" {})))
     [items truncated?]))
 
-(defn- check-completion-fields! [{:keys [total hasMore] :as completion} result-meta]
+(defn- check-completion-fields! [{:keys [total hasMore] :as completion}]
   (when (and (contains? completion :total) (not (nat-int? total)))
     (throw (ex-info "Completion :total must be a non-negative integer" {})))
   (when (and (contains? completion :hasMore) (not (boolean? hasMore)))
-    (throw (ex-info "Completion :hasMore must be a boolean" {})))
-  (when-not (or (nil? result-meta) (map? result-meta))
-    (throw (ex-info "Completion result :_meta must be a map" {}))))
+    (throw (ex-info "Completion :hasMore must be a boolean" {}))))
 
-(defn ^:no-doc normalize-completion-result [{:keys [completion _meta] :as result}]
+(defn ^:no-doc normalize-completion-result [{:keys [completion] :as result}]
   (when-not (map? completion)
     (throw (ex-info "Completion result :completion must be a map" {})))
-  (check-completion-fields! completion _meta)
-  (let [[items truncated?] (completion-page (:values completion))]
+  (check-completion-fields! completion)
+  (let [result (normalize-result-meta "Completion" result)
+        [items truncated?] (completion-page (:values completion))]
     (cond-> (assoc-in result [:completion :values] items)
       truncated? (assoc-in [:completion :hasMore] true)
-      (nil? (:_meta completion)) (update :completion dissoc :_meta)
-      (nil? _meta) (dissoc :_meta))))
+      (nil? (:_meta completion)) (update :completion dissoc :_meta))))
 
 (defn completion-result
   "Creates a CompleteResult with up to 100 completion strings. Infers :total
@@ -360,7 +370,8 @@
    whether a known total exceeds the returned count. :_meta goes on the result."
   [values & {:keys [total has-more? _meta] :as opts}]
   (validate/check-unknown-keys! opts #{:total :has-more? :_meta} "completion-result")
-  (check-completion-fields! (?assoc {} :total total :hasMore has-more?) _meta)
+  (check-completion-fields! (?assoc {} :total total :hasMore has-more?))
+  (check-result-meta! "Completion" _meta)
   (let [[items truncated?] (completion-page values)
         total (cond
                 (contains? opts :total) total

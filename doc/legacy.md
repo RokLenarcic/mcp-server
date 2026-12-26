@@ -149,6 +149,9 @@ cancellation and progress callback.
 
 `legacy/sampling` takes ownership of message `InputStream`s. It closes them
 without reading them if sampling is unsupported or the request options are invalid.
+The server's `:max-content-stream-bytes` limit applies to each stream before
+base64 encoding. If a stream exceeds the limit, `legacy/sampling` closes all
+message streams and throws `ExceptionInfo` before sending the request.
 
 Request text generation from a legacy client using `legacy/sampling-request`
 and `legacy/model-preferences` (both emit wire camelCase maps; raw wire maps

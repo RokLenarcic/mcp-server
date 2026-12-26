@@ -204,7 +204,7 @@ using the same `:dispatch` or `:executor` have independent budgets.
 
 | `:scheduling` option | Default | Meaning |
 |---|---|---|
-| `:bucket-fn` | one shared bucket | Called with `req-meta` before submission. Return a stable key; all `nil` keys share one bucket. |
+| `:bucket-fn` | one shared bucket | Called with the request's `:transport-meta` map before submission. Return a stable key; all `nil` keys share one bucket. |
 | `:max-in-flight` | `256` | Submitted operations, including unfinished handler futures |
 | `:queue-capacity` | `1024` | Waiting operations across all buckets |
 | `:max-in-flight-per-bucket` | `nil` | Optional ceiling on a single bucket's submitted operations |
@@ -238,7 +238,10 @@ how long clients can wait. If each queued operation retains 64 KiB on
 average, a full 4,096-slot queue retains about 256 MiB. Measure with
 representative payloads and handler latencies before increasing the limits.
 
-Cancellation removes waiting requests. A submitted request keeps its slot
+Cancellation removes waiting requests. Before invoking a tracked WebSocket or
+SSE handler, the scheduler also checks whether its connection or response
+stream is still open. This lets it skip work while writer cleanup is pending.
+Stdio drains ordinary requests at EOF. A submitted request keeps its slot
 until its invocation finishes or its returned future settles, even if the
 client disconnects. Full queues and executor rejection return a JSON-RPC
 error with application code `429` and `data` containing `retryable: true`
@@ -266,9 +269,9 @@ to `:max-in-flight` so waiting work stays in the scheduler.
 - **Throw `RejectedExecutionException` on rejection.** Use `AbortPolicy` or an
   equivalent. `DiscardPolicy` and `DiscardOldestPolicy` can leave a request
   unresolved and its scheduler slot occupied indefinitely.
-- **Size the executor's own queue separately from `:queue-capacity`.** A
-  `ThreadPoolExecutor` needs at least `:max-in-flight` queue slots, or an
-  unbounded queue if that limit is `nil`. All workers can submit successors
+- **Size the executor's own queue separately from `:queue-capacity`.** For a
+  `ThreadPoolExecutor`, we recommend at least `:max-in-flight` queue slots, or
+  an unbounded queue if that limit is `nil`. All workers can submit successors
   before returning to the pool. A `SynchronousQueue` has no buffer and can
   reject an entire backlog during this handoff. With a finite `:max-in-flight`,
   the scheduler bounds its submissions even if the executor queue is unbounded.
@@ -278,10 +281,11 @@ to `:max-in-flight` so waiting work stays in the scheduler.
   `.shutdown`. Removing accepted tasks with `.shutdownNow` can strand requests.
 
 At setup, scheduled dispatch rejects shut-down `ExecutorService` instances
-and checks exposed `ThreadPoolExecutor` queues and known unsafe JDK rejection
-policies. Inline execution fails the affected submission before the handler
-runs. Wrappers and custom executors can hide queue limits or silent discards;
-the application must ensure they meet the same contract.
+and known unsafe JDK rejection policies on exposed `ThreadPoolExecutor`
+instances. It does not check queue capacity. Inline execution fails the
+affected submission before the handler runs. Wrappers and custom executors
+can hide queue limits or silent discards; the application must ensure they
+meet the same contract.
 
 ### How It Works
 
@@ -332,6 +336,14 @@ pings, which block in Ring. The
 initial SSE header flush still runs on the Ring body thread. Plain HTTP JSON
 responses and stdio writes do not use this executor.
 
+**Modern SSE notification failures.** `core/report-progress`, `core/log-msg`
+and the function returned by `core/notification-sender` serialize notifications
+on the calling thread. Serialization errors propagate to the caller. With
+`:outbound-executor nil`, an inline write can also throw `IOException` after
+stream cleanup. Even in this mode, a busy writer queues the notification, so
+a successful return does not confirm delivery. Use `core/cancelled-future`
+to stop ongoing work when the client disconnects.
+
 Stdio subscriptions share one inline mailbox per connection. The thread that
 starts a drain writes one notification per listener per turn, including work
 queued by other threads. A serialization or write failure ends only the
@@ -349,11 +361,10 @@ timeouts so writes and closes eventually return or throw. A caller-runs policy
 can block the producer, and silently discarded tasks can leave streams open.
 
 If `:outbound-executor` rejects a drain, the mailbox drops pending writes
-and submits only terminal cleanup to a single lazy daemon worker shared
-across servers. It can queue 4,096 cleanups. If that queue is full, the
-mailbox logs an error, fails its closure future and throws
-`RejectedExecutionException` on submission. Cleanup does not run inline;
-the affected transport may remain open.
+and queues only terminal cleanup. The first rejection creates a single
+daemon worker shared across servers. Its queue is unbounded, with at most
+one cleanup per terminating mailbox. A blocked close delays other queued
+cleanups, so configure transport close timeouts.
 
 For modern SSE, the writer closes the output stream before it signals
 cancellation. A synchronous Ring body waits for inline cancellation callbacks

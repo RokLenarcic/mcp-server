@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.mailbox :as mailbox]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.server.scheduler :as scheduler]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
@@ -30,7 +31,7 @@
 (defn- scheduled [opts handler]
   (let [execute (scheduler/create (get opts :executor *worker*)
                                   (merge {:bucket-fn :user} (dissoc opts :executor)))]
-    (fn [ctx meta params] (execute "work" handler ctx meta params))))
+    (fn [request params] (execute handler (assoc request :method "work") params))))
 
 (defn- outcome [f]
   (try (deref f 2000 ::timeout)
@@ -51,11 +52,9 @@
 (deftest executor-configuration-test
   (let [pool (ThreadPoolExecutor. 1 1 0 TimeUnit/SECONDS (ArrayBlockingQueue. 2))
         unbuffered (ThreadPoolExecutor. 1 1 0 TimeUnit/SECONDS (SynchronousQueue.))
-        setup #(scheduled {:executor %1 :max-in-flight %2} (fn [_ _ v] v))]
+        setup #(scheduled {:executor %1 :max-in-flight %2} (fn [_ v] v))]
     (try
-      (is (= :ok (outcome ((setup pool 2) nil {} :ok))))
-      (are [executor limit] (thrown-with-msg? clojure.lang.ExceptionInfo #":executor queue"
-                                              (setup executor limit))
+      (are [executor limit] (= :ok (outcome ((setup executor limit) {} :ok)))
         pool 3
         pool nil
         unbuffered 1)
@@ -75,21 +74,21 @@
                      (if @inline? (.run task) (.execute worker task))))
         started (atom [])
         run (scheduled {:executor executor :max-in-flight 1 :queue-capacity 0}
-                       (fn [_ _ v] (swap! started conj v) v))
-        failure (outcome (run nil {} :inline))]
+                       (fn [_ v] (swap! started conj v) v))
+        failure (outcome (run {} :inline))]
     (reset! inline? false)
     (is (re-find #"inline" (ex-message failure)))
-    (is (= [:ok [:ok]] [(outcome (run nil {} :ok)) @started]))))
+    (is (= [:ok [:ok]] [(outcome (run {} :ok)) @started]))))
 
 (deftest fair-selection-and-bindings-test
   (let [hold (CompletableFuture.)
         started (atom [])
         run (scheduled {:max-in-flight 1}
-                       (fn [_ {:keys [user]} n]
+                       (fn [{{:keys [user]} :transport-meta} n]
                          (swap! started conj [user n test-in/*request-tag*])
                          (if (zero? n) hold n)))
         calls (mapv (fn [n user]
-                      (binding [test-in/*request-tag* n] (run nil {:user user} n)))
+                      (binding [test-in/*request-tag* n] (run {:transport-meta {:user user}} n)))
                     (range) [:a :a :a :a :b :b :c])
         _ (await-worker!)
         before @started]
@@ -102,35 +101,37 @@
 (deftest cancellation-after-admission-test
   (let [task (atom nil)
         executor (reify Executor (execute [_ runnable] (reset! task runnable)))
-        cancelled (CompletableFuture.)
+        cancellation (cancel/lifecycle)
         started (atom [])
         run (scheduled {:executor executor :max-in-flight 1 :queue-capacity 0}
-                       (fn [_ _ v] (swap! started conj v) v))
-        pending (run nil {::mcp/cancelled-future cancelled} :cancelled)]
-    (.complete cancelled :stop)
-    (let [busy (outcome (run nil {} :busy))]
-      (.run ^Runnable @task)
-      (let [next-call (run nil {} :next)]
+                       (fn [_ v] (swap! started conj v) v))
+        pending (run {:lifecycle cancellation} :cancelled)]
+    (let [busy (outcome (run {} :busy))]
+      ;; The executor starts the admitted task during transport cleanup,
+      ;; before the application cancellation signal has been delivered.
+      (cancel/on-cancel! cancellation #(.run ^Runnable @task))
+      (cancel/cancel! cancellation :stop)
+      (let [next-call (run {} :next)]
         (.run ^Runnable @task)
         (is (= [429 nil :next [:next]]
                [(:code busy) (outcome pending) (outcome next-call) @started]))))))
 
 (deftest per-bucket-limits-and-cancellation-test
   (let [hold (CompletableFuture.)
-        running (CompletableFuture.)
-        waiting (CompletableFuture.)
+        running (cancel/lifecycle)
+        waiting (cancel/lifecycle)
         started (atom [])
         run (scheduled {:max-in-flight 2 :max-in-flight-per-bucket 1
                         :queue-capacity 1 :queue-capacity-per-bucket 1}
-                       (fn [_ _ n] (swap! started conj n) (if (= n 1) hold n)))
-        call (fn [user n cancel] (run nil {:user user ::mcp/cancelled-future cancel} n))
+                       (fn [_ n] (swap! started conj n) (if (= n 1) hold n)))
+        call (fn [user n cancel] (run {:transport-meta {:user user} :lifecycle cancel} n))
         a (call :a 1 running)
         b (call :a 2 waiting)
         full (call :a 3 nil)
         ;; A full waiting queue must not block an immediately runnable bucket.
         other (outcome (call :b 4 nil))]
-    (.complete waiting "skip queued")
-    (.complete running "still running")
+    (cancel/cancel! waiting "skip queued")
+    (cancel/cancel! running "still running")
     (let [replacement (call :a 5 nil)
           during [(outcome b) (:code (outcome full)) other @started]]
       (.complete hold :finished)
@@ -141,13 +142,13 @@
   (let [failure (ex-info "broken" {})
         hold (CompletableFuture.)
         run (scheduled {:max-in-flight 1 :queue-capacity 0}
-                       (fn [_ _ v] (if (= v :throw) (throw failure) v)))
-        first-call (run nil {} hold)
-        rejected (run nil {} :overflow)]
+                       (fn [_ v] (if (= v :throw) (throw failure) v)))
+        first-call (run {} hold)
+        rejected (run {} :overflow)]
     (.completeExceptionally hold failure)
     (is (= [failure 429 failure :ok]
            [(outcome first-call) (:code (outcome rejected))
-            (outcome (run nil {} :throw)) (outcome (run nil {} :ok))]))))
+            (outcome (run {} :throw)) (outcome (run {} :ok))]))))
 
 (deftest completion-callback-does-not-hold-dispatch-slot-test
   (let [pool (Executors/newFixedThreadPool 2)
@@ -156,10 +157,10 @@
         second-started (promise)
         callback-entered (promise)
         run (scheduled {:executor pool :max-in-flight 1}
-                       (fn [_ _ n]
+                       (fn [_ n]
                          (if (= n 1) hold (do (deliver second-started true) n))))
-        first-call (run nil {} 1)
-        second-call (run nil {} 2)]
+        first-call (run {} 1)
+        second-call (run {} 2)]
     (try
       (.thenAccept ^CompletableFuture first-call
                    (fn [_]
@@ -181,8 +182,7 @@
         srv (test-in/test-server {:executor *worker* :dispatch dispatch
                                   :scheduling {:max-in-flight 1 :queue-capacity 0}})
         session (runtime/new-session srv {::mcp/initialized? true})
-        invoke (fn [era parsed] (rpc/handle-parsed parsed (get dispatch era)
-                                                   (if (= era :legacy) session srv) {}))
+        invoke (fn [era parsed] (test-in/dispatch (if (= era :legacy) session srv) (get dispatch era) parsed))
         pending (invoke :legacy (parse/->request "hold" 1))]
     (try
       (is (= [429 nil nil nil [:reply :cancel :cancel]]
@@ -205,8 +205,8 @@
                                                   accepted)})
         mb (mailbox/create {:write-fn identity})
         listen (fn [id]
-                 (rpc/handle-parsed (parse/->request "subscriptions/listen" {:_meta (test-in/modern-meta)} id)
-                                    (:modern (:dispatch @srv)) srv {::mcp/outbound-mailbox mb}))
+                 (test-in/dispatch srv (:modern (:dispatch @srv))
+                                   (parse/->request "subscriptions/listen" {:_meta (test-in/modern-meta)} id) {::mcp/outbound-mailbox mb}))
         pending (listen 1)]
     (try
       (is (deref entered 2000 false))
@@ -223,29 +223,43 @@
         (deliver release true)
         (server/stop-subscriptions srv)))))
 
+(deftest listener-failure-does-not-release-another-requests-slot-test
+  (let [execute (scheduler/create *worker* {:max-in-flight 1 :queue-capacity 0})
+        listener (CompletableFuture.)
+        work (CompletableFuture.)
+        failure (ex-info "Delivery failed" {})
+        listen (execute (constantly listener) {:method "subscriptions/listen"} nil)]
+    (await-worker!)
+    (let [running (execute (constantly work) {:method "work"} nil)]
+      (.completeExceptionally listener failure)
+      (let [busy (execute (constantly :unexpected) {:method "work"} nil)]
+        (.complete work :done)
+        (is (= [failure rpc/queue-full :done]
+               (mapv outcome [listen busy running])))))))
+
 (deftest queued-listener-cancellation-test
   (let [execute (scheduler/create *worker* {:max-in-flight 1 :queue-capacity 1})
         hold (CompletableFuture.)
-        cancelled (CompletableFuture.)
+        cancellation (cancel/lifecycle)
         calls (atom [])
         listen (fn [id cancel]
-                 (execute "subscriptions/listen" (fn [_ _ n] (swap! calls conj n) n)
-                          nil {::mcp/cancelled-future cancel} id))
-        work (execute "work" (constantly hold) nil {} nil)
-        waiting (listen 1 cancelled)]
+                 (execute (fn [_ n] (swap! calls conj n) n) {:lifecycle cancel :method "subscriptions/listen"} id))
+        work (execute (constantly hold) {:method "work"} nil)
+        waiting (listen 1 cancellation)
+        replacement (.thenCompose (cancel/cancelled-future cancellation) (fn [_] (listen 2 nil)))]
     (try
       (await-worker!)
-      (.complete cancelled :stop)
-      (let [replacement (listen 2 nil)]
-        (.complete hold :ok)
-        (is (= [:ok nil 2 [2]]
-               [(outcome work) (outcome waiting) (outcome replacement) @calls])))
+      (cancel/cancel! cancellation :stop)
+      (.complete hold :ok)
+      (is (= [:ok nil 2 [2]]
+             [(outcome work) (outcome waiting) (outcome replacement) @calls]))
       (finally (.complete hold :ok)))))
 
 (deftest executor-rejection-response-test
   (let [reject (reify Executor (execute [_ _] (throw (RejectedExecutionException.))))
         srv (test-in/test-server {:executor reject})
-        response #(outcome (rpc/handle-parsed (parse/->request % 7) (:modern (:dispatch @srv)) srv {}))]
+        response #(outcome (test-in/dispatch srv (:modern (:dispatch @srv))
+                                             (parse/->request % 7)))]
     (are [method] (= {:jsonrpc "2.0" :id 7
                       :error {:code 429
                               :message "Too many concurrent requests. Retry after outstanding requests finish."
@@ -267,7 +281,8 @@
         _ (legacy/set-roots-changed-callback srv
                                              #(swap! calls conj (select-keys (c/transport-meta %) [:user ::mcp/submit-callback])))
         session (runtime/new-session srv {::mcp/initialized? true ::mcp/roots :cached})
-        handle #(rpc/handle-parsed % (:legacy dispatch) session {:user :alice})
+        handle #(test-in/dispatch session (:legacy dispatch)
+                                  % {:transport-meta {:user :alice}})
         pending (handle (parse/->request "hold" 1))]
     (try
       (let [changed (handle (parse/->notification "notifications/roots/list_changed"))
@@ -289,7 +304,8 @@
         session (runtime/new-session srv {::mcp/initialized? true})]
     (doseq [[era target] [[:legacy session] [:modern srv]]
             method methods]
-      (when-let [f (rpc/handle-parsed (parse/->notification method) (get dispatch era) target {})]
+      (when-let [f (test-in/dispatch target (get dispatch era)
+                                     (parse/->notification method))]
         (outcome f)))
     (is (= [true true false true true false] @threads))))
 
@@ -303,7 +319,7 @@
             called? (atom false)
             session (runtime/new-session srv {::mcp/initialized? true
                                               ::mcp/client-progress {"tok" (fn [_] (reset! called? true))}})
-            handle #(rpc/handle-parsed % (:legacy dispatch) session {})
+            handle #(test-in/dispatch session (:legacy dispatch) %)
             pending (handle (parse/->request "hold" 1))]
         (try
           (log-test/with-log
@@ -325,9 +341,9 @@
                        (execute [_ task]
                          (if @reject (throw (RejectedExecutionException.)) (.execute worker task))))
             run (scheduled {:executor executor :max-in-flight 1 :queue-capacity 3000}
-                           (fn [_ _ v] v))
-            _ (run nil {} hold)
-            queued (mapv #(run nil {:user %} :done) (range 3000))]
+                           (fn [_ v] v))
+            _ (run {} hold)
+            queued (mapv #(run {:transport-meta {:user %}} :done) (range 3000))]
         (await-worker!)
         (reset! reject reject?)
         (.complete hold nil)
@@ -335,7 +351,7 @@
         (reset! reject false)
         (is (= [{(if reject? "executor_rejected" :done) 3000} :ok]
                [(frequencies (map #(let [v (deref % 0 :stuck)] (get-in v [:data :reason] v)) queued))
-                (outcome (run nil {} :ok))]))))))
+                (outcome (run {} :ok))]))))))
 
 (deftest concurrent-admission-test
   (let [pool (Executors/newFixedThreadPool 8)
@@ -343,11 +359,11 @@
         hold (CompletableFuture.)
         started (atom [])
         run (scheduled {:max-in-flight 8 :max-in-flight-per-bucket 2 :queue-capacity 24}
-                       (fn [_ {:keys [user]} _] (swap! started conj user) hold))]
+                       (fn [{{:keys [user]} :transport-meta} _] (swap! started conj user) hold))]
     (try
       (let [attempts (mapv (fn [i]
                              (CompletableFuture/supplyAsync
-                              (fn [] (.await start) (run nil {:user (mod i 4)} i)) pool))
+                              (fn [] (.await start) (run {:transport-meta {:user (mod i 4)}} i)) pool))
                            (range 128))]
         (.countDown start)
         (let [calls (mapv outcome attempts)

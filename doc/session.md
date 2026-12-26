@@ -84,7 +84,9 @@ before `notifications/initialized` or after teardown. See
 
 HTTP applications can supply `:legacy-sessions` to `http/ring-handler`.
 The built-in store detaches sessions on deletion or expiry. Custom stores
-must call `legacy.server.http/teardown-session!` for their own evictions.
+must call `legacy.server.http/teardown-session!` for their own evictions,
+including when `delete-session` removes an expired session and returns `nil`.
+The HTTP DELETE route tears down only sessions returned by `delete-session`.
 
 ## Live configuration and registrations
 

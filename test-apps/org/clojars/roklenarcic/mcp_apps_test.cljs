@@ -322,7 +322,8 @@
 
 (deftest app-optional-wire-fields-test
   (let [resource {:uri "file:///test" :text "test" :mimeType nil :_meta nil}
-        tool {:name "read" :title nil :description nil :annotations nil :_meta nil
+        tool {:name "read" :title nil :description nil :outputSchema nil :_meta nil
+              :annotations {:title nil :readOnlyHint false}
               :handler (fn [_ _]
                          (content/tool-result [{:type "text" :text "ok" :_meta nil}
                                                {:type "resource" :resource resource :_meta nil}]
@@ -337,7 +338,8 @@
                       result (await (timeout (.callTool host #js {:name "read" :arguments #js {}})))
                       ;; The SDK adds undefined properties that JSON omits, unlike null.
                       wire (js/JSON.stringify #js [(aget listed "tools") result])]
-                  (is (= [[{:name "read" :inputSchema {:type "object" :properties {}}}]
+                  (is (= [[{:name "read" :inputSchema {:type "object" :properties {}}
+                            :annotations {:readOnlyHint false}}]
                           {:content [{:type "text" :text "ok"}
                                      {:type "resource" :resource {:uri "file:///test" :text "test"}}]
                            :isError false :structuredContent {:missing nil} :_meta {:custom nil}}]

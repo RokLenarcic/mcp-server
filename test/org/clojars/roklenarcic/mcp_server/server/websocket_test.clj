@@ -285,7 +285,7 @@
 (deftest unsolicited-replies-before-legacy-traffic-test
   (let [replies (atom [])
         dispatch (server/assoc-notification (server/make-dispatch) :client-resp
-                                            (fn [_ _ params] (swap! replies conj (:id params))))
+                                            (fn [_ params] (swap! replies conj (:id params))))
         {:keys [conn send!]} (harness (make-template {:dispatch dispatch}))
         reply! #(send! {:jsonrpc "2.0" :id % :result {}})]
     (try
@@ -301,8 +301,8 @@
         acknowledge! (atom nil)
         defer-ack (fn [handler method]
                     (if (= "notifications/initialized" method)
-                      (fn [session meta params]
-                        (reset! acknowledge! #(handler session meta params))
+                      (fn [request params]
+                        (reset! acknowledge! #(handler request params))
                         nil)
                       handler))
         ctx (make-template (assoc opts :dispatch (server/make-dispatch [{::rpc/wrap-method defer-ack}])))
@@ -430,16 +430,16 @@
         caller (Thread/currentThread)
         dispatch (-> (server/make-dispatch)
                      (assoc-in [:modern "notifications/cancelled"]
-                               [(fn [_ req-meta {:keys [requestId reason]}]
+                               [(fn [request {:keys [requestId reason]}]
                                   (deliver custom-handler reason)
-                                  ((::mcp/cancel-request req-meta) requestId reason))
+                                  ((::mcp/cancel-request request) requestId reason))
                                 :notification])
                      (rpc/with-middleware
                        [(fn [handler]
-                          (fn [ctx req-meta params]
-                            (when (= "notifications/cancelled" (get-in req-meta [mcp/operation :method]))
+                          (fn [request params]
+                            (when (= "notifications/cancelled" (:method request))
                               (deliver middleware-thread (Thread/currentThread)))
-                            (handler ctx req-meta params)))]))
+                            (handler request params)))]))
         ctx (make-template {:dispatch dispatch :executor worker :scheduling {:max-in-flight 1}})]
     (try
       (add-empty-tool! ctx "slow"
@@ -475,7 +475,7 @@
         {:keys [conn decoded send!]} (with-redefs [cancel/make-tracker (constantly tracker)]
                                        (harness (make-template)))]
     (try
-      (with-redefs [rpc/handle-parsed (fn [{:keys [id]} _ _ _]
+      (with-redefs [rpc/handle-parsed (fn [{:keys [id]} _ _]
                                         (when (= 1 id) (cancel/cancel-id! tracker id))
                                         (throw (ex-info "dispatch failed" {})))]
         (send! (tool-req 1 "echo"))
@@ -528,8 +528,8 @@
         replies (atom [])
         worker (Executors/newSingleThreadExecutor)
         dispatch (-> (server/make-dispatch)
-                     (server/assoc-method "work" (fn [_ req-meta _]
-                                                   (let [id (::mcp/request-id req-meta)]
+                     (server/assoc-method "work" (fn [request _]
+                                                   (let [id (:id request)]
                                                      (swap! started conj id)
                                                      (if (zero? id) hold {})))))
         ctx (make-template {:dispatch dispatch :executor worker
@@ -603,6 +603,19 @@
                  [before (replies a) (replies b)]))))
       (finally (.complete pending {}) @(ws/close-all! conns)))))
 
+(deftest closed-socket-skips-queued-handler-before-writer-cleanup-test
+  (let [[opts run-handler!] (controlled-execution)
+        [writer run-drain!] (controlled-execution)
+        ctx (make-template (assoc opts :outbound-executor (:executor writer)))
+        calls (atom [])
+        {:keys [conn send! decoded]} (harness ctx)]
+    (add-empty-tool! ctx "work" (fn [_ _] (swap! calls conj :started) "ok"))
+    (send! (tool-req 1 "work"))
+    ((:on-close conn))
+    (run-handler!)
+    (run-drain!)
+    (is (= [[] [] nil] [@calls (decoded) (deref (:closed conn) 1000 ::timeout)]))))
+
 (deftest cancel-queued-request-test
   (let [[opts run-next!] (controlled-execution)
         ctx (make-template opts)
@@ -639,7 +652,7 @@
 
 (deftest versionless-notifications-on-websocket-test
   (let [calls (atom [])
-        handler (fn [_ _ params] (swap! calls conj params))
+        handler (fn [_ params] (swap! calls conj params))
         dispatch (server/assoc-notification (server/make-dispatch) "x/updated" handler :modern)
         ctx (make-template {:supported-versions [era/latest-legacy-version] :dispatch dispatch})
         {:keys [conn decoded send!]} (harness ctx)
@@ -696,6 +709,28 @@
                 :uris ["file:///1" "file:///2" "file:///3"]}
                {:open-mid? open-mid?
                 :uris (mapv #(get-in % [:params :uri]) (rest (decoded)))})))))
+
+  (testing "cancelled subscriptions free outbound capacity while the first ack is stalled"
+    (let [ctx (make-template)
+          {:keys [conn decoded send! drain!]}
+          (holding-harness ctx {} {:max-subscriptions 2 :outbound-buffer-size 2})]
+      (try
+        (send! (sub-req "first" {:toolsListChanged true}))
+        (dotimes [i 20]
+          (send! (sub-req i {:toolsListChanged true}))
+          (send! {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId i}}))
+        (is (= [true ["first"]]
+               [((:open? conn)) (mapv :subscription-id (h.subscriptions/listeners (:subscriptions ctx)))]))
+        (server/notify-list-changed ctx :tools)
+        (drain!)
+        (is (= [["first" "notifications/subscriptions/acknowledged"]
+                ["first" "notifications/tools/list_changed"]]
+               (mapv (fn [{:keys [params method]}]
+                       [(era/meta-get (:_meta params) era/meta-subscription-id) method])
+                     (decoded))))
+        (finally
+          (drain!)
+          @((:close! conn))))))
 
   (testing "subscription ticket overflow closes stalled socket with 1008 and removes listeners"
     (let [ctx (make-template)
@@ -1002,7 +1037,7 @@
   (let [[opts run-next!] (controlled-execution)
         callback (atom nil)
         dispatch (server/assoc-notification (server/make-dispatch) "notifications/cancelled"
-                                            (fn [_ meta _] (reset! callback (::mcp/cancel-request meta))))
+                                            (fn [request _] (reset! callback (::mcp/cancel-request request))))
         {:keys [conn decoded send!]} (harness (make-template (assoc opts :dispatch dispatch)))]
     (try
       (send! (tool-req 1 "echo" {:text "original"}))

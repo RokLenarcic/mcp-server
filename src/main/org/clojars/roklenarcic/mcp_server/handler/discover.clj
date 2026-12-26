@@ -56,8 +56,8 @@
 
 (defn discover
   "Handles server/discover requests (MCP 2026-07-28)."
-  [server-context _req-meta _params]
-  (let [{:keys [server-info handlers] :as context} @server-context]
+  [{:keys [server]} _params]
+  (let [{:keys [server-info handlers] :as context} @server]
     (?assoc {:supportedVersions (era/enabled-versions context)
              :capabilities (->capabilities server-info handlers true (subscriptions-enabled? context))}
             :instructions (:instructions server-info))))

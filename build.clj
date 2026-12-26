@@ -35,7 +35,7 @@
   (artifact-opts cli-opts (b/create-basis {:root nil :user nil :project nil}) apps-lib "apps-classes"
                  ["src/apps" "src/shared"] "build/pom-apps-template.xml"))
 
-(defn clean [opts] (b/delete {:path "target"}) opts)
+(defn clean [opts] (b/delete {:path (:target opts "target")}) opts)
 
 (defn- run-tests [opts]
   (let [cmd (b/java-command (assoc opts

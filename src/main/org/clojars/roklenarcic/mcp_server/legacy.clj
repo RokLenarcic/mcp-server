@@ -17,6 +17,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
   (:import (java.util.concurrent CompletableFuture)))
@@ -118,28 +119,22 @@
   (satisfies? LegacyExchange x))
 
 (defn ^:no-doc create-req-session
-  "Creates a legacy exchange object implementing `core/Request`, `core/SessionScoped` and
-   `LegacyExchange` from a session atom.
-
-   Parameters:
-   - rpc-session: the session atom
-   - req-meta: request metadata, including `mcp/request-id` if available
-   - params: the parsed request params; :_meta is exposed through `core/request-meta`."
-  [rpc-session req-meta params]
+  "Build the legacy application view without retaining dispatch state."
+  [{:keys [server transport-meta signal] rpc-session :session sender ::mcp/send-to-client} params]
   (let [raw-meta (:_meta params)
-        sender (::mcp/send-to-client req-meta)
-        base (rpc/base-request req-meta raw-meta)]
+        transport-meta (request/view-transport-meta transport-meta)
+        metadata (request/view-meta raw-meta)
+        cancelled (request/view-signal signal)]
     (reify
       c/Request
-      (server [_] (runtime/server rpc-session))
-      (context [_] (:context (runtime/server rpc-session)))
-      (transport-meta [_] (rpc/-transport-meta base))
+      (server [_] server)
+      (context [_] (:context server))
+      (transport-meta [_] transport-meta)
       (notification-sender [_]
         (when (::mcp/send-to-client @rpc-session)
           (fn [method notif-params]
-            (rpc/send-notification rpc-session sender method notif-params)
-            true)))
-      (request-meta [_] (rpc/-request-meta base))
+            (rpc/send-notification rpc-session sender method notif-params))))
+      (request-meta [_] (some-> metadata deref))
       (client-spec [_]
         (let [{::mcp/keys [client-info client-capabilities protocol-version]} @rpc-session]
           {:clientInfo client-info
@@ -151,7 +146,7 @@
         (l.logging/do-log rpc-session sender level logger msg data))
       (report-progress [_ msg]
         (l.client/notify-progress rpc-session sender (era/meta-get raw-meta :progressToken) msg))
-      (cancelled-future [_] (rpc/-cancelled-future base))
+      (cancelled-future [_] (some-> cancelled deref))
 
       c/SessionScoped
       (session-context [_] (::mcp/session-context @rpc-session))
@@ -172,7 +167,8 @@
         (l.client/do-elicitation-url rpc-session sender message url elicitation-id opts))
       (notify-elicitation-complete [_ elicitation-id]
         (rpc/send-notification rpc-session sender "notifications/elicitation/complete"
-                               {:elicitationId elicitation-id})))))
+                               {:elicitationId elicitation-id})
+        nil))))
 
 (defn session-ids
   "Snapshot vector of initialized legacy session IDs across this server's
@@ -190,7 +186,7 @@
    transport metadata, progress token or cancellation tracking."
   [server id]
   (when-let [session (runtime/session-by-id server id)]
-    (create-req-session session nil nil)))
+    (create-req-session (request/create session) nil)))
 
 (defn set-roots-changed-callback
   "Sets (or unsets if nil or false) a callback that is called whenever a legacy client's
@@ -213,11 +209,11 @@
 (def handle-changed-root
   "Handler for root change notifications from a legacy client."
   (l.client/wrap-check-init
-   (fn [rpc-session req-meta params]
+   (fn [{:keys [server session] :as request} params]
      (log/debug "Client reported root directory changes")
-     (swap! rpc-session dissoc ::mcp/roots)
-     (when-let [cb (-> (runtime/definition rpc-session) :handlers :roots-changed-callback)]
-       (l.client/invoke-callback req-meta #(cb (create-req-session rpc-session req-meta params)))))))
+     (swap! session dissoc ::mcp/roots)
+     (when-let [cb (-> @server :handlers :roots-changed-callback)]
+       (l.client/invoke-callback request #(cb (create-req-session request params)))))))
 
 ;; --- Sampling & deprecated SEP-2577 MRTR input constructors --------------
 

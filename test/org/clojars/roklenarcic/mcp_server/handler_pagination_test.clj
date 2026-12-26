@@ -9,6 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.schema.common :as schema-common]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]))
 
 (def items-5
@@ -91,7 +92,7 @@
   (let [noop (fn [_ _] "ok")
         make-tool (fn [name & opts]
                     (apply server/tool name (server/obj-schema nil {} []) noop opts))
-        tool-names #(mapv :name (:tools (tools/tools-list % {} {})))]
+        tool-names #(mapv :name (:tools (tools/tools-list (request/create %) {})))]
     (testing "built-in handler lists lazily cache sorted wire vectors and invalidate on mutation"
       (let [srv (server/create-server
                  {:server-info (server/server-info "S" "1")
@@ -111,8 +112,8 @@
                    [:resource-templates resources/templates-list :resourceTemplates :name]]
             checked (into {}
                           (map (fn [[k f res-key id-key]]
-                                 (let [v1 (res-key (f srv {} {}))
-                                       v2 (res-key (f srv {} {}))]
+                                 (let [v1 (res-key (f (request/create srv) {}))
+                                       v2 (res-key (f (request/create srv) {}))]
                                    [k {:reused? (identical? v1 v2)
                                        :order (mapv id-key v1)}])))
                           specs)]
@@ -130,8 +131,8 @@
               _ (server/remove-tool srv "a-tool")
               after-remove (tool-names srv)
               _ (server/configure! srv {:params-validator (schema-common/validator identity (constantly nil))})
-              after-config (:tools (tools/tools-list srv {} {}))
-              after-config-2 (:tools (tools/tools-list srv {} {}))
+              after-config (:tools (tools/tools-list (request/create srv) {}))
+              after-config-2 (:tools (tools/tools-list (request/create srv) {}))
               _ (swap! (:definition srv) assoc-in [:handlers :tools "b-direct"] {:name "b-direct" :handler noop})
               after-direct (tool-names srv)]
           (is (= {:after-add ["a-tool" "m-tool" "z-tool"]
@@ -150,14 +151,14 @@
                  {:server-info (server/server-info "S" "1")
                   :serde (charred/serde {})
                   :tools [(make-tool "b") (make-tool "a")]})
-            srv-tools (:tools (tools/tools-list srv {} {}))
+            srv-tools (:tools (tools/tools-list (request/create srv) {}))
             session (runtime/new-session srv {})
-            session-tools-before (:tools (tools/tools-list session {} {}))]
+            session-tools-before (:tools (tools/tools-list (request/create session) {}))]
         (server/add-tool srv (make-tool "c"))
         (is (= {:shared-before? true
                 :shared-after? true
                 :session-after ["a" "b" "c"]}
                {:shared-before? (identical? srv-tools session-tools-before)
-                :shared-after? (identical? (:tools (tools/tools-list srv {} {}))
-                                           (:tools (tools/tools-list session {} {})))
+                :shared-after? (identical? (:tools (tools/tools-list (request/create srv) {}))
+                                           (:tools (tools/tools-list (request/create session) {})))
                 :session-after (tool-names session)}))))))

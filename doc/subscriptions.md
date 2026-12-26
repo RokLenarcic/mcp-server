@@ -6,8 +6,9 @@ Inside a handler, `core/notification-sender` returns a sender function
 `(fn [method params] ...)` for emitting JSON-RPC notifications over the active
 request's channel (for example, a modern HTTP SSE response stream or stdio). It
 returns `nil` when no notification channel is available (such as an HTTP
-request answered with plain JSON). Sending failures propagate as exceptions;
-the sender's return value is not a delivery acknowledgement.
+request answered with plain JSON). Serialization and inline writes can throw
+to the caller. [Queued writes](async.md#transport-level-async-options) can fail
+after the sender returns, so its return value does not confirm delivery.
 
 ## Modern `subscriptions/listen` Streams
 

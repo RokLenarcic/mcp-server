@@ -54,15 +54,17 @@
 
 (defn- probe [kw target base ^String fragment]
   (let [anchor? (and fragment (not (.startsWith fragment "/")))]
-    (fn [{:keys [^Validator validator ^Map locations ^Map aliases ^ArrayDeque queue]} node]
-      (let [location (if anchor?
-                       (.get aliases target)
+    (fn [{:keys [^Validator validator ^Map locations ^Map aliases ^Map dynamic-anchors ^ArrayDeque queue]} node]
+      (let [dynamic-location (when anchor? (.get dynamic-anchors target))
+            location (if anchor?
+                       (or dynamic-location (.get aliases target))
                        (str (.getOrDefault aliases base (str base "#")) fragment))
             ;; Validator.validate cannot look up a dynamic anchor. Probe its
             ;; resource for $dynamicRef, or its document pointer for $ref.
+            ;; Ordinary aliases are for traversal only: probe the runtime URI.
             uri (cond
                   (and anchor? (= kw "$dynamicRef")) base
-                  (and anchor? location) location
+                  dynamic-location dynamic-location
                   :else target)]
         (try
           (.validate validator (URI/create uri) nodes/probe-node)
@@ -165,8 +167,12 @@
     (.put checks node check)
     (.put locations (object-location ctx node) (.getCurrentSchemaObject ctx))))
 
+;; Harrel 1.9.1 limitation: JsonParser visits literal data (examples, default,
+;; const, enum), and SchemaRegistry registers its $id, $anchor and $dynamicAnchor
+;; values. A duplicate can redirect both our preparation checks and Harrel's
+;; runtime validation. Filtering aliases here alone would not fix validation.
 (defn- record-alias! [pending ^SchemaParsingContext ctx draft kw ^JsonNode node]
-  (when-let [{:keys [^Map aliases]} @pending]
+  (when-let [{:keys [^Map aliases ^Map dynamic-anchors]} @pending]
     (let [value (.asString node)
           base (.getParentUri ctx)
           modern? (#{SpecificationVersion/DRAFT2019_09 SpecificationVersion/DRAFT2020_12} draft)
@@ -179,7 +185,7 @@
                       (and (= kw "$dynamicAnchor") (= draft SpecificationVersion/DRAFT2020_12)))
                   (str base "#" value))]
       (when alias
-        (.put aliases alias (object-location ctx node))))))
+        (.put (if (= kw "$dynamicAnchor") dynamic-anchors aliases) alias (object-location ctx node))))))
 
 (defn- invalid-reference [pending ctx node message]
   (record-check! pending ctx node (fn [_ field] (invalid! field message nil)))
@@ -217,7 +223,8 @@
             (Optional/empty)))))))
 
 (defn prepare [^ValidatorFactory factory ^JsonNode root]
-  (let [env {:checks (IdentityHashMap.) :locations (HashMap.) :aliases (HashMap.) :queue (ArrayDeque.)}
+  (let [env {:checks (IdentityHashMap.) :locations (HashMap.) :aliases (HashMap.)
+             :dynamic-anchors (HashMap.) :queue (ArrayDeque.)}
         pending (volatile! env)
         validator (-> factory (.withEvaluatorFactory (evaluator-factory pending)) .createValidator)
         uri (.registerSchema validator root)]

@@ -176,6 +176,12 @@
         (let [codec (babashka/serde {:key-fn keyword})]
           (is (= {:example/key 1} (ser/deserialize codec (ser/serialize codec {:example/key 1})))))))))
 
+(deftest babashka-unsupported-provider-test
+  (with-redefs [bb-json/get-provider (constantly 'com.s-exp/oda)]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Unsupported babashka\.json provider: com\.s-exp/oda"
+                          (babashka/serde {})))))
+
 (deftest babashka-native-options-test
   (with-redefs [bb-json/get-provider (constantly 'cheshire/cheshire)]
     (let [codec (babashka/serde {:key-fn identity :encode-key-fn name})]
@@ -353,8 +359,13 @@
     (nippy/serde) "!!!"
     (charred/serde {}) "{\"a\""))
 
-(deftest edn-nil-opts-test
-  (is (= {:a 1} (ser/deserialize (edn/serde nil) "{:a 1}"))))
+(deftest edn-reader-options-test
+  (doseq [make-serde [edn/serde fast-edn/serde]]
+    (are [opts] (thrown-with-msg? clojure.lang.ExceptionInfo #"map or nil" (make-serde opts))
+      false [] 42)
+    (are [opts text expected] (= expected (ser/deserialize (make-serde opts) text))
+      nil "{:a 1}" {:a 1}
+      {:readers {'test/inc inc}} "#test/inc 1" 2)))
 
 (deftest deeply-nested-edn-throws-parse-exception-test
   (let [nested (str (apply str (repeat 50000 "[")) (apply str (repeat 50000 "]")))]

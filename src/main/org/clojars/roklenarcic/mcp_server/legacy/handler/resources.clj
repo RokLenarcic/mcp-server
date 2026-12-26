@@ -10,27 +10,30 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.resource-registry :as registry]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-(defn- subscription-result [result session uri change]
-  (if (instance? JSONRPCError result)
-    result
+(defn- subscription-result [result session uri change cancellation]
+  (cond
+    (instance? JSONRPCError result) result
+    (cancel/stop-processing? cancellation) nil
+    :else
     (do
       (swap! session update ::mcp/resource-subscriptions (fnil change #{}) uri)
       {})))
 
-(defn- subscription-provider [session]
-  (let [provider (registry/provider (runtime/definition session))]
+(defn- subscription-provider [server]
+  (let [provider (registry/provider @server)]
     (when (legacy/legacy-subscriptions-supported? provider)
       provider)))
 
-(defn- handle-subscription [session req-meta {:keys [uri] :as params} provider hook change]
+(defn- handle-subscription [{:keys [session lifecycle] :as request} {:keys [uri] :as params} provider hook change]
   (if (string? uri)
-    (let [result (when provider (common/invoke session req-meta params #(hook provider % uri)))]
-      (papply result subscription-result session uri change))
+    (let [result (when provider (common/invoke request params hook provider uri))]
+      (papply result subscription-result session uri change lifecycle))
     (c/invalid-params "Param 'uri' needs to be a string.")))
 
 (defn subscribe-request
@@ -39,9 +42,9 @@
    Returns an empty result map per the MCP spec. Method not found when resource
    subscriptions are not supported, invalid params when the uri is not a string,
    and resource not found when the resource does not exist."
-  [rpc-session req-meta params]
-  (if-let [provider (subscription-provider rpc-session)]
-    (handle-subscription rpc-session req-meta params provider legacy/subscribe conj)
+  [{:keys [server] :as request} params]
+  (if-let [provider (subscription-provider server)]
+    (handle-subscription request params provider legacy/subscribe conj)
     (c/method-not-found "resources/subscribe")))
 
 (defn unsubscribe-request
@@ -50,10 +53,10 @@
    Returns an empty result map per the MCP spec. A client can drop a
    subscription even after the resource or provider has been removed.
    Method not found when resource subscriptions are not supported."
-  [rpc-session req-meta params]
-  (let [provider (subscription-provider rpc-session)]
-    (if (or provider (::mcp/resource-subscriptions @rpc-session))
-      (handle-subscription rpc-session req-meta params provider legacy/unsubscribe disj)
+  [{:keys [server session] :as request} params]
+  (let [provider (subscription-provider server)]
+    (if (or provider (::mcp/resource-subscriptions @session))
+      (handle-subscription request params provider legacy/unsubscribe disj)
       (c/method-not-found "resources/unsubscribe"))))
 
 (defn notify-changed

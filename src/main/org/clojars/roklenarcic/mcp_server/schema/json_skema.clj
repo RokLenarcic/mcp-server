@@ -70,13 +70,24 @@
 (defn- location ^SourceLocation [^JsonPointer ptr]
   (SourceLocation. 0 0 ptr empty-uri))
 
+(defn- max-scale-fraction ^BigDecimal [^BigDecimal n]
+  ;; At maximum scale we can't append a zero. Move the point left instead:
+  ;; 1E-2147483647 becomes 0.1E-2147483646, with the same value and hash.
+  (let [digit (.unscaledValue n)]
+    (proxy [BigDecimal] [digit Integer/MAX_VALUE]
+      (toString []
+        (str (if (neg? (.signum digit)) "-0." "0.") (.abs digit) "E-" (dec Integer/MAX_VALUE))))))
+
 (defn- normalize-number ^Number [x]
   ;; json-sKema detects integers from the decimal point in Number.toString.
   ;; A single-digit fraction in scientific notation needs one trailing zero
   ;; (1.0E-8 instead of 1E-8). Don't expand the exponent to plain notation.
   (let [n (common/canonical-number x)]
     (if (and (instance? BigDecimal n) (= 1 (.precision ^BigDecimal n)) (> (.scale ^BigDecimal n) 6))
-      (.setScale ^BigDecimal n (inc (.scale ^BigDecimal n)))
+      (let [scale (.scale ^BigDecimal n)]
+        (if (= scale Integer/MAX_VALUE)
+          (max-scale-fraction n)
+          (.setScale ^BigDecimal n (inc scale))))
       n)))
 
 (declare clj->json-value)

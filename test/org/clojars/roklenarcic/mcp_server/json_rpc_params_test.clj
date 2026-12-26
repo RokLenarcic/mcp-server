@@ -4,7 +4,8 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.server :as server]))
+            [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]))
 
 (def ^:private serde (cheshire/serde {}))
 
@@ -16,10 +17,8 @@
                                         :executor nil
                                         :serde serde
                                         :dispatch dispatch})]
-     (rpc/handle-parsed (rpc/parse-string (ser/serialize serde message) serde)
-                        (rpc/dispatch-for (:dispatch @session) false)
-                        (atom {::mcp/server session ::mcp/initialized? true})
-                        {}))))
+     (test-in/dispatch (atom {::mcp/server session ::mcp/initialized? true}) (rpc/dispatch-for (:dispatch @session) false)
+                       (rpc/parse-string (ser/serialize serde message) serde)))))
 
 (deftest array-params-rejected-test
   (testing "a request with array params gets invalid params, before the handler runs"
@@ -48,7 +47,7 @@
 
 (deftest custom-method-params-test
   (testing "custom methods added with assoc-method get the same check"
-    (let [dispatch (server/assoc-method (server/make-dispatch) "custom/op" (fn [_ _ params] {:got params}) :legacy)]
+    (let [dispatch (server/assoc-method (server/make-dispatch) "custom/op" (fn [_ params] {:got params}) :legacy)]
       (is (= -32602 (get-in (call dispatch {:jsonrpc "2.0" :id 1 :method "custom/op" :params [1]})
                             [:error :code])))
       (is (= {:jsonrpc "2.0" :id 1 :result {:got {:k 1}}}
@@ -65,7 +64,7 @@
 
   (testing "built-in legacy request methods ignored when sent as notifications"
     (let [invoked (atom false)
-          dispatch (server/assoc-method (server/make-dispatch) "custom/op" (fn [_ _ _] (reset! invoked true) {}) :legacy)]
+          dispatch (server/assoc-method (server/make-dispatch) "custom/op" (fn [_ _] (reset! invoked true) {}) :legacy)]
       (is (= {:results [nil nil nil] :invoked? false}
              {:results [(call dispatch {:jsonrpc "2.0" :method "ping"})
                         (call dispatch {:jsonrpc "2.0" :method "custom/op" :params {}})

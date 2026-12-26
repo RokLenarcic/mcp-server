@@ -41,38 +41,49 @@
                     {:field :handler :value (:handler spec)})))
   spec)
 
+(defn omit-nil-fields [m fields]
+  (reduce (fn [m k] (if (nil? (get m k ::absent)) (dissoc m k) m)) m fields))
+
+(defn- normalize-icon [icon]
+  (omit-nil-fields icon [:mimeType :sizes :theme]))
+
+(defn normalize-descriptor
+  "Omit nil MCP fields without stripping nulls from schemas, metadata or extensions."
+  [spec fields]
+  (cond-> (omit-nil-fields spec fields)
+    (sequential? (:icons spec)) (update :icons #(mapv normalize-icon %))))
+
 (defn tool! [spec]
   (spec-map! "Tool" spec)
   (identifier! "Tool" spec :name)
   (when-not (map? (:inputSchema spec))
     (throw (ex-info "Tool must have a JSON Schema map for :inputSchema"
                     {:field :inputSchema :value (:inputSchema spec)})))
-  (handler! "Tool" spec))
+  (handler! "Tool" spec)
+  (cond-> (normalize-descriptor spec [:title :description :icons :annotations :outputSchema :_meta])
+    (map? (:annotations spec))
+    (update :annotations omit-nil-fields [:title :readOnlyHint :destructiveHint :idempotentHint :openWorldHint])))
 
 (defn prompt-argument! [argument]
   (spec-map! "Prompt argument" argument)
   (identifier! "Prompt argument" argument :name)
   (doseq [[k valid?] [[:description string?] [:title string?] [:required boolean?]]
-          :when (contains? argument k)]
-    (let [value (get argument k)]
-      (when-not (valid? value)
-        (throw (ex-info (str "Invalid prompt argument " k)
-                        {:field k :value value :name (:name argument)})))))
-  argument)
+          :let [value (get argument k)]
+          :when (and (some? value) (not (valid? value)))]
+    (throw (ex-info (str "Invalid prompt argument " k)
+                    {:field k :value value :name (:name argument)})))
+  (omit-nil-fields argument [:description :title :required]))
 
 (defn prompt! [spec]
   (spec-map! "Prompt" spec)
   (identifier! "Prompt" spec :name)
   (handler! "Prompt" spec)
-  (if-some [arguments (:arguments spec)]
-    (do
-      (when-not (sequential? arguments)
-        (throw (ex-info "Prompt :arguments must be a sequential collection or nil"
-                        {:field :arguments :value arguments})))
-      (let [arguments (vec arguments)]
-        (run! prompt-argument! arguments)
-        (assoc spec :arguments arguments)))
-    (dissoc spec :arguments)))
+  (when-some [arguments (:arguments spec)]
+    (when-not (sequential? arguments)
+      (throw (ex-info "Prompt :arguments must be a sequential collection or nil"
+                      {:field :arguments :value arguments}))))
+  (cond-> (normalize-descriptor spec [:title :description :icons :arguments :_meta])
+    (some? (:arguments spec)) (update :arguments #(mapv prompt-argument! %))))
 
 (defn string-fields! [spec fields]
   (doseq [k fields
@@ -95,9 +106,6 @@
       (throw (ex-info ":icons must be a vector of icon maps" {:icons icons})))
     (run! icon! icons)))
 
-(defn omit-nil-fields [m fields]
-  (reduce (fn [m k] (if (nil? (get m k ::absent)) (dissoc m k) m)) m fields))
-
 (defn resource-desc! [spec]
   (spec-map! "Resource" spec)
   (identifier! "Resource" spec :uri)
@@ -111,7 +119,7 @@
   (when-some [size (:size spec)]
     (when-not (nat-int? size)
       (throw (ex-info "Resource :size must be a non-negative integer" {:size size}))))
-  (omit-nil-fields spec [:title :description :mimeType :icons :annotations :_meta :size]))
+  (normalize-descriptor spec [:title :description :mimeType :icons :annotations :_meta :size]))
 
 (defn resource! [spec]
   (handler! "Resource" (resource-desc! spec)))
@@ -120,7 +128,7 @@
   (spec-map! "Resource template" spec)
   (identifier! "Resource template" spec :name)
   (identifier! "Resource template" spec :uriTemplate)
-  spec)
+  (normalize-descriptor spec [:title :description :mimeType :icons :annotations :_meta]))
 
 (defn completion-key! [spec]
   (spec-map! "Completion spec" spec)

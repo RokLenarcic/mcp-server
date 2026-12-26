@@ -3,31 +3,34 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
-            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
-(defn- send-notification [sender rpc-session method params]
+(defn- send-notification [sender server method params]
   (when sender
-    (sender (ser/serialize (mcp/serde @rpc-session)
+    (sender (ser/serialize (mcp/serde @server)
                            (?assoc {:jsonrpc "2.0" :method method} :params params)))
     true))
 
 (defn create-exchange
   "Creates an MCP 2026-07-28 `core/Request`."
-  [rpc-session req-meta params]
-  (let [{:keys [_meta inputResponses requestState]} params
-        base (rpc/base-request req-meta _meta)]
+  [{:keys [server transport-meta signal] ::mcp/keys [stream-connection send-to-client]}
+   {:keys [_meta inputResponses requestState]}]
+  (let [transport-meta (request/view-transport-meta transport-meta)
+        metadata (request/view-meta _meta)
+        cancelled (request/view-signal signal)
+        ;; Resolve a live connection's sender at use time, including after disconnect.
+        sender #(if stream-connection (::mcp/send-to-client @stream-connection) send-to-client)]
     (reify c/Request
-      (server [_] rpc-session)
-      (context [_] (:context rpc-session))
-      (transport-meta [_] (rpc/-transport-meta base))
+      (server [_] server)
+      (context [_] (:context server))
+      (transport-meta [_] transport-meta)
       (notification-sender [_]
-        (when (runtime/sender req-meta)
+        (when (sender)
           (fn [method notif-params]
-            (send-notification (runtime/sender req-meta) rpc-session method notif-params))))
-      (request-meta [_] (rpc/-request-meta base))
+            (send-notification (sender) server method notif-params))))
+      (request-meta [_] (some-> metadata deref))
       (client-spec [_]
         {:clientInfo (era/meta-get _meta era/meta-client-info)
          :capabilities (era/meta-get _meta era/meta-client-capabilities)
@@ -37,16 +40,17 @@
       (log-msg [_ level logger msg data]
         (c/log-deprecation-warning)
         (h.logging/log-locally level logger msg data)
-        (let [server-level (:logging (mcp/server-info @rpc-session))]
+        (let [server-level (:logging (mcp/server-info @server))]
           (when (and (h.logging/loggable? server-level level)
-                     (h.logging/loggable? (h.logging/parse-level (era/meta-get _meta era/meta-log-level)) level))
-            (send-notification (runtime/sender req-meta) rpc-session
+                     (h.logging/loggable? (era/meta-get _meta era/meta-log-level) level))
+            (send-notification (sender) server
                                "notifications/message"
-                               (h.logging/message-params level logger msg data)))))
+                               (h.logging/message-params level logger msg data))))
+        nil)
       (report-progress [_ msg]
         (boolean
          (when-let [token (era/meta-get _meta :progressToken)]
-           (send-notification (runtime/sender req-meta) rpc-session
+           (send-notification (sender) server
                               "notifications/progress"
                               (assoc msg :progressToken token)))))
-      (cancelled-future [_] (rpc/-cancelled-future base)))))
+      (cancelled-future [_] (some-> cancelled deref)))))

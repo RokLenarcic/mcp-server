@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.resources
   "Resource handlers. Legacy subscriptions live in `legacy.handler.resources`."
-  (:require [clojure.tools.logging :as log]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
@@ -8,34 +9,34 @@
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server.resource-registry :as registry]
-            [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-(defn- resource-page [resources]
-  (when (sequential? resources)
+(defn- resource-page [{:keys [resources nextCursor _meta ttlMs cacheScope]} cache-hints?]
+  (when (and (sequential? resources)
+             (or (nil? nextCursor) (string? nextCursor))
+             (or (nil? _meta) (map? _meta))
+             (or (nil? ttlMs) (and (integer? ttlMs) (<= 0 ttlMs)))
+             (or (nil? cacheScope) (#{"public" "private"} cacheScope)))
     (try
-      (mapv validate/resource-desc! resources)
+      (let [page (mapv #(mc/normalize-resource-annotations "Resource" (validate/resource-desc! %)) resources)]
+        (cond-> (?assoc {:resources page} :nextCursor nextCursor :_meta _meta)
+          cache-hints? (?assoc :ttlMs ttlMs :cacheScope cacheScope)))
       (catch clojure.lang.ExceptionInfo _ nil))))
 
-(defn- provider-list-result
-  [{:keys [resources nextCursor _meta ttlMs cacheScope] :as result} cache-hints?]
+(defn- provider-list-result [result cache-hints?]
   (cond
     (instance? JSONRPCError result) result
     (c/input-required? result) (c/internal-error "resources/list does not support input-required")
-
-    :else
-    (if-let [page (when (or (nil? nextCursor) (string? nextCursor)) (resource-page resources))]
-      (cond-> (?assoc {:resources page} :nextCursor nextCursor :_meta _meta)
-        cache-hints? (?assoc :ttlMs ttlMs :cacheScope cacheScope))
-      (c/internal-error "Resource listing provider returned an invalid result"))))
+    :else (or (when (map? result) (resource-page result cache-hints?))
+              (c/internal-error "Resource listing provider returned an invalid result"))))
 
 (defn resources-list
   "Lists a page of resources. Providers with listing support own their cursors."
-  [server-context req-meta {:keys [cursor] :as params}]
+  [{:keys [server] :as request} {:keys [cursor] :as params}]
   (log/debug "Client requested resource list" (when cursor (str " with cursor: " cursor)))
-  (let [ctx (runtime/definition server-context)
+  (let [ctx @server
         provider (registry/provider ctx)]
     (cond
       (nil? provider)
@@ -49,9 +50,9 @@
 
       :else
       ;; Static descriptors were validated at registration. Reuse their cached wire vector.
-      (cond-> (res/list-resources provider (common/exchange server-context req-meta params) cursor)
+      (cond-> (res/list-resources provider (common/exchange request params) cursor)
         (get-in ctx [:handlers :resources-provider])
-        (papply provider-list-result (runtime/server? server-context))))))
+        (papply provider-list-result (nil? (:session request)))))))
 
 (defn get-resource-result
   "Normalizes a ReadResourceResult or shorthand, defaulting missing URIs to
@@ -61,12 +62,12 @@
   ([resp req-uri stream-limit cache-hints?]
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
-     (let [envelope? (and (map? resp) (contains? resp :contents))
-           items (mc/extract-resource-items (if envelope? (:contents resp) resp))
+     (let [envelope (when (and (map? resp) (contains? resp :contents))
+                      (mc/normalize-result-meta "Resource" resp))
+           items (mc/extract-resource-items (if envelope (:contents envelope) resp))
            normalized (mapv #(content/normalize-resource req-uri % stream-limit) items)]
-       (if envelope?
-         (cond-> (assoc resp :contents normalized)
-           (nil? (:_meta resp)) (dissoc :_meta)
+       (if envelope
+         (cond-> (assoc envelope :contents normalized)
            (not cache-hints?) (dissoc :ttlMs :cacheScope))
          {:contents normalized})))))
 
@@ -78,9 +79,9 @@
 
 (defn resources-read
   "Reads a URI from the current resource provider."
-  [server-context req-meta {:keys [uri] :as params}]
+  [{:keys [server] :as request} {:keys [uri] :as params}]
   (log/trace "Processing resource read for URI:" uri)
-  (let [ctx (runtime/definition server-context)
+  (let [ctx @server
         provider (registry/provider ctx)]
     (cond
       (nil? provider)
@@ -89,12 +90,19 @@
       (not (string? uri))
       (c/invalid-params "Param 'uri' needs to be a string.")
 
-      :else
-      (-> (common/invoke server-context req-meta params #(res/read-resource provider % uri))
-          (content/convert-result provider-read-result uri (mcp/max-content-stream-bytes ctx)
-                                  (runtime/server? server-context))))))
+      (str/blank? uri)
+      (c/invalid-params "Param 'uri' must not be blank.")
 
-(def templates-list (common/list-handler :resource-templates))
+      :else
+      (-> (common/invoke request params res/read-resource provider uri)
+          (content/convert-result provider-read-result uri (mcp/max-content-stream-bytes ctx)
+                                  (nil? (:session request)))))))
+
+(defn templates-list [{:keys [server]} {:keys [cursor]}]
+  (let [ctx @server]
+    (if (registry/provider ctx)
+      (common/paginated-handler-list ctx :resource-templates cursor)
+      (c/method-not-found "resources/templates/list"))))
 
 (defn ->resource-template
   "Validates and normalizes a resource template spec to wire format. :annotations,

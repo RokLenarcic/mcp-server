@@ -1,6 +1,7 @@
 (ns org.clojars.roklenarcic.mcp-server.legacy.handler.dispatch
   "Builds the legacy (initialize handshake) dispatch table."
-  (:require [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
+  (:require [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
@@ -12,18 +13,26 @@
   "Legacy entries that work before the session is initialized."
   #{"initialize" "notifications/initialized" "notifications/cancelled" "ping" :client-resp})
 
-(defn wrap-init-check
-  "Requires initialization for legacy methods that cannot run during the handshake."
-  [method handler]
-  (if (init-exempt-methods method)
-    handler
-    (client/wrap-check-init handler)))
+(defn wrap-legacy-method
+  "Validates request progress tokens and requires initialization where applicable."
+  [method handler kind]
+  (let [handler (if (init-exempt-methods method) handler (client/wrap-check-init handler))]
+    (if (= :notification kind)
+      handler
+      (fn [request params]
+        ;; A bare legacy handler can also receive notifications.
+        (or (when-not (= :notification (:item-type request))
+              (era/progress-token-error (:_meta params)))
+            (handler request params))))))
 
 (defn wrap-table
   "Normalizes a legacy dispatch map so every entry is a [handler type] pair,
-   applying the legacy initialization check where required."
+   applying legacy request checks."
   [table]
-  (rpc/with-middleware table [{::rpc/wrap-method (fn [handler method] (wrap-init-check method handler))}]))
+  (reduce-kv (fn [acc method entry]
+               (let [[handler kind] (rpc/dispatch-entry entry)]
+                 (assoc acc method [(wrap-legacy-method method handler kind) kind])))
+             {} table))
 
 (defn legacy-table
   "Builds the legacy dispatch table from the shared (era-neutral) handlers.
@@ -31,10 +40,10 @@
   [shared]
   (-> shared
       resources/add-subscription-handlers
-      (assoc "logging/setLevel" [(logging/wrap-logging-enabled logging/logging-set-level) :request])
+      (assoc "logging/setLevel" [(logging/wrap-logging-enabled logging/logging-set-level) :request]
+             "ping" [(fn [_ _] {}) :request])
+      init/add-init-handlers
       wrap-table
-      (assoc "ping" [(fn [_ _ _] {}) :request]
-             :client-resp [l.rpc/handle-client-response :notification]
+      (assoc :client-resp [l.rpc/handle-client-response :notification]
              "notifications/roots/list_changed" [legacy/handle-changed-root :notification]
-             "notifications/progress" [client/handle-progress :notification])
-      init/add-init-handlers))
+             "notifications/progress" [client/handle-progress :notification])))

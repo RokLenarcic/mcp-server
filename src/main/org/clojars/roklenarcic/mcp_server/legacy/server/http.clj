@@ -25,6 +25,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.server.sse :as sse :refer [mono-ns]]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http-util :as http-util :refer [header accepts? json-resp empty-resp error-resp]]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply]])
   (:import (java.io Closeable)
@@ -69,7 +70,11 @@
   (get-session [this session-id]
     "Returns the StreamableSession for `session-id`, or nil.")
   (delete-session [this session-id]
-    "Removes the session and returns the removed StreamableSession, or nil.")
+    "Removes the session and returns the removed StreamableSession, or nil
+     if the session was missing, expired or already closed. The HTTP DELETE
+     route tears down returned sessions. If a custom store removes an expired
+     session, it must call `teardown-session!` outside any store locks before
+     returning nil.")
   (add-session [this ss]
     "Registers `ss` (a StreamableSession) in the store using ::mcp/id from
     its session atom; returns `ss`. Callers must have set ::mcp/id beforehand
@@ -118,6 +123,10 @@
              (not (sse/active-post-stream? ss))
              (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
                  (long idle-timeout-ns))))))
+
+(defn- expired-now? [entry idle-timeout-ns init-timeout-ns]
+  (and (or idle-timeout-ns init-timeout-ns)
+       (expired-entry? entry (mono-ns) idle-timeout-ns init-timeout-ns)))
 
 (def ^:private evict-expired-entries!
   (fn evict
@@ -237,8 +246,7 @@
   Sessions
   (get-session [_ session-id]
     (when-let [^SessionEntry entry (.get storage session-id)]
-      (if (and (or idle-timeout-ns init-timeout-ns)
-               (expired-entry? entry (mono-ns) idle-timeout-ns init-timeout-ns))
+      (if (expired-now? entry idle-timeout-ns init-timeout-ns)
         (do (when (.remove storage session-id entry)
               (teardown-session! (.-ss entry) "Session expired"))
             nil)
@@ -247,7 +255,11 @@
   (delete-session [_ session-id]
     (log/trace "Deleting session:" session-id)
     (when-let [^SessionEntry entry (.remove storage session-id)]
-      (doto (.-ss entry) (teardown-session! "Session deleted"))))
+      (let [ss (.-ss entry)]
+        (cond
+          (sse/closed? ss) nil
+          (expired-now? entry idle-timeout-ns init-timeout-ns) (teardown-session! ss "Session expired")
+          :else (doto ss (teardown-session! "Session deleted"))))))
   (add-session [_ ss]
     (let [session-id (::mcp/id @(:session ss))]
       (assert session-id "session must have ::mcp/id set before being added")
@@ -268,11 +280,10 @@
                             {:type ::session-store-full :limit max-sessions}))
             (teardown-displaced! res ss))))
       ;; Remove only this session, even if its ID was reused during teardown.
-      (.whenComplete ^CompletableFuture (:closed-fut (:mailbox ss))
-                     (fn [_ _]
-                       (when-let [^SessionEntry entry (.get storage session-id)]
-                         (when (identical? ss (.-ss entry))
-                           (.remove storage session-id entry)))))
+      (.thenRun ^CompletableFuture (:closed-fut (:mailbox ss))
+                #(when-let [^SessionEntry entry (.get storage session-id)]
+                   (when (identical? ss (.-ss entry))
+                     (.remove storage session-id entry))))
       (log/debug "Session registered:" session-id)
       ss))
   (all-sessions [_]
@@ -421,9 +432,10 @@
       (when-not (instance? MemorySessionStore sessions)
         (.thenAccept ^CompletableFuture (:closed-fut (:mailbox ss))
                      (fn [{:keys [cause]}]
-                       (when (and (not= :session-closed cause)
-                                  (identical? ss (get-session sessions sid)))
-                         (delete-session sessions sid)))))
+                       (when-not (= :session-closed cause)
+                         (run-teardown-step! "custom session store cleanup"
+                                             #(when (identical? ss (get-session sessions sid))
+                                                (delete-session sessions sid)))))))
       (assoc-in response [:headers "Mcp-Session-Id"] sid))
     (catch Throwable t
       (if (and (instance? clojure.lang.ExceptionInfo t)
@@ -451,11 +463,14 @@
   "Handles a POST that arrived without an Mcp-Session-Id header; the only
   acceptable payload is a valid initialize request.
 
-  The new session is created up front so the initialize handler can mutate
-  it, but it is only registered with the session store (and its
-   Mcp-Session-Id returned to the client) after the handler's success response
-   has been serialized. Handler and serialization errors leave the store
-   untouched; serialization errors get a best-effort internal-error response."
+  Create the session up front for dispatch, but register it and return its
+  Mcp-Session-Id only after serializing a successful response. Serialization
+  errors get a best-effort internal-error response.
+
+  Tradeoff: checking capacity at registration avoids managing reservations
+  across async dispatch and serialization. A full store can therefore reject
+  a session after context creation and response serialization. Even invalid
+  requests can schedule mailbox cleanup."
   [req parsed sessions server session-factory]
   (let [{:keys [serde dispatch]} @server]
     (cond
@@ -466,7 +481,8 @@
            (= "initialize" (:method parsed)))
       (let [ss (session-factory server)
             ctx {:sessions sessions :ss ss :id (:id parsed) :serde serde}]
-        (papply (rpc/handle-parsed parsed (rpc/dispatch-for dispatch false) (:session ss) (dissoc req :body))
+        (papply (rpc/handle-parsed (request/create (:session ss) parsed (dissoc req :body))
+                                   (rpc/dispatch-for dispatch false) (:params parsed))
                 #(finalize-init-post ctx %)))
 
       :else
@@ -497,23 +513,23 @@
         tracker (:cancel-tracker ss)
         {:keys [dispatch serde]} (runtime/definition session)
         table (rpc/dispatch-for dispatch false)
-        req-base (dissoc req :body)
+        request (request/create session parsed (dissoc req :body))
+        params (:params parsed)
+        dispatch #(rpc/handle-parsed % table params)
         item-type (:item-type parsed)]
     (if (= :request item-type)
       (let [id (:id parsed)
-            dispatch (fn [req-meta]
-                       (rpc/handle-parsed parsed table session (merge req-base req-meta)))
-            body (sse/reserve-post! ss dispatch serde sync? id)]
+            body (sse/reserve-post! ss dispatch serde sync? request)]
         (case body
           nil (session-not-found serde)
           ::cancel/duplicate (json-resp 400 (rpc/duplicate-id-response id) serde)
           {:status 200
            :headers http-util/sse-headers
            :body body}))
-      (let [req-meta (cancel/notification-meta tracker parsed req-base)]
+      (let [request (request/with-cancel-target request tracker params)]
         (if (sse/closed? ss)
           (session-not-found serde)
-          (papply (rpc/handle-parsed parsed table session req-meta) post-response item-type serde))))))
+          (papply (dispatch request) post-response item-type serde))))))
 
 (defn- parse-event-id
   "Parses a `Last-Event-ID` header value into a Long; returns nil if blank,

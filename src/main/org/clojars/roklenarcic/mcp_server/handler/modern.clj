@@ -2,8 +2,8 @@
   "Modern (MCP 2026-07-28) request handling.
 
   Every modern request carries its protocol version, client capabilities and
-  client info in `params._meta`. Dispatch receives the shared server
-  and request-local transport metadata. User handlers receive a `core/Request`
+  client info in `params._meta`. The dispatch request carries the shared server
+  and transport metadata. User handlers receive a `core/Request`
   exposing the server (the server cannot send
   requests to the client; handlers return `core/input-required` instead).
 
@@ -16,16 +16,10 @@
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
             [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
-            [org.clojars.roklenarcic.mcp-server.handler.modern.request :as request]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
-
-(defn create-exchange
-  "Creates an MCP 2026-07-28 `core/Request`."
-  [rpc-session req-meta params]
-  (request/create-exchange rpc-session req-meta params))
 
 ;; --- result decoration ------------------------------------------------------
 
@@ -69,6 +63,11 @@
 
 ;; --- _meta validation -------------------------------------------------------
 
+(defn- required-meta-error [_meta field type-description]
+  (if (era/meta-contains? _meta field)
+    (c/invalid-params (str field " must be " type-description) {:invalidMeta [field]})
+    (c/invalid-params (str "Missing required _meta field " field) {:missingMeta [field]})))
+
 (defn validate-meta
   "Validates the per-request _meta. Returns a JSONRPCError or nil if valid."
   ([_meta] (validate-meta _meta nil))
@@ -77,37 +76,37 @@
          caps (era/meta-get _meta era/meta-client-capabilities)]
      (cond
        (nil? version)
-       (c/invalid-params (str "Missing required _meta field " era/meta-protocol-version)
-                         {:missingMeta [era/meta-protocol-version]})
+       (required-meta-error _meta era/meta-protocol-version "a string")
 
        (not (and (era/modern-versions version) (era/version-enabled? context version)))
        (c/unsupported-protocol-version (era/enabled-versions context) version)
 
        (not (map? caps))
-       (if (or (contains? _meta era/meta-client-capabilities)
-               (contains? _meta (keyword era/meta-client-capabilities)))
-         (c/invalid-params (str era/meta-client-capabilities " must be an object")
-                           {:invalidMeta [era/meta-client-capabilities]})
-         (c/invalid-params (str "Missing required _meta field " era/meta-client-capabilities)
-                           {:missingMeta [era/meta-client-capabilities]}))
+       (required-meta-error _meta era/meta-client-capabilities "an object")
+
+       (and (era/meta-contains? _meta era/meta-client-info)
+            (not (era/valid-client-info? (era/meta-get _meta era/meta-client-info))))
+       (c/invalid-params (str era/meta-client-info " must be an object with string 'name' and 'version'")
+                         {:invalidMeta [era/meta-client-info]})
 
        :else
-       (when-some [log-level (era/meta-get _meta era/meta-log-level)]
-         (when (nil? (h.logging/parse-level log-level))
-           (c/invalid-params (str "Invalid " era/meta-log-level " value")
-                             {:invalidMeta [era/meta-log-level]})))))))
+       (or (era/progress-token-error _meta)
+           (when-some [log-level (era/meta-get _meta era/meta-log-level)]
+             (when (nil? (h.logging/parse-level log-level))
+               (c/invalid-params (str "Invalid " era/meta-log-level " value")
+                                 {:invalidMeta [era/meta-log-level]}))))))))
 
 (defn wrap-modern-request
   "Validates _meta, inputResponses and requestState before invoking the handler
    and converts the result to the modern wire format."
   [handler]
-  (fn modern-request [context req-meta params]
+  (fn modern-request [{:keys [server] :as request} params]
     (let [_meta (:_meta params)]
       (or (when-not (and (some? _meta)
-                         (identical? _meta (::mcp/validated-meta req-meta)))
-            (validate-meta _meta @context))
+                         (identical? _meta (::mcp/validated-meta request)))
+            (validate-meta _meta @server))
           (input-required/retry-params-error (:inputResponses params) (:requestState params))
-          (papply (handler context req-meta params) finish context _meta)))))
+          (papply (handler request params) finish server _meta)))))
 
 (defn- add-cache-hints [result ttl-ms scope]
   (if (and (result-map? result) (= "complete" (:resultType result "complete")))
@@ -125,8 +124,8 @@
     (when-not (#{"public" "private"} scope)
       (throw (ex-info (str method " :scope must be \"public\" or \"private\"")
                       {:method method :scope scope})))
-    (fn cacheable [context req-meta params]
-      (papply (handler context req-meta params) add-cache-hints ttl-ms scope))))
+    (fn cacheable [request params]
+      (papply (handler request params) add-cache-hints ttl-ms scope))))
 
 (def cacheable-methods
   #{"tools/list" "prompts/list" "resources/list" "resources/read" "resources/templates/list" "server/discover"})

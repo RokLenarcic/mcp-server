@@ -58,6 +58,9 @@ tool, content, and schema namespaces (`mcp-tools`, `mcp-content`, `mcp-schema`)
 without bringing the JVM server or `tools.analyzer.jvm` onto the CLJS build
 classpath.
 
+Use **ClojureScript 1.12.145+** or **Shadow CLJS 3.6.0+** to compile `mcp-apps`.
+The browser helpers use native `^:async` functions and `await`.
+
 When working from this checkout, add `src/apps` and `src/shared` to the CLJS
 build's source paths, as in the [Melody build](../examples/apps/melody/shadow-cljs.edn).
 For a published release, add the Apps artifact to your CLJS project's `deps.edn`

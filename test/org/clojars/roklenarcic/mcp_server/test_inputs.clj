@@ -4,9 +4,11 @@
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
             [org.clojars.roklenarcic.mcp-server.json.cheshire :as cheshire]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.init :as init]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [ring.adapter.jetty :as jetty])
   (:import (java.io BufferedReader IOException OutputStream PipedInputStream PipedOutputStream)
@@ -14,6 +16,15 @@
            (org.eclipse.jetty.server Server ServerConnector)))
 
 (def ^:dynamic *request-tag* nil)
+
+(defn dispatch
+  "Dispatch a parsed message directly, without starting a transport."
+  ([target table parsed] (dispatch target table parsed nil))
+  ([target table parsed {:keys [transport-meta lifecycle] :as opts}]
+   (let [request (-> (request/create target parsed transport-meta)
+                     (request/with-lifecycle lifecycle)
+                     (into (dissoc opts :transport-meta :lifecycle)))]
+     (rpc/handle-parsed request table (:params parsed)))))
 
 (defn await-waiting?
   "Wait up to two seconds for a thread to park without busy-spinning."

@@ -5,6 +5,7 @@
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as parse]
             [org.clojars.roklenarcic.mcp-server.legacy :as legacy]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (clojure.lang ExceptionInfo)
@@ -32,7 +33,7 @@
                          :argument {:name "kind" :value "ap"}
                          :context {:arguments {:color "red"}}}
             result (completions/do-completion
-                    target nil
+                    (request/create target)
                     (cond-> wire-params modern? (assoc :_meta (test-in/modern-meta))))
             result (if async? @result result)]
         (is (= {:invocation {:legacy? (not modern?) :params wire-params}
@@ -123,7 +124,7 @@
                   (server/set-completion-handler (handler "fallback")))
         params (fn [uri] {:ref {:type "ref/resource" :uri uri} :argument {:name "path" :value "f"}})]
     (are [uri expected] (= (c/completion-result [expected])
-                           (completions/do-completion context nil (params uri)))
+                           (completions/do-completion (request/create context) (params uri)))
       "file:///a" "file-a"
       "file:///b" "fallback")
     (is (= [(params "file:///a") (params "file:///b")] @seen))))
@@ -132,7 +133,7 @@
   (let [params {:ref {:type "ref/prompt" :name "p"} :argument {:name "a" :value ""}}]
     (testing "returns method not found (-32601) when no completion handlers are configured"
       (are [handlers] (= (c/->JSONRPCError parse/METHOD_NOT_FOUND "Method 'completion/complete' not found." nil)
-                         (completions/do-completion (atom {:handlers handlers}) nil params))
+                         (completions/do-completion (request/create (atom {:handlers handlers})) params))
         {}
         {:completions {}}))
 
@@ -141,7 +142,7 @@
             context (doto (test-in/test-server)
                       (server/add-completion (server/completion :prompt "p" handler))
                       (server/set-completion-handler handler))
-            invoke #(completions/do-completion context nil (merge params %))]
+            invoke #(completions/do-completion (request/create context) (merge params %))]
         (are [override expected] (= (c/invalid-params expected) (invoke override))
           {:ref "bad"} "Param 'ref' must be an object"
           {:ref nil} "Param 'ref' must be an object"
@@ -166,4 +167,4 @@
       (let [context (doto (test-in/test-server)
                       (server/add-completion (server/completion :prompt "known" (fn [_ _] (c/completion-result [])))))]
         (is (= (c/invalid-params "Completion ref/prompt/unknown not found")
-               (completions/do-completion context nil (assoc-in params [:ref :name] "unknown"))))))))
+               (completions/do-completion (request/create context) (assoc-in params [:ref :name] "unknown"))))))))

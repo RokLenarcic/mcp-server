@@ -105,6 +105,11 @@
         (throw (ex-info (str k " must be a positive integer in seconds or nil") {k v})))
       (long v))))
 
+(defn ^:no-doc check-callable! [k v]
+  (when-not (ifn? v)
+    (throw (ex-info (str k " must be callable") {k v})))
+  v)
+
 (defn ^:no-doc check-optional-fn! [k v]
   (when (and (some? v) (not (ifn? v)))
     (throw (ex-info (str k " must be a function or nil") {k v})))
