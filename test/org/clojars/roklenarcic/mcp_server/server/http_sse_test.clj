@@ -723,6 +723,8 @@
             cancelled (promise)
             srv (server/create-server
                  {:server-info (server/server-info "Test" "1")
+                  ;; Fail the progress write before the handler can claim completion.
+                  :outbound-executor nil
                   :serde (json/serde {})
                   :tools [(server/tool "work" (server/obj-schema nil {} [])
                                        (fn [req _]

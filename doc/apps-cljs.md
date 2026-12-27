@@ -61,14 +61,14 @@ classpath.
 Use **ClojureScript 1.12.145+** or **Shadow CLJS 3.6.0+** to compile `mcp-apps`.
 The browser helpers use native `^:async` functions and `await`.
 
-When working from this checkout, add `src/apps` and `src/shared` to the CLJS
-build's source paths, as in the [Melody build](../examples/apps/melody/shadow-cljs.edn).
-For a published release, add the Apps artifact to your CLJS project's `deps.edn`
-(replace `VERSION` with the release version):
+Add the Apps artifact to your CLJS project's `deps.edn`:
 
 ```clojure
-{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "VERSION"}}}
+{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "1.0.91-beta1"}}}
 ```
+
+When working from this checkout instead, add `src/apps` and `src/shared` to
+the CLJS build's source paths, as in the [Melody build](../examples/apps/melody/shadow-cljs.edn).
 
 The JAR declares the JavaScript SDK in `deps.cljs` for ClojureScript builds
 that install `:npm-deps`. With Shadow CLJS or an app that manages its own npm

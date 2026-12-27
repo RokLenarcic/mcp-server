@@ -18,7 +18,7 @@
 (def version
   (if-let [revs (when (.exists (b/resolve-path ".git"))
                   (try (b/git-count-revs nil) (catch IOException _ nil)))]
-    (str "1.0." revs)
+    (str "1.0." revs "-beta1")
     "1.0.0-SNAPSHOT"))
 
 (defn- artifact-opts [cli-opts basis artifact classes src-dirs src-pom]

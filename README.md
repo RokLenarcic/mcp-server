@@ -10,12 +10,13 @@ Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with or
 - **[Dual-era protocol compatibility](doc/legacy.md)** — serve stateless `2026-07-28` and session-based `2025-11-25` / `2025-06-18` clients side by side on the same stdio, Streamable HTTP, or [WebSocket (beta)](doc/websocket.md) endpoint.
 - **[Full-stack ClojureScript MCP Apps](#mcp-apps)** — pair server tools with interactive browser UIs using the zero-JVM-dependency [`mcp-apps`](doc/apps-cljs.md) ClojureScript library and shared `.cljc` specs.
 
-[![Clojars Project](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
+[![mcp-server on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg?label=mcp-server)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
+[![mcp-apps on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-apps.svg?label=mcp-apps)](https://clojars.org/org.clojars.roklenarcic/mcp-apps)
 
-This checkout uses the **1.0 beta** API and requires Clojure 1.12+ and Java 15+.
+**1.0.91-beta1** requires Clojure 1.12+ and Java 15+.
 The [MCP Apps browser library](doc/apps-cljs.md#connect-from-clojurescript) requires ClojureScript 1.12.145+ or Shadow CLJS 3.6.0+.
 
-[0.3.61 documentation](https://github.com/RokLenarcic/mcp-server/tree/v0.3.61#readme) · [Upgrading to 1.0](doc/version-migration.md)
+[Release notes](CHANGELOG.md) · [Upgrading to 1.0](doc/version-migration.md) · [0.3.61 documentation](https://github.com/RokLenarcic/mcp-server/tree/v0.3.61#readme)
 
 ## Table of Contents
 
@@ -38,13 +39,12 @@ To build your own, follow the steps below.
 
 ### 1. Add the dependencies
 
-Create a `weather-demo` directory alongside this `mcp-server` checkout.
-Save this as `weather-demo/deps.edn`. Use `:local/root` for the 1.0 API
-and Charred as the [JSON parser](doc/handlers.md#json-serializers).
+Create a `weather-demo` directory and save this as `weather-demo/deps.edn`.
+This example uses Charred as the [JSON parser](doc/handlers.md#json-serializers).
 
 ```clojure
 {:deps {org.clojure/clojure {:mvn/version "1.12.5"}
-        org.clojars.roklenarcic/mcp-server {:local/root "../mcp-server"}
+        org.clojars.roklenarcic/mcp-server {:mvn/version "1.0.91-beta1"}
         com.cnuernber/charred {:mvn/version "1.044"}}}
 ```
 

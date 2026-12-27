@@ -54,10 +54,10 @@
     (sequential? (:icons spec)) (update :icons #(mapv normalize-icon %))))
 
 (defn string-fields! [spec fields]
-  (doseq [k fields
-          :let [v (get spec k)]
-          :when (and (some? v) (not (string? v)))]
-    (throw (ex-info (str k " must be a string") {k v}))))
+  (doseq [k fields]
+    (when-some [v (get spec k)]
+      (when-not (string? v)
+        (throw (ex-info (str k " must be a string") {k v}))))))
 
 (defn icon! [{:keys [sizes theme] :as icon}]
   (identifier! "Icon" icon :src)
@@ -77,10 +77,10 @@
 (defn- descriptor-fields! [label spec string-fields map-fields]
   (string-fields! spec string-fields)
   (icons! (:icons spec))
-  (doseq [k map-fields
-          :let [v (get spec k)]
-          :when (and (some? v) (not (map? v)))]
-    (throw (ex-info (str label " " k " must be a map or nil") {k v}))))
+  (doseq [k map-fields]
+    (when-some [v (get spec k)]
+      (when-not (map? v)
+        (throw (ex-info (str label " " k " must be a map or nil") {k v}))))))
 
 (defn tool! [spec]
   (spec-map! "Tool" spec)
@@ -97,11 +97,11 @@
 (defn prompt-argument! [argument]
   (spec-map! "Prompt argument" argument)
   (identifier! "Prompt argument" argument :name)
-  (doseq [[k valid?] [[:description string?] [:title string?] [:required boolean?]]
-          :let [value (get argument k)]
-          :when (and (some? value) (not (valid? value)))]
-    (throw (ex-info (str "Invalid prompt argument " k)
-                    {:field k :value value :name (:name argument)})))
+  (doseq [[k valid?] [[:description string?] [:title string?] [:required boolean?]]]
+    (when-some [value (get argument k)]
+      (when-not (valid? value)
+        (throw (ex-info (str "Invalid prompt argument " k)
+                        {:field k :value value :name (:name argument)})))))
   (omit-nil-fields argument [:description :title :required]))
 
 (defn prompt! [spec]
