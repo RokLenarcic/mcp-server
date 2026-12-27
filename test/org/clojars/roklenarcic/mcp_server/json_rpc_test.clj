@@ -253,6 +253,34 @@
       (rpc/wrap-error throwing :warn {:expose-message? true}) :warn "Private detail"
       (rpc/wrap-error failed :warn {:expose-message? true}) :warn "Private detail")))
 
+(deftest stack-overflow-response-test
+  (let [failure (StackOverflowError.)
+        req (request/create {} (parse/->request "test" {} 42) {})
+        expected {:jsonrpc "2.0" :id 42 :error {:code -32603 :message "Internal server error"}}
+        throwing (fn [& _] (throw failure))
+        bad-envelope (sorted-map-by throwing :jsonrpc "2.0")]
+    (doseq [[wrap level] [[identity :error] [#(rpc/wrap-error % :warn) :warn]]]
+      (are [handler]
+           (= [expected [[level failure]]]
+              (log-test/with-log
+                (let [reply (rpc/handle-resolved req (wrap handler) {})]
+                  [(if (instance? CompletableFuture reply) @reply reply) (logged-exceptions)])))
+        throwing
+        (constantly (CompletableFuture/failedFuture failure))
+        (constantly (CompletableFuture/failedFuture (CompletionException. (ExecutionException. failure))))))
+    (testing "overflow while inspecting an asynchronously returned envelope"
+      (log-test/with-log
+        (is (= expected @(rpc/handle-resolved req (constantly (CompletableFuture/completedFuture bad-envelope)) {})))))
+    (testing "custom parsers and response serializers"
+      (let [serde (reify ser/Serializer
+                    (deserialize [_ _] (throw failure))
+                    (serialize [_ response]
+                      (if (:result response) (throw failure) (ser/serialize test-serde response))))]
+        (log-test/with-log
+          (is (= [(parse/->error -32700 "Parse error" nil) expected]
+                 [(rpc/parse-string "{}" serde)
+                  (ser/deserialize test-serde (rpc/serialize-response serde (rpc/make-response {} 42)))])))))))
+
 (deftest handler-errors-bypass-recovery-test
   (let [failure (AssertionError. "Handler invariant")
         request (parse/->request "test" {} 42)
@@ -634,11 +662,12 @@
 
 (deftest handle-request-cancelled-delegates-to-transport-test
   (let [calls (atom [])
-        cancel! (fn [id reason] (swap! calls conj [id reason]))]
-    (common/handle-request-cancelled {::mcp/cancel-request cancel!} {:requestId 10 :reason "client stopped"})
-    (common/handle-request-cancelled {::mcp/cancel-request cancel!} {:requestId 11})
-    (common/handle-request-cancelled {} {:requestId 12 :reason "ignored without transport hook"})
-    (is (= [[10 "client stopped"] [11 "Client cancelled"]] @calls))))
+        request {::mcp/cancel-request (fn [id reason] (swap! calls conj [id reason]))}]
+    (common/handle-request-cancelled request {:requestId 10 :reason "client stopped"})
+    (common/handle-request-cancelled request {:requestId 11})
+    (common/handle-request-cancelled request {:requestId 12 :reason {:message "invalid"}})
+    (common/handle-request-cancelled {} {:requestId 13 :reason "ignored without transport hook"})
+    (is (= [[10 "client stopped"] [11 "Client cancelled"] [12 "Client cancelled"]] @calls))))
 
 (deftest transport-cancellation-test
   (testing "a closed transport suppresses a late response without claiming cancellation or hiding errors"

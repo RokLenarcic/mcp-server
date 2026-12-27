@@ -306,7 +306,7 @@
       (let [stream (make-stream os nil sync?)]
         (when-let [previous (attach! ss stream)]
           (mailbox/offer! (:mailbox ss) [:get stream last-event-id (:get previous)])
-          (when sync? (.join (.-closed stream))))))))
+          (when sync? (.join ^CompletableFuture (.-closed stream))))))))
 
 (defn- dispatch-post-sse [ss ^Stream stream request dispatch abort!]
   (let [tracked (.-tracked stream)]

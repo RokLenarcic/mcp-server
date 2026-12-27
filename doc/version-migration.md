@@ -74,6 +74,10 @@ Changes from the previous release:
 - The [legacy HTTP session store](legacy.md#legacy-http-session-store) now
   measures `:init-timeout` from session registration rather than last access.
   Even an active POST-SSE stream cannot extend the handshake deadline.
+- [Custom `Sessions` stores](legacy.md#custom-session-stores) must now register
+  `legacy.server.http/on-session-closed!` in `add-session` after insertion.
+  The transport no longer calls `get-session` and `delete-session` on writer
+  failure. Remove only the original session instance, even if its ID was reused.
 - Configure modern [cache hints per method](dispatch-and-middleware.md#cache-hints-for-built-in-methods)
   with `server/make-dispatch`'s `:cache-by-method` option instead of setting
   `:cache` on `server-info`.
@@ -203,23 +207,19 @@ Changes from the previous release:
 
 ### Low-level JSON-RPC dispatch
 
-If you call `rpc/handle-parsed` or `rpc/handle-resolved` directly, replace
-the four arguments `[parsed table-or-handler target req-meta]` with a dispatch
-request, the table or resolved handler, and the original params. `target` is
-the shared server for modern messages or the session atom for legacy messages.
+The low-level `json-rpc` functions now take three arguments instead of
+`[parsed table-or-handler target req-meta]`:
 
-```clojure
-(require '[org.clojars.roklenarcic.mcp-server.json-rpc :as rpc]
-         '[org.clojars.roklenarcic.mcp-server.server.request :as request])
+- `(rpc/handle-parsed request dispatch-table params)` resolves the method in
+  the selected era's table and dispatches it.
+- `(rpc/handle-resolved request resolved params)` takes the result of
+  `rpc/resolve-method` directly.
 
-;; Resolve the method using the dispatch table for this protocol era.
-(let [req (request/create target parsed transport-meta)]
-  (rpc/handle-parsed req table (:params parsed)))
-
-;; Alternatively, if you already called rpc/resolve-method:
-(let [req (request/create target parsed transport-meta)]
-  (rpc/handle-resolved req resolved (:params parsed)))
-```
+The transport constructs the dispatch request and manages its cancellation
+lifecycle. The request constructor is internal. To customize dispatch, use
+[custom methods](dispatch-and-middleware.md#adding-custom-json-rpc-methods)
+or [middleware](dispatch-and-middleware.md#dispatch-middleware). In middleware,
+pass the supplied `request` and `params` to the wrapped handler.
 
 ## Request cancellation
 
@@ -256,8 +256,9 @@ default if omitted), and remains uncompleted otherwise.
   `notify-elicitation-complete`, `list-roots`), `legacy-exchange?`, `session-ids`, `session-exchange`,
   `set-roots-changed-callback`, and deprecated SEP-2577 sampling/roots helpers.
   `legacy.server.http` holds the HTTP session store (`Sessions`,
-  `memory-sessions-store`, `get-session`, `all-sessions`, ...); `server.http`
-  only exports `ring-handler` and `legacy-request?`. `legacy.server.sse` and
+  `memory-sessions-store`, `get-session`, `all-sessions`, ...). `server.http`
+  exports `ring-handler`, `legacy-request?`, `default-sse-keep-alive`, and
+  `handle-common`. `legacy.server.sse` and
   `legacy.handler.*` hold internal legacy transport and handshake handlers.
 - For background communication, replace `legacy/sessions` and `legacy/exchange`
   with `legacy/session-ids` and `(legacy/session-exchange server id)`. Save

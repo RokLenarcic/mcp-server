@@ -504,7 +504,7 @@
 
 (deftest sse-completion-cleanup-test
   (doseq [sync? [false true]
-          outcome [:success :failed-future :throw :throw-io :serialization :initial-flush]]
+          outcome [:success :failed-future :throw :throw-io :stack-overflow :serialization :initial-flush]]
     (testing (str {:sync sync? :outcome outcome})
       (let [closed (promise)
             stopped (promise)
@@ -521,6 +521,7 @@
                                (case outcome
                                  :throw (throw (IllegalStateException. "Dispatch failed"))
                                  :throw-io (throw (IOException. "Dispatch failed"))
+                                 :stack-overflow (throw (StackOverflowError.))
                                  result))
                    :serde (if (= outcome :serialization)
                             (reify ser/Serializer
@@ -541,13 +542,14 @@
                 :timer-stopped (not= outcome :initial-flush)
                 :dispatched (if (= outcome :initial-flush) 0 1)
                 :cancelled (when (= :initial-flush outcome) "SSE response failed")
-                :error-response (when (#{:throw :throw-io :failed-future :serialization} outcome)
-                                  {:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}})}
+                :events (case outcome
+                          :initial-flush []
+                          :success [{:ok true}]
+                          [{:jsonrpc "2.0" :id 7 :error {:code -32603 :message "Internal server error"}}])}
                {:closed (deref closed 2000 ::timeout) :finished (deref writing 2000 ::timeout)
                 :timer-stopped (if (= outcome :initial-flush) (realized? stopped) (deref stopped 2000 ::timeout))
                 :dispatched @dispatched :cancelled (.getNow ^CompletableFuture (:signal request) nil)
-                :error-response (when (#{:throw :throw-io :failed-future :serialization} outcome)
-                                  (first (sse-events os)))}))))))
+                :events (sse-events os)}))))))
 
 (deftest sync-sse-returns-after-write-failure-with-dispatch-pending-test
   (let [pending (CompletableFuture.)

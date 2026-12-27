@@ -367,7 +367,8 @@
                            exclusive with :write-fn.
    - :on-close             (optional) (fn [failure]) last drain step, off-lock
                            after any active write, before :closed-fut completes.
-   - :executor             (optional) Executor for async draining; nil drains synchronously
+   - :executor             nil drains synchronously. An executor must offload each accepted
+                           task exactly once and throw RejectedExecutionException on rejection.
    - :buffer-size          max queued items in [1, Long/MAX_VALUE] (default 256), or nil for unlimited
    - :max-batch            items drained per async turn in [1, Long/MAX_VALUE] (default 16)
    - :rethrow-sync-errors? boolean (default false); rethrow write exceptions to sync callers.

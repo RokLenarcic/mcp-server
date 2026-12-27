@@ -249,10 +249,11 @@ implementation of its `SchemaValidator` protocol as `:params-validator`:
                {:tools [greet-tool] :params-validator greet-validator})
 ```
 
-`-prepare` takes the tool's input schema as a CLJS map and returns a value to
-reuse for that tool. `-validate` takes that value and the arguments map. Return
-`nil` on success or a sequence of error strings to reject the request before
-the handler runs. The validator doesn't change the arguments, and output
+On the first call to each tool, the app invokes `-prepare` with the tool's
+input schema as a CLJS map. On every call, `-validate` receives the same
+prepared value and the current arguments map. Return `nil` on success or a
+sequence of error strings to reject the request before the handler runs.
+The validator doesn't change the arguments, and output
 schemas are advertised but not checked. Melody demonstrates a general adapter
 with [cfworker](../examples/apps/melody/src/example/cfworker_schema.cljs)
 and an npm dependency scoped to the example.

@@ -48,6 +48,7 @@
     "Requests the client to perform LLM sampling/completion.
      Returns CompletableFuture with result, or nil if client doesn't support sampling.
      Closes message InputStreams even when sampling is unsupported or options are invalid.
+     Cleanup visits only the realized prefix of a lazy message sequence.
 
      Options: :timeout (default 300 seconds; nil disables), :progress-callback.
 
@@ -249,6 +250,8 @@
    with LLM provider APIs directly instead.
 
    Create a sampling input request for use with `core/input-required`.
+   This standalone builder reads message InputStreams without the server's
+   `:max-content-stream-bytes` limit. Bound them before calling it.
 
    Parameters:
    - sampling-request: map created with `sampling-request`"

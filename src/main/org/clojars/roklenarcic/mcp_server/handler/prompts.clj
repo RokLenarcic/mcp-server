@@ -87,7 +87,7 @@
           (do
             (log/trace "Found prompt handler, executing prompt:" name)
             (-> (common/invoke request params prompt-handler arguments)
-                (content/convert-result get-prompt-result (mcp/max-content-stream-bytes session))))))
+                (content/convert-result (:lifecycle request) get-prompt-result (mcp/max-content-stream-bytes session))))))
       (do (log/info "Prompt not found:" name)
           (log/trace "Available prompts:" (keys (get-in session [:handlers :prompts])))
           (c/invalid-params (format "Prompt %s not found" name))))))

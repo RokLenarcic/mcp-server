@@ -150,8 +150,10 @@ cancellation and progress callback.
 `legacy/sampling` takes ownership of message `InputStream`s. It closes them
 without reading them if sampling is unsupported or the request options are invalid.
 The server's `:max-content-stream-bytes` limit applies to each stream before
-base64 encoding. If a stream exceeds the limit, `legacy/sampling` closes all
+base64 encoding. If a stream exceeds the limit, `legacy/sampling` closes the
 message streams and throws `ExceptionInfo` before sending the request.
+For raw maps with a lazy `:messages` sequence, cleanup only visits the
+realized prefix. Use a vector for streams you've already opened.
 
 Request text generation from a legacy client using `legacy/sampling-request`
 and `legacy/model-preferences` (both emit wire camelCase maps; raw wire maps
@@ -341,11 +343,44 @@ supply a custom `legacy-http/Sessions` implementation:
 See [Servers, application context and sessions](session.md) for how
 `core/SessionScoped` requests access per-session data via `core/session-context`.
 
+### Custom session stores
+
+`legacy-http/Sessions` is a registry of live objects in the owning JVM.
+Return the exact `StreamableSession` passed to `add-session`. Its writer,
+streams and pending requests cannot be serialized and restored.
+
+The store owns removal on close, including overflow and writer failure.
+Register `legacy-http/on-session-closed!` **after insertion, outside any store
+locks**. The callback runs immediately if teardown has already finished.
+Remove the closed instance atomically so a late callback cannot remove a
+replacement. For example, with an atom `entries` mapping IDs to sessions:
+
+```clojure
+;; In add-session, with org.clojars.roklenarcic.mcp-server aliased as mcp:
+(let [sid (::mcp/id @(:session ss))
+      [before _] (swap-vals! entries assoc sid ss)
+      old (get before sid)]
+  (legacy-http/on-session-closed! ss
+    (fn [closed]
+      (swap! entries
+        (fn [m] (if (identical? closed (get m sid)) (dissoc m sid) m)))))
+  (when (and old (not (identical? old ss)))
+    (legacy-http/teardown-session! old "Session replaced"))
+  ss)
+```
+
+`get-session` can hide closed sessions. For store-initiated evictions, call
+`legacy-http/teardown-session!` outside store locks. HTTP DELETE handles
+teardown for sessions returned by `delete-session`.
+
 ## Deprecated SEP-2577 Helpers & Unsupported Legacy Features
 
 - **Deprecated in MCP `2026-07-28` ([SEP-2577](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging.md)):**
   - `legacy/sampling-input` and `legacy/roots-input` build modern MRTR input
     requests for sampling/roots; they still work but log a warning on first use.
+    Unlike `legacy/sampling`, `legacy/sampling-input` has no server context
+    and reads streams without `:max-content-stream-bytes`. Bound any streams
+    before passing them to this builder.
   - `core/log-msg` sends client log notifications (under `2026-07-28`, only if
     the request included a log level in `_meta`, logging a deprecation warning
     on first use). Prefer stderr (stdio) or OpenTelemetry for modern servers.

@@ -372,7 +372,7 @@
 
 (deftest initialization-publication-test
   (doseq [async? [false true]
-          outcome [:success :handler-error :serialization :fallback-failure]]
+          outcome [:success :handler-error :serialization :stack-overflow :fallback-failure]]
     (testing (str {:async async? :outcome outcome})
       (let [sessions (legacy/memory-sessions-store)
             during-serialization (atom [])
@@ -380,6 +380,8 @@
             serializer (reify ser/Serializer
                          (serialize [_ value]
                            (swap! during-serialization conj (count (legacy/all-sessions sessions)))
+                           (when (and (= outcome :stack-overflow) (:result value))
+                             (throw (StackOverflowError.)))
                            (ser/serialize delegate value))
                          (deserialize [_ text] (ser/deserialize serde text)))
             result (CompletableFuture.)
@@ -394,13 +396,13 @@
                     (catch Throwable e (deliver response e))))]
         (.complete result (if (= outcome :handler-error) (c/invalid-params "Rejected") {:ok true}))
         (let [resp (deref response 2000 ::timeout)]
-          (is (= {:serialization-store-counts (if (#{:serialization :fallback-failure} outcome) [0 0] [0])
+          (is (= {:serialization-store-counts (if (#{:serialization :stack-overflow :fallback-failure} outcome) [0 0] [0])
                   :stored (if (= :success outcome) 1 0)
                   :session-header? (= :success outcome)
                   :transport-error? (= outcome :fallback-failure)
                   :body (case outcome
                           :success {:jsonrpc "2.0" :id 7 :result {:ok true}}
-                          :serialization internal-error
+                          (:serialization :stack-overflow) internal-error
                           :handler-error {:jsonrpc "2.0" :id 7 :error {:code -32602 :message "Rejected"}}
                           :fallback-failure nil)}
                  {:serialization-store-counts @during-serialization
@@ -987,6 +989,12 @@
           (reset! now-ms 2000)
           (is (= [[true true true] 202 404 true]
                  [lookups accepted (ack! late) (some? (legacy/get-session sessions early))]))))
+      (testing "a session registered before initialize also expires at the handshake deadline"
+        (let [sessions (legacy/memory-sessions-store {:idle-timeout nil :init-timeout 1})
+              ss (legacy/add-session sessions (legacy/create-session (test-in/test-server)))
+              sid (::mcp/id @(:session ss))]
+          (swap! now-ms + 1000)
+          (is (= [nil true] [(legacy/get-session sessions sid) (sse/closed? ss)]))))
       (testing "a sweep frees capacity at the deadline even with an active POST and no idle limit"
         (let [sessions (legacy/memory-sessions-store {:max-sessions 1 :idle-timeout nil :init-timeout 1})
               ss (legacy/add-session sessions (test-session false))
@@ -1151,19 +1159,40 @@
         {:capacity 0} {:capacity -1} {:capacity "10"} {:capacity (inc (long Integer/MAX_VALUE))}
         {:replay-cap 0} {:replay-cap -1} {:replay-cap "10"}))))
 
-(deftest custom-store-cleanup-failure-test
-  (doseq [operation [:get :delete]]
-    (let [failure (ex-info "Store unavailable" {:operation operation})
-          stored (atom nil)
-          store (reify legacy/Sessions
-                  (add-session [_ ss] (reset! stored ss))
-                  (get-session [_ _] (if (= :get operation) (throw failure) @stored))
-                  (delete-session [_ _] (throw failure))
-                  (all-sessions [_] [@stored]))]
-      ((init-handler store) (init-request))
-      (log-test/with-log
-        (mailbox/abort! (:mailbox @stored) :overflow)
-        (is (= [failure] (mapv :throwable (filter #(= :error (:level %)) (log-test/the-log)))))))))
+(deftest custom-store-close-cleanup-test
+  (let [stored (atom nil)
+        calls (atom [])
+        store (reify legacy/Sessions
+                (add-session [_ ss]
+                  (reset! stored ss)
+                  (legacy/on-session-closed! ss #(compare-and-set! stored % nil))
+                  ss)
+                (get-session [_ _]
+                  (swap! calls conj :get)
+                  (when-let [ss @stored] (when-not (sse/closed? ss) ss)))
+                (delete-session [_ _]
+                  (swap! calls conj :delete)
+                  (first (reset-vals! stored nil)))
+                (all-sessions [_] (when-let [ss @stored] [ss])))]
+    ((init-handler store) (init-request))
+    (mailbox/abort! (:mailbox @stored) :overflow)
+    (is (= [true []] [(nil? @stored) @calls]) "Cleanup bypasses lookup and deletion by ID")))
+
+(deftest session-close-hook-test
+  (let [ss (ready-session)
+        failure (ex-info "Store unavailable" {})
+        callbacks (atom [])
+        observe! (fn [closed]
+                   (swap! callbacks conj [(identical? ss closed) (sse/closed? closed)]))]
+    (legacy/on-session-closed! ss observe!)
+    (legacy/on-session-closed! ss (fn [_] (throw failure)))
+    (log-test/with-log
+      (legacy/teardown-session! ss "Session evicted")
+      (legacy/teardown-session! ss "Already closed")
+      (legacy/on-session-closed! ss observe!)
+      (is (= {:callbacks [[true true] [true true]] :errors [failure]}
+             {:callbacks @callbacks
+              :errors (mapv :throwable (filter #(= :error (:level %)) (log-test/the-log)))})))))
 
 (deftest post-sse-concurrent-session-close-returns-404-test
   (let [sessions (legacy/memory-sessions-store)
@@ -1180,11 +1209,11 @@
                (handler (post-request sid {:id 2 :method "ping"})))]
     (is (= {:status 404
             :content-type "application/json"
-            :error {:code -32600 :message "Not Found" :data "Session not found"}
+            :body {:jsonrpc "2.0" :id 2 :error {:code -32600 :message "Not Found" :data "Session not found"}}
             :in-flight {}}
            {:status (:status resp)
             :content-type (get-in resp [:headers "Content-Type"])
-            :error (:error (ser/deserialize serde (:body resp)))
+            :body (ser/deserialize serde (:body resp))
             :in-flight (cancel/in-flight (:cancel-tracker ss))}))))
 
 (deftest legacy-ring-handler-post-sse-lifecycle-e2e-test
@@ -1213,7 +1242,7 @@
         _ (ring/write-body-to-stream (:body ok-resp) nil ok-os)
         ;; 3. DELETE terminates the session; subsequent POST returns 404.
         del-resp (handler {:request-method :delete :headers {"mcp-session-id" sid}})
-        after-del (post! {:id 12 :method "ping"})]
+        after-del (post! {:id "after-delete" :method "ping"})]
     (is (= {:init-status 200
             :cancel-notif-status 202
             :cancelled-bytes 0
@@ -1223,11 +1252,11 @@
                         {:jsonrpc "2.0" :id 11
                          :result {:content [{:type "text" :text "ok:ran"}] :isError false}}]
             :del-status 200
-            :after-del-status 404}
+            :after-del [404 "after-delete"]}
            {:init-status init-status
             :cancel-notif-status (:status cancel-notif)
             :cancelled-bytes (.size cancelled-os)
             :calls @calls
             :ok-events (test-in/parse-sse-body (str ok-os) {:key-fn keyword})
             :del-status (:status del-resp)
-            :after-del-status (:status after-del)}))))
+            :after-del [(:status after-del) (:id (ser/deserialize serde (:body after-del)))]}))))

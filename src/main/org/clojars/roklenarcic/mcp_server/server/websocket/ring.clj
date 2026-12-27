@@ -85,7 +85,7 @@
      - :allowed-origins      collection of allowed Origin header values (403 on mismatch; nil disables).
                              Recommended for browser-reachable WebSocket endpoints to prevent CSWSH.
      - :subprotocols         optional collection of supported Sec-WebSocket-Protocol tokens
-     - :require-subprotocol? when true, reject upgrades that do not negotiate one of `:subprotocols` (400)
+     - :require-subprotocol? when true, require non-empty `:subprotocols` and reject unmatched upgrades (400)
 
    Returns a Ring handler supporting both 1-arity and 3-arity Ring conventions.
    Can be composed alongside `server.http/ring-handler` by routing on
@@ -101,6 +101,9 @@
          allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
          supported (set (http-util/validate-collection :subprotocols subprotocols subprotocol-token? "WebSocket subprotocol tokens"))
          upgrade #(handle-upgrade % session-template allowed-request? supported require-subprotocol? ws-opts)]
+     (when (and require-subprotocol? (empty? supported))
+       (throw (ex-info ":require-subprotocol? requires at least one supported subprotocol"
+                       (select-keys opts [:require-subprotocol? :subprotocols]))))
      (fn
        ([req] (upgrade req))
        ([req respond raise] (http-util/respond-async #(upgrade req) respond raise))))))

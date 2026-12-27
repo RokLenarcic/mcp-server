@@ -22,9 +22,10 @@
         (catch NoSuchMethodException _ nil)))))
 
 (defn- bounded-pool [name-format size]
-  (doto (ThreadPoolExecutor. size size 60 TimeUnit/SECONDS (ArrayBlockingQueue. 4096)
-                             (daemon-factory name-format))
-    (.allowCoreThreadTimeOut true)))
+  (let [size (int size)]
+    (doto (ThreadPoolExecutor. size size 60 TimeUnit/SECONDS (ArrayBlockingQueue. 4096)
+                               (daemon-factory name-format))
+      (.allowCoreThreadTimeOut true))))
 
 ;; Only a rejected writer needs this worker. Each terminating mailbox queues
 ;; at most one cleanup; rejecting it could strand the resources it must release.

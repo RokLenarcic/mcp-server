@@ -15,7 +15,11 @@
 
 (def lib 'org.clojars.roklenarcic/mcp-server)
 (def apps-lib 'org.clojars.roklenarcic/mcp-apps)
-(def version (format "1.0.%s" (b/git-count-revs nil)))
+(def version
+  (if-let [revs (when (.exists (b/resolve-path ".git"))
+                  (try (b/git-count-revs nil) (catch IOException _ nil)))]
+    (str "1.0." revs)
+    "1.0.0-SNAPSHOT"))
 
 (defn- artifact-opts [cli-opts basis artifact classes src-dirs src-pom]
   (let [target (:target cli-opts "target")
@@ -96,6 +100,7 @@
    Install Melody's npm dependencies first."
   [{:keys [target] :or {target "target"} :as opts}]
   (let [classes (str (io/file target "example-classes"))
+        env {"MELODY_OUTPUT_DIR" (.getAbsolutePath (io/file (b/resolve-path target) "apps-example"))}
         ;; Resolve the runtime separately so analyzer-only dependencies and
         ;; example sources cannot mask missing AOT classes.
         runtime (-> (deps-edn/read-deps (b/resolve-path "deps.edn"))
@@ -114,7 +119,7 @@
                                   example.rainfall example.runner example.weather]})
     (doseq [[message command] [["Melody example build failed" melody-command]
                                ["JVM example check failed" jvm-command]]]
-      (let [{:keys [exit]} (b/process command)]
+      (let [{:keys [exit]} (b/process (assoc command :env env))]
         (when-not (zero? exit)
           (throw (ex-info message {:exit exit}))))))
   opts)

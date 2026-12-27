@@ -290,16 +290,21 @@
             t (rs/emit-state p binding* :v)]
         (is (= :not-found (reason #(rs/recall-state p binding* t))))))))
 
-(deftest kv-malformed-expiry-test
-  (are [expiry-fields]
-       (let [store (stub-store (constantly (merge {:binding binding* :value :v} expiry-fields)))
-             p (rs/kv-provider store nil)
-             token (rs/emit-state p binding* :v)]
-         (= :malformed (reason #(rs/recall-state p binding* token))))
-    {}
-    {:expires-at nil}
-    {:expires-at "tomorrow"}
-    {:expires-at ##Inf}))
+(deftest kv-store-entry-validation-test
+  (let [entry {:binding nil :value nil :expires-at Long/MAX_VALUE}
+        recall (fn [stored]
+                 (let [p (rs/kv-provider (stub-store (constantly stored)))]
+                   (rs/recall-state p nil (rs/emit-state p nil nil))))]
+    (is (nil? (recall entry)))
+    (are [stored] (= :malformed (reason #(recall stored)))
+      false
+      []
+      (dissoc entry :binding)
+      (dissoc entry :value)
+      (dissoc entry :expires-at)
+      (assoc entry :expires-at nil)
+      (assoc entry :expires-at "tomorrow")
+      (assoc entry :expires-at ##Inf))))
 
 (deftest wrong-key-test
   (let [o {:serializer (edn/serde)}
@@ -556,7 +561,7 @@
         (is (thrown? clojure.lang.ExceptionInfo (ctor k o)))))
     (testing "bad memory-store options"
       (doseq [[k vals] [[:max-entries [0 -1 "10"]]
-                        [:cleanup-interval-ms [0 -1 1.5 "100"]]]
+                        [:cleanup-interval-ms [0 -1 1.5 "100" (inc' Long/MAX_VALUE)]]]
               v vals]
         (is (thrown? clojure.lang.ExceptionInfo (rs/memory-store {k v})))))))
 
@@ -711,10 +716,10 @@
                           :cleanups-during-throttle cleanups-during-throttle
                           :explicit-cleaned explicit-cleaned
                           :d (rs/lookup store "d")})))))))))
-    (testing "automatic cleanup reclaims expired entries on store! even below capacity"
+    (testing "automatic cleanup honors a BigInt interval even below capacity"
       (with-clocks
         (fn [mono now]
-          (let [store (rs/memory-store {:max-entries 10 :cleanup-interval-ms 1000})]
+          (let [store (rs/memory-store {:max-entries 10 :cleanup-interval-ms 1000N})]
             (rs/store! store "exp" {:v 1} 1500)
             (reset! now 2000)
             (reset! mono (ms->ns 1000))

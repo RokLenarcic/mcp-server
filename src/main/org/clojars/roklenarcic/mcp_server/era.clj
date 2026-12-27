@@ -142,16 +142,26 @@
               (not (legacy-enabled? context))))
      :else false)))
 
+(defn modern-version-error
+  "Validate a supplied modern protocol version before dispatch or in middleware."
+  [context version]
+  (cond
+    (not (string? version))
+    (c/invalid-params (str meta-protocol-version " must be a string") {:invalidMeta [meta-protocol-version]})
+
+    (not (and (modern-versions version) (version-enabled? context version)))
+    (c/unsupported-protocol-version (enabled-versions context) version)))
+
 (defn protocol-version-error
   "Validates the protocol era/version of a parsed message on a multiplexed
    connection (stdio, WebSocket). Returns a `JSONRPCError` or nil if allowed."
   [context modern? {:keys [method params]}]
   (let [version (meta-get (:_meta params) meta-protocol-version)]
     (cond
-      (and modern? (some? version) (not (and (modern-versions version) (version-enabled? context version))))
-      (c/unsupported-protocol-version (enabled-versions context) version)
+      (and modern? (some? version))
+      (modern-version-error context version)
 
-      (and modern? (nil? version) (not (modern-enabled? context)))
+      (and modern? (not (modern-enabled? context)))
       (c/invalid-request "Modern protocol versions are disabled"
                          {:supported (enabled-versions context)})
 

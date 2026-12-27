@@ -114,9 +114,10 @@
         ^CompletableFuture app
         (proxy [CompletableFuture] []
           (cancel [interrupt-if-running]
-            (let [^CompletableFuture this this]
-              (if (and (not (.isDone this))
-                       (@finish-ref :cancel (boolean interrupt-if-running) (CancellationException.)))
+            (let [^CompletableFuture this this
+                  finish! @finish-ref]
+              (if (and finish! (not (.isDone this))
+                       (finish! :cancel (boolean interrupt-if-running) (CancellationException.)))
                 (.isCancelled this)
                 false))))
         ;; Run cleanup and any cancellation notification on the thread that claims
@@ -126,6 +127,8 @@
                   (if (.compareAndSet claimed? false true)
                     (let [cancel! (when (and (= :cancel kind) a) @callback)]
                       (try
+                        ;; Detach the consumer future before cleanup can trigger a competing cancel.
+                        (vreset! finish-ref nil)
                         (vreset! callback nil)
                         (.remove pending req-key self)
                         (when cleanup! (cleanup!))

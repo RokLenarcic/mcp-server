@@ -141,6 +141,18 @@
       (meta* {} {"io.modelcontextprotocol/logLevel" "loud"})
       {:code -32602})))
 
+(deftest non-string-protocol-version-test
+  (let [s (make-stream-fixture)
+        field "io.modelcontextprotocol/protocolVersion"
+        expected {:code -32602 :data {:invalidMeta [field]}}]
+    (are [value]
+         (let [metadata (meta* {} {field value})
+               response (call s {:id 1 :method "tools/list" :params {:_meta metadata}})]
+           (= expected
+              (select-keys (:error response) [:code :data])
+              (select-keys (h.modern/validate-meta metadata) [:code :data])))
+      false 123 [] {})))
+
 (deftest optional-client-info-test
   (let [key "io.modelcontextprotocol/clientInfo"
         validate #(h.modern/validate-meta (meta* {} %))]
@@ -349,6 +361,21 @@
           (reset! streams [])
           (is (= [{:jsonrpc "2.0" :id 2 :error {:code -32603 :message "Internal server error"}} [1]]
                  [(call s {:id 2 :method method :params (assoc params :_meta metadata)}) @streams])))))))
+
+(deftest invalid-resource-read-cache-hints-test
+  (let [{:keys [session] :as s} (make-stream-fixture)
+        uri "test://doc"]
+    (doseq [async? [false true]
+            hints [{:ttlMs -1} {:ttlMs 1.5} {:cacheScope "shared"}]]
+      (let [remaining-at-close (atom nil)
+            in (proxy [ByteArrayInputStream] [(byte-array [1])]
+                 (close [] (reset! remaining-at-close (.available this))))
+            result (assoc hints :contents [{:blob in}])
+            response (if async? (CompletableFuture/completedFuture result) result)]
+        (server/add-resource session (server/resource-spec uri "doc" (constantly response)))
+        (is (= [{:code -32603 :message "Internal server error"} 1]
+               [(:error (call s {:id 1 :method "resources/read" :params {:uri uri :_meta (meta*)}}))
+                @remaining-at-close]))))))
 
 (deftest invalid-resource-list-page-test
   (let [{:keys [session] :as s} (initialized-stream-fixture)
@@ -647,7 +674,7 @@
       {:resources {:subscribe true}}
       {"resourceSubscriptions" ["file:///b" "file:///a" "file:///b"]}
       {"resourceSubscriptions" ["file:///b" "file:///a"]}
-      ;; malformed values are ignored
+      ;; Client inputs are validated before filtering; filtering itself only selects supported values.
       {:tools {:listChanged true} :resources {:subscribe true}}
       {"toolsListChanged" "yes" "resourceSubscriptions" ["ok" 1]}
       {}

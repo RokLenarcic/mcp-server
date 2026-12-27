@@ -4,10 +4,12 @@
    map manipulation, and async operations."
   (:require [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
-  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)
+  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor
+                                 ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy
+                                 ThreadPoolExecutor$DiscardOldestPolicy ThreadPoolExecutor$DiscardPolicy)
            (java.util.concurrent.atomic AtomicReference)
            (java.util.concurrent.locks Lock)
-           (java.util.function BiConsumer Function)))
+           (java.util.function Function)))
 
 (defmacro ^{:clj-kondo/lint-as 'clojure.core/def} defalias
   "Defines `sym` in the current namespace as an alias of the var `target`,
@@ -120,6 +122,15 @@
     (throw (ex-info (str k " must be a java.util.concurrent.Executor or nil") {k v})))
   v)
 
+(defn ^:no-doc check-rejection-policy! [k executor]
+  (when (instance? ThreadPoolExecutor executor)
+    (let [policy (.getRejectedExecutionHandler ^ThreadPoolExecutor executor)]
+      (when (or (instance? ThreadPoolExecutor$CallerRunsPolicy policy)
+                (instance? ThreadPoolExecutor$DiscardPolicy policy)
+                (instance? ThreadPoolExecutor$DiscardOldestPolicy policy))
+        (throw (ex-info (str k " must throw RejectedExecutionException on rejection; use AbortPolicy")
+                        {:rejection-policy (class policy)}))))))
+
 (def ^:private renamed-durations
   {:idle-timeout-ms :idle-timeout
    :init-timeout-ms :init-timeout
@@ -165,13 +176,6 @@
   (let [callback (bound-fn* f)]
     (reify Function
       (apply [_ value] (callback value)))))
-
-(defn ^:no-doc bound-bi-consumer
-  "Like bound-fn* for java.util.function.BiConsumer."
-  ^BiConsumer [f]
-  (let [callback (bound-fn* f)]
-    (reify BiConsumer
-      (accept [_ a b] (callback a b)))))
 
 (defmacro ^:private cf-op
   [fn-name cf-method apply-sync?]

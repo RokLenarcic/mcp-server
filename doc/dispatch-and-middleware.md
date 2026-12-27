@@ -206,6 +206,12 @@ and cancelled requests receive no response. Set `:expose-error-messages?` on
 the server to include exception messages in error responses. This also
 includes the parser's exception message in `error.data` for JSON parse errors.
 
+Deeply nested data can parse successfully but exhaust the stack during schema
+validation or response encoding. A `StackOverflowError` during parsing returns
+`-32700` (`Parse error`); during dispatch or response encoding it returns
+`-32603` with the request ID. This includes failed futures. Other JVM `Error`s
+propagate.
+
 `json-rpc/wrap-error` is optional middleware. For example, `[rpc/wrap-error
 :warn {:expose-message? false}]` logs exceptions from the wrapped handler at
 `:warn` and hides their messages regardless of the server setting. Both

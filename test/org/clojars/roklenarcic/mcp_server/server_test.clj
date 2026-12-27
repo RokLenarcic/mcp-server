@@ -1267,6 +1267,22 @@
         (server/completion :resource nil handler) #":uri"
         (server/completion :resource "file:///{x}" "handler") #":handler"))
 
+    (testing "Optional descriptor fields are validated before normalization"
+      (doseq [build [#(server/tool "tool" schema handler %)
+                     #(server/prompt "prompt" handler %)
+                     #(server/resource-template "file:///{x}" "template" %)]]
+        (are [opts field] (thrown-with-msg? clojure.lang.ExceptionInfo field (build opts))
+          {:title 1} #":title"
+          {:description false} #":description"
+          {:icons ["bad"]} #":icons"
+          {:icons [{:src "icon" :sizes [32]}]} #":sizes"
+          {:_meta []} #":_meta"))
+      (are [form field] (thrown-with-msg? clojure.lang.ExceptionInfo field form)
+        (server/tool "tool" schema handler :annotations []) #":annotations"
+        (server/tool "tool" schema handler :output-schema false) #":outputSchema"
+        (server/resource-template "file:///{x}" "template" :mime-type 1) #":mimeType"
+        (server/resource-template "file:///{x}" "template" :annotations []) #":annotations"))
+
     (testing "Hand-written maps cannot introduce uncallable entries or replace a valid handler"
       (are [add! spec field] (thrown-with-msg? clojure.lang.ExceptionInfo field (add! srv spec))
         server/add-tool {:name :kw-tool :handler handler} #":name"
@@ -1274,12 +1290,15 @@
         server/add-tool {:name "existing" :inputSchema nil :handler handler} #":inputSchema"
         server/add-tool {:name "existing" :inputSchema [] :handler handler} #":inputSchema"
         server/add-tool {:name "existing" :inputSchema schema} #":handler"
+        server/add-tool {:name "existing" :inputSchema schema :handler handler :outputSchema []} #":outputSchema"
         server/add-prompt {:name :packing :handler handler} #":name"
         server/add-prompt {:name "packing" :handler false} #":handler"
+        server/add-prompt {:name "packing" :handler handler :_meta false} #":_meta"
         server/add-resource {:uri "file:///a" :handler handler} #":name"
         server/add-resource-template {:name "" :uriTemplate "file:///{x}"} #":name"
         server/add-resource-template {:name "template" :uriTemplate :uri} #":uriTemplate"
         server/add-resource-template {:name "template" :uriTemplate " \n"} #":uriTemplate"
+        server/add-resource-template {:name "template" :uriTemplate "file:///{x}" :icons ["bad"]} #":icons"
         server/add-completion {:ref {:type "ref/prompt" :name :packing} :handler handler} #":name"
         server/add-completion {:ref {:type "ref/resource" :uri ""} :handler handler} #":uri"
         server/add-completion {:ref {:type "ref/prompt" :name "packing"}} #":handler")

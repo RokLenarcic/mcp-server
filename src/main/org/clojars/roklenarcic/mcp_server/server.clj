@@ -400,7 +400,9 @@
     (when-not (instance? ScheduledExecutorService scheduler)
       (throw (ex-info ":scheduled-executor must be a java.util.concurrent.ScheduledExecutorService or nil"
                       {:scheduled-executor scheduler}))))
-  (util/check-optional-executor! :outbound-executor (:outbound-executor opts))
+  (when-some [outbound (:outbound-executor opts)]
+    (util/check-optional-executor! :outbound-executor outbound)
+    (util/check-rejection-policy! :outbound-executor outbound))
   (let [opts (background/with-defaults opts)
         validated (validate-config-map (merge default-config opts))
         {:keys [server-info serde dispatch]} validated

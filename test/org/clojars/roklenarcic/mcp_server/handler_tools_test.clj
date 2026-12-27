@@ -386,13 +386,15 @@
                  (:error @(test-in/dispatch session dispatch
                                             {:item-type :request :id 1 :method "tools/call"
                                              :params {:name "t" :arguments {}}})))
-        exploding (schema-common/validator identity (fn [_ _] (throw (ex-info "boom" {:reason :test}))))]
+        exploding (schema-common/validator identity (fn [_ _] (throw (ex-info "boom" {:reason :test}))))
+        overflowing (schema-common/validator identity (fn [_ _] (throw (StackOverflowError.))))]
     (server/add-tool ctx (server/tool "t" {:type "object" :required "invalid"}
                                       (fn [_ _] (reset! called? true) "ok") :description "desc"))
     (are [validator expose? expected] (match? {:code -32603 :message expected :data m/absent}
                                               (invoke validator expose?))
       exploding false "Internal server error"
-      exploding true  "boom")
+      exploding true  "boom"
+      overflowing false "Internal server error")
     (doseq [[adapter validator] (schema-validators serde)]
       (testing (name adapter)
         (are [expose? expected] (match? {:code -32603 :message expected :data m/absent}

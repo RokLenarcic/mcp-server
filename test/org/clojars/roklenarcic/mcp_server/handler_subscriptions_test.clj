@@ -236,23 +236,38 @@
     (is (= {:result (c/invalid-params "Too many resource URIs in subscription" {:limit 2}) :sent []}
            {:result (invoke {:resourceSubscriptions [uri uri uri]}) :sent @sent}))
     (let [done (invoke {"resourceSubscriptions" [uri uri]
+                        :toolsListChanged false
                         :other/resourceSubscriptions ["file:///ignored" uri uri]})]
       (is (= {:admitted? true :uris [uri]}
              {:admitted? (instance? CompletableFuture done)
               :uris (get-in (ser/deserialize (:serde @ctx) (first @sent))
                             [:params :notifications :resourceSubscriptions])})))
-    (testing "non-sequential or non-string resourceSubscriptions is rejected with -32602"
+    (testing "resourceSubscriptions must contain non-blank strings"
       (let [before (count @sent)]
-        (are [bad-uris] (= (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")
+        (are [bad-uris] (= (c/invalid-params "Subscription resourceSubscriptions must be an array of non-blank strings")
                            (invoke {:resourceSubscriptions bad-uris}))
           "file:///a"
           123
           {:uri "file:///a"}
           false
           ["file:///a" 123]
+          [""]
+          [uri " \t"]
           [nil])
         (is (= before (count @sent)))))
     (server/stop-subscriptions ctx)))
+
+(deftest listener-list-changed-flags-test
+  (let [ctx (context)
+        sent (atom [])
+        mb (mailbox/create {:write-fn #(swap! sent conj %)})]
+    (are [k value] (= (c/invalid-params (str "Subscription " (name k) " must be a boolean"))
+                      (subscriptions/listen {:server ctx :id 7 ::mcp/outbound-mailbox mb}
+                                            {:notifications {k value}}))
+      "toolsListChanged" "true"
+      :promptsListChanged 1
+      "resourcesListChanged" nil)
+    (is (= [[] []] [@sent (subscriptions/listeners (:subscriptions ctx))]))))
 
 (deftest opening-shutdown-race-test
   (let [ctx (context)

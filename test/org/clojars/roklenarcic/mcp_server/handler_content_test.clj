@@ -114,8 +114,29 @@
              (close [] (reset! closed? true)))
         result {:type "image" :data in}]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #":mimeType"
-                          (content/convert-result result content/normalize-content)))
+                          (content/convert-result result nil content/normalize-content)))
     (is @closed?)))
+
+(deftest cleanup-stops-at-unrealized-tail-test
+  (testing "a conversion error does not force the rest of a cons"
+    (let [tail (lazy-seq ["unused"])
+          result (cons {:type "bad"} tail)]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (content/convert-result result nil content/->content-vector)))
+      (is (not (realized? tail)))))
+  (testing "all streams in an already realized chunk are closed without opening more"
+    (let [opened (atom [])
+          closed (atom [])
+          items (map (fn [id]
+                       (swap! opened conj id)
+                       {:blob (proxy [ByteArrayInputStream] [(byte-array 1)]
+                                (close [] (swap! closed conj id)))})
+                     (range 100))]
+      (first items)
+      (let [prefix @opened]
+        (content/close-streams! {:contents items})
+        (is (= {:opened prefix :closed prefix}
+               {:opened @opened :closed @closed}))))))
 
 (deftest conversion-cleanup-isolates-throwing-close-test
   (let [original (ex-info "Conversion failed" {})
@@ -127,7 +148,7 @@
         result (c/resource-result [(c/resource broken-in nil "file:///1")
                                    (c/resource good-in nil "file:///2")])
         failure (try
-                  (content/convert-result result (fn [_] (throw original)))
+                  (content/convert-result result nil (fn [_] (throw original)))
                   (catch Throwable t t))]
     (is (= [original [:good]] [failure @closed]))))
 
@@ -135,8 +156,8 @@
   (let [collect (fn [& xs] (vec xs))]
     (testing "fixed and variadic arities work for sync and async results"
       (are [extra expected]
-           (let [sync-res (apply content/convert-result :resp collect extra)
-                 async-res (apply content/convert-result (CompletableFuture/completedFuture :resp) collect extra)]
+           (let [sync-res (apply content/convert-result :resp nil collect extra)
+                 async-res (apply content/convert-result (CompletableFuture/completedFuture :resp) nil collect extra)]
              (= {:sync expected :async-fut? true :async expected}
                 {:sync sync-res :async-fut? (instance? CompletableFuture async-res) :async @async-res}))
         []        [:resp]
@@ -152,6 +173,7 @@
                     (close [] (reset! closed? true)))
           res (content/convert-result {:contents [(c/resource over-in nil "file:///1")
                                                   (c/resource tail-in nil "file:///2")]}
+                                      nil
                                       (fn [r limit]
                                         (mapv #(content/normalize-resource nil % limit) (:contents r)))
                                       2)]

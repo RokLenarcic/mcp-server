@@ -56,7 +56,7 @@
                   (c/invalid-params (str "Schema validation failed: " (str/join "; " errors))))
               (do (log/trace "Found tool handler, executing tool:" name)
                   (-> (common/invoke request params (:handler tool) arguments)
-                      (content/convert-result map->tool-message (mcp/max-content-stream-bytes session))))))))
+                      (content/convert-result (:lifecycle request) map->tool-message (mcp/max-content-stream-bytes session))))))))
       (do
         (log/warn "Tool not found:" name)
         (log/trace "Available tools:" (keys (get-in session [:handlers :tools])))

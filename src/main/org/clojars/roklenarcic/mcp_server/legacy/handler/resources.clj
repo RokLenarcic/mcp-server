@@ -3,7 +3,8 @@
   resources/unsubscribe and session-targeted notifications).
 
   MCP 2026-07-28 replaces these with subscriptions/listen."
-  (:require [clojure.tools.logging :as log]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
@@ -31,16 +32,18 @@
       provider)))
 
 (defn- handle-subscription [{:keys [session lifecycle] :as request} {:keys [uri] :as params} provider hook change]
-  (if (string? uri)
+  (cond
+    (not (string? uri)) (c/invalid-params "Param 'uri' needs to be a string.")
+    (str/blank? uri) (c/invalid-params "Param 'uri' must not be blank.")
+    :else
     (let [result (when provider (common/invoke request params hook provider uri))]
-      (papply result subscription-result session uri change lifecycle))
-    (c/invalid-params "Param 'uri' needs to be a string.")))
+      (papply result subscription-result session uri change lifecycle))))
 
 (defn subscribe-request
   "Handles resources/subscribe requests from the client.
 
    Returns an empty result map per the MCP spec. Method not found when resource
-   subscriptions are not supported, invalid params when the uri is not a string,
+   subscriptions are not supported, invalid params when the URI is not a non-blank string,
    and resource not found when the resource does not exist."
   [{:keys [server] :as request} params]
   (if-let [provider (subscription-provider server)]
@@ -55,7 +58,7 @@
    Method not found when resource subscriptions are not supported."
   [{:keys [server session] :as request} params]
   (let [provider (subscription-provider server)]
-    (if (or provider (::mcp/resource-subscriptions @session))
+    (if (or provider (seq (::mcp/resource-subscriptions @session)))
       (handle-subscription request params provider legacy/unsubscribe disj)
       (c/method-not-found "resources/unsubscribe"))))
 

@@ -81,6 +81,14 @@
   #{:max-message-bytes :outbound-buffer-size :max-subscriptions
     :ping-interval :ping-timeout :connections})
 
+(defn- validate-transport! [{:keys [send-fn send-async-fn] :as transport}]
+  (util/check-unknown-keys! transport #{:send-fn :send-async-fn :ping-fn :ping-async-fn :close-fn :transport-meta}
+                            "WebSocket transport")
+  (doseq [k [:send-fn :send-async-fn :ping-fn :ping-async-fn :close-fn]]
+    (util/check-optional-fn! k (get transport k)))
+  (when (= (some? send-fn) (some? send-async-fn))
+    (throw (ex-info "WebSocket transport requires exactly one of :send-fn or :send-async-fn" {}))))
+
 (defn validate-opts
   "Validates and normalizes WebSocket transport options.
    Follows the universal rule: omitted = library default, nil = disabled/unlimited,
@@ -149,8 +157,8 @@
     (when (= :write-error cause)
       (log/error error "WebSocket:" reason))
     (try
-      (cancel/cancel-all! tracker (or reason "Connection closed"))
       (runtime/disconnect! session)
+      (cancel/cancel-all! tracker (or reason "Connection closed"))
       (l.rpc/fail-session-requests! session (or reason "WebSocket connection closed"))
       (finally
         (try
@@ -220,13 +228,20 @@
         (.release permits)
         (throw t)))))
 
+(defn- frame-error! [error ctx]
+  (log/error (util/unwrap-exception error) "WebSocket frame processing failed")
+  (teardown! ctx close-internal-error "WebSocket frame processing failed" true))
+
 (defn- process-frame!
-  [{:keys [session-template session tracker process-opts send-text!]} msg]
+  [{:keys [session-template session tracker process-opts send-text!] :as ctx} msg]
   (let [{:keys [serde] :as definition} @session-template]
-    (util/papply (streams/process session msg tracker definition process-opts)
-                 (fn [response]
-                   (when response
-                     (send-text! (rpc/serialize-response serde response)))))))
+    (try
+      (-> (streams/process session msg tracker definition process-opts)
+          (util/papply (fn [response]
+                         (when response
+                           (send-text! (rpc/serialize-response serde response)))))
+          (util/pcatch frame-error! ctx))
+      (catch Exception e (frame-error! e ctx)))))
 
 (defn- handle-text-frame!
   [{:keys [open? ^AtomicReference ping-since-ns max-message-bytes] :as ctx}
@@ -283,7 +298,7 @@
            :out-mb out-mb
            :open? open?
            :send-text! send-text!
-           :closed-fut (.thenApply ^CompletableFuture (:closed-fut out-mb) (constantly nil))
+           :closed-fut (.thenApply ^CompletableFuture (:closed-fut out-mb) (fn [_] nil))
            ;; nanoTime can be zero or negative, so nil means no unanswered ping.
            :ping-since-ns (AtomicReference.))))
 
@@ -315,7 +330,7 @@
    Parameters:
    - server: shared server from `server/create-server`
    - transport: map of WebSocket I/O callbacks:
-     :send-async-fn (fn [text succeed fail]), :send-fn (fn [text]),
+     exactly one of :send-async-fn (fn [text succeed fail]) or :send-fn (fn [text]),
      optional :ping-async-fn / :ping-fn, :close-fn (fn [code reason]),
      and :transport-meta (included on every dispatch request)
    - opts: optional configuration map (validated by `validate-opts`; omitted =
@@ -325,7 +340,6 @@
      :ping-timeout (45 seconds including queue time; pass nil without :on-pong),
      :connections (`(connections)`)"
   ([session-template transport] (connect session-template transport {}))
-  ([session-template {:keys [send-fn send-async-fn] :as transport} opts]
-   (when-not (or send-fn send-async-fn)
-     (throw (ex-info "WebSocket transport requires :send-fn or :send-async-fn" {})))
+  ([session-template transport opts]
+   (validate-transport! transport)
    (connect-validated session-template transport (validate-opts opts))))

@@ -82,10 +82,11 @@
    (let [sent (atom [])
          closed-with (promise)
          pings (atom 0)
-         transport (merge {:send-fn #(swap! sent conj %)
-                           :ping-fn #(swap! pings inc)
+         transport (merge {:ping-fn #(swap! pings inc)
                            :close-fn (fn [code reason] (deliver closed-with [code reason]))
                            :transport-meta {:user "alice"}}
+                          (when-not (:send-async-fn transport-overrides)
+                            {:send-fn #(swap! sent conj %)})
                           transport-overrides)
          conn (ws/connect ctx transport (merge {:ping-interval nil} opts))]
      {:conn conn
@@ -165,6 +166,29 @@
                   :logged (into [] (comp (filter #(identical? err (:throwable %)))
                                          (map (juxt :level :message)))
                                 (log-test/the-log))})))))))
+
+(deftest response-serialization-failure-test
+  (doseq [async? [false true]
+          fallback-fails? [false true]]
+    (let [failure (ex-info "Cannot serialize fallback" {})
+          serialize! (fn [response]
+                       (cond
+                         (:result response) (throw (ex-info "Bad result" {}))
+                         fallback-fails? (throw failure)))
+          ctx (make-template {:serde (wrap-serde {:on-serialize serialize!})})
+          pending (CompletableFuture.)
+          {:keys [conn send! decoded closed-with]} (harness ctx)]
+      (add-empty-tool! ctx "test" (fn [_ _] (if async? pending "ok")))
+      (try
+        (log-test/with-log
+          (send! (tool-req 1 "test"))
+          (when async? (.complete pending "ok"))
+          (if fallback-fails?
+            (is (= [[] [ws/close-internal-error "WebSocket frame processing failed"] nil [:error]]
+                   [(decoded) (deref closed-with 2000 ::pending) (deref (:closed conn) 2000 ::pending)
+                    (mapv :level (filter #(identical? failure (:throwable %)) (log-test/the-log)))]))
+            (is (= [[(rpc/internal-error-response 1)] true] [(decoded) ((:open? conn))]))))
+        (finally ((:close! conn)))))))
 
 (deftest parse-error-message-exposure-test
   (let [ctx (make-template {:serde (wrap-serde {:on-deserialize (fn [_] (throw (Exception. "bad key")))})})
@@ -380,17 +404,19 @@
   (doseq [[reason expected] [["" "Peer closed"] [nil "Peer closed"] ["gone" "gone"]]]
     (let [ctx (make-template)
           roots (atom nil)
-          cancelled (atom nil)
+          cancelled (promise)
           {:keys [conn send!]} (harness ctx)]
       (add-empty-tool! ctx "pending"
                        (fn [req _]
-                         (reset! cancelled (c/cancelled-future req))
+                         (.thenAccept (c/cancelled-future req)
+                                      (fn [cause] (deliver cancelled [cause (legacy/session-ids ctx)])))
                          (reset! roots (legacy/list-roots req))))
       (initialize-legacy! send!)
       (send! (tool-req 2 "pending" {} :legacy))
+      (is (= 1 (count (legacy/session-ids ctx))))
       ((:on-close conn) ws/close-normal reason)
-      (is (= [expected expected]
-             [(deref @cancelled 2000 ::pending) (ex-message (unwrap-err @roots))])))))
+      (is (= [[expected []] expected]
+             [(deref cancelled 2000 ::pending) (ex-message (unwrap-err @roots))])))))
 
 (deftest legacy-client-request-deadline-test
   (let [ctx (make-template)
@@ -984,6 +1010,17 @@
             :remaining (count conns)
             :a-close (deref (:closed-with a) 2000 ::timeout)
             :b-close (deref (:closed-with b) 2000 ::timeout)})))
+
+  (testing "invalid transport callbacks fail before registration"
+    (let [ctx (make-template)
+          conns (ws/connections)]
+      (are [transport] (thrown? clojure.lang.ExceptionInfo (ws/connect ctx transport {:connections conns}))
+        {}
+        {:send-fn identity :send-async-fn (fn [_ succeed _] (succeed))}
+        {:send-fn identity :ping-fnn identity}
+        {:send-fn "send"}
+        {:send-fn identity :close-fn false})
+      (is (empty? conns))))
 
   (testing "invalid options fail fast"
     (are [opts] (thrown? clojure.lang.ExceptionInfo (ws/validate-opts opts))

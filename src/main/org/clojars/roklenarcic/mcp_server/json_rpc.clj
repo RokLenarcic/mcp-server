@@ -92,7 +92,16 @@
 (def ^:private internal-error-message "Internal server error")
 
 (util/defalias unwrap-exception util/unwrap-exception)
-(util/defalias ^:no-doc recoverable-cause util/recoverable-cause)
+
+(defn ^:no-doc recoverable?
+  "Nested data can exhaust the stack during validation or rendering even
+   after parsing succeeded. Only recover from this Error at RPC boundaries."
+  [cause]
+  (or (instance? Exception cause) (ser/stack-overflow? cause)))
+
+(defn ^:no-doc recoverable-cause [error]
+  (let [cause (unwrap-exception error)]
+    (if (recoverable? cause) cause (throw cause))))
 
 (defn internal-error-response
   "Creates a generic JSON-RPC internal error response. If supplied, the cause
@@ -110,7 +119,7 @@
   ([serde response id]
    (try
      (ser/serialize serde response)
-     (catch Exception e
+     (catch Throwable e
        (ser/serialize serde (internal-error-response id e))))))
 
 (defn- expose-error-messages? [server]
@@ -135,7 +144,7 @@
                        (exception-error cause (get options :expose-message? (expose-error-messages? server)))))]
        (try
          (util/pcatch (handler request params) recover)
-         (catch Exception e (recover e)))))))
+         (catch Throwable e (recover e)))))))
 
 (defn- busy [reason]
   (c/->JSONRPCError 429 "Too many concurrent requests. Retry after outstanding requests finish."
@@ -185,7 +194,7 @@
                  (if error
                    (recover error)
                    (try (finish-response id method lifecycle resp)
-                        (catch Exception e (recover e)))))]
+                        (catch Throwable e (recover e)))))]
     (try
       (let [result (or (params-error params)
                        (if-let [execute (:execute-handler server)]
@@ -194,7 +203,7 @@
         (if (instance? CompletableFuture result)
           (.handle ^CompletableFuture result finish)
           (finish result nil)))
-      (catch Exception e (recover e)))))
+      (catch Throwable e (recover e)))))
 
 (defn handle-resolved
   "Dispatch a request with an already resolved method."
@@ -217,9 +226,10 @@
   ([msg serde expose-message?]
    (try
      (p/object->requests (ser/deserialize serde msg))
-     (catch Exception e
-       (log/debug "JSON Parse error" (ex-message e))
-       (p/parse-error e expose-message?)))))
+     (catch Throwable t
+       (let [e (recoverable-cause t)]
+         (log/debug "JSON Parse error" (ex-message e))
+         (p/parse-error e expose-message?))))))
 
 (defn apply-middleware
   "Wraps a handler with functions or Reitit-style [wrap & args] vectors.

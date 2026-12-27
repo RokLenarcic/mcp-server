@@ -58,11 +58,14 @@
         pool 3
         pool nil
         unbuffered 1)
+      (is (identical? pool (:outbound-executor (test-in/test-server {:outbound-executor pool}))))
       (doseq [policy [(ThreadPoolExecutor$CallerRunsPolicy.)
                       (ThreadPoolExecutor$DiscardPolicy.)
                       (ThreadPoolExecutor$DiscardOldestPolicy.)]]
         (.setRejectedExecutionHandler pool policy)
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"AbortPolicy" (setup pool 2))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"AbortPolicy" (setup pool 2)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #":outbound-executor.*AbortPolicy"
+                              (test-in/test-server {:outbound-executor pool}))))
       (finally (.shutdownNow pool) (.shutdownNow unbuffered)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shut down" (setup pool 2)))))
 

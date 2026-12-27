@@ -26,9 +26,12 @@
 (defn- call [id tool args]
   (request id "tools/call" {:name tool :arguments args :_meta modern-meta}))
 
+(defn- parse-response [body]
+  (let [{:keys [result error] :as response} (json/read-json body :key-fn keyword)]
+    (if result response (throw (ex-info "Example request failed" error)))))
+
 (defn- result [body]
-  (let [{:keys [result error]} (json/read-json body :key-fn keyword)]
-    (or result (throw (ex-info "Example request failed" error)))))
+  (:result (parse-response body)))
 
 (defn- text [result]
   (get-in result [:content 0 :text]))
@@ -41,14 +44,16 @@
         out (ByteArrayOutputStream.)]
     (with-redefs [server/start-server-on-streams (fn [srv _ _] (streams/run srv in out {}))]
       (runner/start {:tool example}))
-    (mapv result (str/split-lines (.toString out StandardCharsets/UTF_8)))))
+    ;; Concurrent requests can complete in any order.
+    (into {} (map (comp (juxt :id :result) parse-response))
+          (str/split-lines (.toString out StandardCharsets/UTF_8)))))
 
 (deftest weather-test
-  (let [[report] (stdio 'weather [(call 1 "get_current_weather" {:location "Oslo"})])]
+  (let [{report 1} (stdio 'weather [(call 1 "get_current_weather" {:location "Oslo"})])]
     (is (str/starts-with? (text report) "Weather at location Oslo is "))))
 
 (deftest melody-test
-  (let [[first-phrase next-phrase ui]
+  (let [{first-phrase 1 next-phrase 2 ui 3}
         (stdio 'apps [(call 1 "show_melody" {})
                       (call 2 "next_melody" {:id "steps"})
                       (request 3 "resources/read" {:uri "ui://demo/melody.html" :_meta modern-meta})])]

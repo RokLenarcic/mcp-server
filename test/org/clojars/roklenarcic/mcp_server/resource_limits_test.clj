@@ -7,6 +7,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.server.http :as legacy-http]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.server :as server]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.http :as http]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [ring.core.protocols])
@@ -103,7 +104,9 @@
            {:status (:status result) :closed? @closed? :remaining (.available in)})))
   (testing "declared Content-Length above limit rejects before reading any bytes"
     (doseq [extra [{:content-length 123}
-                   {:headers {"content-type" "application/json" "content-length" "123"}}]]
+                   {:headers {"content-type" "application/json" "content-length" "123"}}
+                   {:content-length -1
+                    :headers {"content-type" "application/json" "content-length" "2147483648"}}]]
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array 123)]
                  (close [] (reset! closed? true)))
@@ -142,6 +145,37 @@
               :http-code (get-in (ser/deserialize serde (:body http-resp)) [:error :code])
               :stdio-code (get-in stdio-resp [:error :code])})))))
 
+(defn- content-stream-call [method in completion]
+  (let [ctx (context {:executor nil :max-content-stream-bytes 3})
+        uri "file:///sample"
+        result (case method
+                 "tools/call" (c/image-content in "image/png")
+                 "prompts/get" (c/message :user (c/embedded-content (c/resource in nil uri)))
+                 "resources/read" (c/resource in nil uri))
+        handler (constantly (or completion result))
+        tracker (cancel/make-tracker)
+        conn (streams/connection ctx)
+        call #(streams/process conn (ser/serialize serde (assoc % :jsonrpc "2.0")) tracker)]
+    (server/add-tool ctx (server/tool "sample" (server/obj-schema nil {} []) handler :description "Sample"))
+    (server/add-prompt ctx (server/prompt "sample" handler :description "Sample"))
+    (server/add-resource ctx (server/resource-spec uri "sample" handler :description "Sample"))
+    {:response (call {:id 1 :method method :params {:_meta metadata :name "sample" :uri uri}})
+     :result result
+     :cancel! #(call {:method "notifications/cancelled" :params {:_meta metadata :requestId 1}})}))
+
+(deftest cancelled-content-stream-test
+  (doseq [method ["tools/call" "prompts/get" "resources/read"]]
+    (testing method
+      (let [closed? (atom false)
+            in (proxy [ByteArrayInputStream] [(byte-array 4)]
+                 (close [] (reset! closed? true)))
+            completion (CompletableFuture.)
+            {:keys [response result cancel!]} (content-stream-call method in completion)]
+        (cancel!)
+        (.complete completion result)
+        (is (= {:reply nil :closed? true :unread 4}
+               {:reply (deref response 2000 ::pending) :closed? @closed? :unread (.available in)}))))))
+
 (deftest content-stream-limit-test
   (doseq [method ["tools/call" "prompts/get" "resources/read"]
           async? [false true]
@@ -150,25 +184,14 @@
       (let [closed? (atom false)
             in (proxy [ByteArrayInputStream] [(byte-array size)]
                  (close [] (reset! closed? true)))
-            ctx (context {:executor nil :max-content-stream-bytes 3})
-            uri "file:///sample"
-            result (case method
-                     "tools/call" (c/image-content in "image/png")
-                     "prompts/get" (c/message :user (c/embedded-content (c/resource in nil uri)))
-                     "resources/read" (c/resource in nil uri))
-            completion (CompletableFuture.)
-            handler (fn [_ _] (if async? completion result))]
-        (server/add-tool ctx (server/tool "sample" (server/obj-schema nil {} []) handler :description "Sample"))
-        (server/add-prompt ctx (server/prompt "sample" handler :description "Sample"))
-        (server/add-resource ctx (server/resource-spec uri "sample" handler :description "Sample"))
-        (let [response (streams/process (streams/connection ctx) (ser/serialize serde {:jsonrpc "2.0" :id 1 :method method
-                                                                                       :params {:_meta metadata :name "sample" :uri uri}}))
-              response (if async?
-                         (do (.complete completion result) (.get ^CompletableFuture response 2 TimeUnit/SECONDS))
-                         response)]
-          (is (= {:id 1 :closed? true :result? supported? :error (when-not supported? -32603)}
-                 {:id (:id response) :closed? @closed? :result? (contains? response :result)
-                  :error (get-in response [:error :code])})))))))
+            completion (when async? (CompletableFuture.))
+            {:keys [response result]} (content-stream-call method in completion)
+            response (if async?
+                       (do (.complete completion result) (.get ^CompletableFuture response 2 TimeUnit/SECONDS))
+                       response)]
+        (is (= {:id 1 :closed? true :result? supported? :error (when-not supported? -32603)}
+               {:id (:id response) :closed? @closed? :result? (contains? response :result)
+                :error (get-in response [:error :code])}))))))
 
 (deftest content-stream-failure-closes-remaining-streams-test
   (doseq [method ["tools/call" "prompts/get" "resources/read"]]

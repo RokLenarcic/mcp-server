@@ -529,6 +529,7 @@
       "progressToken" 1.5
       "progressToken" nil
       "io.modelcontextprotocol/clientInfo" {:name "c"}
+      "io.modelcontextprotocol/logLevel" nil
       "io.modelcontextprotocol/protocolVersion" nil)
     (is (= 406 (:status (call {"progressToken" 0}))))))
 

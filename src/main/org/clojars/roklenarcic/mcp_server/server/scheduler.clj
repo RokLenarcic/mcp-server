@@ -6,30 +6,19 @@
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util HashMap LinkedHashSet)
-           (java.util.concurrent CompletableFuture Executor ExecutorService RejectedExecutionException
-                                 ThreadPoolExecutor ThreadPoolExecutor$CallerRunsPolicy
-                                 ThreadPoolExecutor$DiscardOldestPolicy ThreadPoolExecutor$DiscardPolicy)
+           (java.util.concurrent CompletableFuture Executor ExecutorService RejectedExecutionException)
            (java.util.concurrent.locks ReentrantLock)))
 
 (defn- capacity [opts k default]
   (let [n (get opts k default)]
     (if (= 0 n) 0 (bounded/validate-limit k n))))
 
-(defn- check-rejection-policy! [^ThreadPoolExecutor pool]
-  (let [policy (.getRejectedExecutionHandler pool)]
-    (when (or (instance? ThreadPoolExecutor$CallerRunsPolicy policy)
-              (instance? ThreadPoolExecutor$DiscardPolicy policy)
-              (instance? ThreadPoolExecutor$DiscardOldestPolicy policy))
-      (throw (ex-info ":executor must throw RejectedExecutionException on rejection; use AbortPolicy"
-                      {:rejection-policy (class policy)})))))
-
 (defn- checked-executor [^Executor executor]
   (when-not (instance? Executor executor)
     (throw (ex-info ":executor must be a java.util.concurrent.Executor" {:executor executor})))
   (when (and (instance? ExecutorService executor) (.isShutdown ^ExecutorService executor))
     (throw (ex-info ":executor is already shut down" {:executor executor})))
-  (when (instance? ThreadPoolExecutor executor)
-    (check-rejection-policy! executor))
+  (util/check-rejection-policy! :executor executor)
   (reify Executor
     (execute [_ task]
       ;; The same worker may legally run its successor after execute returns.

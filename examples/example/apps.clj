@@ -41,7 +41,7 @@
     (core/invalid-params "Unknown phrase ID" {:id id})))
 
 (defn start []
-  (let [file (io/file "target/apps-example/melody.html")]
+  (let [file (io/file (or (System/getenv "MELODY_OUTPUT_DIR") "target/apps-example") "melody.html")]
     (when-not (.isFile file)
       (throw (ex-info "Build the melody UI first with npm --prefix examples/apps/melody run build"
                       {:file (str file)})))

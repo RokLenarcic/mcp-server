@@ -34,7 +34,7 @@ In 1-arity synchronous Ring mode, every open HTTP response pins a server worker 
 
 ### 2. Modern HTTP SSE with `:outbound-executor nil` — Shared Keep-Alive & Fan-Out Stalls
 
-Even when `:prefer-sse?` is `false` and you do not use subscriptions, **any modern client can force an SSE response** on any request by sending `Accept: text/event-stream` (without `application/json`) or including `_meta.progressToken` / `_meta.logLevel`.
+Even when `:prefer-sse?` is `false` and you do not use subscriptions, **any modern client can force an SSE response** by sending `Accept: text/event-stream` without `application/json`. If the client accepts both formats, setting `_meta.progressToken` or `_meta["io.modelcontextprotocol/logLevel"]` also selects SSE.
 
 With `:outbound-executor nil`:
 
@@ -87,6 +87,7 @@ Apply these regardless of whether you run sync or async:
    - **For untrusted input, prefer [Cheshire or Jsonista](handlers.md#json-serializers)** with Jackson's default 1,000-digit integer limit. Charred 1.044 and `clojure.data.json` 2.5.2 can spend minutes parsing a single integer within the 4 MiB limit, before a handler runs. `json.babashka` inherits its selected provider's limits.
    - Configure the HTTP server to enforce request size in wire bytes. When Ring supplies an already-decoded `Reader`, the library bounds the read by UTF-16 code units without re-encoding the body.
    - Set `:max-content-stream-bytes` if tool, prompt, or resource results or legacy sampling messages contain `InputStream`s (defaults to `nil`, unbounded, and base64 encoding expands raw bytes by ~33%).
+   - Return already-open streams in a vector. If a handler returns after cancellation, the server closes streams without reading them. On cancellation or conversion failure, cleanup only visits the realized prefix of a lazy sequence. Your application owns any streams hidden in the unrealized tail.
    - Enable cursor pagination with `:page-size` in `server/create-server` (or `server/configure!`) when exposing large tool, prompt, or resource catalogs to prevent response amplification.
 3. **Guard global caps against single-tenant exhaustion.**
    - `:max-subscription-listeners` (default `1024`) is a hard limit shared by all clients. To reduce the risk of one user taking every slot, apply a [soft per-user limit in `:on-subscribe`](subscriptions.md#2-admission-control-on-subscribe). Concurrent requests can exceed it because the hook counts a snapshot before registration.
@@ -140,7 +141,7 @@ use these conventions:
 | `:subscriptions?` | `server/create-server` | `true` | Boolean; `false` disables modern `subscriptions/listen` across all transports (`-32000`). |
 | `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP, WebSocket, and stdio; excess gets JSON-RPC `-32000`. |
 | `:max-subscription-uris` | `server/create-server` | `1024` | Max URI entries per listen request (including duplicates); excess gets `-32602`. Also bounds coalesced pending updates per listener. |
-| `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Limits raw bytes per binary `InputStream` before base64 encoding. Overflow closes the streams. Tool, prompt and resource results return `-32603`; `legacy/sampling` throws before sending. |
+| `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Limits raw bytes per binary `InputStream` before base64 encoding. Overflow closes the streams. Tool, prompt and resource results return `-32603`; `legacy/sampling` throws before sending. The deprecated `legacy/sampling-input` builder does not apply this limit. |
 | `:page-size` | `server/create-server` | `nil` (opt-in) | Enables cursor pagination on built-in `*/list` responses. |
 | `:max-sessions` | `legacy.server.http/memory-sessions-store` | `50000` | Hard cap on concurrent sessions. `initialize` returns HTTP `503` if the store remains full after any due cleanup. |
 | `:idle-timeout` | `legacy.server.http/memory-sessions-store` | `1800` seconds | Expires idle sessions. In-flight POST-SSE requests suspend idle expiry. |

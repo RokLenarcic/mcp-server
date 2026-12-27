@@ -101,6 +101,8 @@
       {:subprotocols "mcp"}
       {:subprotocols [:mcp]}
       {:subprotocols ["mcp,other"]}
+      {:require-subprotocol? true}
+      {:require-subprotocol? true :subprotocols []}
       {:require-subprotocol? "true"})
     (testing "opening a socket uses the options validated at handler creation"
       (let [conns (ws/connections)

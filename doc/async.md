@@ -357,8 +357,15 @@ active write finish before sending that subscription's final response.
 SSE and WebSocket writers serialize cleanup with writes. Overflow stops new
 offers and discards pending writes immediately. Cancellation callbacks and
 transport closure run after the active write finishes. Configure transport
-timeouts so writes and closes eventually return or throw. A caller-runs policy
-can block the producer, and silently discarded tasks can leave streams open.
+timeouts so writes and closes eventually return or throw.
+
+Use `:outbound-executor nil` for inline writes. A supplied executor must
+offload each accepted task exactly once and throw `RejectedExecutionException`
+on rejection. Running a drain inline can grow the call stack on each batch
+resubmission. Silently discarding a drain can leave the stream open.
+`server/create-server` rejects `CallerRunsPolicy`, `DiscardPolicy`, and
+`DiscardOldestPolicy` on exposed `ThreadPoolExecutor` instances. Custom and
+wrapped outbound executors must enforce this contract themselves.
 
 If `:outbound-executor` rejects a drain, the mailbox drops pending writes
 and queues only terminal cleanup. The first rejection creates a single

@@ -13,12 +13,15 @@
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
+(defn- valid-cache-hints? [ttl-ms scope]
+  (and (or (nil? ttl-ms) (and (integer? ttl-ms) (<= 0 ttl-ms)))
+       (or (nil? scope) (#{"public" "private"} scope))))
+
 (defn- resource-page [{:keys [resources nextCursor _meta ttlMs cacheScope]} cache-hints?]
   (when (and (sequential? resources)
              (or (nil? nextCursor) (string? nextCursor))
              (or (nil? _meta) (map? _meta))
-             (or (nil? ttlMs) (and (integer? ttlMs) (<= 0 ttlMs)))
-             (or (nil? cacheScope) (#{"public" "private"} cacheScope)))
+             (valid-cache-hints? ttlMs cacheScope))
     (try
       (let [page (mapv #(mc/normalize-resource-annotations "Resource" (validate/resource-desc! %)) resources)]
         (cond-> (?assoc {:resources page} :nextCursor nextCursor :_meta _meta)
@@ -54,6 +57,13 @@
         (get-in ctx [:handlers :resources-provider])
         (papply provider-list-result (nil? (:session request)))))))
 
+(defn- read-envelope [{:keys [ttlMs cacheScope] :as resp} cache-hints?]
+  (when (and cache-hints? (not (valid-cache-hints? ttlMs cacheScope)))
+    (throw (ex-info "Resource read result contains invalid cache hints" {})))
+  (cond-> (mc/normalize-result-meta "Resource" resp)
+    (or (not cache-hints?) (nil? ttlMs)) (dissoc :ttlMs)
+    (or (not cache-hints?) (nil? cacheScope)) (dissoc :cacheScope)))
+
 (defn get-resource-result
   "Normalizes a ReadResourceResult or shorthand, defaulting missing URIs to
    req-uri. Pass false for cache-hints? to omit modern cache fields."
@@ -63,13 +73,10 @@
    (if (or (instance? JSONRPCError resp) (c/input-required? resp))
      resp
      (let [envelope (when (and (map? resp) (contains? resp :contents))
-                      (mc/normalize-result-meta "Resource" resp))
+                      (read-envelope resp cache-hints?))
            items (mc/extract-resource-items (if envelope (:contents envelope) resp))
            normalized (mapv #(content/normalize-resource req-uri % stream-limit) items)]
-       (if envelope
-         (cond-> (assoc envelope :contents normalized)
-           (not cache-hints?) (dissoc :ttlMs :cacheScope))
-         {:contents normalized})))))
+       (assoc (or envelope {}) :contents normalized)))))
 
 (defn- provider-read-result [resp req-uri stream-limit cache-hints?]
   (if (nil? resp)
@@ -95,7 +102,7 @@
 
       :else
       (-> (common/invoke request params res/read-resource provider uri)
-          (content/convert-result provider-read-result uri (mcp/max-content-stream-bytes ctx)
+          (content/convert-result (:lifecycle request) provider-read-result uri (mcp/max-content-stream-bytes ctx)
                                   (nil? (:session request)))))))
 
 (defn templates-list [{:keys [server]} {:keys [cursor]}]

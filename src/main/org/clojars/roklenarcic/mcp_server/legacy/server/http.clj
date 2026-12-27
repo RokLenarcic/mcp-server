@@ -65,7 +65,9 @@
   1000)
 
 (defprotocol Sessions
-  "Storage for HTTP transport sessions. Custom stores must call
+  "Registry of live, process-local HTTP sessions. Return the original
+   StreamableSession instances; they cannot be serialized and restored.
+   Stores remove closed sessions via `on-session-closed!` and must call
    `teardown-session!` when evicting a session outside the HTTP DELETE route."
   (get-session [this session-id]
     "Returns the StreamableSession for `session-id`, or nil.")
@@ -76,10 +78,10 @@
      session, it must call `teardown-session!` outside any store locks before
      returning nil.")
   (add-session [this ss]
-    "Registers `ss` (a StreamableSession) in the store using ::mcp/id from
-    its session atom; returns `ss`. Callers must have set ::mcp/id beforehand
-    (typically via `create-session`). If registration throws, the store must
-    not retain `ss`.")
+    "Registers `ss` under ::mcp/id from its session atom (set by `create-session`)
+     and returns `ss`. After insertion, use `on-session-closed!` to atomically
+     remove the entry only if it still holds this instance. If registration
+     throws, the store must not retain `ss`.")
   (all-sessions [this]
     "Returns a seq of all active StreamableSessions."))
 
@@ -106,6 +108,16 @@
   (sse/close-session! ss reason)
   nil)
 
+(defn on-session-closed!
+  "Call (f ss) once after the session writer finishes teardown, for any close
+   reason. Register after insertion and outside store locks: if teardown has
+   already finished, f runs immediately. Callback exceptions are logged."
+  [ss f]
+  (util/check-callable! :on-session-closed f)
+  (.thenRun ^CompletableFuture (:closed-fut (:mailbox ss))
+            #(run-teardown-step! "session store cleanup" (fn [] (f ss))))
+  nil)
+
 (deftype SessionEntry [ss ^long created-ns ^AtomicLong last-access-ns])
 
 (defn- session-entry [ss]
@@ -118,7 +130,7 @@
   (let [ss (.-ss entry)]
     (or (and init-timeout-ns
              (>= (unchecked-subtract now-ns (.-created-ns entry)) (long init-timeout-ns))
-             (false? (::mcp/initialized? @(:session ss))))
+             (not (true? (::mcp/initialized? @(:session ss)))))
         (and idle-timeout-ns
              (not (sse/active-post-stream? ss))
              (>= (unchecked-subtract now-ns (.get ^AtomicLong (.-last-access-ns entry)))
@@ -279,11 +291,11 @@
             (throw (ex-info "Legacy session store is full"
                             {:type ::session-store-full :limit max-sessions}))
             (teardown-displaced! res ss))))
-      ;; Remove only this session, even if its ID was reused during teardown.
-      (.thenRun ^CompletableFuture (:closed-fut (:mailbox ss))
-                #(when-let [^SessionEntry entry (.get storage session-id)]
-                   (when (identical? ss (.-ss entry))
-                     (.remove storage session-id entry))))
+      (on-session-closed! ss
+                          (fn [closed]
+                            (when-let [^SessionEntry entry (.get storage session-id)]
+                              (when (identical? closed (.-ss entry))
+                                (.remove storage session-id entry)))))
       (log/debug "Session registered:" session-id)
       ss))
   (all-sessions [_]
@@ -422,21 +434,13 @@
 (defn- serialize-init-response [r id serde]
   (try
     [(json-resp 200 r serde) (and (map? r) (not (:error r)))]
-    (catch Exception e
+    (catch Throwable e
       [(json-resp 200 (rpc/internal-error-response id e) serde) false])))
 
 (defn- register-initialized-session [{:keys [sessions ss id serde]} response]
   (try
     (add-session sessions ss)
-    (let [sid (::mcp/id @(:session ss))]
-      (when-not (instance? MemorySessionStore sessions)
-        (.thenAccept ^CompletableFuture (:closed-fut (:mailbox ss))
-                     (fn [{:keys [cause]}]
-                       (when-not (= :session-closed cause)
-                         (run-teardown-step! "custom session store cleanup"
-                                             #(when (identical? ss (get-session sessions sid))
-                                                (delete-session sessions sid)))))))
-      (assoc-in response [:headers "Mcp-Session-Id"] sid))
+    (assoc-in response [:headers "Mcp-Session-Id"] (::mcp/id @(:session ss)))
     (catch Throwable t
       (if (and (instance? clojure.lang.ExceptionInfo t)
                (= ::session-store-full (:type (ex-data t))))
@@ -493,8 +497,10 @@
   [req parsed sessions server session-opts]
   (handle-init-post-with-session-factory req parsed sessions server #(create-session % session-opts)))
 
-(defn- session-not-found [serde]
-  (error-resp 404 parse/INVALID_REQUEST "Not Found" "Session not found" serde))
+(defn- session-not-found
+  ([serde] (session-not-found nil serde))
+  ([id serde]
+   (error-resp 404 parse/INVALID_REQUEST "Not Found" "Session not found" id serde)))
 
 (defn- handle-session-post
   "Handles a POST routed to an existing session: parse, dispatch, respond.
@@ -521,14 +527,14 @@
       (let [id (:id parsed)
             body (sse/reserve-post! ss dispatch serde sync? request)]
         (case body
-          nil (session-not-found serde)
+          nil (session-not-found id serde)
           ::cancel/duplicate (json-resp 400 (rpc/duplicate-id-response id) serde)
           {:status 200
            :headers http-util/sse-headers
            :body body}))
       (let [request (request/with-cancel-target request tracker params)]
         (if (sse/closed? ss)
-          (session-not-found serde)
+          (session-not-found (:id parsed) serde)
           (papply (dispatch request) post-response item-type serde))))))
 
 (defn- parse-event-id
@@ -587,7 +593,7 @@
          (if-let [sid (header req "mcp-session-id")]
            (if-let [ss (open-session sessions sid)]
              (handle-session-post req parsed ss sync?)
-             (session-not-found serde))
+             (session-not-found (:id parsed) serde))
            (handle-init-post-with-session-factory req parsed sessions server session-factory))))))
 
 (defn route-post

@@ -67,7 +67,8 @@
    messages, including keep-alives and pings (create-server only). Defaults to
    virtual threads on Java 21+, otherwise a separate per-server pool of up to
    50 daemon threads. Explicit nil runs the writer inline on the caller.
-   Independent of handler dispatch. The application owns any supplied executor."
+   Supplied executors must offload accepted tasks exactly once and throw
+   RejectedExecutionException on rejection. The application owns the executor."
   :outbound-executor)
 
 ;; Server configuration (create-server / configure!)

@@ -59,7 +59,6 @@
     ;; Unlike a notification sender, the final writer has no caller to notify.
     (catch Exception _ nil)))
 
-;; @CodeScene(disable: "Excess Number of Function Arguments")
 (defn- finish-sse!
   "Closes a live SSE mailbox with the final JSON-RPC event if one can be
    rendered. A disconnect aborts the mailbox before notifying the handler."

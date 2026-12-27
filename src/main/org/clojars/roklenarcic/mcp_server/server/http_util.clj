@@ -64,10 +64,10 @@
   [dispatch! finish! close!]
   (let [[result error] (try
                          [(dispatch!) nil]
-                         (catch Exception e [nil e])
                          (catch Throwable t
-                           (close!)
-                           (throw t)))]
+                           (if (rpc/recoverable? t)
+                             [nil t]
+                             (do (close!) (throw t)))))]
     (if (instance? CompletableFuture result)
       (.whenComplete ^CompletableFuture result #(finish! %1 %2))
       (finish! result error))))
@@ -300,7 +300,8 @@
 
 (defn- declared-content-length [req]
   (let [cl (:content-length req)]
-    (if (integer? cl)
+    ;; Servlet getContentLength can return -1 for lengths above Integer/MAX_VALUE.
+    (if (and (integer? cl) (not (neg? cl)))
       (long cl)
       (some-> (header req "content-length") str/trim parse-long))))
 

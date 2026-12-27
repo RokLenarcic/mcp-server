@@ -68,8 +68,8 @@ as a single text message. When you're done, close the connections (status
   and non-blocking 4-arity `ring.websocket/send` on async sockets.
 - **Other servers:** `org.clojars.roklenarcic.mcp-server.server.websocket`
   provides `ws/connect`, `ws/connections`, and `ws/close-all!` without a Ring,
-  Jetty, or Netty dependency. Wire `:send-async-fn` (preferred, non-blocking)
-  or `:send-fn`, plus `:ping-fn` and `:close-fn`.
+  Jetty, or Netty dependency. Supply exactly one text sender: `:send-async-fn`
+  (preferred, non-blocking) or `:send-fn`. Ping and close callbacks are optional.
 
 ## Per-Connection Limits & Backpressure
 
@@ -85,6 +85,10 @@ transports sharing the server. A full scheduler queue returns JSON-RPC `429`
 for that request and leaves the socket open. Cancellations and legacy client
 replies run inline even when workers are busy. Cancelling a queued request
 skips the handler and suppresses the response.
+
+If a response cannot be serialized, the server sends a JSON-RPC internal
+error instead. If that also fails, it logs the failure and closes the
+connection with `1011`.
 
 Replacing `:dispatch` with `server/configure!` affects the next frame on
 existing connections as well as new ones. Already submitted and queued work
@@ -122,6 +126,6 @@ Set `:timeout` in seconds on each [legacy client request](legacy.md#legacy-serve
 `ws-ring/ring-handler` additionally accepts:
 
 - `:allowed-hosts` / `:allowed-origins` — the same [host and origin checks](http.md#host-and-origin-checks) as HTTP, applied before upgrade (returning `403`, strongly recommended to prevent Cross-Site WebSocket Hijacking).
-- `:subprotocols` / `:require-subprotocol?` — optional `Sec-WebSocket-Protocol` negotiation (`400` when required and unmatched).
+- `:subprotocols` / `:require-subprotocol?` — optional `Sec-WebSocket-Protocol` negotiation. Requiring a subprotocol needs at least one configured token. Unmatched upgrades then return `400`.
 
 See [Denial of Service Mitigation](dos-mitigation.md) for deployment hardening.

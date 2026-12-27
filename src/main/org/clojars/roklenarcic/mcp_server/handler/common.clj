@@ -94,5 +94,5 @@
    transport's `::mcp/cancel-request` callback on the request."
   [request {:keys [requestId reason]}]
   (when-let [cancel! (::mcp/cancel-request request)]
-    (cancel! requestId (or reason "Client cancelled")))
+    (cancel! requestId (if (string? reason) reason "Client cancelled")))
   nil)

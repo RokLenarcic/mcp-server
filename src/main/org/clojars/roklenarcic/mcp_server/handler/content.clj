@@ -7,9 +7,11 @@
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
-  (:import (java.io InputStream)
+  (:import (clojure.lang IPending Repeat)
+           (java.io InputStream)
            (java.util Base64)))
 
 (defn base64-encode
@@ -29,15 +31,23 @@
   [:content :messages :contents :resource :data :blob])
 
 (defn close-streams!
-  "Best-effort closes any `InputStream` values nested inside a handler result
-   (tools, prompts, or resources). Used to avoid leaking file descriptors when
-   converting a multi-item result fails partway through."
+  "Best-effort closes streams in a discarded result or sampling request.
+   Only visits the realized prefix of a lazy sequence."
   [x]
   (try
     (cond
       (nil? x) nil
       (instance? InputStream x) (.close ^InputStream x)
       (map? x) (run! #(when (contains? x %) (close-streams! (get x %))) stream-holding-keys)
+      (seq? x)
+      (loop [xs x]
+        ;; Check before seq, and use rest rather than next to avoid forcing the tail.
+        (when-not (and (instance? IPending xs) (not (realized? xs)))
+          (when-let [s (seq xs)]
+            (close-streams! (first s))
+            ;; A repeat contains just one distinct value and may be infinite.
+            (when-not (instance? Repeat s)
+              (recur (rest s))))))
       (coll? x) (run! close-streams! x)
       :else nil)
     (catch Exception e
@@ -50,29 +60,24 @@
     (c/internal-error "Binary content stream exceeds the configured size limit")
     (throw t)))
 
-(defn- convert-response
-  ([response convert]
-   (try (convert response)
-        (catch Throwable t (handle-convert-error response t))))
-  ([response convert a]
-   (try (convert response a)
-        (catch Throwable t (handle-convert-error response t))))
-  ([response convert a b]
-   (try (convert response a b)
-        (catch Throwable t (handle-convert-error response t)))))
+(defn- convert-response [response lifecycle convert]
+  (if (cancel/stop-processing? lifecycle)
+    (close-streams! response)
+    (try (convert response)
+         (catch Throwable t (handle-convert-error response t)))))
 
 (defn convert-result
-  "Converts a handler result (possibly a future), closing any unconsumed binary
-   streams on failure and turning an over-limit binary stream into a JSON-RPC
-   error without swallowing other conversion errors."
-  ([result convert]
-   (papply result convert-response convert))
-  ([result convert a]
-   (papply result convert-response convert a))
-  ([result convert a b]
-   (papply result convert-response convert a b))
-  ([result convert a b & args]
-   (papply result convert-response #(apply convert % a b args))))
+  "Converts a handler result (possibly a future). If processing has stopped
+   when it arrives, close streams without reading them. Conversion failures
+   close unconsumed streams and overflow becomes a JSON-RPC error."
+  ([result lifecycle convert]
+   (papply result convert-response lifecycle convert))
+  ([result lifecycle convert a]
+   (convert-result result lifecycle #(convert % a)))
+  ([result lifecycle convert a b]
+   (convert-result result lifecycle #(convert % a b)))
+  ([result lifecycle convert a b & args]
+   (convert-result result lifecycle #(apply convert % a b args))))
 
 (defn- encode-resource [res stream-limit]
   (cond-> res

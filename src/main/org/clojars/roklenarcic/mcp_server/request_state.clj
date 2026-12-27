@@ -76,7 +76,9 @@
    provider checks expiry on recall regardless."
   (store! [store key entry expires-at]
     "Stores entry (a map) under the string key, expires-at is epoch millis.")
-  (lookup [store key] "Returns the stored entry or nil.")
+  (lookup [store key]
+    "Returns the stored map with :binding, :value and :expires-at, or nil if
+     absent. Preserve :binding and :value even when their values are nil.")
   (delete! [store key] "Removes the entry."))
 
 ;; --- helpers ---------------------------------------------------------------------
@@ -596,13 +598,15 @@
            (store! store handle {:value value :binding binding :expires-at exp} exp)
            (str kv-prefix handle)))
        (recall-state [_ binding token]
-         (let [handle (kv-handle token)
-               entry (lookup store handle)
-               expires-at (:expires-at entry)]
-           (when-not entry (invalid :not-found))
+         (let [entry (lookup store (kv-handle token))]
+           (when (nil? entry) (invalid :not-found))
+           (when-not (and (map? entry)
+                          (contains? entry :binding)
+                          (contains? entry :value)
+                          (integer? (:expires-at entry)))
+             (invalid :malformed))
            (when-not (= binding (:binding entry)) (invalid :binding-mismatch))
-           (when-not (integer? expires-at) (invalid :malformed))
-           (when-not (< (now) expires-at) (invalid :expired))
+           (when-not (< (now) (:expires-at entry)) (invalid :expired))
            (:value entry)))))))
 
 (defprotocol Cleanable
@@ -662,7 +666,7 @@
 (defn- validate-memory-store-opts! [max-entries cleanup-interval-ms]
   (bounded/validate-limit :max-entries max-entries)
   (when (some? cleanup-interval-ms)
-    (check! (and (pos-int? cleanup-interval-ms) (<= cleanup-interval-ms Long/MAX_VALUE))
+    (check! (and (integer? cleanup-interval-ms) (<= 1 cleanup-interval-ms Long/MAX_VALUE))
             (str ":cleanup-interval-ms must be a positive integer up to " Long/MAX_VALUE " or nil")
             {:cleanup-interval-ms cleanup-interval-ms})))
 

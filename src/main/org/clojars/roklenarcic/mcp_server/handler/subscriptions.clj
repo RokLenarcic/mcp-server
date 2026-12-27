@@ -14,7 +14,8 @@
    pulls either all pending events as a batch (SSE single-flush) or one event
    per frame (WebSocket/stdio round-robin fairness). After a successful write,
    the listener offers another ticket if events remain pending."
-  (:require [clojure.tools.logging :as log]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
@@ -388,11 +389,18 @@
   (cond
     (nil? uris) nil
     (not (sequential? uris))
-    (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")
+    (c/invalid-params "Subscription resourceSubscriptions must be an array of non-blank strings")
     (and max-uris (> (bounded-count (inc max-uris) uris) max-uris))
     (c/invalid-params "Too many resource URIs in subscription" {:limit max-uris})
-    (not (every? string? uris))
-    (c/invalid-params "Subscription resourceSubscriptions must be an array of strings")))
+    (not (every? #(and (string? %) (not (str/blank? %))) uris))
+    (c/invalid-params "Subscription resourceSubscriptions must be an array of non-blank strings")))
+
+(defn- validate-list-changed-flags [notifications]
+  (some (fn [k]
+          (when-let [[_ flag] (or (find notifications k) (find notifications (keyword k)))]
+            (when-not (boolean? flag)
+              (c/invalid-params (str "Subscription " k " must be a boolean")))))
+        ["toolsListChanged" "promptsListChanged" "resourcesListChanged"]))
 
 (defn- validate-listen-params
   [subscriptions {:keys [max-subscription-uris] :as config} notifications]
@@ -407,8 +415,9 @@
     (c/invalid-params "Subscription notifications must be an object")
 
     :else
-    (validate-subscription-uris (get-key notifications "resourceSubscriptions")
-                                max-subscription-uris)))
+    (or (validate-list-changed-flags notifications)
+        (validate-subscription-uris (get-key notifications "resourceSubscriptions")
+                                    max-subscription-uris))))
 
 (defn- uri-subset? [uris allowed]
   (and (sequential? uris) (every? (set allowed) uris)))

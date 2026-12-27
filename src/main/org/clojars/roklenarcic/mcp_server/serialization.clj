@@ -12,6 +12,10 @@
   (serialize [this o] "Serializes an object to a string.")
   (deserialize [this s] "Deserializes a string to Clojure data. Throws an Exception on parse error."))
 
+(defn ^:no-doc stack-overflow? [t]
+  ;; Babashka does not resolve StackOverflowError as a catch type.
+  (= "java.lang.StackOverflowError" (.getName (class t))))
+
 (defn ^:no-doc read-value
   ([parse s]
    (read-value parse s "Maximum nesting depth exceeded" :nesting-depth-exceeded))
@@ -21,8 +25,7 @@
        (throw (EOFException. "Expected a serialized value"))
        (parse s))
      (catch Error e
-       ;; Babashka does not resolve StackOverflowError as a catch type.
-       (if (= "java.lang.StackOverflowError" (.getName (class e)))
+       (if (stack-overflow? e)
          (throw (ex-info overflow-msg {:type overflow-type} e))
          (throw e))))))
 

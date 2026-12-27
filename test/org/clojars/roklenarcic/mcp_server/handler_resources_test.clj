@@ -285,6 +285,10 @@
     (let [srv (test-in/test-server)
           session (runtime/new-session srv {})]
       (server/add-resource srv (server/resource-spec "file:///test.txt" "Test" (constantly "x")))
+      (are [handler uri] (= (c/invalid-params "Param 'uri' must not be blank.")
+                            (handler (request/create session) {:uri uri}))
+        l.resources/subscribe-request ""
+        l.resources/unsubscribe-request " \t")
       (is (= {:sub {}
               :missing (c/resource-not-found "file:///missing.txt")
               :bad-uri (c/invalid-params "Param 'uri' needs to be a string.")
@@ -294,9 +298,10 @@
               :bad-uri (l.resources/subscribe-request (request/create session) {:uri 1})
               :tracked (::mcp/resource-subscriptions @session)}))
       (server/remove-resource srv "file:///test.txt")
-      (is (= {:unsub {} :remaining #{}}
+      (is (= {:unsub {} :remaining #{} :again (c/method-not-found "resources/unsubscribe")}
              {:unsub (l.resources/unsubscribe-request (request/create session) {:uri "file:///test.txt"})
-              :remaining (::mcp/resource-subscriptions @session)}))))
+              :remaining (::mcp/resource-subscriptions @session)
+              :again (l.resources/unsubscribe-request (request/create session) {:uri "file:///test.txt"})}))))
 
   (testing "Static resource legacy notify-changed delivers only when subscribed"
     (let [sent (atom [])
@@ -381,6 +386,9 @@
 
       {:contents [{:uri "file:///custom.txt" :text "body"}] :_meta {:k "v"}}
       {:contents [{:uri "file:///custom.txt" :text "body"}] :_meta {:k "v"}}
+
+      {:contents ["doc"] :ttlMs nil :cacheScope nil}
+      {:contents [{:uri "file:///test.txt" :text "doc" :mimeType "text/plain"}]}
 
       (c/resource-result (c/resource "Hello, World!" "text/plain" nil)
                          :_meta {:com.example/cache-id "abc-123" :other-key "v"})

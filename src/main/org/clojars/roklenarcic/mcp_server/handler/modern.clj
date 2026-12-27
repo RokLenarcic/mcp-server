@@ -73,13 +73,12 @@
   ([_meta] (validate-meta _meta nil))
   ([_meta context]
    (let [version (era/meta-get _meta era/meta-protocol-version)
+         version-error (if (nil? version)
+                         (required-meta-error _meta era/meta-protocol-version "a string")
+                         (era/modern-version-error context version))
          caps (era/meta-get _meta era/meta-client-capabilities)]
      (cond
-       (nil? version)
-       (required-meta-error _meta era/meta-protocol-version "a string")
-
-       (not (and (era/modern-versions version) (era/version-enabled? context version)))
-       (c/unsupported-protocol-version (era/enabled-versions context) version)
+       version-error version-error
 
        (not (map? caps))
        (required-meta-error _meta era/meta-client-capabilities "an object")
@@ -91,10 +90,10 @@
 
        :else
        (or (era/progress-token-error _meta)
-           (when-some [log-level (era/meta-get _meta era/meta-log-level)]
-             (when (nil? (h.logging/parse-level log-level))
-               (c/invalid-params (str "Invalid " era/meta-log-level " value")
-                                 {:invalidMeta [era/meta-log-level]}))))))))
+           (when (and (era/meta-contains? _meta era/meta-log-level)
+                      (nil? (h.logging/parse-level (era/meta-get _meta era/meta-log-level))))
+             (c/invalid-params (str "Invalid " era/meta-log-level " value")
+                               {:invalidMeta [era/meta-log-level]})))))))
 
 (defn wrap-modern-request
   "Validates _meta, inputResponses and requestState before invoking the handler

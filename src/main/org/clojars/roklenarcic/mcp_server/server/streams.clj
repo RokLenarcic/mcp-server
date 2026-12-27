@@ -109,7 +109,7 @@
                  (request/with-lifecycle lifecycle)
                  (request/with-cancel-target tracker (:params parsed))
                  (admit-message definition parsed opts)))
-           (catch Exception e (recover-process-error e item-type id))))))))
+           (catch Throwable e (recover-process-error e item-type id))))))))
 
 (defn process
   "Processes one JSON-RPC string on a `connection`, optionally tracking
