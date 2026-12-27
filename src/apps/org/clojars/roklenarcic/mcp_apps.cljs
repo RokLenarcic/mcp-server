@@ -4,6 +4,7 @@
             [org.clojars.roklenarcic.mcp-apps.lifecycle :as lifecycle]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
             [org.clojars.roklenarcic.mcp-apps.resize :as resize]
+            [org.clojars.roklenarcic.mcp-content :as content]
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
 
@@ -264,6 +265,18 @@
     ((.-close! ^AppHandle app))
     (js/Promise.resolve nil)))
 
+(defn- ^:async host-request! [^AppHandle app params send!]
+  (validate-handle! app)
+  ;; A failed handshake keeps its original error even though cleanup aborts the signal.
+  (await (:connection-promise app))
+  (when-not (:connected? @app) (throw (lifecycle/abort-error)))
+  (let [^js signal (.-signal app)]
+    (try
+      (->clj (await (send! (.-sdk-app app) (->js params) #js {:signal signal})))
+      (catch :default error
+        ;; The SDK wraps aborts in its own error type.
+        (throw (if (.-aborted signal) (lifecycle/abort-error) error))))))
+
 (defn ^:async call-server-tool!
   "Calls a server tool through an app handle. Waits for the initial handshake
    if it is still in progress. Rejects with the handshake error if connecting
@@ -272,19 +285,45 @@
    Returns a JS promise of a keyword-keyed CLJS map. Tool failures resolve
    with :isError true; request failures reject."
   ([app tool-name] (call-server-tool! app tool-name nil))
-  ([^AppHandle app tool-name arguments]
-   (validate-handle! app)
-   (let [^js signal (.-signal app)
-         ^js sdk-app (.-sdk-app app)
-         params (cond-> {:name tool-name}
+  ([app tool-name arguments]
+   (let [params (cond-> {:name tool-name}
                   (some? arguments) (assoc :arguments arguments))]
      (validate/identifier! "Server tool call" params :name)
      (optional-map! :arguments arguments)
-     ;; A failed handshake keeps its original error even though cleanup aborts the signal.
-     (await (:connection-promise app))
-     (when-not (:connected? @app) (throw (lifecycle/abort-error)))
-     (try
-       (->clj (await (.callServerTool sdk-app (->js params) #js {:signal signal})))
-       (catch :default error
-         ;; The SDK wraps aborts in its own error type.
-         (throw (if (.-aborted signal) (lifecycle/abort-error) error)))))))
+     (host-request! app params (fn [^js sdk p opts] (.callServerTool sdk p opts))))))
+
+(defn- content-blocks [value]
+  (content/coerce-content-vec
+   value (fn [item]
+           (cond
+             (string? item) (content/text-content item)
+             (content/content-block? item) (content/normalize-block item)
+             :else (throw (ex-info "Expected a string or MCP content block" {:value item}))))))
+
+(defn ^:async send-message!
+  "Sends a user message to the host's conversation, which may start a model turn.
+   Accepts a string, an MCP content block, or a non-empty collection of either.
+   Waits for connection and returns a promise of the host result map. Check
+   :isError for delivery failure. Request errors reject; disconnect aborts."
+  [app message]
+  (let [blocks (content-blocks message)]
+    (when (empty? blocks)
+      (throw (ex-info "A message requires at least one content block" {:message message})))
+    (host-request! app {:role "user" :content blocks}
+                   (fn [^js sdk p opts] (.sendMessage sdk p opts)))))
+
+(defn ^:async update-model-context!
+  "Replaces this app's context for future model turns without starting a turn.
+   Pass a map with optional :content (as in send-message!) and/or
+   :structuredContent (a map). Waits for connection and returns a promise
+   of the host acknowledgement map. Request errors reject; disconnect aborts."
+  [app context]
+  (when-not (map? context)
+    (throw (ex-info "Model context must be a map" {:context context})))
+  (validate/check-unknown-keys! context #{:content :structuredContent} "apps/update-model-context!")
+  (let [{:keys [content structuredContent]} context]
+    (optional-map! :structuredContent structuredContent)
+    (host-request! app (cond-> {}
+                         (some? content) (assoc :content (content-blocks content))
+                         (some? structuredContent) (assoc :structuredContent structuredContent))
+                   (fn [^js sdk p opts] (.updateModelContext sdk p opts)))))

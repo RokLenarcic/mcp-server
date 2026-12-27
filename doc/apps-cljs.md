@@ -186,6 +186,47 @@ describes what the app itself supports.
   `@app` reaches `:disconnected` and rejects if cleanup failed, even when the
   host initiated the close.
 
+## Sending messages and updating model context
+
+These helpers are available in the source checkout and were added after `1.0.91-beta1`.
+
+After the handshake, check `(:host-capabilities @app)` for `:message` and
+`:updateModelContext`. Each lists the content types the host supports, such
+as `:text`, `:image`, or `:structuredContent`.
+
+Use **`apps/send-message!`** (`ui/message`) to send a user message to the
+conversation. The host may start a model turn. Pass a string, a content block,
+or a non-empty collection of either. The helper supplies the `"user"` role.
+
+```clojure
+(require '[org.clojars.roklenarcic.mcp-content :as content])
+
+(apps/send-message! app "Rewrite the selected paragraph.")
+(apps/send-message! app ["Describe this chart."
+                         (content/image-content png-bytes "image/png")])
+```
+
+Use **`apps/update-model-context!`** (`ui/update-model-context`) to share app
+state for the next turn without starting one. Each update **replaces** the
+previous context from this app. Supply `:content`, a `:structuredContent` map,
+or both. This is separate from `(:context @app)`, which the host sends to the UI.
+
+When a message depends on an update, wait for the host to acknowledge it first:
+
+```clojure
+(defn ^:async rewrite-selection! [app paragraph-id text]
+  (await (apps/update-model-context! app
+           {:content [(content/text-content text)]
+            :structuredContent {:paragraphId paragraph-id}}))
+  (let [result (await (apps/send-message! app "Rewrite the selected paragraph."))]
+    (when (:isError result)
+      (js/console.warn "The host could not deliver the message."))))
+```
+
+Both helpers follow `apps/call-server-tool!`: they wait for the handshake,
+resolve to keyword-keyed maps, and reject on request errors or disconnection.
+Message delivery failures can also resolve with `:isError true`.
+
 ## Tools provided by the app
 
 Pass a sequential collection of tool specs as `:tools` to `apps/connect!`.

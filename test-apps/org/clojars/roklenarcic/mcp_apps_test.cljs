@@ -237,6 +237,48 @@
                  (finally (await (.close host)))))))
           done)))
 
+(deftest conversation-requests-test
+  (async done
+         (finish-test!
+          ((^:async fn []
+             (let [[view transport] (transport-pair)
+                   capabilities {:message {:text {} :image {}}
+                                 :updateModelContext {:text {} :structuredContent {}}}
+                   ^js host (AppBridge. nil #js {:name "Test Host" :version "1"} (clj->js capabilities))
+                   received (atom [])
+                   record! (fn [method params]
+                             (swap! received conj [method (js->clj params :keywordize-keys true)]))
+                   selection {:example.org/id 42}
+                   text (content/text-content "Selected paragraph")
+                   image (content/image-content (js/Uint8Array. #js [1 2 3]) "image/png")]
+               (set! (.-onupdatemodelcontext host)
+                     (fn [params] (record! :context params) #js {}))
+               (set! (.-onmessage host)
+                     (fn [params] (record! :message params) #js {:isError true}))
+               (await (.connect host transport))
+               (let [app (apps/connect! {:name "Editor" :version "1"} {:transport view})]
+                 (try
+                   ;; Queue a context update before the handshake and wait for its acknowledgement.
+                   (let [ack (await (timeout (apps/update-model-context! app {:structuredContent selection})))
+                         result (await (timeout (apps/send-message! app "Rewrite it.")))]
+                     (await (timeout (apps/update-model-context! app {:content [text] :structuredContent selection})))
+                     (await (timeout (apps/send-message! app text)))
+                     (await (timeout (apps/send-message! app ["Describe this." image])))
+                     (is (= {:ack {} :result {:isError true}
+                             :received [[:context {:structuredContent selection}]
+                                        [:message {:role "user" :content [{:type "text" :text "Rewrite it."}]}]
+                                        [:context {:content [text] :structuredContent selection}]
+                                        [:message {:role "user" :content [text]}]
+                                        [:message {:role "user" :content [{:type "text" :text "Describe this."} image]}]]}
+                            {:ack ack :result result :received @received})))
+                   (finally
+                     (await (apps/disconnect! app))
+                     (await (.close host))))
+                 (is (= [[nil "AbortError"] [nil "AbortError"]]
+                        [(await (promise-outcome (apps/send-message! app "After close")))
+                         (await (promise-outcome (apps/update-model-context! app {})))]))))))
+          done)))
+
 (deftest app-provided-tools-test
   (async done
          (finish-test!
@@ -524,10 +566,16 @@
                                      (apps/call-server-tool! sdk "refresh")
                                      (apps/call-server-tool! app "  ")
                                      (apps/call-server-tool! app :refresh)
-                                     (apps/call-server-tool! app "refresh" [])])]
+                                     (apps/call-server-tool! app "refresh" [])
+                                     (apps/send-message! app [])
+                                     (apps/send-message! app ["text" 42])
+                                     (apps/update-model-context! app nil)
+                                     (apps/update-model-context! app {:structuredContent []})
+                                     (apps/update-model-context! app {:structured-content {}})])]
                    (is (= [{:app nil} {:app sdk}
                            {:field :name :value "  "} {:field :name :value :refresh}
-                           {:arguments []}]
+                           {:arguments []} {:message []} {:value 42}
+                           {:context nil} {:structuredContent []} {:unknown [:structured-content]}]
                           (vec (await (timeout (js/Promise.all (to-array errors))))))))
                  (finally (await (apps/disconnect! app)))))))
           done)))
