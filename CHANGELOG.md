@@ -1,5 +1,15 @@
 # Release notes
 
+## 1.0.95-beta1
+
+- **MCP Apps:** `apps/send-message!` sends a user message that can start a
+  model turn. `apps/update-model-context!` replaces the app's context for
+  future turns without starting one. Both wait for the connection and support
+  cancellation on disconnect. [See the examples](doc/apps-cljs.md#sending-messages-and-updating-model-context).
+- **Clojure editor support:** Cursive can now show documentation and parameter
+  hints for 25 functions re-exported by `server` and `core`, including
+  `server/tool` and `core/text-content`.
+
 ## 1.0.91-beta1
 
 This first 1.0 beta introduces a **breaking Clojure API change** from

@@ -64,7 +64,7 @@ The browser helpers use native `^:async` functions and `await`.
 Add the Apps artifact to your CLJS project's `deps.edn`:
 
 ```clojure
-{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "1.0.91-beta1"}}}
+{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "1.0.95-beta1"}}}
 ```
 
 When working from this checkout instead, add `src/apps` and `src/shared` to
@@ -187,8 +187,6 @@ describes what the app itself supports.
   host initiated the close.
 
 ## Sending messages and updating model context
-
-These helpers are available in the source checkout and were added after `1.0.91-beta1`.
 
 After the handshake, check `(:host-capabilities @app)` for `:message` and
 `:updateModelContext`. Each lists the content types the host supports, such

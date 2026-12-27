@@ -13,7 +13,7 @@ Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with or
 [![mcp-server on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg?label=mcp-server)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 [![mcp-apps on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-apps.svg?label=mcp-apps)](https://clojars.org/org.clojars.roklenarcic/mcp-apps)
 
-**1.0.91-beta1** requires Clojure 1.12+ and Java 15+.
+**1.0.95-beta1** requires Clojure 1.12+ and Java 15+.
 The [MCP Apps browser library](doc/apps-cljs.md#connect-from-clojurescript) requires ClojureScript 1.12.145+ or Shadow CLJS 3.6.0+.
 
 [Release notes](CHANGELOG.md) · [Upgrading to 1.0](doc/version-migration.md) · [0.3.61 documentation](https://github.com/RokLenarcic/mcp-server/tree/v0.3.61#readme)
@@ -44,7 +44,7 @@ This example uses Charred as the [JSON parser](doc/handlers.md#json-serializers)
 
 ```clojure
 {:deps {org.clojure/clojure {:mvn/version "1.12.5"}
-        org.clojars.roklenarcic/mcp-server {:mvn/version "1.0.91-beta1"}
+        org.clojars.roklenarcic/mcp-server {:mvn/version "1.0.95-beta1"}
         com.cnuernber/charred {:mvn/version "1.044"}}}
 ```
 
@@ -264,8 +264,9 @@ still use the text response.
 
 The [Melody Practice app](examples/README.md#mcp-apps-build-and-open-melody-practice)
 plays a phrase in the browser and calls a server tool to get the next one.
-See [registering the UI in Clojure](doc/apps-cljs.md#register-the-ui-on-the-server)
-and [connecting from ClojureScript](doc/apps-cljs.md#connect-from-clojurescript).
+See [registering the UI in Clojure](doc/apps-cljs.md#register-the-ui-on-the-server),
+[connecting from ClojureScript](doc/apps-cljs.md#connect-from-clojurescript), and
+[sending messages and updating model context](doc/apps-cljs.md#sending-messages-and-updating-model-context).
 
 ## Runnable Examples
 
