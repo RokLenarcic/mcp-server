@@ -30,7 +30,7 @@
             [org.clojars.roklenarcic.mcp-server.server.scheduler :as scheduler]
             [org.clojars.roklenarcic.mcp-server.server.streams :as streams]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
-            [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias ?assoc]]
+            [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]
             [org.clojars.roklenarcic.mcp-tools :as tools])
   (:import (java.util.concurrent ScheduledExecutorService)
@@ -448,7 +448,17 @@
                           ::mcp/wire-server-info [info (h.discover/->server-info info)])))))))
   server)
 
-(defalias start-server-on-streams streams/run)
+(def ^{:arglists '([server ^InputStream is ^OutputStream os]
+                   [server ^InputStream is ^OutputStream os opts])} start-server-on-streams
+  "Runs the server on trusted local stdio until EOF or interruption. Lines are
+   unbounded; use HTTP or WebSocket for untrusted peers. Pass `:transport-meta`
+   in opts to expose a map via `core/transport-meta` on every request.
+
+   EOF drains outstanding responses without waiting for cancelled requests'
+   handler futures. An interrupt stops dispatch after the current read or handler returns.
+   Shutdown drains responses; another interrupt cancels pending requests.
+   Active writes finish before return. Both streams remain open for the caller."
+  streams/run)
 
 (defn- check-resource-uri! [uri]
   (when-not (and (string? uri) (not (str/blank? uri)))
@@ -606,16 +616,93 @@
     (validate/completion-key! spec)
     spec))
 
-(defalias str-schema tools/str-schema)
-(defalias num-schema tools/num-schema)
-(defalias int-schema tools/int-schema)
-(defalias bool-schema tools/bool-schema)
-(defalias arr-schema tools/arr-schema)
-(defalias obj-schema tools/obj-schema)
-(defalias tool-annotations tools/tool-annotations)
-(defalias tool tools/tool)
-(defalias lazy-handler lazy/lazy-handler)
-(defalias warmup! lazy/warmup!)
+;; Keep docs and arglists literal so editors can index them without loading the namespace.
+(def ^{:arglists '([description format] [description format enum pattern min-length max-length])}
+  str-schema
+  "Creates a string JSON Schema with optional format, enum, pattern and length bounds."
+  tools/str-schema)
+
+(def ^{:arglists '([description]
+                   [description minimum maximum exclusive-minimum exclusive-maximum multiple-of])}
+  num-schema
+  "Creates a number JSON Schema with optional inclusive or exclusive bounds and multipleOf."
+  tools/num-schema)
+
+(def ^{:arglists '([description]
+                   [description minimum maximum exclusive-minimum exclusive-maximum multiple-of])}
+  int-schema
+  "Creates an integer JSON Schema with optional inclusive or exclusive bounds and multipleOf."
+  tools/int-schema)
+
+(def ^{:arglists '([description])} bool-schema
+  "Creates a boolean JSON Schema with an optional description."
+  tools/bool-schema)
+
+(def ^{:arglists '([description item-schema] [description item-schema unique? min-items max-items])}
+  arr-schema
+  "Creates an array JSON Schema with an item schema and optional uniqueness and size constraints."
+  tools/arr-schema)
+
+(def ^{:arglists '([description properties required]
+                   [description properties required additional-properties pattern-properties])}
+  obj-schema
+  "Creates an object JSON Schema with a property schema map and a vector of required names.
+   Optionally sets additionalProperties and patternProperties."
+  tools/obj-schema)
+
+(def ^{:arglists '([& {:keys [title read-only-hint destructive-hint idempotent-hint open-world-hint] :as opts}])}
+  tool-annotations
+  "Creates a ToolAnnotations map (MCP wire keys) for the :annotations option of tool.
+   All hints are optional; omitted hints are left out.
+
+   - :title - human-readable title for the tool
+   - :read-only-hint - the tool does not modify its environment
+   - :destructive-hint - the tool may perform destructive updates
+   - :idempotent-hint - repeated calls with the same arguments have no additional effect
+   - :open-world-hint - the tool interacts with an open world of external entities"
+  tools/tool-annotations)
+
+(def ^{:arglists '([name input-schema handler & {:keys [description title annotations output-schema _meta icons] :as opts}])}
+  tool
+  "Creates a tool specification from a non-blank string name, object JSON Schema, and a
+   local (fn [request arguments] ...) handler. The request and result contracts
+   depend on where the tool is registered (server or app).
+
+   Optional keyword arguments:
+   - :description - human-readable description of what the tool does
+   - :title - human-readable display name
+   - :annotations - behavior hints, see tool-annotations
+   - :output-schema - JSON Schema for the result's :structuredContent
+   - :_meta - arbitrary tool metadata (wire keys are preserved)
+   - :icons - vector of icon maps (supported by the JVM server)"
+  tools/tool)
+
+(def ^{:arglists '([target] [target opts])} lazy-handler
+  "Wraps `target` in a lazy handler function that defers resolution until
+   needed and caches the resolved handler.
+
+   `target` must be either:
+   - a namespace-qualified symbol (e.g. `'my.app.tools/search`), resolved via
+     `requiring-resolve` (the resolved Var is cached so REPL redefinitions
+     take effect), or
+   - a 0-arg factory function returning a callable handler.
+
+   Options (optional map):
+   - `:warm?` — include this handler in explicit `server/warmup!` calls
+     (default true). Set to false to resolve only on first invocation.
+     Starting a transport never triggers warmup.
+
+   The returned function forwards all arities and can be used anywhere a handler
+   is accepted (tools, prompts, static resources, completions, legacy
+   roots-changed callbacks, custom dispatch methods)."
+  lazy/lazy-handler)
+
+(def ^{:arglists '([server])} warmup!
+  "Resolves eligible lazy handlers from a snapshot of `server` on the calling
+   thread, without invoking them. Skips handlers with `:warm? false`. Logs
+   individual failures and continues; a later call or request can retry them.
+   Returns nil. For background warmup, submit this call to your executor."
+  lazy/warmup!)
 
 (defn mcp-header
   "Marks a property schema to be mirrored by clients into the

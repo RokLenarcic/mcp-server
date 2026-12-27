@@ -1546,6 +1546,7 @@
         created (atom 0)
         srv (server/create-server {:server-info (server/server-info "Contexts" "1")
                                    :executor nil
+                                   :outbound-executor nil
                                    :serde (cheshire/serde {})
                                    :context context
                                    :session-context-fn #(atom (swap! created inc))})

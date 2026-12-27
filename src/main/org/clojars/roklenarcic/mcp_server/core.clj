@@ -5,7 +5,7 @@
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server.json-rpc.parse :as rpc]
-            [org.clojars.roklenarcic.mcp-server.util :as util :refer [defalias]])
+            [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (java.util.concurrent CompletableFuture)))
 
 (defonce ^:private warned (atom #{}))
@@ -212,17 +212,98 @@
 
 ;; --- plain wire-map content & result constructors (shared .cljc) ----------
 
-(defalias content-annotations mc/content-annotations)
-(defalias resource mc/resource)
-(defalias resource-desc mc/resource-desc)
-(defalias audio-content mc/audio-content)
-(defalias image-content mc/image-content)
-(defalias embedded-content mc/embedded-content)
-(defalias resource-link mc/resource-link)
-(defalias text-content mc/text-content)
-(defalias message mc/message)
-(defalias prompt-result mc/prompt-result)
-(defalias completion-result mc/completion-result)
-(defalias tool-error mc/tool-error)
-(defalias tool-result mc/tool-result)
-(defalias resource-result mc/resource-result)
+;; Keep docs and arglists literal so editors can index them without loading the namespace.
+(def ^{:arglists '([& {:keys [audience priority last-modified] :as opts}])} content-annotations
+  "Creates a wire-format :annotations map for content blocks and resource descriptors.
+
+   Optional keyword arguments:
+   - :audience - :user, :assistant, or a sequence or set of roles (a hint, not access control)
+   - :priority - importance from 0 to 1
+   - :last-modified - ISO 8601 date-time string
+
+   Omitted fields are left out."
+  mc/content-annotations)
+
+(def ^{:arglists '([body mime-type uri]
+                   [body mime-type uri & {:keys [_meta] :as opts}])} resource
+  "Creates resource contents from a string (default text/plain), binary data
+   (default application/octet-stream) or a contents map. Binary data is a
+   byte array or InputStream on the JVM, or a Uint8Array encoded immediately
+   on CLJS.
+
+   Nil mime-type, uri and :_meta inherit the map's values. Metadata keys are
+   preserved verbatim. Missing URIs default to the request URI on resources/read;
+   embedded resources require a non-blank URI."
+  mc/resource)
+
+(def ^{:arglists '([uri name & {:keys [description mime-type annotations title _meta icons size] :as opts}])}
+  resource-desc
+  "Describes a resource for resources/list or `resource-link`. URI and name
+   must be non-blank strings. Use :title for display. :size is a non-negative byte count,
+   :icons is a vector of icon maps, :annotations is an MCP annotations map
+   and :_meta is preserved verbatim."
+  mc/resource-desc)
+
+(def ^{:arglists '([data mime-type] [data mime-type opts])} audio-content
+  "Creates an audio block from base64, a byte array or InputStream (JVM), or
+   a Uint8Array (CLJS, encoded immediately). Options: :annotations and :_meta."
+  mc/audio-content)
+
+(def ^{:arglists '([data mime-type] [data mime-type opts])} image-content
+  "Creates an image block from base64, a byte array or InputStream (JVM), or
+   a Uint8Array (CLJS, encoded immediately). Options: :annotations and :_meta."
+  mc/image-content)
+
+(def ^{:arglists '([res] [res opts])} embedded-content
+  "Embeds a resource contents map with a non-blank :uri. Options :annotations
+   and :_meta apply to the outer block."
+  mc/embedded-content)
+
+(def ^{:arglists '([descriptor]
+                   [uri name & {:keys [title description mime-type annotations _meta icons size]}])}
+  resource-link
+  "Create a resource link content block map for Tools and Prompts (MCP 2025-06-18).
+
+   Accepts a resource descriptor map as returned by resource-desc, or a URI and
+   name with optional :title, :description, :mime-type, :annotations, :_meta,
+   :icons, and :size."
+  mc/resource-link)
+
+(def ^{:arglists '([text] [text opts])} text-content
+  "Creates a text block from a string. Options: :annotations and :_meta."
+  mc/text-content)
+
+(def ^{:arglists '([role content])} message
+  "Creates a message from a content block, resource contents or string.
+   The role is a keyword or string, defaulting to \"user\"."
+  mc/message)
+
+(def ^{:arglists '([messages & {:keys [description _meta] :as opts}])} prompt-result
+  "Creates a GetPromptResult from one or more messages, content blocks,
+   resources or strings. Options: :description and a :_meta map."
+  mc/prompt-result)
+
+(def ^{:arglists '([values & {:keys [total has-more? _meta] :as opts}])} completion-result
+  "Creates a CompleteResult with up to 100 completion strings. Infers :total
+   for counted collections and sequences that fit on one page; pass nil to
+   omit it. Truncation always sets :hasMore. Otherwise :has-more? defaults to
+   whether a known total exceeds the returned count. :_meta goes on the result."
+  mc/completion-result)
+
+(def ^{:arglists '([content & opts])} tool-error
+  "Create a plain wire CallToolResult map with :isError true.
+
+   Accepts the same optional keyword arguments as tool-result (:structured, :_meta)."
+  mc/tool-error)
+
+(def ^{:arglists '([content & {:keys [structured error? _meta] :as opts}])} tool-result
+  "Creates a CallToolResult from a block, scalar or collection of non-nil items.
+   Nil alone gives empty content. JVM binary payloads are encoded on output.
+   :structured supplies :structuredContent matching the tool's :outputSchema,
+   :error? sets :isError (default false), and :_meta is an optional map."
+  mc/tool-result)
+
+(def ^{:arglists '([contents & {:keys [_meta] :as opts}])} resource-result
+  "Creates a ReadResourceResult from one or more resource contents maps,
+   strings or binary payloads. Optional :_meta is a map."
+  mc/resource-result)
