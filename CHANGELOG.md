@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.0.99-beta1
+
+- **[WebMCP support](doc/apps-cljs.md#webmcp):** Set `:webmcp? true` in
+  `apps/connect!` to let browser agents discover and call your app's tools
+  using the same handlers and input validation. For apps embedded across
+  hosts, use `:webmcp-ancestor-origins ["*"]` to allow discovery under any
+  embedding origin. Disconnecting unregisters the tools.
+
 ## 1.0.97-beta1
 
 - **[Wire extensions](doc/handlers.md#wire-extensions):** `mcp-server` and

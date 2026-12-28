@@ -64,7 +64,7 @@ The browser helpers use native `^:async` functions and `await`.
 Add the Apps artifact to your CLJS project's `deps.edn`:
 
 ```clojure
-{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "1.0.97-beta1"}}}
+{:deps {org.clojars.roklenarcic/mcp-apps {:mvn/version "1.0.99-beta1"}}}
 ```
 
 When working from this checkout instead, add `src/apps` and `src/shared` to
