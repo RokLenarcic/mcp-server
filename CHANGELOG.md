@@ -1,5 +1,18 @@
 # Release notes
 
+## 1.0.97-beta1
+
+- **[Wire extensions](doc/handlers.md#wire-extensions):** `mcp-server` and
+  `mcp-apps` now pass through content blocks with custom non-blank string
+  types. The server also preserves extension fields on `serverInfo`, resource
+  listing pages, and `input_required` results and requests.
+- **Custom MRTR methods:** `core/input-required` accepts plain request maps
+  or `InputRequest` records. Use records with `mrtr/=>`. The server checks
+  capabilities for standard methods; handlers check support for custom ones.
+- **Message validation:** Prompts and sampling now reject invalid message
+  content instead of turning collections into text. Wrap a custom block that
+  has both `:role` and `:content` with `(core/message :user block)`.
+
 ## 1.0.95-beta1
 
 - **MCP Apps:** `apps/send-message!` sends a user message that can start a
