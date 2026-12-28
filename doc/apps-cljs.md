@@ -297,6 +297,67 @@ schemas are advertised but not checked. Melody demonstrates a general adapter
 with [cfworker](../examples/apps/melody/src/example/cfworker_schema.cljs)
 and an npm dependency scoped to the example.
 
+### WebMCP
+
+Set `:webmcp? true` to also expose the view's `:tools` to a WebMCP agent.
+For example, [ChatGPT Desktop](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#webmcp)
+can discover these tools in an expanded MCP App.
+
+For most MCP Apps, use `:webmcp-ancestor-origins ["*"]`. Hosts may embed
+your app through sandbox frames whose origins you don't know in advance.
+`["*"]` allows browser agents to discover your tools under any embedding
+origin. Using `greet-tool` from above:
+
+```clojure
+(apps/connect! {:name "Greeting App" :version "1.0.0"}
+               {:tools [greet-tool]
+                :webmcp? true
+                :webmcp-ancestor-origins ["*"]})
+```
+
+`:webmcp?` defaults to `false` and needs no extra npm dependencies. After the
+MCP Apps handshake, the library checks for `window.toolManager.registerTool`
+([WebMCP draft](https://webmachinelearning.github.io/webmcp/)), then
+`document.modelContext.registerTool`. It uses the first available API, or
+skips WebMCP if neither exists. Registration failures log a warning per tool
+and don't interrupt native MCP Apps calls. Disconnecting unregisters the tools.
+
+With `window.toolManager`, the default `:webmcp-ancestor-origins` is `[]`
+(same-origin ancestors only). Tools in a cross-origin iframe can register
+successfully but remain invisible to the browser agent. Even with `["*"]`,
+the host must delegate `tool-composition` to the iframe, for example with
+`allow="tool-composition"`.
+
+To restrict [cross-origin discovery](https://webmachinelearning.github.io/webmcp/#browser-agent-exposure)
+to known hosts, replace `["*"]` with the origins of **all** trusted
+cross-origin ancestors, including intermediate frames:
+
+```clojure
+{:tools [greet-tool]
+ :webmcp? true
+ :webmcp-ancestor-origins ["https://host.example" "https://sandbox.example"]}
+```
+
+The library passes this list as `composedUnderAncestorOrigins` only to
+`window.toolManager`. It controls browser agent discovery, not which
+other pages can call your tools directly.
+
+Both paths share argument conversion, the prepared `:params-validator` schema,
+and the handler. For WebMCP calls, `:sdk-context` is `nil` and `:signal` is
+the invocation's `AbortSignal` when supplied. Return the usual MCP tool result:
+
+- `:isError true` rejects the call with the first non-blank text block or `"Tool failed"`.
+- Otherwise, `:structuredContent` becomes the return value when present.
+- A single text block becomes a string. Other content becomes an array of blocks.
+
+WebMCP omits `_meta` on the tool result, content blocks, and embedded resource
+contents. It preserves application data, including any `_meta` fields inside
+`:structuredContent` or extension payloads.
+
+Give each tool a description (defaults to its title or name). The newer
+`toolManager` API requires an output schema; it gets `{}` if the tool omits
+`:outputSchema`.
+
 ## Testing
 
 To run the CLJS tests from the repository root, use Node.js 20 or later:

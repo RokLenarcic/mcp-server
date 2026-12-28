@@ -336,6 +336,174 @@
                                 :checked (seq @checked)}))))))))))
           done)))
 
+(defn- with-webmcp [manager context f]
+  (in-page
+   (fn [page]
+     (let [previous (aget js/globalThis "document")]
+       (aset page "toolManager" manager)
+       (aset js/globalThis "document" #js {:modelContext context})
+       (-> (js/Promise.resolve)
+           (.then f)
+           (.finally #(restore-global! "document" previous)))))))
+
+(deftest webmcp-api-selection-test
+  (let [registrations (atom [])
+        api (fn [kind]
+              #js {:registerTool (fn [tool _]
+                                   (swap! registrations conj
+                                          [kind (js->clj (js/JSON.parse (js/JSON.stringify tool))
+                                                         :keywordize-keys true)]))})
+        manager (api :manager)
+        context (api :context)
+        tool {:name "read" :title "Read" :annotations {:readOnlyHint true}
+              :_meta {:private true} :handler (fn [_ _] (content/tool-result "ok"))}
+        properties {:title "Read" :description "Read" :inputSchema {:type "object" :properties {}}}]
+    (async done
+           (finish-test!
+            ((^:async fn []
+               (doseq [[current legacy opts] [[manager context {}]
+                                              [manager context {:webmcp? false}]
+                                              [nil nil {:webmcp? true}]
+                                              [manager context {:webmcp? true}]
+                                              [#js {} context {:webmcp? true}]]]
+                 (await (with-webmcp current legacy
+                          #(with-connected-app (assoc opts :tools [tool])
+                             (^:async fn [^js host]
+                               (let [result (await (timeout (.callTool host #js {:name "read"})))]
+                                 (is (= "ok" (aget result "content" 0 "text")))))))))
+               (is (= [[:manager {:name "read"
+                                  :naturalLanguageProperties (assoc properties :outputSchema {}
+                                                                    :annotations {:effectHint "none"})}]
+                       [:context (assoc properties :name "read" :annotations {:readOnlyHint true})]]
+                      @registrations))))
+            done))))
+
+(deftest webmcp-registration-options-test
+  (let [origins ["https://host.example" "https://sandbox.example"]
+        registrations (atom [])
+        api #js {:registerTool (fn [tool opts]
+                                 (let [properties (or (aget tool "naturalLanguageProperties") tool)]
+                                   (swap! registrations conj
+                                          [(js->clj (aget opts "composedUnderAncestorOrigins"))
+                                           (js->clj (aget properties "annotations") :keywordize-keys true)])))}
+        tools (mapv (fn [name hint] {:name name :annotations {:readOnlyHint hint}
+                                     :handler (fn [_ _] (content/tool-result "ok"))})
+                    ["write" "invalid"] [false "false"])
+        connect (fn [manager context opts]
+                  (with-webmcp manager context
+                    #(with-connected-app (assoc opts :tools tools :webmcp? true) (constantly nil))))]
+    (async done
+           (finish-test!
+            ((^:async fn []
+               (await (connect api nil {}))
+               (await (connect api nil {:webmcp-ancestor-origins origins}))
+               (await (connect nil api {:webmcp-ancestor-origins origins}))
+               (is (= [[nil nil] [nil nil]
+                       [origins nil] [origins nil]
+                       [nil {:readOnlyHint false}] [nil nil]]
+                      @registrations))))
+            done))))
+
+(deftest webmcp-shared-tool-test
+  (let [registered (atom nil)
+        context #js {:registerTool (fn [tool opts] (reset! registered [tool (aget opts "signal")]))}
+        prepared (atom [])
+        checked (atom [])
+        calls (atom [])
+        validator (reify schema/SchemaValidator
+                    (-prepare [_ schema] (swap! prepared conj schema) (:required schema))
+                    (-validate [_ required args]
+                      (swap! checked conj args)
+                      (cond
+                        (not (map? args)) ["Expected an object"]
+                        (not (every? #(contains? args (keyword %)) required)) ["Missing word"])))
+        input {:type "object" :properties {:word {:type "string"}} :required ["word"]}
+        output {:type "object" :properties {:length {:type "integer"}}}
+        tool {:name "length" :inputSchema input :outputSchema output
+              :handler (fn [ctx {:keys [word] :as args}]
+                         (swap! calls conj [ctx args])
+                         (js/Promise.resolve (content/tool-result "ok" :structured {:length (count word)}
+                                                                  :_meta {:private true})))}]
+    (async done
+           (finish-test!
+            (with-webmcp nil context
+              #(with-connected-handle {:tools [tool] :webmcp? true :params-validator validator}
+                 (^:async fn [app ^js host]
+                   (let [[^js web ^js registration] @registered
+                         controller (js/AbortController.)
+                         signal (.-signal controller)
+                         execute (fn [args] (.execute web args #js {:signal signal}))
+                         result (await (execute #js {:word "hello"}))
+                         invalid [(await (.catch (.execute web) ex-message))
+                                  (await (.catch (execute false) ex-message))]
+                         native (await (timeout (.callTool host #js {:name "length" :arguments #js {:word "Hi"}})))]
+                     (.abort controller)
+                     (let [cancelled (await (promise-outcome (execute #js {})))]
+                       (is (= {:schemas [input output] :prepared [input]
+                               :web {:length 5} :native {:length 2}
+                               :invalid ["Missing word" "Expected an object"]
+                               :checked [{:word "hello"} {} false {:word "Hi"}]
+                               :context {:app (:app app) :sdk-context nil :signal signal}
+                               :args [{:word "hello"} {:word "Hi"}]
+                               :cancelled [nil "AbortError"] :unregistered? false}
+                              {:schemas (mapv (fn [k] (js->clj (aget web k) :keywordize-keys true))
+                                              ["inputSchema" "outputSchema"])
+                               :prepared @prepared :checked @checked
+                               :web (js->clj result :keywordize-keys true)
+                               :native (js->clj (aget native "structuredContent") :keywordize-keys true)
+                               :invalid invalid :context (ffirst @calls) :args (mapv second @calls)
+                               :cancelled cancelled :unregistered? (.-aborted registration)})))
+                     (await (apps/disconnect! app))
+                     (is (= [true [nil "AbortError"] 2]
+                            [(.-aborted registration) (await (promise-outcome (.execute web #js {:word "late"})))
+                             (count @calls)]))))))
+            done))))
+
+(deftest webmcp-results-and-registration-failures-test
+  (let [registered (atom nil)
+        manager #js {:registerTool (fn [tool _]
+                                     (case (aget tool "name")
+                                       "throws" (throw (js/Error. "Unavailable"))
+                                       "rejects" (js/Promise.reject (js/Error. "Duplicate"))
+                                       (reset! registered tool)))}
+        structured {:_meta {:version 1} :rows [{:_meta "source"}]}
+        handler (fn [_ {:keys [kind]}]
+                  (case kind
+                    "structured" (content/tool-result "ok" :structured structured :_meta {:private true})
+                    "blocks" (content/tool-result [(content/text-content "a" {:_meta {:private true}})
+                                                   (content/resource {:text "b" :_meta {:private true}} nil "file:///b")
+                                                   {:type "vendor/chart" "_meta" {:private true}
+                                                    :resource {:_meta "source"}}])
+                    "error" (content/tool-error ["" "Failed" "More"] :structured {:unexpected true})
+                    "blank" (content/tool-error " \t")
+                    (content/tool-result "ok")))
+        tools (mapv #(hash-map :name % :handler handler) ["throws" "rejects" "works"])
+        warn js/console.warn
+        warnings (atom [])]
+    (async done
+           (finish-test!
+            (with-webmcp manager nil
+              (^:async fn []
+                (set! js/console.warn (fn [_ name _] (swap! warnings conj name)))
+                (try
+                  (await
+                   (with-connected-app {:tools tools :webmcp? true}
+                     (^:async fn [^js host]
+                       (let [^js web @registered
+                             native (await (timeout (.callTool host #js {:name "rejects"})))]
+                         (is (= ["ok" "ok" structured
+                                 [{:type "text" :text "a"}
+                                  {:type "resource" :resource {:text "b" :uri "file:///b"}}
+                                  {:type "vendor/chart" :resource {:_meta "source"}}]
+                                 "Failed" "Tool failed" ["throws" "rejects"]]
+                                [(aget native "content" 0 "text") (await (.execute web))
+                                 (js->clj (await (.execute web #js {:kind "structured"})) :keywordize-keys true)
+                                 (js->clj (await (.execute web #js {:kind "blocks"})) :keywordize-keys true)
+                                 (await (.catch (.execute web #js {:kind "error"}) ex-message))
+                                 (await (.catch (.execute web #js {:kind "blank"}) ex-message)) @warnings]))))))
+                  (finally (set! js/console.warn warn)))))
+            done))))
+
 (deftest queued-app-tool-cancellation-test
   (let [called (atom [])
         tool {:name "record"
@@ -452,15 +620,12 @@
 
 (deftest app-tool-validation-test
   (let [spec {:name "greet" :handler identity}
-        app #js {:registerTool (fn [_ config _]
-                                 (js->clj ((aget config "inputSchema" "~standard" "jsonSchema" "input"))
-                                          :keywordize-keys true))}
-        register-tool! (partial #'apps/register-app-tool! app (lifecycle/create nil) nil)]
-    (is (= {:type "object" :properties {}} (register-tool! spec)))
-    (are [bad] (thrown-with-msg? js/Error #"Tool must be a map" (register-tool! bad))
+        prepare (partial #'apps/prepare-tool nil)]
+    (is (= {:type "object" :properties {}} (:inputSchema (prepare spec))))
+    (are [bad] (thrown-with-msg? js/Error #"Tool must be a map" (prepare bad))
       nil [:name "greet"])
     (is (thrown-with-msg? js/Error #":name" (tools/tool " \t" {} identity)))
-    (is (thrown-with-msg? js/Error #":inputSchema" (register-tool! (assoc spec :inputSchema nil))))
+    (is (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema nil))))
     (is (thrown-with-msg? js/Error #":inputSchema" (tools/tool "greet" nil identity)))))
 
 (deftest app-tool-without-request-signal-test
@@ -475,7 +640,7 @@
                    result (content/tool-result "ok")
                    tool (tools/tool "greet" {:type "object"} (fn [context _] (swap! seen conj context) result))
                    register-tool! #'apps/register-app-tool!]
-               (register-tool! app lifecycle nil tool)
+               (register-tool! app lifecycle (#'apps/prepare-tool nil tool))
                (lifecycle/connected! lifecycle app {} {})
                (let [invoke #(@callback {} request)
                      response (await (invoke))]
@@ -1118,6 +1283,10 @@
     {:sdk-options []}
     {:capabilities false}
     {:tools {:name "greet" :handler identity}}
+    {:webmcp? "true"}
+    {:webmcp-ancestor-origins "https://host.example"}
+    {:webmcp-ancestor-origins [" "]}
+    {:webmcp-ancestor-origins [false]}
     {:on-state-change "not-a-fn"}
     {:on-teardown false}
     {:params-validator identity})

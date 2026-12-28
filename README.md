@@ -9,6 +9,7 @@ Build [Model Context Protocol](https://modelcontextprotocol.io/) servers with or
 - **[Concurrent handlers by default](doc/async.md)** — return plain values or a `CompletableFuture`. The server uses virtual threads on Java 21+ and bounded pools on older JVMs. Supply your own executors or opt into inline execution.
 - **[Dual-era protocol compatibility](doc/legacy.md)** — serve stateless `2026-07-28` and session-based `2025-11-25` / `2025-06-18` clients side by side on the same stdio, Streamable HTTP, or [WebSocket (beta)](doc/websocket.md) endpoint.
 - **[Full-stack ClojureScript MCP Apps](#mcp-apps)** — pair server tools with interactive browser UIs using the zero-JVM-dependency [`mcp-apps`](doc/apps-cljs.md) ClojureScript library and shared `.cljc` specs.
+- **[WebMCP support](doc/apps-cljs.md#webmcp)** — let browser agents discover and call tools in your MCP App using the same ClojureScript handlers and schemas.
 
 [![mcp-server on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-server.svg?label=mcp-server)](https://clojars.org/org.clojars.roklenarcic/mcp-server)
 [![mcp-apps on Clojars](https://img.shields.io/clojars/v/org.clojars.roklenarcic/mcp-apps.svg?label=mcp-apps)](https://clojars.org/org.clojars.roklenarcic/mcp-apps)
@@ -261,6 +262,12 @@ For multi-tenant or multi-server deployments, pass an encrypted or signed [state
 Give a tool an interactive UI by linking it to a `ui://` HTML resource.
 An Apps-capable host renders it alongside the result. Other clients can
 still use the text response.
+
+Your UI can also provide tools that run in the iframe. Set `:webmcp? true`
+in `apps/connect!` to register them with [WebMCP](doc/apps-cljs.md#webmcp).
+For apps distributed across hosts, you'll usually want
+`:webmcp-ancestor-origins ["*"]` so browser agents can discover the tools
+regardless of which host embeds the app.
 
 The [Melody Practice app](examples/README.md#mcp-apps-build-and-open-melody-practice)
 plays a phrase in the browser and calls a server tool to get the next one.

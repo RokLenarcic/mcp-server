@@ -1,9 +1,12 @@
 (ns org.clojars.roklenarcic.mcp-apps
   "ClojureScript helpers for the MCP Apps browser SDK."
   (:require ["@modelcontextprotocol/ext-apps" :refer [App]]
+            [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-apps.lifecycle :as lifecycle]
             [org.clojars.roklenarcic.mcp-apps.promise :as promise]
             [org.clojars.roklenarcic.mcp-apps.resize :as resize]
+            [org.clojars.roklenarcic.mcp-apps.webmcp :as webmcp]
+            [org.clojars.roklenarcic.mcp-apps.wire :refer [->js ->clj]]
             [org.clojars.roklenarcic.mcp-content :as content]
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
@@ -14,12 +17,6 @@
    :tool-result "toolresult"
    :tool-cancelled "toolcancelled"
    :host-context-changed "hostcontextchanged"})
-
-(defn- ->js [data]
-  (clj->js data :keyword-fn #(subs (str %) 1)))
-
-(defn- ->clj [data]
-  (js->clj data :keywordize-keys true))
 
 (defn- validate-handler! [[event handler]]
   (cond
@@ -40,7 +37,8 @@
   (validate/identifier! "MCP Apps info" info :name)
   (validate/identifier! "MCP Apps info" info :version)
   (validate/check-unknown-keys! opts #{:handlers :sdk-options :transport :on-state-change
-                                       :on-teardown :capabilities :tools :params-validator}
+                                       :on-teardown :capabilities :tools :params-validator
+                                       :webmcp? :webmcp-ancestor-origins}
                                 "apps/connect!")
   (doseq [k [:handlers :capabilities :sdk-options]]
     (optional-map! k (get opts k)))
@@ -52,6 +50,13 @@
   (when-some [tools (:tools opts)]
     (when-not (sequential? tools)
       (throw (ex-info "MCP Apps :tools must be a sequential collection or nil" {:tools tools}))))
+  (when-some [enabled? (:webmcp? opts)]
+    (when-not (boolean? enabled?)
+      (throw (ex-info "MCP Apps :webmcp? must be a boolean or nil" {:webmcp? enabled?}))))
+  (when-some [origins (:webmcp-ancestor-origins opts)]
+    (when-not (and (sequential? origins) (every? #(and (string? %) (not (str/blank? %))) origins))
+      (throw (ex-info "MCP Apps :webmcp-ancestor-origins must be a sequential collection of non-blank strings or nil"
+                      {:webmcp-ancestor-origins origins}))))
   (validate/params-validator! (:params-validator opts)))
 
 (defn- build-listeners [lifecycle ^js signal raw-handlers]
@@ -66,45 +71,51 @@
                    (when (and raw (not (.-aborted signal))) (raw params)))))]))
         events))
 
-(defn- standard-schema [json-schema validator convert?]
-  (let [wire-schema (->js json-schema)
-        prepared (delay (schema/-prepare validator json-schema))]
+(defn- prepare-tool [validator spec]
+  ;; Supply a schema even for no-argument tools so the SDK passes {}.
+  (let [{:keys [inputSchema] :as tool}
+        (validate/tool! (cond-> spec
+                          (and (map? spec) (not (contains? spec :inputSchema)))
+                          (assoc :inputSchema {:type "object" :properties {}})))
+        prepared (when validator (delay (schema/-prepare validator inputSchema)))]
+    (assoc tool :parse-input
+           (fn [input]
+             (let [value (->clj input)]
+               {:value value :errors (when validator (seq (schema/-validate validator @prepared value)))})))))
+
+(defn- standard-schema [json-schema parse-input]
+  (let [wire-schema (->js json-schema)]
     #js {"~standard"
          #js {:version 1
               :vendor "clojure-mcp-apps"
               :jsonSchema #js {:input (constantly wire-schema) :output (constantly wire-schema)}
-              :validate (fn [value]
-                          (let [v (if convert? (->clj value) value)]
-                            (if-let [errors (and validator (seq (schema/-validate validator @prepared v)))]
+              :validate (fn [input]
+                          (let [{:keys [value errors]} (if parse-input (parse-input input) {:value input})]
+                            (if errors
                               #js {:issues (into-array (map (fn [message] #js {:message message}) errors))}
-                              #js {:value v})))}}))
+                              #js {:value value})))}}))
 
-(defn- invoke-app-tool [app lifecycle handler args request]
+(defn- invoke-app-tool [app lifecycle {:keys [handler]} args ^js signal request]
   ;; The SDK queues dispatch. Keep the final cancellation check and invocation synchronous.
-  (let [^js signal (some-> request (aget "mcpReq") (aget "signal"))]
-    (when (or (not (:connected? (lifecycle/snapshot lifecycle))) (some-> signal .-aborted))
-      (throw (lifecycle/abort-error)))
-    (handler {:app app :signal signal :sdk-context request} args)))
+  (when (or (not (:connected? (lifecycle/snapshot lifecycle))) (some-> signal .-aborted))
+    (throw (lifecycle/abort-error)))
+  (handler {:app app :signal signal :sdk-context request} args))
 
-(defn- register-app-tool! [^js app lifecycle validator spec]
-  ;; Plain app specs may omit the schema. Supply one so the SDK passes even {}.
-  (let [{:keys [name inputSchema outputSchema handler] :as tool}
-        (validate/tool! (cond-> spec
-                          (and (map? spec) (not (contains? spec :inputSchema)))
-                          (assoc :inputSchema {:type "object" :properties {}})))
-        config (->js (select-keys tool [:title :description :annotations :_meta]))]
-    (aset config "inputSchema" (standard-schema inputSchema validator true))
+(defn- register-app-tool! [^js app lifecycle {:keys [name inputSchema outputSchema parse-input] :as tool}]
+  (let [config (->js (select-keys tool [:title :description :annotations :_meta]))]
+    (aset config "inputSchema" (standard-schema inputSchema parse-input))
     (when outputSchema
-      (aset config "outputSchema" (standard-schema outputSchema nil false)))
+      (aset config "outputSchema" (standard-schema outputSchema nil)))
     (.registerTool app name config
                    (^:async fn [args request]
                      (await (:promise (:connection lifecycle)))
-                     (->js (await (invoke-app-tool app lifecycle handler args request)))))))
+                     (let [signal (some-> request (aget "mcpReq") (aget "signal"))]
+                       (->js (await (invoke-app-tool app lifecycle tool args signal request))))))))
 
-(defn- make-app [info {:keys [capabilities sdk-options tools params-validator on-teardown]} lifecycle]
+(defn- make-app [info {:keys [capabilities sdk-options on-teardown]} lifecycle tools]
   ;; Set up resizing ourselves so disconnect! can stop the observer.
   (let [^js app (App. (->js info) (->js (or capabilities {})) (->js (assoc sdk-options :autoResize false)))]
-    (run! #(register-app-tool! app lifecycle params-validator %) tools)
+    (run! #(register-app-tool! app lifecycle %) tools)
     (when on-teardown
       (set! (.-onteardown app)
             (^:async fn [params _extra]
@@ -169,7 +180,8 @@
   (let [controller (js/AbortController.)
         signal (.-signal controller)
         lifecycle (lifecycle/create on-state-change)
-        ^js app (make-app info opts lifecycle)
+        tools (mapv #(prepare-tool (:params-validator opts) %) (:tools opts))
+        ^js app (make-app info opts lifecycle tools)
         listeners (build-listeners lifecycle signal handlers)
         stop-resize (volatile! nil)
         cleanup! (^:async fn [handshake]
@@ -195,7 +207,10 @@
                        (vreset! stop-resize (resize/start! app signal sdk-options))
                        (lifecycle/connected! lifecycle handle
                                              (->clj (.getHostContext app))
-                                             (->clj (.getHostCapabilities app))))))
+                                             (->clj (.getHostCapabilities app)))
+                       (when (and (:webmcp? opts) (seq tools) (not (.-aborted signal)))
+                         (webmcp/register-tools! tools signal (:webmcp-ancestor-origins opts)
+                                                 #(invoke-app-tool app lifecycle %1 %2 %3 nil))))))
                  nil)]
     (-> (lifecycle/start-handshake! lifecycle start!)
         (.then ready!)
@@ -237,6 +252,12 @@
      Each :handler takes (context arguments) and returns an MCP tool result
      map or a JS promise of one. Schemas are plain JSON Schema maps.
    - :params-validator - optional SchemaValidator for app tool arguments.
+   - :webmcp? - also register :tools with window.toolManager or, if absent,
+     document.modelContext after connecting. Defaults to false. WebMCP calls
+     have nil :sdk-context and use the invocation's :signal when available.
+   - :webmcp-ancestor-origins - trusted cross-origin ancestors for browser
+     agent discovery via window.toolManager. Defaults to same-origin only.
+     Embedders must also delegate the tool-composition permission.
    - :transport - SDK transport, required outside an iframe.
 
    Invalid app info or top-level options throw synchronously before connecting."
