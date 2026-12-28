@@ -180,6 +180,36 @@ their providers' defaults: Cheshire and Jsonista write these values as
 strings, while Charred and data.json throw. This also applies to ratios
 that overflow when converted to doubles.
 
+## Wire extensions
+
+Builders check their options. Add extension fields to the returned maps with
+`assoc` or `assoc-in`, using the field names the client expects.
+
+```clojure
+(assoc (core/tool-result {:type "vendor/chart" :points [2 3 5]})
+       :vendor/revision 1)
+
+(assoc (core/elicitation-input "Pick a seat" seat-schema)
+       :method "vendor/pick")
+```
+
+Blocks with a custom non-blank string `:type` pass through as supplied.
+Use explicit wrappers when a block looks like a result or message:
+
+```clojure
+(core/tool-result {:type "vendor/chart" :content [1 2]})
+(core/prompt-result {:type "vendor/list" :messages ["x"]})
+(core/prompt-result (core/message :user {:type "vendor/card" :role "admin" :content [1 2]}))
+```
+
+The server validates standard blocks and checks [MRTR client capabilities](mrtr.md#client-capabilities)
+for standard methods. Check support for custom methods in your handler.
+`core/input-required` accepts plain request maps, but `mrtr/=>` requires
+`InputRequest` records. For a parameterless method, use
+`(core/->InputRequest "vendor/pick" nil)` or `(assoc req :params nil)`.
+Both omit `params` on the wire. `(dissoc req :params)` turns the record into
+a plain map.
+
 ## Titles and metadata
 
 Function options use kebab-case (`:output-schema`). Data maps use the MCP

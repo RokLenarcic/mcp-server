@@ -50,9 +50,7 @@
 (defn ->server-info
   "Builds the Implementation map identifying this server."
   [server-info]
-  (into {:name (:name server-info) :version (:version server-info)}
-        (filter (comp some? val))
-        (select-keys server-info [:title :description :icons :websiteUrl])))
+  (dissoc server-info :instructions :logging :extensions))
 
 (defn discover
   "Handles server/discover requests (MCP 2026-07-28)."

@@ -2107,6 +2107,7 @@
 (deftest rejected-suspensions-preserve-store-capacity-test
   (let [provider (state/kv-provider (state/memory-store {:max-entries 1}))
         wrapped (mrtr/handler tool-flow {:provider provider})
+        bad-meta (mrtr/handler (fn [req args] (assoc (tool-flow req args) :_meta "bad")) {:provider provider})
         session (stream-test/make-stream-fixture {:tools [(server/tool "confirm" schema wrapped)]})
         call #(stream-test/call session {:id %1 :method "tools/call"
                                          :params (cond-> {:name "confirm"} %2 (assoc :_meta (stream-test/meta* %2)))})]
@@ -2114,6 +2115,8 @@
                                :params {:protocolVersion "2025-11-25" :capabilities {:elicitation {}}
                                         :clientInfo {:name "legacy" :version "1"}}})
     (stream-test/call session {:method "notifications/initialized"})
+    (is (= (c/internal-error "InputRequired result :_meta must be a map")
+           (bad-meta (request) {})))
     (is (= ["input-required is only supported under MCP 2026-07-28" -32021 "input_required"]
            [(get-in (call 2 nil) [:error :message])
             (get-in (call 3 {}) [:error :code])

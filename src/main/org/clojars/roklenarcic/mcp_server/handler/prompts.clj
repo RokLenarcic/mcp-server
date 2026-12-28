@@ -17,8 +17,7 @@
 (defn- message-like?
   "Whether o can be returned as a prompt message, content block, resource map, or string."
   [o]
-  (or (and (mc/message-map? o) (prompt-content-like? (:content o)))
-      (prompt-content-like? o)))
+  (prompt-content-like? (if (mc/message-map? o) (:content o) o)))
 
 (defn ->messages
   "Extracts messages from a GetPromptResult or shorthand, returning a

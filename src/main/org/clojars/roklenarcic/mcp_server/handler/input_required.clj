@@ -5,7 +5,8 @@
   core/input-required value. Under MCP 2026-07-28 it is sent to the client as
   an InputRequiredResult (resultType \"input_required\"). Legacy handlers
   returning it get an internal error."
-  (:require [org.clojars.roklenarcic.mcp-server.core :as c]
+  (:require [clojure.string :as str]
+            [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
@@ -20,14 +21,13 @@
     (c/invalid-params "Invalid request state")))
 
 (defn required-capability
-  "Returns the client capability path required by an input request."
+  "Returns the capability path for a standard method, or nil for an extension."
   [{:keys [method params]}]
   (case method
-    "elicitation/create" (if (= "url" (:mode params)) [:elicitation :url] [:elicitation :form])
+    "elicitation/create" (if (= "url" (c/meta-get params :mode)) [:elicitation :url] [:elicitation :form])
     "sampling/createMessage" [:sampling]
     "roots/list" [:roots]
-    (throw (ex-info (str "Unknown input request method " method)
-                    {:type ::unsupported-input-request-method :method method}))))
+    nil))
 
 (defn missing-capabilities
   "Returns a map of client capabilities required by the input requests but not
@@ -35,7 +35,7 @@
   [capabilities {:keys [input-requests]}]
   (reduce-kv (fn [acc _ req]
                (let [path (required-capability req)]
-                 (if (era/has-capability? capabilities path)
+                 (if (or (nil? path) (era/has-capability? capabilities path))
                    acc
                    (assoc-in acc path {}))))
              nil
@@ -43,31 +43,45 @@
 
 (defn input-request->wire
   "Converts an InputRequest to the wire format request object."
-  [{:keys [method params]}]
-  (?assoc {:method method}
-          :params params))
+  [{:keys [params] :as req}]
+  (cond-> (dissoc (into {} req) "method" "params")
+    (nil? params) (dissoc :params)))
 
 (defn ->wire
   "Converts an InputRequired value to an InputRequiredResult map, rejecting
    unencoded state before it can expose captured values."
-  [{:keys [input-requests request-state]}]
+  [{:keys [input-requests request-state] :as result}]
   (if (or (nil? request-state) (string? request-state))
-    (?assoc {:resultType "input_required"}
-            :inputRequests (when (seq input-requests)
-                             (update-vals input-requests input-request->wire))
-            :requestState request-state)
+    (-> (dissoc result :input-requests :request-state :inputRequests :requestState :_meta
+                "inputRequests" "requestState" "resultType" "_meta")
+        (assoc :resultType "input_required")
+        (?assoc :_meta (c/meta-get result :_meta)
+                :inputRequests (when (seq input-requests)
+                                 (update-vals input-requests input-request->wire))
+                :requestState request-state))
     (c/internal-error "requestState must be a string; wrap mrtr/defn handlers with mrtr/handler")))
 
+(defn- valid-input-request? [req]
+  (and (map? req)
+       (let [{:keys [method params]} req]
+         (and (string? method) (not (str/blank? method))
+              (or (nil? params) (map? params))))))
+
 (defn validation-error
-  "Checks input requests before emitting continuation state or building a wire result."
-  [capabilities input-required]
-  (try
-    (when-let [missing (missing-capabilities capabilities input-required)]
-      (c/missing-client-capability missing))
-    (catch clojure.lang.ExceptionInfo e
-      (if (= ::unsupported-input-request-method (:type (ex-data e)))
-        (c/internal-error (ex-message e) {:method (:method (ex-data e))})
-        (throw e)))))
+  "Checks input requests and result metadata before emitting continuation state or building a wire result."
+  [capabilities {:keys [input-requests] :as input-required}]
+  (let [result-meta (c/meta-get input-required :_meta)]
+    (cond
+      (and (some? result-meta) (not (map? result-meta)))
+      (c/internal-error "InputRequired result :_meta must be a map")
+
+      (not (or (nil? input-requests)
+               (and (map? input-requests) (every? valid-input-request? (vals input-requests)))))
+      (c/internal-error "Invalid input request")
+
+      :else
+      (when-let [missing (missing-capabilities capabilities input-required)]
+        (c/missing-client-capability missing)))))
 
 (defn input-required->result
   "Converts an InputRequired value to a result or a -32021 error if the client

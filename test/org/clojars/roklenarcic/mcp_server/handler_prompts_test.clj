@@ -174,6 +174,12 @@
         (c/message :assistant text-content)
         {:messages [{:role "assistant" :content wire-content}]}
 
+        (c/prompt-result {:type "vendor/list" :messages ["x"]})
+        {:messages [{:role "user" :content {:type "vendor/list" :messages ["x"]}}]}
+
+        (c/prompt-result (c/message :user {:type "vendor/card" :role "admin" :content [1 2]}))
+        {:messages [{:role "user" :content {:type "vendor/card" :role "admin" :content [1 2]}}]}
+
         (c/invalid-params "Test error")
         (c/invalid-params "Test error")
 
@@ -219,6 +225,9 @@
       [[(c/text-content "nested")]]
       {:description "desc" :messages [1]}
       {:role "user" :content {:a 1}}
+      {:type "vendor/card" :role "admin" :content [1 2]}
+      {:type "vendor/card" :role "admin" :content {:a 1}}
+      {:messages [{:type "vendor/card" :role "admin" :content nil}]}
       {:a 1}
       {}
       42

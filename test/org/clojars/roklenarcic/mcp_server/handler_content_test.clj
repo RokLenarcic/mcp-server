@@ -66,6 +66,10 @@
       {:type "resource_link" :uri "file:///a.txt" :name "a"}
       {:type "resource_link" :uri "file:///a.txt" :name "a"}))
 
+  (testing "extension blocks pass through without standard field normalization"
+    (let [block {:type "vendor/chart" :content [1 2] :annotations {:audience "team"} :_meta nil}]
+      (is (= [block] (content/->content-vector (:content (c/tool-result block)))))))
+
   (testing "invalid media and link blocks are rejected even without a builder"
     (are [item] (thrown? clojure.lang.ExceptionInfo (content/normalize-content item))
       {:type "image" :data "AQ=="}
@@ -78,7 +82,8 @@
     (are [item] (thrown? clojure.lang.ExceptionInfo (content/normalize-content item))
       {}
       {:foo 1}
-      {:type "unknown" :text "hi"}
+      {:type " " :text "hi"}
+      {:type :unknown :text "hi"}
       {:role "user" :content {:type "text" :text "hi"}}
       {:text "a" :blob "b"}
       (HashMap.)
@@ -120,7 +125,7 @@
 (deftest cleanup-stops-at-unrealized-tail-test
   (testing "a conversion error does not force the rest of a cons"
     (let [tail (lazy-seq ["unused"])
-          result (cons {:type "bad"} tail)]
+          result (cons {:type ""} tail)]
       (is (thrown? clojure.lang.ExceptionInfo
                    (content/convert-result result nil content/->content-vector)))
       (is (not (realized? tail)))))
@@ -182,13 +187,18 @@
              {:error res :closed? @closed?})))))
 
 (deftest sampling-params-wire-map-test
+  (testing "extension blocks that look like messages require an explicit wrapper"
+    (let [block {:type "vendor/card" :role "admin" :content [1 2]}
+          wrapped {:messages [(c/message :user block)]}]
+      (is (thrown? clojure.lang.ExceptionInfo (content/sampling-params {:messages [block]})))
+      (is (= wrapped (content/sampling-params wrapped)))))
   (testing "a malformed message closes streams in later messages and propagates the error"
     (let [closed? (atom false)
           in (proxy [ByteArrayInputStream] [(byte-array [1])]
                (close [] (reset! closed? true)))]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Content map"
                             (content/sampling-params
-                             {:messages ["ok" {:type "bad"} {:role "user" :content {:type "image" :data in}}]})))
+                             {:messages ["ok" {:type ""} {:role "user" :content {:type "image" :data in}}]})))
       (is @closed?)))
   (testing "raw wire sampling maps work unchanged while still normalizing :messages"
     (is (= {:messages [{:role "user" :content {:type "text" :text "Hello"}}

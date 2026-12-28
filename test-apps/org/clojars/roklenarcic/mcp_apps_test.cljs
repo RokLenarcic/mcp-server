@@ -522,6 +522,8 @@
 
 (deftest shared-content-coercion-test
   (is (= {:content [] :isError false} (content/tool-result nil)))
+  (let [block {:type "vendor/chart" :content [1 2] :annotations {:audience "team"} :_meta nil}]
+    (is (= {:content [block] :isError false} (content/tool-result block))))
   (is (= #{{:type "text" :text "a"} {:type "text" :text "b"}}
          (set (:content (content/tool-result #{"a" "b"})))))
   (are [form] (thrown? cljs.core/ExceptionInfo form)
@@ -534,6 +536,7 @@
     (content/resource-link {:uri "file:///a"})
     (content/embedded-content {:text "hi"})
     (content/tool-result {:blob "AQ=="})
+    (content/tool-result {:type " \t"})
     (content/tool-result {:type "image" :data "AQ=="})
     (content/tool-result [nil])
     (content/tool-result {:type "resource" :resource {:uri "file:///a" :text nil}})

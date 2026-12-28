@@ -9,7 +9,7 @@
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
             [org.clojars.roklenarcic.mcp-server.server.resource-registry :as registry]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply ?assoc]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -17,15 +17,15 @@
   (and (or (nil? ttl-ms) (and (integer? ttl-ms) (<= 0 ttl-ms)))
        (or (nil? scope) (#{"public" "private"} scope))))
 
-(defn- resource-page [{:keys [resources nextCursor _meta ttlMs cacheScope]} cache-hints?]
+(defn- resource-page [{:keys [resources nextCursor _meta ttlMs cacheScope] :as result} cache-hints?]
   (when (and (sequential? resources)
              (or (nil? nextCursor) (string? nextCursor))
              (or (nil? _meta) (map? _meta))
              (valid-cache-hints? ttlMs cacheScope))
     (try
       (let [page (mapv #(mc/normalize-resource-annotations "Resource" (validate/resource-desc! %)) resources)]
-        (cond-> (?assoc {:resources page} :nextCursor nextCursor :_meta _meta)
-          cache-hints? (?assoc :ttlMs ttlMs :cacheScope cacheScope)))
+        (cond-> (validate/omit-nil-fields (assoc result :resources page) [:nextCursor :_meta :ttlMs :cacheScope])
+          (not cache-hints?) (dissoc :ttlMs :cacheScope)))
       (catch clojure.lang.ExceptionInfo _ nil))))
 
 (defn- provider-list-result [result cache-hints?]

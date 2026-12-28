@@ -2,6 +2,7 @@
   "Portable plain wire-map constructors for MCP content blocks, resources,
    messages, and handler results (Clojure and ClojureScript)."
   (:require #?(:cljs [goog.crypt.base64 :as base64])
+            [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   #?(:clj (:import (java.io InputStream)
                    (java.util Map))))
@@ -71,9 +72,9 @@
                m))))
 
 (defn content-block?
-  "True if x is a plain MCP content block wire map."
+  "True for a wire block with a non-blank type, including extension types."
   [x]
-  (and (map? x) (contains? content-block-types (:type x))))
+  (and (map? x) (string? (:type x)) (not (str/blank? (:type x)))))
 
 (defn resource-contents-map?
   "True if x is a resource contents map with a string :text or a base64 string
@@ -120,10 +121,12 @@
   (and (map? x) (contains? x :role) (contains? x :content)))
 
 (defn ^:no-doc normalize-block [m]
-  (let [block (wire-block (validate/omit-nil-fields m [:_meta]))]
-    (if (contains? block :annotations)
-      (normalize-resource-annotations "Content" block)
-      block)))
+  (if (contains? content-block-types (:type m))
+    (let [block (wire-block (validate/omit-nil-fields m [:_meta]))]
+      (if (contains? block :annotations)
+        (normalize-resource-annotations "Content" block)
+        block))
+    m))
 
 (defn- content-block [label block opts]
   (validate/check-unknown-keys! opts #{:annotations :_meta} label)
@@ -224,7 +227,7 @@
   ([uri name & opts]
    (resource-link (apply resource-desc uri name opts))))
 
-(defn- coerce-message-content [content]
+(defn ^:no-doc coerce-message-content [content]
   (cond
     (content-block? content) (normalize-block content)
     (resource-contents-map? content) (embedded-content content)

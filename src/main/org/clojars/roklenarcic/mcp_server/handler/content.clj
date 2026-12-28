@@ -93,6 +93,12 @@
      (validate/identifier! "Resource contents" item :uri)
      (encode-resource item stream-limit))))
 
+(defn- encode-block [block stream-limit]
+  (case (:type block)
+    ("image" "audio") (update block :data base64-encode stream-limit)
+    "resource" (update block :resource encode-resource stream-limit)
+    block))
+
 (defn normalize-content
   "Normalizes a content value to outbound MCP wire format.
 
@@ -101,11 +107,7 @@
    str). Unrecognized maps and raw binary values throw ex-info."
   ([o] (normalize-content o nil))
   ([o stream-limit]
-   (let [block (mc/coerce-content-item o)]
-     (case (:type block)
-       ("image" "audio") (update block :data base64-encode stream-limit)
-       "resource" (update block :resource encode-resource stream-limit)
-       block))))
+   (encode-block (mc/coerce-content-item o) stream-limit)))
 
 (defn ->content-vector
   "Normalizes content value(s) to a vector of outbound MCP content block maps."
@@ -122,7 +124,7 @@
    (if (mc/message-map? o)
      (assoc o
             :role (mc/normalize-role (:role o))
-            :content (normalize-content (:content o) stream-limit))
+            :content (encode-block (mc/coerce-message-content (:content o)) stream-limit))
      {:role "user"
       :content (normalize-content o stream-limit)})))
 

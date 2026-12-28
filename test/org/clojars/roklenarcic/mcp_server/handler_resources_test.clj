@@ -450,7 +450,8 @@
 
     (testing "Synchronous and asynchronous results must have a valid page shape"
       (let [invalid (c/internal-error "Resource listing provider returned an invalid result")
-            page {:resources (list {:uri "file:///a" :name "a"}) :nextCursor "next"}]
+            page {:resources (list {:uri "file:///a" :name "a" :vendor/id 42})
+                  :nextCursor "next" :vendor/page nil}]
         (doseq [async? [false true]]
           (are [result expected]
                (= expected

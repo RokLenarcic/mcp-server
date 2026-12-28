@@ -138,9 +138,10 @@
    Retries include the original arguments; use `input-responses` and
    `request-state` to read the client's answers and echoed state.
 
-   Map server-assigned string keys to `elicitation-input`, `elicitation-url-input`
-   or legacy sampling/roots inputs. The map may be nil if request-state is
-   supplied. Treat the echoed string as untrusted; see the request-state
+   Map server-assigned string keys to `InputRequest` records or maps with a
+   non-blank string :method and an optional :params map. For custom methods,
+   check client support in your handler. The map may be nil if request-state
+   is supplied. Treat the echoed string as untrusted; see the request-state
    namespace for integrity protection."
   ([input-requests] (input-required input-requests nil))
   ([input-requests request-state]

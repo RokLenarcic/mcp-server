@@ -11,6 +11,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.discover :as discover]
+            [org.clojars.roklenarcic.mcp-server.handler.input-required :as input-required]
             [org.clojars.roklenarcic.mcp-server.handler.modern :as h.modern]
             [org.clojars.roklenarcic.mcp-server.handler.subscriptions :as subscriptions]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
@@ -96,6 +97,12 @@
     (supports-list-changed? [_] list-changed?)))
 
 (deftest discover-test
+  (testing "serverInfo preserves extensions but omits server configuration"
+    (let [info (server/server-info "Modern" "1.0" :logging :debug :instructions "Help" :extensions {"vendor" {}})
+          s (make-stream-fixture {:server-info (assoc info :vendor/build 2)})
+          response (call s {:id 1 :method "server/discover" :params {:_meta (meta*)}})]
+      (is (= {:name "Modern" :version "1.0" :vendor/build 2}
+             (get-in response [:result :_meta :io.modelcontextprotocol/serverInfo])))))
   (let [s (make-stream-fixture)]
     (is (match? {:id 1
                  :result {:resultType "complete"
@@ -439,15 +446,51 @@
         {}
         {:elicitation {:url {}}}))))
 
-(deftest unknown-input-request-method-test
-  (let [s (make-stream-fixture)]
+(deftest extension-input-request-method-test
+  (let [s (make-stream-fixture)
+        custom (assoc (c/elicitation-input "Pick one" {}) :method "vendor/form" :vendor/optional false)]
     (server/add-tool (:session s)
-                     (server/tool "unknown-input" (server/obj-schema nil {} [])
-                                  (fn [_ _] (c/input-required {"input" (c/->InputRequest "unknown/method" nil)}))
-                                  :description "d"))
-    (is (match? {:error {:code -32603
-                         :data {:method "unknown/method"}}}
-                (call-tool s "unknown-input" {})))))
+                     (server/tool "extension" (server/obj-schema nil {} [])
+                                  (fn [_ {:keys [mixed method]}]
+                                    (let [inputs (cond-> {"input" custom}
+                                                   method (assoc-in ["input" :method] method)
+                                                   mixed (assoc "other" (c/elicitation-input "Name?" {})))]
+                                      (assoc (c/input-required inputs) :vendor/display "dialog" :_meta {:vendor/id 42})))))
+    (is (= {:inputRequests {:input (into {} custom)}
+            :vendor/display "dialog" :resultType "input_required" :_meta (assoc server-info-meta :vendor/id 42)}
+           (:result (call-tool s "extension" {}))))
+    (is (= -32603 (get-in (call-tool s "extension" {:method " "}) [:error :code])))
+    (is (match? {:error {:code -32021 :data {:requiredCapabilities {:elicitation {:form {}}}}}}
+                (call-tool s "extension" {:mixed true})))))
+
+(deftest input-required-validation-test
+  (are [req] (= (c/internal-error "Invalid input request")
+                (input-required/input-required->result {} (c/input-required {"x" req})))
+    42
+    (list :method "vendor/x")
+    (list {:method "vendor/x"})
+    (list :method "vendor/x" :extra)
+    {:method "vendor/x" :params []}
+    {:method "vendor/x" :params false})
+  (are [k value] (= (c/internal-error "InputRequired result :_meta must be a map")
+                    (input-required/input-required->result {} (assoc (c/input-required nil "state") k value)))
+    :_meta "bad"
+    :_meta false
+    "_meta" [])
+  (testing "a string-keyed URL mode requires URL support, not form support"
+    (let [req {:method "elicitation/create" :params {"mode" "url" "url" "https://example.com"}}
+          result (c/input-required {"x" req})]
+      (are [caps expected] (= expected (input-required/input-required->result caps result))
+        {:elicitation {:form {}}} (c/missing-client-capability {:elicitation {:url {}}})
+        {:elicitation {:url {}}} {:resultType "input_required" :inputRequests {"x" req}}))))
+
+(deftest input-required-wire-fields-test
+  (let [req (assoc (c/elicitation-input "Pick one" {}) :method "vendor/pick" :params nil
+                   "method" "other" "params" {:wrong true})
+        result (assoc (c/input-required {"x" req} "state")
+                      "resultType" "complete" "inputRequests" {} "requestState" "other" :_meta nil)]
+    (is (= {:resultType "input_required" :inputRequests {"x" {:method "vendor/pick"}} :requestState "state"}
+           (input-required/->wire result)))))
 
 (deftest resource-read-modern-mrtr-test
   (let [{:keys [session] :as s} (make-stream-fixture)

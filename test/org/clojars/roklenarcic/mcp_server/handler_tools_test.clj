@@ -453,6 +453,12 @@
     (c/tool-result "ok" :_meta {:trace "t"})
     {:content [{:type "text" :text "ok"}] :isError false :_meta {:trace "t"}}
 
+    (c/tool-result {:type "vendor/chart" :content [1 2]})
+    {:content [{:type "vendor/chart" :content [1 2]}] :isError false}
+
+    (assoc (c/tool-error "oops") :type "vendor/err")
+    {:content [{:type "text" :text "oops"}] :isError true :type "vendor/err"}
+
     (c/tool-error "boom" :structured {:code "E1"} :_meta {:trace "err"})
     {:content [{:type "text" :text "boom"}] :isError true :structuredContent {:code "E1"} :_meta {:trace "err"}}
 
