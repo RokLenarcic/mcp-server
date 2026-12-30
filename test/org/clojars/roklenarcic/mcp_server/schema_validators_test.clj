@@ -1,15 +1,16 @@
 (ns org.clojars.roklenarcic.mcp-server.schema-validators-test
   "Integration tests for the three built-in SchemaValidator adapters."
   (:require [clojure.string :as str]
-            [clojure.test :refer :all]
+            [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-schema :as schema]
             [org.clojars.roklenarcic.mcp-server.json.charred :as charred]
             [org.clojars.roklenarcic.mcp-server.schema.harrel :as harrel]
+            [org.clojars.roklenarcic.mcp-server.schema.harrel.nodes :as nodes]
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
   (:import (com.networknt.schema InvalidSchemaException SchemaException)
-           (dev.harrel.jsonschema MetaSchemaResolvingException)
+           (dev.harrel.jsonschema JsonNode MetaSchemaResolvingException)
            (java.io File)
            (java.math BigInteger)
            (java.util.concurrent.atomic AtomicInteger AtomicLong)))
@@ -172,6 +173,57 @@
                                         (and (seq errors) (every? #(str/starts-with? % prefix) errors)))
           nested-schema {:items [{"a~b/c" "wrong"}]} "#/items/0/a~0b~1c: "
           number-schema "wrong" "#: ")))))
+
+(deftest harrel-lazy-instance-pointer-test
+  (let [factory (nodes/instance-factory serde)
+        path "/a~0b~1c/0//🍎"]
+    ;; Only enough room for the leaf, not its ancestors or siblings.
+    (with-redefs [nodes/max-instance-pointer-chars (count path)]
+      (let [root (.wrap factory {"a~b/c" [{"" {"🍎" 1}} 2]})
+            ^JsonNode items (.get (.asObject root) "a~b/c")
+            ^JsonNode item (.get (.asArray items) 0)
+            ^JsonNode nested (.get (.asObject item) "")
+            ^JsonNode leaf (.get (.asObject nested) "🍎")]
+        (is (= ["" path path] [(.getJsonPointer root) (.getJsonPointer leaf) (.getJsonPointer leaf)]))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"instance path limit" (.getJsonPointer item)))))))
+
+(deftest harrel-instance-snapshot-test
+  (testing "deferred wrappers preserve the values seen at wrap time"
+    (let [n (AtomicLong. 42)
+          values (object-array (conj (vec (range 10)) n))
+          root (.wrap (nodes/instance-factory serde) {:items values})
+          last-node (fn []
+                      (let [^JsonNode items (.get (.asObject root) "items")]
+                        (.get (.asArray items) 10)))]
+      (.set n 99)
+      (aset values 10 nil)
+      (let [^JsonNode leaf (last-node)]
+        (is (= [42 "/items/10" true]
+               [(.asInteger leaf) (.getJsonPointer leaf) (identical? leaf (last-node))])))))
+  (testing "unvisited subtrees still undergo conversion checks"
+    (let [v (harrel/validator serde)
+          prepared (schema/-prepare v {:type "object"})]
+      (are [x message] (thrown-with-msg? clojure.lang.ExceptionInfo message
+                                         (schema/-validate v prepared {:items [x]}))
+        (array-map :a nil "a" 1) #"Duplicate JSON object key"
+        Double/NaN #"Non-finite number"
+        1E10001M #"JSON integer expansion exceeds limit"
+        (Object.) #"Unsupported JSON value"))))
+
+(deftest harrel-instance-pointer-budget-test
+  (let [v (harrel/validator serde)
+        typed (schema/-prepare v {:properties {:items {:items {:type "integer"}}}})
+        alternatives (schema/-prepare v {:properties {:items {:items {:anyOf [string-schema number-schema]}}}})
+        limit-error ["Tool arguments exceed the Harrel instance path limit"]]
+    ;; /items and /items/0 fit exactly. Harrel also requests paths for
+    ;; annotations, even if an alternative succeeds and no errors survive.
+    (with-redefs [nodes/max-instance-pointer-chars 14]
+      (are [prepared items expected] (= expected (schema/-validate v prepared {:items items}))
+        typed (vec (range 1000)) nil
+        typed ["x" "y"] limit-error
+        alternatives [1 2] limit-error
+        alternatives [1] nil)
+      (is (str/starts-with? (first (schema/-validate v typed {:items ["x"]})) "#/items/0: ")))))
 
 (deftest malformed-schema-test
   (doseq [[adapter v] (validators)]

@@ -125,6 +125,12 @@ integers above 2^53. Harrel and json-sKema normalize equal numbers for
 exponents that would require appending more than 10,000 zeros to a nonzero
 integer.
 
+Harrel builds tool argument paths only when validation needs them, including
+for annotations on valid data. It allows up to 4,194,304 UTF-16 code units
+across the distinct JSON Pointers rendered in one call. Exceeding this budget
+returns a tool error without running the handler. The limit does not apply to
+schema references.
+
 ### Custom validators
 
 The `SchemaValidator` protocol is shared with [MCP Apps](apps-cljs.md#tools-provided-by-the-app).

@@ -122,6 +122,11 @@ Apply these regardless of whether you run sync or async:
 
 ## Resource Limits Reference
 
+The optional [Harrel validator](tools.md#tool-parameter-validation) limits
+rendered instance paths to a combined 4,194,304 UTF-16 code units per validation.
+This fixed limit bounds copying of shared path prefixes inside the validator,
+independently of transport body limits.
+
 Limit, buffer-size, and interval options across `server/create-server`,
 `http/ring-handler`, `ws/connect`, `ws-ring/ring-handler`,
 `legacy.server.http/memory-sessions-store`, and `request-state/memory-store`

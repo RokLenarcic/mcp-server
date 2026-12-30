@@ -45,7 +45,8 @@
   Defaults to Draft 2020-12. `serde` is a JSON `serialization/Serializer` that
   preserves object key names and is used to parse Harrel's bundled metaschemas;
   Clojure schema and argument maps are wrapped directly as JsonNodes without
-  serializing to JSON strings."
+  serializing to JSON strings. Each validation can materialize up to 4,194,304
+  UTF-16 code units of instance paths; exceeding this returns a validation error."
   [serde]
   (check-metaschema-serde! serde)
   (let [schema-nodes (nodes/schema-factory serde)
@@ -59,7 +60,12 @@
              (common/check-schema! (mapv error-message (.getErrors e)))
              (throw e)))))
      (fn [[^Validator v ^URI schema-uri] data]
-       (let [^JsonNode data-node (.wrap instance-nodes data)
-             ^Validator$Result result (.validate v schema-uri data-node)]
-         (when-not (.isValid result)
-           (mapv error-message (.getErrors result))))))))
+       (let [^JsonNode data-node (.wrap instance-nodes data)]
+         (try
+           (let [^Validator$Result result (.validate v schema-uri data-node)]
+             (when-not (.isValid result)
+               (mapv error-message (.getErrors result))))
+           (catch clojure.lang.ExceptionInfo e
+             (if (= ::nodes/pointer-limit (:type (ex-data e)))
+               [(ex-message e)]
+               (throw e)))))))))
