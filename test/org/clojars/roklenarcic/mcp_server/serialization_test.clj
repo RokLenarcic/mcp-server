@@ -335,6 +335,20 @@
     (edn/serde)
     (fast-edn/serde)))
 
+(deftest edn-identifier-test
+  (doseq [make-serde [edn/serde fast-edn/serde]]
+    (let [codec (make-serde {:readers {'example/tag #(tagged-literal 'example/tag %)}})
+          valid {:ns/key [:/ 'ns/sym '+ "two words" (tagged-literal 'example/tag :ok)]}]
+      (is (= valid (ser/deserialize codec (ser/serialize codec valid))))
+      (are [x] (thrown-with-msg? clojure.lang.ExceptionInfo #"EDN identifier" (ser/serialize codec x))
+        (keyword "two words")
+        {:data [{(keyword "two words") 1}]}
+        {:binding #{(symbol "false")}}
+        (list (symbol "bad,name"))
+        (java.util.HashMap. {:key (keyword "bad;name")})
+        (tagged-literal (symbol "bad tag") 1)
+        (tagged-literal 'example/tag (keyword "bad]"))))))
+
 (deftest edn-metadata-and-namespace-printing-test
   (doseq [serde [(edn/serde) (fast-edn/serde)]]
     (let [value (with-meta {:example/key "text"} {:unreadable (Object.)})

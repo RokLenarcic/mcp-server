@@ -43,7 +43,6 @@
 (defn- ^:async register-tool! [^js manager api ^js signal origins invoke! {:keys [parse-input name] :as tool}]
   (try
     (let [config (->js (descriptor api tool))
-          registration #js {:signal signal}
           execute (^:async fn [input options]
                     (let [^js call-signal (some-> options (aget "signal"))]
                       (when (or (.-aborted signal) (some-> call-signal .-aborted))
@@ -52,9 +51,15 @@
                         (when errors (throw (js/Error. (str/join "; " errors))))
                         (public-result (await (invoke! tool value call-signal))))))]
       (aset config "execute" execute)
-      (when (and (= api :tool-manager) (seq origins))
-        (aset registration "composedUnderAncestorOrigins" (into-array origins)))
-      (await (.registerTool manager config registration)))
+      (case api
+        :tool-manager
+        (do
+          (aset config "signal" signal)
+          (when (seq origins)
+            (aset config "composedUnderAncestorOrigins" (into-array origins)))
+          (await (.registerTool manager config)))
+        :model-context
+        (await (.registerTool manager config #js {:signal signal}))))
     (catch :default error
       (when-not (.-aborted signal)
         (js/console.warn "WebMCP registration failed for" name error)))))

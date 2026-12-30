@@ -79,7 +79,7 @@
   "Notifies initialized clients when the provider supports list changes."
   [rpc-session]
   (when (and (::mcp/initialized? @rpc-session)
-             (res/list-changed-supported? (registry/provider (runtime/definition rpc-session) true)))
+             (res/list-changed-supported? (registry/provider (runtime/definition rpc-session))))
     (rpc/send-notification rpc-session "notifications/resources/list_changed" nil)))
 
 (defn add-subscription-handlers [m]

@@ -45,15 +45,15 @@
 ;; --- era routing -------------------------------------------------------------
 
 (defn legacy-request?
-  "True when the POST should be served by the legacy session transport."
-  [req parsed]
+  "True when the POST should be served by the legacy session transport.
+   A stale Mcp-Session-Id must not override modern version negotiation."
+  [req {:keys [method params] :as parsed}]
   (let [version (header req "mcp-protocol-version")]
-    (boolean
-     (or (header req "mcp-session-id")
-         (= "initialize" (:method parsed))
-         (= :client-resp (:method parsed))
-         (contains? era/legacy-versions version)
-         (and (nil? version) (not (era/modern-message? parsed)))))))
+    (cond
+      (or (= "initialize" method) (= :client-resp method)) true
+      (era/modern-meta? (:_meta params)) false
+      (nil? version) (not (era/modern-message? parsed))
+      :else (contains? era/legacy-versions version))))
 
 ;; --- modern POST ----------------------------------------------------------------
 

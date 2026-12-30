@@ -241,7 +241,10 @@ or one of these state serializers:
 
 > [!NOTE]
 > The EDN adapters round-trip EDN data (not arbitrary JVM objects) and do not
-> preserve metadata. `serialization.nippy/serde` applies `:serializable-allowlist`
+> preserve metadata. Both reject keywords and symbols that don't print as a
+> single readable identifier before issuing a token. Keep arbitrary user text
+> as strings rather than converting it to keywords or symbols.
+> `serialization.nippy/serde` applies `:serializable-allowlist`
 > from `thaw-opts` (or `taoensso.nippy/*thaw-serializable-allowlist*` by default)
 > to both freezing and thawing; allowlisted Java `Serializable` objects that
 > contain disallowed nested classes can still thaw as `{:nippy/unthawable ...}`

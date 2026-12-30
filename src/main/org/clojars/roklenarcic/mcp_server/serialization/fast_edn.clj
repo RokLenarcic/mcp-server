@@ -7,7 +7,8 @@
 (defn serde
   "Creates an EDN Serializer that reads with fast-edn. Pass nil or a map of
    fast-edn.core/read-string options (e.g. :readers). Serialize only EDN data or tagged
-   values with matching readers. Arbitrary JVM objects (including functions)
+   values with matching readers. Keywords and symbols must print as a single
+   readable identifier. Arbitrary JVM objects (including functions)
    may print as unreadable #object forms and will not round-trip. Metadata is
    not preserved."
   ([] (serde {}))

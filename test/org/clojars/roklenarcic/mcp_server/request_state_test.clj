@@ -8,6 +8,7 @@
             [org.clojars.roklenarcic.mcp-server.request-state :as rs]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn]
+            [org.clojars.roklenarcic.mcp-server.serialization.fast-edn :as fast-edn]
             [org.clojars.roklenarcic.mcp-server.serialization.nippy :as nippy]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
   (:import (java.nio.charset StandardCharsets)
@@ -82,6 +83,15 @@
     (testing (str k " " (pr-str v))
       (let [t (rs/emit-state p binding* v)]
         (is (= [v v] [(rs/recall-state p binding* t) (rs/recall-state p binding* t)]))))))
+
+(deftest edn-state-rejects-ambiguous-identifiers-before-emission-test
+  (doseq [codec [(edn/serde) (fast-edn/serde)]
+          [kind provider] (dissoc (providers {:serializer codec}) :kv)]
+    (testing (name kind)
+      (are [binding value] (thrown-with-msg? clojure.lang.ExceptionInfo #"EDN identifier"
+                                             (rs/emit-state provider binding value))
+        binding* {:captures [(keyword "two words") 42]}
+        (assoc binding* :principal (symbol "two words")) {:step 1}))))
 
 (deftest serializers-test
   (are [serializer binding]

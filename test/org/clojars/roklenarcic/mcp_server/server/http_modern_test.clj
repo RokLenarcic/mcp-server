@@ -163,6 +163,16 @@
                                                                      "accept" "text/event-stream"}}))
                  :legacy-only-modern-delete (:status (legacy {:request-method :delete
                                                               :headers {"mcp-protocol-version" version}}))}))
+    (testing "A stale session header does not override modern routing or version validation"
+      (doseq [handler [modern dual]]
+        (let [call #(handler (ring-post "tools/list" {:_meta (meta*)}
+                                        (merge {"mcp-method" "tools/list" "mcp-session-id" "stale"} %)))
+              resp (call {"mcp-protocol-version" version})]
+          (is (match? [{:status 200 :headers {"Mcp-Session-Id" m/absent}}
+                       {:result {:resultType "complete" :tools []}}
+                       {:error {:code -32020 :message #"Header mismatch"}}
+                       {:error {:code -32020 :message #"Missing MCP-Protocol-Version"}}]
+                      [resp (body resp) (body (call {"mcp-protocol-version" older})) (body (call {}))])))))
     (testing "A modern-only endpoint allows only POST"
       (are [method] (match? {:status 405 :headers {"Allow" "POST"}}
                             (modern {:request-method method}))

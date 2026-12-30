@@ -122,7 +122,8 @@ your executor for expensive cleanup.
 | Situation | Return | Client sees |
 |---|---|---|
 | A tool ran but couldn't do the work | `(core/tool-error "No forecast available")` | A tool result with `:isError true` |
-| The request supplied invalid arguments | `(core/invalid-params "Location is required")` | JSON-RPC `-32602` |
+| Tool arguments fail validation | `(core/tool-error "Location is required")` | A tool result with `:isError true` |
+| The request supplied malformed parameters | `(core/invalid-params "Tool arguments must be an object")` | JSON-RPC `-32602` |
 | The URI doesn't exist | `(core/resource-not-found "weather://missing")` | JSON-RPC `-32002` (legacy) or `-32602` (modern) |
 | The request is malformed | `(core/invalid-request "Request format not understood")` | JSON-RPC `-32600` |
 | The server can't process the request | `(core/internal-error "Service temporarily unavailable")` | JSON-RPC `-32603` |

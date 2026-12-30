@@ -232,7 +232,9 @@
         {:res {:content [{:type "text" :text "ok"}] :isError false} :called? true}
 
         {:validator (mock-validator ["x must be a number" "x is required"]) :args {}}
-        {:res (c/invalid-params "Schema validation failed: x must be a number; x is required") :called? false}
+        {:res {:isError true
+               :content [{:type "text" :text "Schema validation failed: x must be a number; x is required"}]}
+         :called? false}
 
         {:validator (mock-validator ["should not see this"]) :bare? true :args {}}
         {:res {:content [{:type "text" :text "ok"}] :isError false} :called? true}))
@@ -252,7 +254,7 @@
         (server/configure! ctx {:params-validator (mock-validator ["oops"])})
         (let [rejected (tools/tools-call (request/create ctx) {:name "t" :arguments {}})]
           (server/configure! ctx {:params-validator nil})
-          (is (match? {:rejected {:code -32602}
+          (is (match? {:rejected {:isError true}
                        :allowed {:isError false}}
                       {:rejected rejected
                        :allowed (tools/tools-call (request/create ctx) {:name "t" :arguments {:x 1}})})))))))
@@ -412,18 +414,19 @@
         invoke (fn [input-schema]
                  (server/add-tool ctx (server/tool "t" input-schema
                                                    (fn [_ _] (reset! called? true) "ok")))
-                 (:error @(test-in/dispatch session dispatch
-                                            {:item-type :request :id 1 :method "tools/call"
-                                             :params {:name "t" :arguments {:value 42}}})))]
+                 @(test-in/dispatch session dispatch
+                                    {:item-type :request :id 1 :method "tools/call"
+                                     :params {:name "t" :arguments {:value 42}}}))]
     (doseq [[adapter validator] (schema-validators serde)]
       (testing (name adapter)
         (server/configure! ctx {:params-validator validator})
-        (are [input-schema code message] (match? {:code code :message message} (invoke input-schema))
-          {:$ref "#/$defs/missing"} -32603 "Internal server error"
+        (are [input-schema expected] (match? expected (invoke input-schema))
+          {:$ref "#/$defs/missing"} {:error {:code -32603 :message "Internal server error"}}
           {:$defs {:value {:type "string"}}
-           :properties {:value {:$ref "#/$defs/value"}}} -32602 #"^Schema validation failed: ")
+           :properties {:value {:$ref "#/$defs/value"}}}
+          {:error m/absent :result {:isError true :content [{:type "text" :text #"^Schema validation failed: "}]}})
         (when (= :harrel adapter)
-          (is (match? {:code -32603 :message "Internal server error"}
+          (is (match? {:error {:code -32603 :message "Internal server error"}}
                       (invoke {:$dynamicRef "#missing"}))))))
     (is (false? @called?))))
 

@@ -79,7 +79,8 @@ with `server/create-server` or `server/configure!` to accept only modern
 clients. `ring-handler` creates its default session store on the first request
 of either era received while legacy versions are enabled.
 
-- **Modern:** Each request carries its own metadata. A request can return
+- **Modern:** Each request carries its own metadata. Modern POSTs ignore
+  `Mcp-Session-Id`, even on a dual-era endpoint. A request can return
   JSON or open its own SSE stream. The protocol version, method and, for
   named operations, `Mcp-Name` headers must agree with the body. A tool can
   also require [mirrored argument headers](tools.md#http-header-mirroring).

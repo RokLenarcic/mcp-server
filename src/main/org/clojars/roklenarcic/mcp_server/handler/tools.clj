@@ -39,7 +39,8 @@
 
 (defn tools-call
   "Validates arguments with :params-validator when configured, then calls the tool.
-   Invalid arguments skip execution; validator exceptions become internal errors."
+   Schema violations return tool errors without execution; validator exceptions
+   become internal errors."
   [{:keys [server] :as request} {:keys [name arguments] :as params}]
   (log/debug "Client requested tool execution - name:" name)
   (log/trace "Tool arguments:" arguments)
@@ -53,7 +54,7 @@
           (let [errors (tool-registry/validate-arguments (mcp/params-validator session) tool arguments)]
             (if (seq errors)
               (do (log/debug "Tool argument validation failed:" name errors)
-                  (c/invalid-params (str "Schema validation failed: " (str/join "; " errors))))
+                  (mc/tool-error (str "Schema validation failed: " (str/join "; " errors))))
               (do (log/trace "Found tool handler, executing tool:" name)
                   (-> (common/invoke request params (:handler tool) arguments)
                       (content/convert-result (:lifecycle request) map->tool-message (mcp/max-content-stream-bytes session))))))))

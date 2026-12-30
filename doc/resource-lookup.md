@@ -11,6 +11,9 @@ installing a custom provider, and pass `nil` to clear it.
 Choose a static resource when you know its URI in advance. Its handler still
 runs on every read, so the content can change. By default, registering a static
 resource advertises `{:subscribe true :listChanged true}` in server capabilities.
+After the last static resource or template is removed, clients can still refresh
+both lists. An empty registry returns empty lists and reports missing URIs as
+resource errors.
 
 ### Adding Resources
 

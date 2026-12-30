@@ -23,7 +23,7 @@
            (java.util.concurrent CompletableFuture CountDownLatch ExecutionException TimeUnit)))
 
 (deftest static-resources-registration-and-list-test
-  (testing "List resources when none exist returns method-not-found"
+  (testing "List resources before any registration returns method-not-found"
     (let [ctx (atom {:handlers {}})]
       (is (= {:code -32601 :message "Method 'resources/list' not found." :data nil}
              (into {} (resources/resources-list (request/create ctx) {}))))))
@@ -53,8 +53,15 @@
               :bad-cursor (resources/resources-list (request/create ctx) {:cursor "page-2"})
               :read (resources/resources-read (request/create ctx) {:uri "file:///test.txt"})}))
       (server/remove-resource ctx "file:///test.txt")
-      (is (= {:code -32601 :message "Method 'resources/list' not found." :data nil}
-             (into {} (resources/resources-list (request/create ctx) {}))))))
+      (let [req (request/create ctx)]
+        (is (= {:list {:resources []}
+                :templates {:resourceTemplates []}
+                :read (c/resource-not-found "file:///test.txt")
+                :capability {:subscribe false :listChanged true}}
+               {:list (resources/resources-list req {})
+                :templates (resources/templates-list req {})
+                :read (resources/resources-read req {:uri "file:///test.txt"})
+                :capability (get-in (discover/discover req {}) [:capabilities :resources])})))))
 
   (testing "Static resource spec validation"
     (let [ctx (test-in/test-server)]
@@ -75,7 +82,8 @@
       (server/add-resource-template ctx (server/resource-template "file:///{name}" "files"))
       (server/remove-resource-template ctx "files")
       (l.resources/notify-changed-list session))
-    (is (= [["notifications/resources/list_changed" nil]] @sent))))
+    (is (= [[["notifications/resources/list_changed" nil]] {:resourceTemplates []} {:resources []}]
+           [@sent (resources/templates-list (request/create ctx) {}) (resources/resources-list (request/create ctx) {})]))))
 
 (deftest static-resource-annotations-test
   (let [ctx (test-in/test-server)

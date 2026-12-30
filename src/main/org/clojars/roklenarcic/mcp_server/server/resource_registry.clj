@@ -27,13 +27,9 @@
   (unsubscribe [_ _ _] nil))
 
 (defn provider
-  "The provider for this definition, or nil if resources aren't advertised.
-   Explicit list-change notifications can also target a now-empty registry."
-  ([definition] (provider definition false))
-  ([{:keys [handlers] :as definition} include-empty?]
-   (let [{:keys [resources-provider resources resource-templates]} handlers]
-     (or resources-provider
-         (when (if include-empty?
-                 (or (contains? handlers :resources) (contains? handlers :resource-templates))
-                 (or (seq resources) (seq resource-templates)))
-           (Registry. definition resources))))))
+  "Keep an empty static registry available after the last removal so clients
+   can refresh their lists in response to a list-change notification."
+  [{:keys [handlers] :as definition}]
+  (or (:resources-provider handlers)
+      (when (or (contains? handlers :resources) (contains? handlers :resource-templates))
+        (Registry. definition (:resources handlers)))))

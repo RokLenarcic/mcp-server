@@ -100,8 +100,10 @@ to your project and pass `:params-validator` to `server/create-server` or
 (server/configure! srv {:params-validator (networknt/validator)})
 ```
 
-Now calling `get_current_weather` with `{}` fails with JSON-RPC `-32602`
-(`Invalid Params`) because `location` is required. The handler never runs.
+Now calling `get_current_weather` with `{}` returns a tool result with
+`:isError true` and a text explanation because `location` is required.
+The handler never runs. Unknown tools and non-object arguments still return
+JSON-RPC `-32602` (`Invalid Params`).
 Calling `get-weather` directly at the REPL bypasses this check.
 
 | Adapter | Dependency | Setup |

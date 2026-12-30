@@ -349,10 +349,10 @@
 (deftest webmcp-api-selection-test
   (let [registrations (atom [])
         api (fn [kind]
-              #js {:registerTool (fn [tool _]
+              #js {:registerTool (fn [tool & _]
                                    (swap! registrations conj
-                                          [kind (js->clj (js/JSON.parse (js/JSON.stringify tool))
-                                                         :keywordize-keys true)]))})
+                                          [kind (dissoc (js->clj (js/JSON.parse (js/JSON.stringify tool))
+                                                                 :keywordize-keys true) :signal)]))})
         manager (api :manager)
         context (api :context)
         tool {:name "read" :title "Read" :annotations {:readOnlyHint true}
@@ -381,11 +381,14 @@
 (deftest webmcp-registration-options-test
   (let [origins ["https://host.example" "https://sandbox.example"]
         registrations (atom [])
-        api #js {:registerTool (fn [tool opts]
-                                 (let [properties (or (aget tool "naturalLanguageProperties") tool)]
-                                   (swap! registrations conj
-                                          [(js->clj (aget opts "composedUnderAncestorOrigins"))
-                                           (js->clj (aget properties "annotations") :keywordize-keys true)])))}
+        register (fn [tool signal]
+                   (let [properties (or (aget tool "naturalLanguageProperties") tool)]
+                     (swap! registrations conj
+                            [(js->clj (aget tool "composedUnderAncestorOrigins"))
+                             (js->clj (aget properties "annotations") :keywordize-keys true)
+                             signal])))
+        manager #js {:registerTool (fn [tool] (register tool (aget tool "signal")))}
+        context #js {:registerTool (fn [tool opts] (register tool (aget opts "signal")))}
         tools (mapv (fn [name hint] {:name name :annotations {:readOnlyHint hint}
                                      :handler (fn [_ _] (content/tool-result "ok"))})
                     ["write" "invalid"] [false "false"])
@@ -395,13 +398,14 @@
     (async done
            (finish-test!
             ((^:async fn []
-               (await (connect api nil {}))
-               (await (connect api nil {:webmcp-ancestor-origins origins}))
-               (await (connect nil api {:webmcp-ancestor-origins origins}))
+               (await (connect manager nil {}))
+               (await (connect manager nil {:webmcp-ancestor-origins origins}))
+               (await (connect nil context {:webmcp-ancestor-origins origins}))
                (is (= [[nil nil] [nil nil]
                        [origins nil] [origins nil]
                        [nil {:readOnlyHint false}] [nil nil]]
-                      @registrations))))
+                      (mapv pop @registrations)))
+               (is (every? (fn [[_ _ ^js signal]] (and signal (.-aborted signal))) @registrations))))
             done))))
 
 (deftest webmcp-shared-tool-test
@@ -461,7 +465,7 @@
 
 (deftest webmcp-results-and-registration-failures-test
   (let [registered (atom nil)
-        manager #js {:registerTool (fn [tool _]
+        manager #js {:registerTool (fn [tool]
                                      (case (aget tool "name")
                                        "throws" (throw (js/Error. "Unavailable"))
                                        "rejects" (js/Promise.reject (js/Error. "Duplicate"))
