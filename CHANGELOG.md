@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 1.0.107-beta1
 
 - **[Legacy HTTP session ownership](doc/http.md#legacy-session-ownership):**
   `http/ring-handler` now accepts `:legacy-session-owner` to bind sessions to
