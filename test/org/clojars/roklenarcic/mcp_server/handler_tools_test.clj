@@ -1,5 +1,6 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-tools-test
-  (:require [clojure.test :refer [are deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [are deftest is testing]]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test]
             [org.clojars.roklenarcic.mcp-schema :as schema]
@@ -375,6 +376,33 @@
 
 (defn- schema-validators [serde]
   {:harrel (harrel/validator serde) :json-skema (skema/validator) :networknt (nnt/validator)})
+
+(deftest tools-call-bounded-validation-test
+  (let [ctx (test-in/test-server)
+        input-schema {:type "object" :properties {:items {:items {:type "string"}}}}
+        invoke (fn [validator]
+                 (server/configure! ctx {:params-validator validator})
+                 (tools/tools-call (request/create ctx) {:name "t" :arguments {:items (vec (range 50))}}))
+        prefix "Schema validation failed: "
+        suffix "; Additional validation errors omitted."
+        ten (repeat 10 "bad")
+        full (conj (vec (repeat 3 (.repeat "x" 1024))) (.repeat "y" 992))
+        over-read (lazy-seq (throw (AssertionError. "Read past the error budget")))]
+    (server/add-tool ctx (server/tool "t" input-schema
+                                      (fn [_ _] (throw (AssertionError. "Called invalid tool")))))
+    (testing "custom validators: exact limits, one lookahead and Unicode-safe abbreviation"
+      (are [errors expected] (= (c/tool-error expected) (invoke (mock-validator errors)))
+        ten (str prefix (str/join "; " ten))
+        (concat ten ["more"] over-read) (str prefix (str/join "; " ten) suffix)
+        full (str prefix (str/join "; " full))
+        (concat full ["more"] over-read) (str prefix (str/join "; " (take 3 full)) suffix)
+        [(.repeat "🍎" 1000)] (str prefix (.repeat "🍎" 255) "…" (.repeat "🍎" 256))))
+    (doseq [[adapter v] (schema-validators (charred/serde {}))]
+      (testing (name adapter)
+        (let [{:keys [isError content]} (invoke v)
+              text (:text (first content))]
+          (is (and isError (str/starts-with? text prefix) (str/ends-with? text suffix)
+                   (= 10 (count (re-seq #"#/items/\d+:" text))))))))))
 
 (deftest tools-call-schema-validation-exception-test
   (let [called? (atom false)

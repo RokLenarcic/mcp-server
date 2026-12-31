@@ -174,6 +174,29 @@
           nested-schema {:items [{"a~b/c" "wrong"}]} "#/items/0/a~0b~1c: "
           number-schema "wrong" "#: ")))))
 
+(deftest bounded-argument-diagnostics-test
+  (let [long-key (str "field-" (.repeat "🍎" 1000) "-end")
+        input-schema {:additionalProperties {:items {:properties {"a/b" string-schema}}}}
+        items (vec (repeat 50 {"a/b" 4}))]
+    (doseq [[adapter v] (validators)]
+      (testing (name adapter)
+        (let [prepared (schema/-prepare v input-schema)
+              short (schema/-validate v prepared {:items items})
+              long-paths (schema/-validate v prepared {long-key items})]
+          (is (= 10 (count short)))
+          (is (and (seq long-paths)
+                   (<= (reduce + (map count long-paths)) 4096)
+                   (every? (fn [^String message]
+                             (and (<= (count message) 1024)
+                                  (.canEncode (.newEncoder java.nio.charset.StandardCharsets/UTF_8) message)
+                                  (re-find #"^#/field-.*….*-end/\d+/a~1b: .*string" message)))
+                           long-paths))))
+        (testing "failed alternatives do not turn a valid input into a tool error"
+          (is (nil? (validate v {:items {:anyOf [string-schema number-schema]}} (vec (range 50))))))
+        (testing "schema preparation still reports the full path"
+          (is (thrown-with-msg? Exception (re-pattern long-key)
+                                (schema/-prepare v {:properties {long-key {:type "invalid"}}}))))))))
+
 (deftest harrel-lazy-instance-pointer-test
   (let [factory (nodes/instance-factory serde)
         path "/a~0b~1c/0//🍎"]

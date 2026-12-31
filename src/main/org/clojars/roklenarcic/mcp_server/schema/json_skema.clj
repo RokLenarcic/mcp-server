@@ -8,7 +8,8 @@
     (require '[org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema])
     (server/create-server {... :params-validator (skema/validator)})"
   (:require [clojure.string :as str]
-            [org.clojars.roklenarcic.mcp-server.schema.common :as common])
+            [org.clojars.roklenarcic.mcp-server.schema.common :as common]
+            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag])
   (:import (com.github.erosb.jsonsKema FormatValidationPolicy IJsonValue JsonArray JsonBoolean
                                        JsonNull JsonNumber JsonObject JsonPointer JsonString
                                        PrepopulatedSchemaClient SchemaClient SchemaLoader
@@ -54,13 +55,17 @@
 (def ^:private meta-schema
   (delay (load-schema (.getParsed offline-client (URI/create "https://json-schema.org/draft/2020-12/schema")))))
 
-(defn- collect-errors
-  "Recursively collects all leaf-level error messages from a ValidationFailure."
-  [^ValidationFailure failure]
-  (let [causes (.getCauses failure)]
-    (if (empty? causes)
-      [(str (.. failure getInstance getLocation getPointer) ": " (.getMessage failure))]
-      (into [] (mapcat collect-errors causes)))))
+(defn- failures [failure]
+  (let [causes #(.getCauses ^ValidationFailure %)
+        branch? #(not (.isEmpty (.getCauses ^ValidationFailure %)))]
+    (remove branch? (tree-seq branch? causes failure))))
+
+(defn- error-message [^ValidationFailure failure]
+  (str (.. failure getInstance getLocation getPointer) ": " (.getMessage failure)))
+
+(defn- argument-error [^ValidationFailure failure]
+  (diag/location-error (diag/pointer (.. failure getInstance getLocation getPointer getSegments))
+                       (.getMessage failure)))
 
 (def ^:private ^JsonPointer root-pointer
   (JsonPointer. (Collections/emptyList)))
@@ -128,10 +133,10 @@
    (fn [schema]
      (let [schema-val (clj->json-value schema root-pointer)]
        (when-let [failure (.validate (Validator/forSchema @meta-schema) schema-val)]
-         (common/check-schema! (collect-errors failure)))
+         (common/check-schema! (mapv error-message (failures failure))))
        (load-schema schema-val)))
    (fn [compiled data]
      ;; Validation mutates the visitor, so reuse the schema, not the visitor.
      (when-let [failure (.validate (Validator/create compiled validator-config)
                                    (clj->json-value data root-pointer))]
-       (collect-errors failure)))))
+       (diag/bounded-errors argument-error (failures failure))))))

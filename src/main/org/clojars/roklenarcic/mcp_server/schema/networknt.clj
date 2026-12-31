@@ -11,6 +11,7 @@
   With a non-default schema draft:
     (server/create-server {... :params-validator (nnt/validator {:draft :draft-07})})"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common]
+            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag]
             [org.clojars.roklenarcic.mcp-server.util :as util])
   (:import (clojure.lang BigInt)
            (com.networknt.schema AbsoluteIri Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
@@ -77,6 +78,11 @@
 
 (defn- error-message [^com.networknt.schema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getMessage error)))
+
+(defn- argument-error [^com.networknt.schema.Error error]
+  (let [path (.getInstanceLocation error)]
+    (diag/location-error (diag/pointer (map #(.getName path %) (range (.getNameCount path))))
+                         (.getMessage error))))
 
 (defn- number->json-node ^JsonNode [x]
   (cond
@@ -161,4 +167,4 @@
       (fn [^Schema compiled data]
         (let [errors (.validate compiled (clj->json-node data))]
           (when (seq errors)
-            (mapv error-message errors))))))))
+            (diag/bounded-errors argument-error errors))))))))

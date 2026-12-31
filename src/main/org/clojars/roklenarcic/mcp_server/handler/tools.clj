@@ -1,12 +1,12 @@
 (ns org.clojars.roklenarcic.mcp-server.handler.tools
   "MCP tools/list and tools/call handlers."
-  (:require [clojure.string :as str]
-            [clojure.tools.logging :as log]
+  (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.handler.common :as common]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
@@ -53,8 +53,9 @@
           (c/invalid-params "Tool arguments must be an object")
           (let [errors (tool-registry/validate-arguments (mcp/params-validator session) tool arguments)]
             (if (seq errors)
-              (do (log/debug "Tool argument validation failed:" name errors)
-                  (mc/tool-error (str "Schema validation failed: " (str/join "; " errors))))
+              (let [message (diag/validation-message errors)]
+                (log/debug "Tool argument validation failed:" name message)
+                (mc/tool-error message))
               (do (log/trace "Found tool handler, executing tool:" name)
                   (-> (common/invoke request params (:handler tool) arguments)
                       (content/convert-result (:lifecycle request) map->tool-message (mcp/max-content-stream-bytes session))))))))

@@ -79,9 +79,12 @@ Save this as `weather-demo/src/weather.clj`:
 ```
 
 `server/tool` pairs a function with a name and a schema that tells clients
-what arguments to send. **[Server-side schema validation](doc/tools.md#tool-parameter-validation)
-is opt-in.** `server/create-server` registers the tool. `-main` connects
-the server to standard input and output.
+what arguments to send. `server/create-server` registers the tool. `-main`
+connects the server to standard input and output.
+
+**[Server-side schema validation](doc/tools.md#tool-parameter-validation) is
+opt-in.** We recommend **NetworkNT** on Java 17+ or **Harrel** if you want
+to avoid a Jackson dependency.
 
 ### 3. Connect a client
 

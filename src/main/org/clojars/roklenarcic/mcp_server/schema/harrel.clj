@@ -15,6 +15,7 @@
                              :params-validator (harrel/validator serde)
                              ...}))"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common]
+            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag]
             [org.clojars.roklenarcic.mcp-server.schema.harrel.nodes :as nodes]
             [org.clojars.roklenarcic.mcp-server.schema.harrel.references :as refs]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser])
@@ -23,6 +24,9 @@
 
 (defn- error-message [^dev.harrel.jsonschema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getError error)))
+
+(defn- argument-error [^dev.harrel.jsonschema.Error error]
+  (diag/location-error (.getInstanceLocation error) (.getError error)))
 
 (def ^:private metaschema-probe-json
   "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$dynamicRef\":\"#meta\",\"minLength\":1,\"additionalProperties\":true,\"patternProperties\":{\"a\":true}}")
@@ -64,7 +68,7 @@
          (try
            (let [^Validator$Result result (.validate v schema-uri data-node)]
              (when-not (.isValid result)
-               (mapv error-message (.getErrors result))))
+               (diag/bounded-errors argument-error (.getErrors result))))
            (catch clojure.lang.ExceptionInfo e
              (if (= ::nodes/pointer-limit (:type (ex-data e)))
                [(ex-message e)]

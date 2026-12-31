@@ -90,9 +90,13 @@ for an example using `Mcp-Param-City`.
 
 ## Tool parameter validation
 
+We recommend **NetworkNT** on Java 17+. In our tests, it was usually the
+fastest adapter and allocated the least memory when reporting many errors.
+Choose **Harrel** if you want to avoid a Jackson dependency.
+
 To check arguments before calling your handler, add a validator dependency
 to your project and pass `:params-validator` to `server/create-server` or
-`server/configure!`. For example, with NetworkNT on Java 17+:
+`server/configure!`. For example, with NetworkNT:
 
 ```clojure
 ;; Add com.networknt/json-schema-validator {:mvn/version "3.0.9"} to :deps.
@@ -105,6 +109,13 @@ Now calling `get_current_weather` with `{}` returns a tool result with
 The handler never runs. Unknown tools and non-object arguments still return
 JSON-RPC `-32602` (`Invalid Params`).
 Calling `get-weather` directly at the REPL bypasses this check.
+
+The server reports up to 10 argument errors, with at most 1,024 UTF-16 code
+units per error and 4,096 for the complete diagnostic. Long paths are
+abbreviated to keep the failing field and reason visible. If more errors
+exist, the message ends with `Additional validation errors omitted.` These
+limits also apply to custom validators and the validation failure debug log.
+Schema preparation errors retain their full details.
 
 | Adapter | Dependency | Setup |
 |---|---|---|

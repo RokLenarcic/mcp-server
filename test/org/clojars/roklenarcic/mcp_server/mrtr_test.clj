@@ -3,6 +3,8 @@
    mrtr/handler round by round, as a client would, with several state providers."
   (:require [clojure.test :refer [are deftest is testing]]
             [clojure.tools.analyzer.ast :as ast]
+            [clojure.tools.logging :as log]
+            [clojure.tools.logging.test :as log-test]
             [clojure.walk :as walk]
             [org.clojars.roklenarcic.mcp-server :as-alias mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
@@ -1497,6 +1499,38 @@
     "tools/list" {} {:method "tools/list"}))
 
 ;; --- loading -------------------------------------------------------------------------------
+
+(deftest logging-after-suspension-test
+  (let [define! #(eval-in-ns '(mrtr/defn logging-flow [_ x]
+                                (mrtr/=> {})
+                                (log/info "resumed")
+                                (log/infof "value: %s" x)
+                                (loop [i 0]
+                                  (mrtr/=> {})
+                                  (log/debug "round" i)
+                                  (when (zero? i) (recur (inc i))))
+                                :done))]
+    (log-test/with-log
+      (let [resumed (reload-and-resume 'logging-flow define! 42 [{} {} {}])]
+        (is (= {:same-ids? true :result :done
+                :messages [[:info "resumed"] [:info "value: 42"] [:debug "round 0"] [:debug "round 1"]]}
+               (assoc (select-keys resumed [:same-ids? :result])
+                      :messages (mapv (juxt :level :message)
+                                      (log-test/matches test-ns #{:info :debug} #".*")))))))))
+
+(deftest logger-namespace-affects-continuation-identity-test
+  ;; Keep the owner and log call identical; only the embedded namespace changes.
+  (let [define! (fn [logger-ns]
+                  (eval-in-ns `(mrtr/defn ~'logger-flow [~'_ ~'_]
+                                 (mrtr/=> {})
+                                 (log/log ~(the-ns logger-ns) :info nil "resumed")
+                                 :done)))]
+    (is (= {:same-ids? false :result invalid-state-error}
+           (select-keys (reload-and-resume 'logger-flow
+                                           #(define! test-ns)
+                                           #(define! 'clojure.core)
+                                           nil [{}])
+                        [:same-ids? :result])))))
 
 (deftest literal-symbols-affect-continuation-identity-test
   (let [owner (owner-id 'literal-symbol)

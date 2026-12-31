@@ -4,13 +4,17 @@
 
 - **[Tool validation](doc/tools.md#tool-parameter-validation):** Arguments that
   fail schema validation now return a tool result with `:isError true` and a
-  text explanation. Malformed parameters still return JSON-RPC `-32602`.
+  text explanation. The server reports up to 10 errors in a message of at
+  most 4,096 UTF-16 code units. Malformed parameters still return JSON-RPC
+  `-32602`.
 - **Harrel memory use:** The Harrel adapter now builds child nodes and JSON
   Pointers on demand, reducing memory use for large arrays and long property
   names. If rendered paths exceed 4,194,304 UTF-16 code units in one validation,
   the call returns a tool error without running the handler.
 - **[MRTR state](doc/mrtr.md):** EDN and fast-EDN serializers now reject
   keywords and symbols that would read back differently, before issuing state.
+- **[MRTR logging](doc/mrtr.md):** `clojure.tools.logging` macros now work
+  after `mrtr/=>` and inside loops that suspend.
 - **[HTTP routing](doc/http.md):** A stale `Mcp-Session-Id` header no longer
   routes modern requests to a legacy session.
 - **[Resource listings](doc/resource-lookup.md):** Removing the last static

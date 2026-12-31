@@ -122,6 +122,12 @@ Apply these regardless of whether you run sync or async:
 
 ## Resource Limits Reference
 
+Tool argument validation reports at most 10 errors, each limited to 1,024
+UTF-16 code units. The diagnostic text is limited to 4,096 units including
+the prefix, separators and omission notice. The built-in adapters stop
+formatting errors when the budget is spent. The underlying validation
+libraries can still allocate their own error collections before returning.
+
 The optional [Harrel validator](tools.md#tool-parameter-validation) limits
 rendered instance paths to a combined 4,194,304 UTF-16 code units per validation.
 This fixed limit bounds copying of shared path prefixes inside the validator,

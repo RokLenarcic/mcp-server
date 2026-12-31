@@ -472,9 +472,10 @@ testing notes.
   any step, even one the caller has already passed, invalidates outstanding
   tokens for the whole definition across all arities. The digest uses the
   fully qualified names of referenced Vars. Renaming a namespace alias keeps
-  tokens valid; pointing it at a different Var changes the digest. Renaming
-  locals or editing code before the first suspension preserves tokens as long
-  as the generated steps stay the same.
+  tokens valid; pointing it at a different Var changes the digest. Namespace
+  constants embedded by macros such as `clojure.tools.logging/info` contribute
+  their registered namespace name. Renaming locals or editing code before the
+  first suspension preserves tokens as long as the generated steps stay the same.
 
 **Upgrade note:** Recompiling with a compiler that qualifies symbols in the
 digest can invalidate tokens issued by earlier builds even when the source
