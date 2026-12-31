@@ -73,13 +73,10 @@
   ([data id]
    (->error INVALID_REQUEST "Invalid Request" data id)))
 
-(defn- valid-response? [msg has-id? has-result? has-error?]
-  (and has-id?
-       (not (contains? msg :method))
-       (not= has-result? has-error?)))
-
-(defn- parse-client-response [msg has-id? has-result? has-error? response-id]
-  (if (valid-response? msg has-id? has-result? has-error?)
+(defn- parse-client-response [msg response-id]
+  ;; Even a reply with both fields belongs to the pending request. A method
+  ;; makes this ambiguous: requests in opposite directions can share an ID.
+  (if (and (some? response-id) (not (contains? msg :method)))
     (->notification :client-resp (select-keys msg [:id :result :error]))
     (invalid-request "A response must have an ID and exactly one of result or error, with no method" response-id)))
 
@@ -97,14 +94,13 @@
 (defn parse-request
   "Parses and validates a JSON-RPC message object.
 
-   Returns a Parsed record, with item-type :error if the message is invalid."
+   Returns a Parsed record. Invalid requests have item-type :error; the
+   :client-resp handler validates the contents of identifiable replies."
   [msg]
   (if-not (map? msg)
     (invalid-request "Message must be a JSON object" nil)
     (let [{:keys [jsonrpc id]} msg
           has-id? (contains? msg :id)
-          has-result? (contains? msg :result)
-          has-error? (contains? msg :error)
           response-id (when (or (string? id) (integer? id)) id)]
       (cond
         (not= "2.0" jsonrpc)
@@ -113,8 +109,8 @@
         (and has-id? (nil? response-id))
         (invalid-request "ID must be a string or integer" nil)
 
-        (or has-result? has-error?)
-        (parse-client-response msg has-id? has-result? has-error? response-id)
+        (or (contains? msg :result) (contains? msg :error))
+        (parse-client-response msg response-id)
 
         :else
         (parse-call msg has-id? response-id)))))

@@ -13,7 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
-  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor)))
+  (:import (java.util.concurrent CompletableFuture CompletionException ExecutionException Executor TimeoutException)))
 
 (def test-serde (charred/serde {}))
 
@@ -118,15 +118,17 @@
       {:result {:success true}}
       {:result false}
       {:result nil}
-      {:error {:code -1 :message "oops"}}))
+      {:error {:code -1 :message "oops"}}
+      {:result nil :error {:code -1 :message "oops"}}
+      {:result {} :error nil}))
 
-  (testing "A response needs an ID and cannot mix method, result, and error fields"
+  (testing "A reply needs an ID and must not have a method field"
     (are [payload id] (= (parse/invalid-request "A response must have an ID and exactly one of result or error, with no method" id)
                          (parse/parse-request (assoc payload :jsonrpc "2.0")))
       {:result nil} nil
       {:id 123 :method "test" :result {}} 123
       {:id 123 :method nil :result {}} 123
-      {:id 123 :result nil :error {:code -1 :message "oops"}} 123)))
+      {:id 123 :method "test" :result nil :error {:code -1 :message "oops"}} 123)))
 
 (deftest json-serialization-test
   (testing "Object serialization"
@@ -429,6 +431,52 @@
                   :type (:type (ex-data failure))
                   :pending? (l.rpc/has-pending-requests? session)})))
         (finally (l.rpc/fail-session-requests! session "Test finished"))))))
+
+(deftest malformed-legacy-reply-test
+  (let [table (rpc/dispatch-for (:dispatch @(test-in/test-server)) false)
+        sent (atom nil)
+        session (atom {:serde test-serde
+                       ::mcp/send-to-client #(reset! sent (ser/deserialize test-serde %))})
+        result (l.rpc/send-request session "roots/list" nil nil)
+        id (:id @sent)
+        reply {:id id :result {:roots []} :error nil}
+        dispatch #(test-in/dispatch session table (parse/parse-request (assoc % :jsonrpc "2.0")))]
+    (testing "opposite-direction calls and unknown reply IDs leave the request pending"
+      (is (= [{:jsonrpc "2.0" :id id :result {}} parse/INVALID_REQUEST nil false]
+             [(dispatch {:id id :method "ping"})
+              (get-in (dispatch (assoc reply :method "ping")) [:error :code])
+              (dispatch (assoc reply :id (inc id)))
+              (.isDone result)])))
+    (testing "the matching reply fails the caller without sending a JSON-RPC response"
+      (is (= [nil :jsonrpc-client-error false]
+             [(dispatch reply)
+              (try (.getNow result ::pending)
+                   (catch CompletionException e (:type (ex-data (ex-cause e)))))
+              (l.rpc/has-pending-requests? session)])))))
+
+(deftest malformed-legacy-reply-timeout-test
+  (let [sent (atom [])
+        session (atom {:serde test-serde
+                       ::mcp/send-to-client #(swap! sent conj (ser/deserialize test-serde %))})
+        expire (atom nil)
+        cleanups (atom 0)
+        entered (promise)
+        release (promise)
+        cleanup #(do (swap! cleanups inc) (deliver entered true) (deref release 3000 nil))
+        result (with-redefs [l.rpc/schedule-timeout! (fn [_ _ _ expire!] (reset! expire expire!))]
+                 (l.rpc/send-request session nil "roots/list" nil 30 {:on-done cleanup}))
+        reply {:id (:id (first @sent)) :result nil :error {:code -1 :message "oops"}}
+        handler (future (l.rpc/handle-client-response (request/create session) reply))]
+    (try
+      (is (true? (deref entered 2000 false)))
+      (@expire (TimeoutException.))
+      (is (false? (.isDone result)))
+      (finally (deliver release true)))
+    (is (= [nil "Malformed client response: both result and error are present" 1 ["roots/list"] false]
+           [(deref handler 2000 ::timeout)
+            (try (.getNow result ::pending)
+                 (catch CompletionException e (ex-message (ex-cause e))))
+            @cleanups (mapv :method @sent) (l.rpc/has-pending-requests? session)]))))
 
 (deftest client-request-management-test
   (testing "pending requests are scoped per session atom even when ::mcp/id matches"

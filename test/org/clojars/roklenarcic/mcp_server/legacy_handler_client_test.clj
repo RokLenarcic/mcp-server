@@ -221,6 +221,12 @@
       "2025-06-18" {:tools {}} choice
       "2025-11-25" {} tools
       "2025-11-25" {:tools true} choice)
+    (testing "a standalone extension block owns its content field"
+      (let [card {:type "vendor/card" :content ["a" "b"]}
+            wrapped (legacy/sampling-request (c/message :user card) nil nil 10)]
+        (are [params] (= [true [wrapped]] (sample "2025-06-18" {} params))
+          (legacy/sampling-request card nil nil 10)
+          wrapped)))
     (let [normalized (assoc basic :messages [(c/message :user "Hello")])]
       (are [version cap params expected] (= [true [expected]] (sample version cap params))
         "2025-06-18" {} basic normalized
@@ -239,9 +245,11 @@
         sample (fn [size]
                  (let [in (proxy [ByteArrayInputStream] [(byte-array size)]
                             (close [] (swap! closed conj (.available this))))
-                       result {:type "tool_result" :toolUseId "id" :content [(c/image-content in "image/png")]}
-                       message (legacy/sampling-message :user [result])]
-                   (legacy/sampling exchange (legacy/sampling-request message nil nil 10) {:timeout nil})))]
+                       call {:type "tool_use" :id "id" :name "lookup" :input {}}
+                       result {:type "tool_result" :toolUseId "id" :content (object-array [(c/image-content in "image/png")])}
+                       messages [(legacy/sampling-message :assistant call)
+                                 {:role :user :content (java.util.ArrayList. [result])}]]
+                   (legacy/sampling exchange (legacy/sampling-request messages nil nil 10) {:timeout nil})))]
     (testing "unsupported tool history closes streams without reading or sending"
       (is (= [nil [3] []] [(sample 3) @closed @sent])))
     (swap! session assoc-in [::mcp/client-capabilities :sampling :tools] {})
@@ -250,7 +258,7 @@
       (is (empty? @sent))
       (try
         (sample 2)
-        (is (= "AAA=" (get-in @sent [0 :params :messages 0 :content 0 :content 0 :data])))
+        (is (= "AAA=" (get-in @sent [0 :params :messages 1 :content 0 :content 0 :data])))
         (finally (l.rpc/fail-session-requests! session))))))
 
 (deftest legacy-client-request-options-test

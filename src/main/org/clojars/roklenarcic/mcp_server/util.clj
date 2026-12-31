@@ -57,6 +57,11 @@
     (if (<= Long/MIN_VALUE id Long/MAX_VALUE) (long id) (bigint id))
     id))
 
+(defn ordered-array?
+  "Ordered JSON array representations for messages and content blocks."
+  [x]
+  (or (sequential? x) (instance? java.util.List x) (instance? Object/1 x)))
+
 (defn get-key
   "Reads key k from map m, trying the exact key first, then its string or
    keyword equivalent (or the precomputed `alt-k` in the 3-arity form).

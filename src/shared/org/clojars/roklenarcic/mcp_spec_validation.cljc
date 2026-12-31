@@ -86,14 +86,18 @@
   (when-not (map? input)
     (throw (ex-info "Tool must have a JSON Schema map for :inputSchema"
                     {:field :inputSchema :value input})))
-  (let [type-keys (filter #{:type "type"} (keys input))]
+  ;; Sorted maps may not allow comparisons between keyword, string and symbol keys.
+  (let [input (if (sorted? input) (into {} input) input)
+        [k duplicate] (filter #(contains? input %) [:type "type" 'type])]
     (cond
-      (empty? type-keys) (assoc input :type "object")
-      (next type-keys) (throw (ex-info "Tool :inputSchema has duplicate type keys"
-                                       {:field :inputSchema :value input}))
-      (= "object" (get input (first type-keys))) input
-      :else (throw (ex-info "Tool :inputSchema root type must be \"object\""
-                            {:field :inputSchema :value input})))))
+      duplicate (throw (ex-info "Tool :inputSchema has duplicate type keys"
+                                {:field :inputSchema :value input}))
+      (nil? k) (assoc input :type "object")
+      (not= "object" (get input k))
+      (throw (ex-info "Tool :inputSchema root type must be \"object\""
+                      {:field :inputSchema :value input}))
+      (= 'type k) (assoc (dissoc input k) :type "object")
+      :else input)))
 
 (defn tool! [spec]
   (spec-map! "Tool" spec)

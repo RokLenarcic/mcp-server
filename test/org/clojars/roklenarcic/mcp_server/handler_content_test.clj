@@ -213,6 +213,35 @@
       (is (thrown? clojure.lang.ExceptionInfo (c/message :user ["Hi"])))
       (is (thrown? clojure.lang.ExceptionInfo (content/normalize-message {:role :user :content ["Hi"]}))))))
 
+(deftest sampling-history-test
+  (let [a {:type "tool_use" :id "a" :name "lookup" :input {}}
+        b (assoc a :id "b")
+        ra {:type "tool_result" :toolUseId "a" :content []}
+        rb (assoc ra :toolUseId "b" :isError true)
+        assistant #(legacy/sampling-message :assistant %)
+        user #(legacy/sampling-message :user %)
+        calls (assistant [a b])
+        answers (user [rb ra])
+        normalize #(content/sampling-params (legacy/sampling-request % nil nil 10))]
+    (testing "match by ID within each turn, independent of order or array representation"
+      (is (= {:messages [calls answers (assistant a) (user ra)] :maxTokens 10}
+             (normalize (object-array [{:role :assistant :content (java.util.ArrayList. [a b])}
+                                       {:role :user :content (object-array [rb ra])}
+                                       (assistant a) ra])))))
+    (testing "reject incomplete, non-adjacent, ambiguous or incorrectly attributed tool histories"
+      (are [messages] (thrown? clojure.lang.ExceptionInfo (normalize messages))
+        [calls]
+        [calls (user ra)]
+        [calls "interrupted" answers]
+        [calls (user [ra ra])]
+        [calls (user [ra (assoc rb :toolUseId "c")])]
+        [(assistant a) answers]
+        [(assistant [a a]) (user [ra ra])]
+        [answers]
+        [(user a) (user ra)]
+        [calls (assistant [ra rb])]
+        [(legacy/sampling-message "unknown" "hello")]))))
+
 (deftest sampling-params-wire-map-test
   (testing "extension blocks that look like messages require an explicit wrapper"
     (let [block {:type "vendor/card" :role "admin" :content [1 2]}

@@ -626,11 +626,14 @@
   (let [spec {:name "greet" :handler identity}
         prepare (partial #'apps/prepare-tool nil)]
     (is (= {:type "object" :properties {}} (:inputSchema (prepare spec))))
+    (are [schema expected] (= expected (:inputSchema (prepare (assoc spec :inputSchema schema))))
+      {'type "object"} {:type "object"}
+      (sorted-map "properties" {}) {"properties" {} :type "object"})
     (are [bad] (thrown-with-msg? js/Error #"Tool must be a map" (prepare bad))
       nil [:name "greet"])
     (is (thrown-with-msg? js/Error #":name" (tools/tool " \t" {} identity)))
-    (is (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema nil))))
-    (is (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema {"type" "string"}))))
+    (are [schema] (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema schema)))
+      nil {"type" "string"} {'type "string"} {'type "object" :type "object"} {'type "object" "type" "object"})
     (is (thrown-with-msg? js/Error #":inputSchema" (tools/tool "greet" nil identity)))))
 
 (deftest app-tool-without-request-signal-test
@@ -896,6 +899,27 @@
                      (await (apps/disconnect! app))
                      (await (.close host))))))))
           done)))
+
+(deftest throwing-raw-handler-test
+  (let [failure (js/Error. "Input callback failed")
+        seen (atom [])]
+    (async done
+           (finish-test!
+            (with-silenced-console-error
+              (fn [errors]
+                (with-connected-handle
+                  {:handlers {:tool-input (fn [_] (throw failure))
+                              :tool-result (fn [_] (swap! seen conj :result))}}
+                  (^:async fn [app ^js host]
+                    (.addEventListener ^js (:app app) "toolinput" (fn [_] (swap! seen conj :other-listener)))
+                    (await (.sendToolInput host #js {:arguments #js {:n 1}}))
+                    (await (.sendToolResult host #js {:content #js []}))
+                    (let [outcome (await (timeout (apps/initial-tool-result app)))]
+                      (await (timeout (apps/disconnect! app)))
+                      (is (= [[["MCP Apps :tool-input handler failed" failure]]
+                              [:other-listener :result] :completed {:n 1} :disconnected]
+                             [@errors @seen (:stage outcome) (:input outcome) (:stage @app)])))))))
+            done))))
 
 (deftest disconnect-from-state-change-stops-raw-handler-test
   (async done

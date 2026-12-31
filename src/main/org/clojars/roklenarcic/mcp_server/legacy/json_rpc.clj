@@ -68,10 +68,12 @@
                (fail-request! pending (.getKey e) (.getValue e) (ex-info message {:type :session-closed})))
              (.entrySet pending))))))
 
-(defn- client-response-error [{:keys [error]}]
-  (let [{:keys [code message data]} (when (map? error) error)
-        message (if (string? message) message "Malformed client error response")]
-    (ex-info message {:code code :type :jsonrpc-client-error :data data})))
+(defn- client-response-error [{:keys [error] :as params}]
+  (if (contains? params :result)
+    (ex-info "Malformed client response: both result and error are present" {:type :jsonrpc-client-error})
+    (let [{:keys [code message data]} (when (map? error) error)
+          message (if (string? message) message "Malformed client error response")]
+      (ex-info message {:code code :type :jsonrpc-client-error :data data}))))
 
 (defn handle-client-response
   "Handles responses from the client to our requests.

@@ -156,9 +156,10 @@ separate messages.
 
 The client must advertise `sampling.tools` for `:tools`, `:toolChoice`,
 or a history containing `tool_use` or `tool_result` blocks. Plain text
-arrays need only `sampling`. When continuing a tool call, preserve the
-assistant's blocks and follow them with a user message containing only
-tool results, one per call with a matching `:toolUseId`:
+arrays need only `sampling`. Each assistant message with tool calls must
+be followed immediately by a user message containing only tool results.
+Use a distinct `:id` for each call in that turn and return exactly one
+result with the matching `:toolUseId` for each call, in any order:
 
 ```clojure
 (legacy/sampling-request

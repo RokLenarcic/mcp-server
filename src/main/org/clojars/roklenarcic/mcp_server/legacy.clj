@@ -247,7 +247,7 @@
    - system-prompt: string containing the system prompt
    - max-tokens: maximum number of tokens to generate"
   [messages model-preferences system-prompt max-tokens]
-  (?assoc {:messages (if (sequential? messages) (vec messages) [messages])}
+  (?assoc {:messages (if (util/ordered-array? messages) (vec messages) [messages])}
           :modelPreferences (not-empty model-preferences)
           :systemPrompt system-prompt
           :maxTokens max-tokens))

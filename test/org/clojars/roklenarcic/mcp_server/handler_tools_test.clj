@@ -221,12 +221,24 @@
     (are [schema normalized] (= normalized (:inputSchema (server/tool "t" schema handler)))
       {} {:type "object"}
       {"type" "object"} {"type" "object"}
+      {'type "object"} {:type "object"}
       input expected)
+    (are [schema] (thrown-with-msg? clojure.lang.ExceptionInfo #":inputSchema"
+                                    (server/add-tool ctx {:name "t" :inputSchema schema :handler handler}))
+      {'type "array"}
+      {'type "object" :type "object"}
+      {'type "object" "type" "object"})
     (testing "plain tool maps advertise the same schema the validator receives"
-      (server/add-tool ctx {:name "t" :inputSchema input :handler handler})
-      (tools/tools-call req {:name "t" :arguments {:x 1}})
-      (is (= [[{:name "t" :inputSchema expected}] expected]
-             [(:tools (tools/tools-list req {})) @validated])))))
+      (are [schema normalized]
+           (do (server/add-tool ctx {:name "t" :inputSchema schema :handler handler})
+               (tools/tools-call req {:name "t" :arguments {:x 1}})
+               (= [[{:name "t" :inputSchema normalized}] normalized]
+                  [(:tools (tools/tools-list req {})) @validated]))
+        input expected
+        {'type "object"} {:type "object"}
+        (sorted-map "properties" {}) {"properties" {} :type "object"}
+        (sorted-map "type" "object") {"type" "object"}
+        (sorted-map :type "object") {:type "object"}))))
 
 (deftest tools-call-schema-validation-test
   (let [make-x-tool (fn [called?]

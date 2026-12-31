@@ -497,6 +497,19 @@
       {"s" (sample {"messages" [{"role" "assistant" "content" [{"type" "tool_use"}]}]})}
       {"s" (sample {:messages [{:role "user" :content {:type "tool_result"}}]})})
     (is (= missing (check {:sampling {:tools true}} {"s" tools})))
+    (testing "raw MRTR histories check both capability and balance for Java arrays and lists"
+      (doseq [array [vec #(java.util.ArrayList. %) object-array]]
+        (let [call {"type" "tool_use" "name" "lookup" "input" {} "id" "a"}
+              result {"type" "tool_result" "toolUseId" "a" "content" []}
+              assistant {"role" "assistant" "content" (array [call])}
+              user {"role" "user" "content" (array [result])}
+              request #(hash-map "s" (sample {"messages" (array %)}))
+              balanced (request [assistant user])
+              caps {:sampling {:tools {}}}]
+          (is (= [missing -32603 {:resultType "input_required" :inputRequests balanced}]
+                 [(check {:sampling {}} balanced)
+                  (:code (check caps (request [assistant])))
+                  (check caps balanced)])))))
     (testing "a basic request cannot overwrite the more specific missing capability"
       (is (= missing (check {} (array-map "a" tools "b" basic)))))
     (are [caps req] (= {:resultType "input_required" :inputRequests {"s" req}}

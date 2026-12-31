@@ -13,7 +13,7 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
-            [org.clojars.roklenarcic.mcp-server.util :refer [get-key]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key ordered-array?]]))
 
 (def modern-versions
   "Supported modern (stateless, per-request _meta) protocol versions."
@@ -64,11 +64,13 @@
   (#{"tool_use" "tool_result"} (get-key block :type)))
 
 (defn- extended-sampling-message? [message single-block?]
-  (let [content (get-key message :content)]
-    (or (sampling-tool-block? message)
-        (if (sequential? content)
-          (or single-block? (some sampling-tool-block? content))
-          (sampling-tool-block? content)))))
+  (or (sampling-tool-block? message)
+      ;; An extension block can have its own :content field.
+      (when (and (map? message) (or (contains? message :role) (contains? message "role")))
+        (let [content (get-key message :content)]
+          (if (ordered-array? content)
+            (or single-block? (some sampling-tool-block? content))
+            (sampling-tool-block? content))))))
 
 (defn sampling-capability
   "The required client capability, or nil for a sampling feature unavailable
@@ -77,7 +79,7 @@
   ([params version]
    (let [single-block? (= version "2025-06-18")
          messages (get-key params :messages)
-         items (if (sequential? messages) messages [messages])]
+         items (if (ordered-array? messages) messages [messages])]
      (if (or (some #(contains? params %) [:tools "tools" :toolChoice "toolChoice"])
              (some #(extended-sampling-message? % single-block?) items))
        (when-not single-block? [:sampling :tools])

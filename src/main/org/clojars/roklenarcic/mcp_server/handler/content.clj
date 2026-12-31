@@ -2,13 +2,14 @@
   "Normalization of plain MCP wire maps and ergonomic shorthands to outbound
    MCP wire format, including base64 encoding of binary payloads and cleanup of
    unconsumed InputStreams on failure."
-  (:require [clojure.tools.logging :as log]
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
-            [org.clojars.roklenarcic.mcp-server.util :refer [papply]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key ordered-array? papply]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (clojure.lang IPending Repeat)
            (java.io InputStream)
@@ -48,7 +49,7 @@
             ;; A repeat contains just one distinct value and may be infinite.
             (when-not (instance? Repeat s)
               (recur (rest s))))))
-      (coll? x) (run! close-streams! x)
+      (or (coll? x) (ordered-array? x)) (run! close-streams! x)
       :else nil)
     (catch Exception e
       (log/debug e "Failed to clean up unconsumed content streams"))))
@@ -147,7 +148,7 @@
     "tool_result"
     (do
       (validate/identifier! "Tool result" block :toolUseId)
-      (when-not (sequential? (:content block))
+      (when-not (ordered-array? (:content block))
         (throw (ex-info "Tool result :content must be a sequence of content blocks" {})))
       (when (and (contains? block :isError) (not (boolean? (:isError block))))
         (throw (ex-info "Tool result :isError must be a boolean" {})))
@@ -157,7 +158,7 @@
 
 (defn- sampling-content [content encode]
   (let [normalize #(sampling-block (mc/coerce-message-content %) encode)]
-    (if (sequential? content)
+    (if (ordered-array? content)
       (let [blocks (mapv normalize content)
             result? #(= "tool_result" (:type %))]
         (when (and (some result? blocks) (not-every? result? blocks))
@@ -179,15 +180,59 @@
   [role content]
   (normalize-sampling-message {:role role :content content} identity))
 
+(defn- message-blocks [message]
+  (let [content (get-key message :content)]
+    (if (ordered-array? content) content [content])))
+
+(defn- matching-results? [ids message]
+  ;; Results may arrive in any order, but each ID must occur exactly once.
+  (let [blocks (message-blocks message)]
+    (and (#{"user" :user} (get-key message :role))
+         (= (count ids) (count blocks))
+         (every? #(= "tool_result" (get-key % :type)) blocks)
+         (= ids (into #{} (map #(get-key % :toolUseId)) blocks)))))
+
+(defn sampling-history-error
+  "Checks complete sampling histories, including hand-written MRTR wire maps."
+  [messages]
+  (loop [items (seq (if (or (nil? messages) (ordered-array? messages)) messages [messages]))]
+    (when items
+      (let [message (first items)
+            role (get-key message :role)
+            blocks (message-blocks message)
+            calls (filter #(= "tool_use" (get-key % :type)) blocks)]
+        (cond
+          (not (#{"user" :user "assistant" :assistant} role))
+          "Sampling message role must be user or assistant"
+
+          (some #(= "tool_result" (get-key % :type)) blocks)
+          "Sampling tool results require a preceding assistant tool call"
+
+          (empty? calls) (recur (next items))
+          (#{"user" :user} role) "Sampling tool calls require an assistant message"
+
+          :else
+          (let [ids (into #{} (map #(get-key % :id)) calls)]
+            (cond
+              (not-every? #(and (string? %) (not (str/blank? %))) ids)
+              "Sampling tool calls require non-blank string IDs"
+              (not= (count calls) (count ids)) "Sampling tool call IDs must be unique within a message"
+              (not (matching-results? ids (second items)))
+              "Sampling tool calls must be followed immediately by a user message with one matching result per call"
+              :else (recur (nnext items)))))))))
+
 (defn sampling-params
   "Normalizes sampling/createMessage params, preserving message boundaries,
    single blocks versus arrays, and extension fields."
   ([req] (sampling-params req nil))
   ([{:keys [messages modelPreferences] :as req} stream-limit]
    (try
-     (let [items (if (sequential? messages) messages [messages])
-           encode #(encode-block % stream-limit)]
-       (cond-> (assoc req :messages (mapv #(normalize-sampling-message % encode) items))
+     (let [items (if (ordered-array? messages) messages [messages])
+           encode #(encode-block % stream-limit)
+           normalized (mapv #(normalize-sampling-message % encode) items)]
+       (when-let [error (sampling-history-error normalized)]
+         (throw (ex-info error {})))
+       (cond-> (assoc req :messages normalized)
          (empty? modelPreferences) (dissoc :modelPreferences)
          (nil? (:systemPrompt req)) (dissoc :systemPrompt)
          (nil? (:maxTokens req)) (dissoc :maxTokens)))

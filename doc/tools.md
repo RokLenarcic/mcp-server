@@ -50,9 +50,10 @@ omits those keys and preserves nested schema and metadata maps.
 `server/tool` and `server/add-tool` require a JSON Schema map for `:inputSchema`,
 even when argument validation is disabled. MCP requires `"type": "object"` at
 the root. If omitted, the library adds `:type "object"` alongside any existing
-keywords, including `:$ref`. You can supply either `:type` or `"type"`, but
-not both. Any explicit value other than `"object"` is rejected. `tools/list`
-and the argument validator use the same normalized schema.
+keywords, including `:$ref`. Use `:type` or `"type"`. The symbol `'type` is
+normalized to `:type`. Supplying more than one spelling or a value other
+than `"object"` is rejected. `tools/list` and the argument validator use the
+same normalized schema.
 
 For a tool with no arguments, use `(server/obj-schema nil {} [])`.
 A tool that takes coordinates could use:

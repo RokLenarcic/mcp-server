@@ -7,7 +7,7 @@
   verified users. The in-memory store no longer logs session IDs.
 - **[Breaking: tool input schemas](doc/tools.md#tool-schemas):** JVM and
   ClojureScript tools now default a missing root `type` to `"object"` and
-  reject other explicit types or duplicate `:type` and `"type"` keys.
+  reject other explicit types or duplicate spellings of `type`.
 - **[Legacy subscriptions](doc/subscriptions.md#legacy-resource-subscriptions):**
   `:max-subscription-uris` now limits distinct subscribed URIs per legacy
   session (default `1024`, `nil` for unlimited). New URIs at capacity get
@@ -18,6 +18,8 @@
 - **[Sampling](doc/legacy.md#sampling):** `legacy/sampling-message` supports
   multiple content blocks on MCP `2025-11-25` and `2026-07-28`. Tool options
   and tool-use history now require the client's `sampling.tools` capability.
+  Tool calls must be followed by exactly one matching result per call in
+  the next user message.
   MCP `2025-06-18` accepts only single-block messages without tools.
 - **[Tool validation](doc/tools.md#tool-parameter-validation):** Arguments that
   fail schema validation now return a tool result with `:isError true` and a

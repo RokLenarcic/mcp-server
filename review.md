@@ -6,10 +6,10 @@ follow-ups.
 
 | Priority | Open item | Next decision |
 |---|---|---|
-| Lower | [L7–L9](#l7-unsupported-asynchronous-return-values-become-text), [L14](#l14-clojurescript-apps-diagnostics-and-build-requirements) | Compatibility, lifecycle, adapter behavior and documentation |
+| Lower | [L7–L8](#l7-unsupported-asynchronous-return-values-become-text) | Handler return values and request lifecycle |
 
 **Where to resume:** [L7. Unsupported asynchronous return values become text](#l7-unsupported-asynchronous-return-values-become-text).
-Items 1–8, L1–L6 and L10–L13 are addressed. The measurements and decisions for
+Items 1–8, L1–L6 and L9–L14 are addressed. The measurements and decisions for
 items 2, 4 and 8 are recorded below.
 
 Unless otherwise noted, JVM paths below are relative to
@@ -221,6 +221,11 @@ send nothing and close nested streams without reading. `server_modern_test.clj`
 checks `-32021`, string keys, malformed capabilities and mixed requests:
 a later basic request must not overwrite the missing nested capability.
 
+**Follow-up to `d71aa7c`.** Capability detection also recognizes Java lists
+and object arrays at both the message and block levels. A standalone extension
+block's own `content` field is no longer mistaken for a multi-block message
+on `2025-06-18`. Java containers participate in normalization and stream cleanup.
+
 ### L2. Multi-block sampling messages
 
 **Implemented.** `legacy/sampling-message` and the sampling-specific path in
@@ -232,6 +237,12 @@ messages. The `2025-06-18` legacy path rejects arrays, even singletons.
 `handler_content_test.clj` covers order, scalar shorthand, singleton arrays,
 extension fields and malformed blocks. `legacy_handler_client_test.clj` checks
 wire output and enforces the per-stream size limit inside tool results.
+
+**Follow-up to `d71aa7c`.** Normalized messages and hand-written modern
+sampling inputs now check role and tool history before sending. A turn's
+assistant calls must have distinct IDs. The next message must contain only
+user results, one per call in any order. Tests cover missing, duplicate,
+unexpected, interrupted and orphaned results, wrong roles and multiple turns.
 
 ### L3. Regex semantics differ across validators
 
@@ -249,7 +260,10 @@ or external URI errors. The three built-in adapters now check `$schema` at
 preparation in `schema/common.clj`. Omission, the Draft 2020-12 URI and its
 empty-fragment form are supported. Other declarations produce an unsupported
 dialect diagnostic. The check visits standard schema positions, including
-`$defs`, and skips literal values. Preparation remains lazy and offline.
+`$defs` and the deprecated `definitions` container, and skips literal values.
+The `d71aa7c` regression case references a Draft-07 schema under `definitions`
+whose `dependencies` constraint json-sKema silently ignored. All three
+adapters now reject that declaration. Preparation remains lazy and offline.
 `doc/tools.md` recommends `$defs`: json-sKema can ignore the dialect of a
 `$ref` target under a nonstandard keyword.
 
@@ -266,9 +280,11 @@ both default and explicit 2020-12. Custom validators choose their own policy.
 
 **Implemented.** All three supported MCP versions require `inputSchema.type`
 to be `"object"`. Shared `mcp_spec_validation.cljc` adds a missing root type
-to schemas such as `{}` or maps with `$ref`. It accepts either `:type` or
-`"type"` and rejects duplicate keys or incompatible values even without a
-validator. JVM tests cover builders, plain-map registration, `tools/list`
+to schemas such as `{}` or maps with `$ref`. It accepts `:type`, `"type"` or
+`'type` and rejects duplicate spellings or incompatible values even without
+a validator. The follow-up to `d71aa7c` also converts sorted root schemas to
+ordinary maps before type checks and header inspection so mixed key types
+do not break comparisons. JVM tests cover builders, plain-map registration, `tools/list`
 and the schema passed to validation. CLJS tests cover app registration and
 the normalized schema passed to WebMCP and the validator.
 
@@ -293,14 +309,17 @@ serving another request. Don't disable unrelated connection notifications.
 
 ### L9. Malformed legacy client replies leave a pending future
 
-`json_rpc/parse.clj:77–84,116–117`, `legacy/json_rpc.clj`. A response
-containing both `result` and `error: null` produced `-32600` with the same ID
-and left the originating client-request future pending until timeout. Reproduced
-with `list-roots`. `json_rpc_test.clj` currently expects the echoed ID.
-Decide how to classify clearly malformed replies separately from malformed
-requests. If failing a matching pending future, use normal exactly-once
-cleanup and test unmatched IDs, concurrent timeout and opposite-direction
-requests sharing an ID.
+**Implemented.** A `roots/list` reply containing both `result` and `error: null`
+previously produced `-32600` and left the future pending. `json_rpc/parse.clj`
+now routes JSON-RPC 2.0 replies with a valid ID and no `method` through
+`:client-resp` even when both fields are present. `legacy/json_rpc.clj` fails
+the matching future with `:jsonrpc-client-error` and ignores unmatched IDs.
+An envelope mixing a `method` with response fields still gets `-32600` since
+requests in opposite directions can share an ID.
+
+`json_rpc_test.clj` covers dispatch with no timeout, same-ID requests, unknown
+IDs and a timeout firing during reply cleanup. Cleanup runs once and the
+losing timeout sends no cancellation.
 
 ### L10. Legacy HTTP session ownership and logging
 
@@ -345,16 +364,14 @@ WebSocket connections do not count toward this limit.
 
 ### L14. ClojureScript Apps diagnostics and build requirements
 
-- `src/apps/org/clojars/roklenarcic/mcp_apps.cljs:62–71`: a throwing raw
-  `:handlers` listener can disappear into the SDK error path. Observed with a
-  Node SDK probe; the wrapper was inspected, not browser-tested. Report handler
-  errors consistently with `:on-state-change`, without double logging. Test
-  that later events still arrive and disconnect cleanup still runs.
-- `README.md`, `doc/apps-cljs.md`, `examples/README.md`: the reviewed Shadow
-  CLJS/Closure Compiler dependencies contain Java class-file version 65
-  (JDK 21). Confirm the minimum JDK for `npm run test:apps`, the Melody build
-  and `clojure -T:build ci`, then document it separately from the JVM library
-  runtime and JVM-only test requirements. A JDK 17 build was not attempted.
+- **Implemented.** `mcp_apps.cljs` catches synchronous exceptions from raw
+  `:handlers` callbacks and logs the event name and original error once.
+  `throwing-raw-handler-test` reproduced the silent failure and skipped SDK
+  listener in Node. It now verifies that the next listener runs, the later
+  result arrives, and disconnect completes.
+- **No documentation change.** The JDK 21 requirement comes from the
+  repository's Shadow CLJS builds for Apps tests and Melody. It is not a
+  runtime requirement of the published Apps source JAR.
 
 ## Already resolved
 

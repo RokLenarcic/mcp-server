@@ -68,7 +68,11 @@
                  (let [params (->clj js-params)]
                    (lifecycle/receive! lifecycle event params)
                    ;; on-state-change can disconnect synchronously.
-                   (when (and raw (not (.-aborted signal))) (raw params)))))]))
+                   (when (and raw (not (.-aborted signal)))
+                     (try
+                       (raw params)
+                       (catch :default error
+                         (js/console.error (str "MCP Apps " event " handler failed") error)))))))]))
         events))
 
 (defn- prepare-tool [validator spec]

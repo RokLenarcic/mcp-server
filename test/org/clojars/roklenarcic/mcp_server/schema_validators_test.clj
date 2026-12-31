@@ -88,6 +88,7 @@
             {:$schema "https://schemas.example.invalid/meta.json"}
             {:$schema nil}
             {:$defs {:sub (assoc older :$id "https://example.org/sub")}}
+            {:$ref "#/definitions/sub" :definitions {:sub (assoc older :dependencies {:a ["b"]})}}
             {:allOf [{:items older}]}))
         (testing "literal data and property names do not declare a dialect"
           (is (nil? (validate v {:properties {"$schema" string-schema} :const older :examples [older]} older))))))))

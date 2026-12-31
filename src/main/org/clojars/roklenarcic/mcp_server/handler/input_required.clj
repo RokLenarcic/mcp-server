@@ -8,6 +8,7 @@
   (:require [clojure.string :as str]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
 (defn retry-params-error
@@ -68,6 +69,11 @@
          (and (string? method) (not (str/blank? method))
               (or (nil? params) (map? params))))))
 
+(defn- sampling-error [{:keys [method params]}]
+  (when (= "sampling/createMessage" method)
+    (when-let [error (content/sampling-history-error (c/meta-get params :messages))]
+      (c/internal-error error))))
+
 (defn validation-error
   "Checks input requests and result metadata before emitting continuation state or building a wire result."
   [capabilities {:keys [input-requests] :as input-required}]
@@ -81,8 +87,8 @@
       (c/internal-error "Invalid input request")
 
       :else
-      (when-let [missing (missing-capabilities capabilities input-required)]
-        (c/missing-client-capability missing)))))
+      (or (some-> (missing-capabilities capabilities input-required) c/missing-client-capability)
+          (some sampling-error (vals input-requests))))))
 
 (defn input-required->result
   "Converts an InputRequired value to a result or a -32021 error if the client

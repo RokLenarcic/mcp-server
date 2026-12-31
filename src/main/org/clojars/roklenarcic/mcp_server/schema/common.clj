@@ -97,7 +97,7 @@
   ;; Only descend into schema positions, never literal data such as const or examples.
   (case k
     "$schema" :dialect
-    ("$defs" "properties" "patternProperties" "dependentSchemas") :map
+    ("$defs" "definitions" "properties" "patternProperties" "dependentSchemas") :map
     ("prefixItems" "allOf" "anyOf" "oneOf") :array
     ("items" "contains" "additionalProperties" "propertyNames" "unevaluatedItems"
              "unevaluatedProperties" "not" "if" "then" "else" "contentSchema") :single
