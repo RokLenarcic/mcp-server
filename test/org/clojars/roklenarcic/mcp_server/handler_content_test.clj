@@ -1,7 +1,8 @@
 (ns org.clojars.roklenarcic.mcp-server.handler-content-test
   (:require [clojure.test :refer [are deftest is testing]]
             [org.clojars.roklenarcic.mcp-server.core :as c]
-            [org.clojars.roklenarcic.mcp-server.handler.content :as content])
+            [org.clojars.roklenarcic.mcp-server.handler.content :as content]
+            [org.clojars.roklenarcic.mcp-server.legacy :as legacy])
   (:import (java.io ByteArrayInputStream File StringReader)
            (java.util HashMap)
            (java.util.concurrent CompletableFuture)))
@@ -185,6 +186,32 @@
       (is (= {:error (c/internal-error "Binary content stream exceeds the configured size limit")
               :closed? true}
              {:error res :closed? @closed?})))))
+
+(deftest sampling-message-blocks-test
+  (let [call {:type "tool_use" :id "a" :name "lookup" :input {:x 1} :_meta {:cache true}}
+        calls [call (assoc call :id "b" :input {:x 2})]
+        result {:type "tool_result" :toolUseId "a" :content ["one"] :structuredContent {:value 1}}
+        results [result {:type "tool_result" :toolUseId "b" :content [{:type "vendor/card" :id 2}]}]
+        messages [(assoc (legacy/sampling-message :assistant calls) :_meta {:trace "abc"})
+                  {:role :user :content results :extension true}]]
+    (is (= {:messages [{:role "assistant" :content calls :_meta {:trace "abc"}}
+                       {:role "user" :content (assoc-in results [0 :content] [(c/text-content "one")])
+                        :extension true}]
+            :maxTokens 10}
+           (content/sampling-params (legacy/sampling-request messages nil nil 10))))
+    (testing "one block and an array of one stay distinct"
+      (are [value expected] (= {:role "user" :content expected} (legacy/sampling-message :user value))
+        "Hi" (c/text-content "Hi")
+        ["Hi"] [(c/text-content "Hi")]))
+    (testing "invalid blocks fail even inside an array"
+      (are [bad] (thrown? clojure.lang.ExceptionInfo (legacy/sampling-message :user [bad]))
+        nil 1 {} {:type "text"} (dissoc call :id) (assoc call :input [])
+        (dissoc result :toolUseId) (assoc result :isError 1) (assoc result :content "one")
+        (assoc result :content [nil]) (assoc result :content [call]))
+      (is (thrown? clojure.lang.ExceptionInfo (legacy/sampling-message :user [result "extra"]))))
+    (testing "prompt messages still require a single block"
+      (is (thrown? clojure.lang.ExceptionInfo (c/message :user ["Hi"])))
+      (is (thrown? clojure.lang.ExceptionInfo (content/normalize-message {:role :user :content ["Hi"]}))))))
 
 (deftest sampling-params-wire-map-test
   (testing "extension blocks that look like messages require an explicit wrapper"

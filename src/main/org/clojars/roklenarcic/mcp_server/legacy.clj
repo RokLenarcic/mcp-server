@@ -46,7 +46,9 @@
      send independent requests.")
   (^CompletableFuture sampling [this sampling-request] [this sampling-request opts]
     "Requests the client to perform LLM sampling/completion.
-     Returns CompletableFuture with result, or nil if client doesn't support sampling.
+     Returns a CompletableFuture with the result, or nil if the negotiated
+     version or client capabilities do not support the request. Tool options
+     and tool blocks require the client's sampling.tools capability.
      Closes message InputStreams even when sampling is unsupported or options are invalid.
      Cleanup visits only the realized prefix of a lazy message sequence.
 
@@ -86,7 +88,9 @@
    `resources/subscribe` and `resources/unsubscribe` requests.
 
    The server tracks URI membership per session, updating it only after
-   the corresponding hook succeeds. Membership survives provider changes.
+   the corresponding hook succeeds. A successful `subscribe` hook does not
+   reserve capacity: the server checks `:max-subscription-uris` when adding
+   a distinct URI to the session. Membership survives provider changes.
    Session teardown discards it without calling `unsubscribe` for each URI.
 
    If a provider also implements `resources/ResourceSubscriptions`, its
@@ -231,11 +235,14 @@
           :intelligencePriority intelligence-priority
           :speedPriority speed-priority))
 
+(util/defalias sampling-message content/sampling-message)
+
 (defn sampling-request
   "Create a wire-shaped `sampling/createMessage` params map.
 
    Parameters:
-   - messages: one or more message maps, content block maps, or strings
+   - messages: one or more message maps (see `sampling-message`), content
+     block maps, or strings
    - model-preferences: wire ModelPreferences map (e.g., from `model-preferences`)
    - system-prompt: string containing the system prompt
    - max-tokens: maximum number of tokens to generate"

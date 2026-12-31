@@ -46,7 +46,7 @@
 (defn validator
   "Creates a SchemaValidator backed by dev.harrel/json-schema.
 
-  Defaults to Draft 2020-12. `serde` is a JSON `serialization/Serializer` that
+  Supports Draft 2020-12 only. `serde` is a JSON `serialization/Serializer` that
   preserves object key names and is used to parse Harrel's bundled metaschemas;
   Clojure schema and argument maps are wrapped directly as JsonNodes without
   serializing to JSON strings. Each validation can materialize up to 4,194,304

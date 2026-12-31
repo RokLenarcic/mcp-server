@@ -252,7 +252,9 @@ maps with required keys `:name` and `:handler` and optional keys `:description`,
 `:inputSchema`, `:title`, `:outputSchema`, `:annotations`, and `:_meta`.
 If a plain app tool map omits `:inputSchema`, the app supplies
 `{:type "object" :properties {}}`. An explicit schema, including the second
-argument to `tools/tool`, must be a map.
+argument to `tools/tool`, must be a map. As with [server tools](tools.md#tool-schemas),
+a missing root type defaults to `"object"` and other explicit types are rejected.
+App and WebMCP registration use the same normalized schema.
 
 The handler receives a request map with `:app` (the SDK instance), `:signal`
 (an `AbortSignal` when supplied by the SDK, otherwise `nil`), and

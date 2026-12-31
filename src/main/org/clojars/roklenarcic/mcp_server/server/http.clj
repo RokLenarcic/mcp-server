@@ -16,9 +16,8 @@
 
   - Legacy (2025-06-18, 2025-11-25): session based, see legacy.server.http.
 
-  A request is routed to the legacy transport when it carries Mcp-Session-Id,
-  is an initialize request, or declares a legacy (or no) MCP-Protocol-Version
-  without modern _meta in the body."
+  The legacy transport handles initialize, client responses and POSTs with
+  a legacy (or no) MCP-Protocol-Version without modern _meta in the body."
   (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
@@ -184,6 +183,13 @@
         ::body-too-large
         (throw e)))))
 
+(defn- with-legacy-sessions [req sessions owner-fn route]
+  (if (and sessions owner-fn)
+    (if-let [owner (owner-fn req)]
+      (route (l.http/for-owner sessions owner))
+      (http-util/text-resp 403 "Forbidden"))
+    (route sessions)))
+
 (defn- route-post
   "Validates common HTTP headers, parses the body, and selects the protocol
    era before dispatch. Parse errors produce JSON responses without dispatch."
@@ -200,8 +206,9 @@
             (json-resp 400 {:jsonrpc "2.0" :error (:error parsed) :id (:id parsed)} serde)
 
             (legacy-request? req parsed)
-            (l.http/route-post-with-session-factory
-             req parsed sessions (:server-context ctx) (:sync? ctx) (:legacy-session-factory ring-opts) session-map)
+            (with-legacy-sessions req sessions (:legacy-session-owner ring-opts)
+              #(l.http/route-post-with-session-factory
+                req parsed % (:server-context ctx) (:sync? ctx) (:legacy-session-factory ring-opts) session-map))
 
             :else
             (handle-modern-post req parsed ctx))))))
@@ -212,13 +219,14 @@
   (and (nil? (header req "mcp-session-id"))
        (contains? era/modern-versions (header req "mcp-protocol-version"))))
 
-(defn- route-get-or-delete [req method sessions {:keys [session-map sync?]}]
+(defn- route-get-or-delete [req method sessions {:keys [session-map sync? ring-opts]}]
   (if (or (not (era/legacy-enabled? session-map))
           (and (era/modern-enabled? session-map) (modern-get-or-delete? req)))
     (http-util/text-resp 405 "Method Not Allowed" {"Allow" "POST"})
-    (if (= :get method)
-      (l.http/route-get req sessions session-map sync?)
-      (l.http/route-delete req sessions session-map))))
+    (with-legacy-sessions req sessions (:legacy-session-owner ring-opts)
+      #(if (= :get method)
+         (l.http/route-get req % session-map sync?)
+         (l.http/route-delete req % session-map)))))
 
 (defn- dispatch-http-request [req {:keys [session-map ring-opts] :as ctx}]
   (let [method (:request-method req)
@@ -250,13 +258,13 @@
 ;; --- public API ------------------------------------------------------------
 
 (def ^:private ring-option-keys
-  #{:legacy-sessions :allowed-hosts :allowed-origins :max-request-body-bytes
+  #{:legacy-sessions :legacy-session-owner :allowed-hosts :allowed-origins :max-request-body-bytes
     :sse-retention :sse-queue-capacity :sse-replay-capacity :prefer-sse?
     :sse-keep-alive :sse-buffer-size :register-cancel})
 
 (defn- normalize-ring-opts
   [context-map
-   {:keys [allowed-hosts allowed-origins prefer-sse? register-cancel legacy-sessions] :as opts}]
+   {:keys [allowed-hosts allowed-origins prefer-sse? register-cancel legacy-sessions legacy-session-owner] :as opts}]
   (util/check-unknown-keys! opts ring-option-keys "http/ring-handler" true)
   (when (and (contains? opts :legacy-sessions) (nil? legacy-sessions) (era/legacy-enabled? context-map))
     (throw (ex-info "Legacy protocol versions are enabled, ring-handler needs a :legacy-sessions store"
@@ -266,9 +274,13 @@
                     {:legacy-sessions legacy-sessions})))
   (util/check-boolean! :prefer-sse? prefer-sse? true)
   (util/check-optional-fn! :register-cancel register-cancel)
+  (util/check-optional-fn! :legacy-session-owner legacy-session-owner)
+  (when (and legacy-session-owner legacy-sessions (not (satisfies? l.http/OwnedSessions legacy-sessions)))
+    (throw (ex-info ":legacy-session-owner requires a legacy.server.http/OwnedSessions store" {})))
   (let [session-opts (l.http/normalize-session-opts opts :sse-queue-capacity :sse-replay-capacity)
         keep-alive (util/seconds-opt opts :sse-keep-alive default-sse-keep-alive)]
     {:legacy-sessions (delay (or legacy-sessions (l.http/memory-sessions-store)))
+     :legacy-session-owner legacy-session-owner
      :allowed-request? (http-util/host-origin-check allowed-hosts allowed-origins)
      :body-limit (bounded/validate-limit-opt opts :max-request-body-bytes (* 4 1024 1024))
      :legacy-session-factory #(l.http/create-session-validated % session-opts)
@@ -288,6 +300,9 @@
      - :legacy-sessions: `legacy.server.http/Sessions` store for legacy HTTP
         sessions. The default in-memory store is created once, on the first
         request with legacy versions enabled, including after `configure!`.
+     - :legacy-session-owner: optional `(fn [ring-request] owner-key)` using
+        verified identity. A nil or false result returns 403; a different
+        owner sees 404. Custom stores must implement `legacy.server.http/OwnedSessions`.
      - :allowed-hosts, :allowed-origins, :max-request-body-bytes (4 MiB),
        :sse-retention (120 seconds, legacy queued and replay events), :sse-queue-capacity (1024),
        :sse-replay-capacity, :prefer-sse? (false), :sse-keep-alive (15 seconds),

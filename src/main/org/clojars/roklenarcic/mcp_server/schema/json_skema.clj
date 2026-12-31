@@ -53,7 +53,7 @@
         (throw e)))))
 
 (def ^:private meta-schema
-  (delay (load-schema (.getParsed offline-client (URI/create "https://json-schema.org/draft/2020-12/schema")))))
+  (delay (load-schema (.getParsed offline-client (URI/create common/dialect-uri)))))
 
 (defn- failures [failure]
   (let [causes #(.getCauses ^ValidationFailure %)

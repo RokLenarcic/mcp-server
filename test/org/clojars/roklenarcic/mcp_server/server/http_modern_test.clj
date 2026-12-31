@@ -164,7 +164,9 @@
                  :legacy-only-modern-delete (:status (legacy {:request-method :delete
                                                               :headers {"mcp-protocol-version" version}}))}))
     (testing "A stale session header does not override modern routing or version validation"
-      (doseq [handler [modern dual]]
+      (doseq [handler [modern dual
+                       (http/ring-handler (test-in/test-server)
+                                          {:legacy-session-owner (fn [_] (throw (AssertionError. "Modern request")))})]]
         (let [call #(handler (ring-post "tools/list" {:_meta (meta*)}
                                         (merge {"mcp-method" "tools/list" "mcp-session-id" "stale"} %)))
               resp (call {"mcp-protocol-version" version})]
@@ -275,7 +277,7 @@
       {:sse-keep-alive-ms 15000}
       {:sse-buffer-size 0} {:sse-buffer-size -5} {:sse-buffer-size "64"}
       {:prefer-sse? "true"} {:register-cancel true}
-      {:legacy-sessions :not-a-store})
+      {:legacy-sessions :not-a-store} {:legacy-session-owner true})
     (are [opts] (thrown? clojure.lang.ExceptionInfo (http/ring-handler template opts))
       {:sse-executor nil} {:outbound-executor nil})
     (are [opts] (fn? (http/ring-handler template opts))

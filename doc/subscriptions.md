@@ -190,10 +190,11 @@ running. Lowering the listener limit does not evict existing listeners.
   from `server/discover`.
 - `:max-subscription-listeners` — server-wide cap across HTTP, stdio and WebSocket
   (default: `1024`; `nil` = unlimited; excess gets `-32000`).
-- `:max-subscription-uris` — max requested URI entries per listen request,
-  including duplicates (default: `1024`; `nil` = unlimited; excess gets
-  `-32602`). Because updates coalesce per list kind and per subscribed URI,
-  this also bounds pending updates per listener.
+- `:max-subscription-uris` (default: `1024`; `nil` = unlimited) — for modern
+  `subscriptions/listen`, limits URI entries per request, including duplicates
+  (excess gets `-32602`). Because updates coalesce per list kind and per
+  subscribed URI, this also bounds pending updates per listener. For legacy
+  sessions, it limits distinct subscribed URIs as described below.
 
 ## Legacy Resource Subscriptions
 
@@ -203,10 +204,19 @@ providers](resource-lookup.md#custom-dynamic-resource-providers) can implement
 `legacy/LegacyResourceSubscriptions` to check existence and authorization.
 Both hooks can return a value directly or through a `CompletableFuture`.
 A `JSONRPCError` or exception leaves the subscription unchanged. Any other
-result, including `nil`, accepts the change.
+result, including `nil`, passes the provider check.
+
+Each legacy session can subscribe to up to `:max-subscription-uris` distinct
+URIs. The server checks capacity when adding the URI after the provider hook
+succeeds. If two requests compete for the last slot, the first to add its URI
+wins. A new URI at capacity gets `-32000` with `data.limit`. Subscribing again
+to the same URI uses no extra slot. Unsubscribing frees the slot.
+
+Each request uses the limit in effect when its handler started. Lowering it
+does not evict existing subscriptions. `:max-subscription-listeners` applies
+only to modern listeners.
 
 The server tracks subscribed URIs per session. Replacing the provider does
 not reset membership or recheck authorization on delivery. Clients can still
 unsubscribe after a resource or provider is removed. Ending the session
 discards its subscriptions without calling `unsubscribe` for each URI.
-The modern listener limits above do not apply to legacy sessions.

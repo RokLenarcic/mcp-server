@@ -89,6 +89,14 @@
   (cleanup-sessions! [this]
     "Evicts and tears down expired sessions, returning the number removed."))
 
+(defprotocol OwnedSessions
+  "Optional store support for the Ring handler's :legacy-session-owner."
+  (for-owner [this owner]
+    "Returns a Sessions view scoped to a verified, stable owner key. Register,
+     look up and remove by both owner and session ID. Other owners' sessions
+     must behave as missing, without refreshing their idle timeout. The view
+     may be used asynchronously after the Ring handler returns."))
+
 (defn- run-teardown-step! [step f]
   (try
     (f)
@@ -143,8 +151,8 @@
 (def ^:private evict-expired-entries!
   (fn evict
     ([^ConcurrentHashMap storage ^long now-ns idle-timeout-ns init-timeout-ns]
-     (evict storage now-ns idle-timeout-ns init-timeout-ns nil))
-    ([^ConcurrentHashMap storage now-ns idle-timeout-ns init-timeout-ns ^ArrayList live]
+     (evict storage now-ns idle-timeout-ns init-timeout-ns nil nil))
+    ([^ConcurrentHashMap storage now-ns idle-timeout-ns init-timeout-ns ^ArrayList live owner]
      (let [now-ns (long now-ns)
            evicted (ArrayList.)
            ^Iterator it (.iterator (.entrySet storage))]
@@ -154,7 +162,7 @@
            (if (expired-entry? entry now-ns idle-timeout-ns init-timeout-ns)
              (when (.remove storage (.getKey e) entry)
                (.add evicted (.-ss entry)))
-             (when live
+             (when (and live (or (nil? owner) (= owner (:owner (.getKey e)))))
                (.add live (.-ss entry))))))
        evicted))))
 
@@ -248,6 +256,10 @@
             (try-insert-session! storage insert-lock max-sessions session-id ss))
         ::full))))
 
+(defn- session-key [store session-id]
+  ;; Scope the lookup itself, before touching the idle timer or removing an entry.
+  (if-let [owner (::owner store)] {:owner owner :id session-id} session-id))
+
 (defrecord MemorySessionStore [^ConcurrentHashMap storage
                                ^ReentrantLock insert-lock
                                max-sessions
@@ -255,27 +267,34 @@
                                init-timeout-ns
                                ^long cleanup-interval-ns
                                ^AtomicReference cleanup-state]
+  OwnedSessions
+  (for-owner [this owner]
+    (when-not owner
+      (throw (ex-info "Session owner is required" {})))
+    (assoc this ::owner owner))
   Sessions
-  (get-session [_ session-id]
-    (when-let [^SessionEntry entry (.get storage session-id)]
-      (if (expired-now? entry idle-timeout-ns init-timeout-ns)
-        (do (when (.remove storage session-id entry)
-              (teardown-session! (.-ss entry) "Session expired"))
-            nil)
-        (when-not (sse/closed? (.-ss entry))
-          (doto (.-ss entry) (sse/touch-session!))))))
-  (delete-session [_ session-id]
-    (log/trace "Deleting session:" session-id)
-    (when-let [^SessionEntry entry (.remove storage session-id)]
+  (get-session [this session-id]
+    (let [k (session-key this session-id)]
+      (when-let [^SessionEntry entry (.get storage k)]
+        (if (expired-now? entry idle-timeout-ns init-timeout-ns)
+          (do (when (.remove storage k entry)
+                (teardown-session! (.-ss entry) "Session expired"))
+              nil)
+          (when-not (sse/closed? (.-ss entry))
+            (doto (.-ss entry) (sse/touch-session!)))))))
+  (delete-session [this session-id]
+    (log/trace "Deleting session")
+    (when-let [^SessionEntry entry (.remove storage (session-key this session-id))]
       (let [ss (.-ss entry)]
         (cond
           (sse/closed? ss) nil
           (expired-now? entry idle-timeout-ns init-timeout-ns) (teardown-session! ss "Session expired")
           :else (doto ss (teardown-session! "Session deleted"))))))
-  (add-session [_ ss]
-    (let [session-id (::mcp/id @(:session ss))]
+  (add-session [this ss]
+    (let [session-id (::mcp/id @(:session ss))
+          k (session-key this session-id)]
       (assert session-id "session must have ::mcp/id set before being added")
-      (if-let [displaced (replace-existing-session! storage session-id ss)]
+      (if-let [displaced (replace-existing-session! storage k ss)]
         (teardown-displaced! displaced ss)
         (let [sweep-res (maybe-cleanup! storage cleanup-state cleanup-interval-ns
                                         idle-timeout-ns init-timeout-ns)
@@ -283,7 +302,7 @@
               in-flight (when (instance? CountDownLatch sweep-res) sweep-res)
               res (try
                     (insert-session! storage insert-lock cleanup-state max-sessions
-                                     session-id ss in-flight)
+                                     k ss in-flight)
                     (finally
                       (when evicted
                         (teardown-evicted! evicted))))]
@@ -293,15 +312,15 @@
             (teardown-displaced! res ss))))
       (on-session-closed! ss
                           (fn [closed]
-                            (when-let [^SessionEntry entry (.get storage session-id)]
+                            (when-let [^SessionEntry entry (.get storage k)]
                               (when (identical? closed (.-ss entry))
-                                (.remove storage session-id entry)))))
-      (log/debug "Session registered:" session-id)
+                                (.remove storage k entry)))))
+      (log/debug "Session registered")
       ss))
-  (all-sessions [_]
-    (if (or idle-timeout-ns init-timeout-ns)
+  (all-sessions [this]
+    (if (or idle-timeout-ns init-timeout-ns (::owner this))
       (let [live (ArrayList.)
-            ^ArrayList evicted (evict-expired-entries! storage (mono-ns) idle-timeout-ns init-timeout-ns live)]
+            ^ArrayList evicted (evict-expired-entries! storage (mono-ns) idle-timeout-ns init-timeout-ns live (::owner this))]
         (when-not (.isEmpty evicted)
           (teardown-evicted! evicted))
         (seq live))
@@ -315,6 +334,10 @@
 
 (defn memory-sessions-store
   "Creates an in-memory Sessions store backed by ConcurrentHashMap.
+
+   `for-owner` scopes registration, lookup, deletion and listing to one
+   owner. The original store lists all sessions, but only looks up or deletes
+   unscoped sessions by ID. Capacity and expiry cleanup are shared.
 
    In-flight POST-SSE requests suspend idle expiry until the last POST-SSE
    stream detaches, when the idle timeout restarts. Passive GET-SSE streams

@@ -72,6 +72,60 @@
 
 (defn- ready-session [] (test-session true))
 
+(deftest legacy-session-owner-test
+  (let [store (legacy/memory-sessions-store)
+        handler (http/ring-handler (test-in/test-server)
+                                   {:legacy-sessions store
+                                    :legacy-session-owner #(get-in % [::principal :id])})
+        call (fn [id req] (handler (assoc req ::principal {:id id})))]
+    (testing "a missing owner cannot initialize a session"
+      (is (= [403 nil] [(:status (handler (init-request 1 {}))) (legacy/all-sessions store)])))
+    (log-test/with-log
+      (let [init (handler (assoc (init-request 1 {}) ::principal {:id "alice" :roles #{:admin}}))
+            sid (get-in init [:headers "Mcp-Session-Id"])
+            headers {"mcp-session-id" sid "accept" "text/event-stream"}
+            get-req {:request-method :get :headers headers}
+            delete-req {:request-method :delete :headers headers}
+            initialized #(post-request sid {:method "notifications/initialized"})
+            alice (legacy/for-owner store "alice")
+            ss (legacy/get-session alice sid)
+            last-access #(.get ^java.util.concurrent.atomic.AtomicLong (:last-access-ns ss))
+            before (last-access)]
+        (testing "other owners see a missing session and cannot refresh its idle timer"
+          (is (= [200 404 404 404 403 before false]
+                 [(:status init)
+                  (:status (call "bob" (initialized)))
+                  (:status (call "bob" get-req))
+                  (:status (call "bob" delete-req))
+                  (:status (handler delete-req))
+                  (last-access) (::mcp/initialized? @(:session ss))])))
+        (testing "the same owner can finish the handshake, reconnect and delete after a role change"
+          (is (= [202 200 200 200 nil]
+                 [(:status (call "alice" (initialized)))
+                  (:status (call "alice" get-req))
+                  (:status (call "alice" (assoc-in get-req [:headers "last-event-id"] "0")))
+                  (:status (call "alice" delete-req))
+                  (legacy/all-sessions store)])))
+        (is (not-any? #(.contains ^String (:message %) sid) (log-test/the-log)))))))
+
+(deftest legacy-owner-store-test
+  (let [store (legacy/memory-sessions-store {:idle-timeout nil :init-timeout nil :max-sessions 1})
+        scoped (legacy/for-owner store "alice")
+        ss (legacy/add-session scoped (ready-session))
+        sid (::mcp/id @(:session ss))]
+    (testing "the shared store lists all sessions but an ID alone cannot open a scoped session"
+      (is (= [[ss] [ss] nil nil nil]
+             [(legacy/all-sessions store) (legacy/all-sessions scoped)
+              (legacy/all-sessions (legacy/for-owner store "bob"))
+              (legacy/get-session store sid) (legacy/delete-session store sid)])))
+    (testing "owners share capacity and closing a session releases its slot"
+      (let [handler (init-handler store {:legacy-session-owner ::user})]
+        (is (= 503 (:status (handler (assoc (init-request) ::user "bob")))))
+        (legacy/teardown-session! ss "Closed")
+        (let [response (handler (assoc (init-request) ::user "bob"))]
+          (is (= 200 (:status response)))
+          (legacy/delete-session (legacy/for-owner store "bob") (get-in response [:headers "Mcp-Session-Id"])))))))
+
 (deftest async-post-routing-test
   (doseq [get? [true false]]
     (testing (if get? "POST takes priority over GET" "POST takes priority over sibling POSTs")
@@ -1174,6 +1228,8 @@
                   (swap! calls conj :delete)
                   (first (reset-vals! stored nil)))
                 (all-sessions [_] (when-let [ss @stored] [ss])))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"OwnedSessions"
+                          (init-handler store {:legacy-session-owner ::user})))
     ((init-handler store) (init-request))
     (mailbox/abort! (:mailbox @stored) :overflow)
     (is (= [true []] [(nil? @stored) @calls]) "Cleanup bypasses lookup and deletion by ID")))

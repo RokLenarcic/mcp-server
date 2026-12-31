@@ -84,6 +84,9 @@ Use `core/elicitation-input` for forms or `core/elicitation-url-input` to
 open a URL. `legacy/sampling-input` and `legacy/roots-input` are deprecated
 under SEP-2577. If the client did not declare the required capability (e.g.
 `elicitation`), the request fails with `-32021` (`MissingRequiredClientCapability`).
+For [sampling](legacy.md#sampling), `:tools`, `:toolChoice`, and tool-use
+or tool-result blocks require `sampling.tools`. A multi-block message
+without tools only requires `sampling`.
 Returning `input-required` to a legacy client produces an internal error.
 
 ## Control Flow & Boundaries
@@ -476,6 +479,13 @@ testing notes.
   constants embedded by macros such as `clojure.tools.logging/info` contribute
   their registered namespace name. Renaming locals or editing code before the
   first suspension preserves tokens as long as the generated steps stay the same.
+- **Quoted code:** Ordinary `#(...)` functions have stable local names in the
+  digest. But `assert` quotes its test for the failure message, so a step like
+  `(assert (every? #(pos? %) xs))` also includes the reader-generated argument
+  name as literal data. Recompiling identical source can then invalidate tokens
+  even when the assertion passes. Use `(assert (every? pos? xs))` or an explicit
+  `(fn [x] ...)` inside the assertion. JVMs loading the same AOT-compiled
+  artifact share the step IDs computed at build time.
 
 **Upgrade note:** Recompiling with a compiler that qualifies symbols in the
 digest can invalidate tokens issued by earlier builds even when the source

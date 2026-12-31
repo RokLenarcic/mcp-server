@@ -211,6 +211,23 @@
       (when data-atom (reset! data-atom data))
       (seq errors))))
 
+(deftest tool-input-schema-root-test
+  (let [handler (constantly "ok")
+        input {:$ref "#/$defs/args" :$defs {:args {:required ["x"]}}}
+        expected (assoc input :type "object")
+        validated (atom nil)
+        ctx (test-in/test-server {:params-validator (mock-validator nil :schema-atom validated)})
+        req (request/create ctx)]
+    (are [schema normalized] (= normalized (:inputSchema (server/tool "t" schema handler)))
+      {} {:type "object"}
+      {"type" "object"} {"type" "object"}
+      input expected)
+    (testing "plain tool maps advertise the same schema the validator receives"
+      (server/add-tool ctx {:name "t" :inputSchema input :handler handler})
+      (tools/tools-call req {:name "t" :arguments {:x 1}})
+      (is (= [[{:name "t" :inputSchema expected}] expected]
+             [(:tools (tools/tools-list req {})) @validated])))))
+
 (deftest tools-call-schema-validation-test
   (let [make-x-tool (fn [called?]
                       (server/tool "t" (server/obj-schema "s" {:x (server/num-schema "x")} ["x"])

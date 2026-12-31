@@ -144,10 +144,33 @@ requests share server state, so keep request identity on the request.
 ```
 
 Mount `(wrap-oauth handler authenticate)` with your own `authenticate`
-function. It should verify the bearer token and return a principal such as
-`{:roles #{:admin}}` or `nil`. Wrap individual tool handlers with `wrap-admin`
-to restrict their use. Both wrappers above use the same namespace-qualified
-`::principal` key.
+function. It should verify the bearer token on every request and return a
+principal such as `{:user-id "42" :roles #{:admin}}` or `nil`. Wrap individual
+tool handlers with `wrap-admin` to restrict their use. Both wrappers above use
+the same namespace-qualified `::principal` key.
+
+### Legacy session ownership
+
+By default, the legacy HTTP store looks up sessions by `Mcp-Session-Id` alone.
+For authenticated deployments, use `:legacy-session-owner` to bind each
+session to the user who initialized it:
+
+```clojure
+(defn authenticated-handler [srv authenticate]
+  (wrap-oauth
+    (http/ring-handler srv {:legacy-session-owner #(get-in % [::principal :user-id])})
+    authenticate))
+```
+
+Return a stable, immutable key unique to the verified user across tenants and
+issuers. Use the same key after a token refresh or role change. The store
+retains this key for the session's lifetime, so avoid using the token or the
+entire Ring request.
+
+The callback runs on legacy POST (including `initialize`), GET and DELETE.
+Returning `nil` or `false` gives `403`. A different owner gets the same `404`
+as an unknown session, without refreshing the session's idle timeout. Modern
+POSTs skip this callback. Authentication middleware still applies to both eras.
 
 ## Ring handler options
 
@@ -164,6 +187,7 @@ limit or interval, or supply a positive integer.
 |---|---|---|
 | `:allowed-hosts` | `nil` | [Allowed hostnames](#host-and-origin-checks) without ports. Checks `:server-name` and `Host`; failures return `403`. |
 | `:allowed-origins` | `nil` | Exact match against `Origin` when present. `[]` rejects any present origin. |
+| `:legacy-session-owner` | `nil` | [Bind legacy sessions to a verified owner](#legacy-session-ownership) with `(fn [ring-request] owner-key)`. |
 | `:max-request-body-bytes` | 4 MiB | Excess POST bodies return `413`. A decoded Ring `Reader` counts UTF-16 code units; enforce wire bytes at the HTTP server. |
 | `:prefer-sse?` | `false` | Choose SSE over JSON for ordinary modern requests when both have positive `Accept` quality, regardless of relative weights. Requests requiring a stream always need an acceptable SSE type. |
 | `:sse-keep-alive` | `15` | Seconds between keep-alive comments on modern SSE streams. |

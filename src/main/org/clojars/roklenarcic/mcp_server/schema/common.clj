@@ -87,7 +87,35 @@
     (throw (ex-info (str "Invalid JSON Schema: " (str/join "; " errors))
                     {::schema-errors errors}))))
 
+(def dialect-uri "https://json-schema.org/draft/2020-12/schema")
+
+(defn check-dialect! [uri]
+  (when-not (or (= dialect-uri uri) (= (str dialect-uri "#") uri))
+    (check-schema! [(str "Unsupported JSON Schema dialect " (pr-str uri) "; only Draft 2020-12 is supported")])))
+
+(defn schema-field [k]
+  ;; Only descend into schema positions, never literal data such as const or examples.
+  (case k
+    "$schema" :dialect
+    ("$defs" "properties" "patternProperties" "dependentSchemas") :map
+    ("prefixItems" "allOf" "anyOf" "oneOf") :array
+    ("items" "contains" "additionalProperties" "propertyNames" "unevaluatedItems"
+             "unevaluatedProperties" "not" "if" "then" "else" "contentSchema") :single
+    nil))
+
+(defn- check-dialects! [schema]
+  (when (map? schema)
+    (doseq [[k v] schema]
+      (case (schema-field (key->string k))
+        :dialect (check-dialect! v)
+        :single (check-dialects! v)
+        :map (when (map? v) (run! check-dialects! (vals v)))
+        :array (when (array-like? v) (run! check-dialects! v))
+        nil))))
+
 (defn validator [compile-schema validate-data]
   (reify schema/SchemaValidator
-    (-prepare [_ schema] (compile-schema schema))
+    (-prepare [_ schema]
+      (check-dialects! schema)
+      (compile-schema schema))
     (-validate [_ prepared-schema data] (validate-data prepared-schema data))))

@@ -25,7 +25,7 @@
   [{:keys [method params]}]
   (case method
     "elicitation/create" (if (= "url" (c/meta-get params :mode)) [:elicitation :url] [:elicitation :form])
-    "sampling/createMessage" [:sampling]
+    "sampling/createMessage" (era/sampling-capability params)
     "roots/list" [:roots]
     nil))
 
@@ -37,7 +37,8 @@
                (let [path (required-capability req)]
                  (if (or (nil? path) (era/has-capability? capabilities path))
                    acc
-                   (assoc-in acc path {}))))
+                    ;; A later basic sampling request must not erase sampling.tools.
+                   (update-in acc path #(or % {})))))
              nil
              input-requests))
 

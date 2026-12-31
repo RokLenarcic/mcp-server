@@ -547,6 +547,55 @@
     (subscribe [_ _ _] subscribe-result)
     (unsubscribe [_ _ _] unsubscribe-result)))
 
+(deftest legacy-subscription-uri-limit-test
+  (let [srv (test-in/test-server {:max-subscription-uris 1
+                                  :resources-provider (legacy-provider nil nil)})
+        session (runtime/new-session srv {})
+        req (request/create session)
+        subscribe #(l.resources/subscribe-request req {:uri %})
+        unsubscribe #(l.resources/unsubscribe-request req {:uri %})
+        full (c/->JSONRPCError -32000 "Subscription URI capacity reached" {:limit 1})
+        a "file:///a"
+        b "file:///b"]
+    (testing "distinct URI membership is bounded independently per session"
+      (is (= [{} {} full #{a} {}]
+             [(subscribe a) (subscribe a) (subscribe b) (::mcp/resource-subscriptions @session)
+              (l.resources/subscribe-request (request/create (runtime/new-session srv {})) {:uri b})])))
+    (testing "only removing an existing subscription frees a slot"
+      (is (= [{} full {} {} #{b}]
+             [(unsubscribe b) (subscribe b) (unsubscribe a) (subscribe b) (::mcp/resource-subscriptions @session)])))
+    (testing "nil removes the cap and lowering it does not evict subscriptions"
+      (server/configure! srv {:max-subscription-uris nil})
+      (is (= {} (subscribe a)))
+      (server/configure! srv {:max-subscription-uris 1})
+      (is (= [{} full #{a b}]
+             [(subscribe a) (subscribe "file:///c") (::mcp/resource-subscriptions @session)])))))
+
+(deftest legacy-subscription-pending-admission-test
+  (let [a "file:///a"
+        b "file:///b"
+        first-hook (CompletableFuture.)
+        second-hook (CompletableFuture.)
+        provider (reify
+                   res/Resources
+                   (read-resource [_ _ _] "x")
+                   legacy/LegacyResourceSubscriptions
+                   (subscribe [_ _ uri] (if (= a uri) first-hook second-hook))
+                   (unsubscribe [_ _ _] nil))
+        srv (test-in/test-server {:max-subscription-uris 1 :resources-provider provider})
+        session (runtime/new-session srv {})
+        subscribe #(l.resources/subscribe-request (request/create session) {:uri %})
+        first-reply (subscribe a)
+        second-reply (subscribe b)]
+    ;; Both hooks started with an empty set and a limit of one. The second finishes first.
+    (server/configure! srv {:max-subscription-uris nil})
+    (.complete second-hook nil)
+    (.complete first-hook nil)
+    (is (= [(c/->JSONRPCError -32000 "Subscription URI capacity reached" {:limit 1}) {} #{b}]
+           [(deref first-reply 1000 ::timeout) (deref second-reply 1000 ::timeout)
+            (::mcp/resource-subscriptions @session)]))
+    (is (= [{} #{a b}] [(deref (subscribe a) 1000 ::timeout) (::mcp/resource-subscriptions @session)]))))
+
 (deftest legacy-subscriptions-across-provider-changes-test
   (let [uri "file:///resource"
         params {:uri uri}

@@ -70,7 +70,8 @@
 (defn tool
   "Creates a tool specification from a non-blank string name, object JSON Schema, and a
    local (fn [request arguments] ...) handler. The request and result contracts
-   depend on where the tool is registered (server or app).
+   depend on where the tool is registered (server or app). A missing root
+   type defaults to \"object\"; any other explicit type is rejected.
 
    Optional keyword arguments:
    - :description - human-readable description of what the tool does

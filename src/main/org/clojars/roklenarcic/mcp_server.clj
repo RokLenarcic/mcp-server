@@ -95,7 +95,8 @@
   :max-subscription-listeners)
 
 (def max-subscription-uris
-  "Max requested URIs per modern `subscriptions/listen` request (positive int, default 1024; nil = unlimited)."
+  "Max URI entries per modern `subscriptions/listen` request or distinct
+   subscribed URIs per legacy session (positive int, default 1024; nil = unlimited)."
   :max-subscription-uris)
 
 (def on-subscribe

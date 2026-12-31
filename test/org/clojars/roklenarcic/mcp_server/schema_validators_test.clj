@@ -9,8 +9,8 @@
             [org.clojars.roklenarcic.mcp-server.schema.json-skema :as skema]
             [org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt]
             [org.clojars.roklenarcic.mcp-server.serialization.edn :as edn])
-  (:import (com.networknt.schema InvalidSchemaException SchemaException)
-           (dev.harrel.jsonschema JsonNode MetaSchemaResolvingException)
+  (:import (com.networknt.schema InvalidSchemaException)
+           (dev.harrel.jsonschema JsonNode)
            (java.io File)
            (java.math BigInteger)
            (java.util.concurrent.atomic AtomicInteger AtomicLong)))
@@ -55,21 +55,42 @@
         obj-schema    {}
         obj-schema    {:name 123}))))
 
-(deftest networknt-options-and-dialect-test
-  (testing "explicit draft selection still validates correctly"
-    (let [v (nnt/validator {:draft :draft-2020-12})
-          prepared (schema/-prepare v string-schema)]
-      (is (= [nil true]
-             [(schema/-validate v prepared "ok")
-              (boolean (seq (schema/-validate v prepared 0)))]))))
-  (testing "invalid options throw"
-    (are [opts] (thrown? clojure.lang.ExceptionInfo (nnt/validator opts))
-      {:draft :draft-99}
-      {:draf :draft-07}
-      :not-a-map))
-  (testing "unknown dialect throws"
-    (is (thrown-with-msg? Exception #"Unknown dialect"
-                          (schema/-prepare (nnt/validator) {:$schema "urn:example:unknown-dialect"})))))
+(deftest pattern-end-of-input-test
+  (doseq [[adapter v] (validators)]
+    (testing (name adapter)
+      (let [matches (fn [pattern]
+                      (let [prepared (schema/-prepare v {:type "string" :pattern pattern})]
+                        (mapv #(nil? (schema/-validate v prepared %)) ["abc" "abc\n" "abc\r\n" "abc1"])))]
+        ;; Keep the portability example in doc/tools.md in sync with adapter upgrades.
+        (is (= {:dollar (if (= adapter :networknt) [true false false false] [true true true false])
+                :strict [true false false false]}
+               {:dollar (matches "^[a-z]+$")
+                :strict (matches "^[a-z]+(?![\\s\\S])")}))))))
+
+(deftest schema-dialect-test
+  (let [draft "https://json-schema.org/draft/2020-12/schema"
+        older {:$schema "http://json-schema.org/draft-07/schema#"}]
+    (doseq [[adapter v] (validators)]
+      (testing (name adapter)
+        (testing "prefixItems is enforced and format is an annotation"
+          (are [declaration]
+               (let [p (schema/-prepare v (assoc declaration :prefixItems [{:type "string" :format "email"}]))]
+                 (= [nil true] [(schema/-validate v p ["not-an-email"])
+                                (errors-are-strings? (schema/-validate v p [42]))]))
+            {}
+            {:$schema draft}
+            {"$schema" (str draft "#")}))
+        (testing "unsupported dialects fail at preparation, including in embedded resources"
+          (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported JSON Schema dialect .*2020-12"
+                                     (schema/-prepare v s))
+            older
+            {"$schema" "https://json-schema.org/draft/2019-09/schema"}
+            {:$schema "https://schemas.example.invalid/meta.json"}
+            {:$schema nil}
+            {:$defs {:sub (assoc older :$id "https://example.org/sub")}}
+            {:allOf [{:items older}]}))
+        (testing "literal data and property names do not declare a dialect"
+          (is (nil? (validate v {:properties {"$schema" string-schema} :const older :examples [older]} older))))))))
 
 (deftest harrel-serde-validation-test
   (let [kebab #(str/lower-case (str/replace % #"([a-z])([A-Z])" "$1-$2"))]
@@ -315,8 +336,7 @@
           {:$dynamicRef "classpath:draft/2020-12/schema#node"})
         (are [s] (nil? (validate v s {}))
           {:examples [{:$dynamicRef remote}]}
-          {:$dynamicRef "https://json-schema.org/draft/2020-12/meta/validation"}
-          {:$schema "http://json-schema.org/draft-07/schema#" :$dynamicRef remote})
+          {:$dynamicRef "https://json-schema.org/draft/2020-12/meta/validation"})
         (let [s {:$id "https://schemas.example.invalid/tool"
                  :properties {:a {:$dynamicRef "value#node"}}
                  :$defs {:value (assoc resource :$id "value")}}
@@ -329,15 +349,6 @@
             s 1 {}
             overridden {} 1))))))
 
-(deftest recursive-ref-preparation-test
-  (doseq [[adapter v] (select-keys (validators) [:harrel :networknt])]
-    (testing (name adapter)
-      (are [ref] (thrown? Exception
-                          (schema/-prepare v {:$schema "https://json-schema.org/draft/2019-09/schema"
-                                              :$recursiveRef ref}))
-        "https://schemas.example.invalid/missing"
-        "#/other"))))
-
 (deftest json-skema-pointer-errors-test
   (let [v (skema/validator)]
     (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
@@ -347,18 +358,10 @@
 
 (deftest harrel-schema-locations-test
   (let [h (harrel/validator serde)
-        draft7 {:$schema "http://json-schema.org/draft-07/schema#"}
-        draft2019 {:$schema "https://json-schema.org/draft/2019-09/schema"}
         missing {:$ref "#/missing"}]
     (testing "a metaschema reference at the same pointer cannot mask a bad URI"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"#/allOf/0/\$ref: Invalid \$ref URI"
                             (schema/-prepare h {:allOf [{:$ref "http://[bad"}]}))))
-    (testing "a document pointer cannot substitute for an unresolved Draft-07 URI"
-      (let [s (assoc draft7 :$id "https://example.org/root" :$ref "sub#item"
-                     :definitions {:x {:$id "sub#item" :type "integer"}})]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                              #"#/\$ref: Resolution of \$ref https://example\.org/sub#item failed"
-                              (schema/-prepare h s)))))
     (testing "ordinary references can target both static and dynamic anchors"
       (are [anchor] (let [p (schema/-prepare h {:$ref "sub#item"
                                                 :custom {:$id "sub" anchor "item" :type "integer"}})]
@@ -370,40 +373,30 @@
     (testing "only applicable schema keywords are checked, including in nested resources"
       (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"^Invalid JSON Schema: "
                                  (schema/-prepare h s))
-        (assoc draft7 :dependencies {:a missing})
-        (assoc draft7 :items [missing])
-        {:$defs {:old (assoc draft7 :$id "old" :dependencies {:a missing})}}
+        {:$defs {:sub {:$id "sub" :items missing}}}
         {:prefixItems [missing]}
         {:dependentSchemas {:a missing}}
         {:$dynamicRef "http://[bad"}
-        (assoc draft2019 :$recursiveRef "http://[bad")
         {:$ref "#/custom" :custom {:$ref false}}
         {:$ref "#/custom" :custom {:pattern 1}}
         {:$ref "#/custom" :custom {:patternProperties []}}))
     (testing "references into arbitrary containers follow encoded pointers, anchors and cycles"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported JSON Schema dialect"
+                            (schema/-prepare h {:$ref "#/custom" :custom {:$schema "http://json-schema.org/draft-07/schema#"}})))
       (are [s] (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid regex pattern"
                                  (schema/-prepare h s))
         {:$ref "#/custom/0/a%23b" :custom [{"a#b" {:pattern "["}}]}
         {:$ref "#item" :custom {:$anchor "item" :pattern "["}}
         {:$ref "#/custom" :custom {:pattern "["} :examples [{:id "literal"}]}
-        (assoc draft7 :$ref "#item" :custom {:$id "#item" :pattern "["})
         {:$dynamicRef "#item" :custom {:$dynamicAnchor "item" :pattern "["}}
         {:$ref "https://schemas.example.invalid/part#/item"
          :custom {:$id "https://schemas.example.invalid/part" :item {:pattern "["}}}
         {:$ref "#/a" :a {:$ref "#/b"} :b {:$ref "#/a" :pattern "["}})
       (is (some? (schema/-prepare h {:$ref "#/a" :a {:$ref "#/b"} :b {:$ref "#/a"}}))))
-    (testing "inactive keywords, property dependencies and literal data are not schemas"
+    (testing "inactive keywords and literal data are not schemas"
       (are [s] (nil? (validate h s {}))
-        (assoc draft7 :dependencies {:a ["b"]} :prefixItems [missing] :$dynamicRef "#unknown")
-        (assoc draft2019 :$dynamicRef "#unknown")
         {:additionalItems missing :dependencies {:a missing} :$recursiveRef "#"}
-        {:examples [missing] :default {:pattern "["} :properties {"$ref" string-schema}}))
-    (testing "2019-09 recursive references validate the nested instance"
-      (let [p (schema/-prepare h (assoc draft2019 :$recursiveAnchor true :type "object"
-                                        :properties {:child {:$recursiveRef "#"}}))]
-        (is (= [nil true]
-               [(schema/-validate h p {:child {}})
-                (errors-are-strings? (schema/-validate h p {:child {:child 1}}))]))))))
+        {:examples [missing] :default {:pattern "["} :properties {"$ref" string-schema}}))))
 
 (deftest harrel-encoded-ref-test
   (let [h (harrel/validator serde)
@@ -467,16 +460,6 @@
                        (range 8))]
         (is (every? true? (map deref futs)))))))
 
-(deftest schema-draft-defaults-test
-  (let [prefix-schema {:prefixItems [{:type "string"}]}
-        explicit-schema (assoc prefix-schema :$schema "https://json-schema.org/draft/2020-12/schema")]
-    (is (= [nil true true true true]
-           [(validate (nnt/validator {:draft :draft-07}) prefix-schema [42])
-            (errors-are-strings? (validate (nnt/validator {:draft :draft-07}) explicit-schema [42]))
-            (errors-are-strings? (validate (nnt/validator) prefix-schema [42]))
-            (errors-are-strings? (validate (harrel/validator serde) prefix-schema [42]))
-            (errors-are-strings? (validate (skema/validator) prefix-schema [42]))]))))
-
 (deftest offline-resolution-test
   (doseq [[adapter v] (validators)]
     (testing (str (name adapter) " resolves local references and bundled metaschemas")
@@ -506,13 +489,4 @@
                                   (schema/-prepare json-skema schema-map)))
             (is (thrown-with-msg? InvalidSchemaException #"is not allowed to be loaded"
                                   (schema/-prepare networknt schema-map))))))
-      (finally (.delete file))))
-  (testing "unknown external metaschemas are rejected"
-    (let [{:keys [harrel json-skema networknt]} (validators)
-          schema-map {:$schema "https://schemas.example.invalid/meta.json"}]
-      (is (thrown-with-msg? MetaSchemaResolvingException #"^Cannot resolve meta-schema"
-                            (schema/-prepare harrel schema-map)))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^External JSON Schema URI is not allowed: "
-                            (schema/-prepare json-skema schema-map)))
-      (is (thrown-with-msg? SchemaException #"^Unknown dialect"
-                            (schema/-prepare networknt schema-map))))))
+      (finally (.delete file)))))

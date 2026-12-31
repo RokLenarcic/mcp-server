@@ -147,6 +147,29 @@ cancellation and progress callback.
 
 ### Sampling
 
+`legacy/sampling` returns `nil` without sending a request if the client
+doesn't advertise `sampling` or the negotiated version lacks a requested
+feature. MCP `2025-06-18` supports one content block per message. With
+`2025-11-25`, `legacy/sampling-message` also accepts an ordered sequence of
+blocks. A sequence passed to `legacy/sampling-request` still represents
+separate messages.
+
+The client must advertise `sampling.tools` for `:tools`, `:toolChoice`,
+or a history containing `tool_use` or `tool_result` blocks. Plain text
+arrays need only `sampling`. When continuing a tool call, preserve the
+assistant's blocks and follow them with a user message containing only
+tool results, one per call with a matching `:toolUseId`:
+
+```clojure
+(legacy/sampling-request
+  ["What's the weather in Lund?"
+   (legacy/sampling-message :assistant
+     [{:type "tool_use" :id "call-1" :name "weather" :input {:city "Lund"}}])
+   (legacy/sampling-message :user
+     [{:type "tool_result" :toolUseId "call-1" :content ["Sunny, 15 °C"]}])]
+  nil nil 256)
+```
+
 `legacy/sampling` takes ownership of message `InputStream`s. It closes them
 without reading them if sampling is unsupported or the request options are invalid.
 The server's `:max-content-stream-bytes` limit applies to each stream before
@@ -162,12 +185,7 @@ also work unchanged):
 ```clojure
 (def sampling-req
   (legacy/sampling-request
-    [(core/message :user
-                   (core/embedded-content
-                     (core/resource "Complex sampling param"
-                                    "text/plain"
-                                    "file://some-file.txt")
-                     {:annotations (core/content-annotations :priority 0.5 :audience :assistant)}))]
+    [(legacy/sampling-message :user "Summarize the forecast in one sentence.")]
     (legacy/model-preferences [{:name "claude-3"}] nil nil)
     "System prompt"
     15555)) ; maxTokens
@@ -301,6 +319,13 @@ supply a custom `legacy-http/Sessions` implementation:
 (legacy-http/cleanup-sessions! sessions)
 ```
 
+With [session ownership](http.md#legacy-session-ownership) enabled, use
+`(legacy-http/for-owner sessions owner-key)` for direct lookup or deletion
+by session ID. This view lists only that owner's sessions. The original
+store lists all sessions and shares capacity and expiry cleanup across owners.
+The option applies to HTTP requests; `legacy/session-exchange` is a trusted
+server-side lookup and does not check the caller's identity.
+
 - `:init-timeout` starts when the store registers a session after a successful
   `initialize`. The client must send `notifications/initialized` before this
   deadline. Session access and open streams do not extend it.
@@ -348,6 +373,12 @@ See [Servers, application context and sessions](session.md) for how
 `legacy-http/Sessions` is a registry of live objects in the owning JVM.
 Return the exact `StreamableSession` passed to `add-session`. Its writer,
 streams and pending requests cannot be serialized and restored.
+
+When `:legacy-session-owner` is configured, `http/ring-handler` also requires
+`legacy-http/OwnedSessions`. Implement `for-owner` to return a `Sessions`
+view that keys registration, lookup, deletion and close callbacks by both
+owner and session ID, and limits `all-sessions` to that owner. Capture the
+owner in the view because initialization can finish asynchronously.
 
 The store owns removal on close, including overflow and writer failure.
 Register `legacy-http/on-session-closed!` **after insertion, outside any store

@@ -60,6 +60,29 @@
 
 (def latest-modern-version "2026-07-28")
 
+(defn- sampling-tool-block? [block]
+  (#{"tool_use" "tool_result"} (get-key block :type)))
+
+(defn- extended-sampling-message? [message single-block?]
+  (let [content (get-key message :content)]
+    (or (sampling-tool-block? message)
+        (if (sequential? content)
+          (or single-block? (some sampling-tool-block? content))
+          (sampling-tool-block? content)))))
+
+(defn sampling-capability
+  "The required client capability, or nil for a sampling feature unavailable
+   in the negotiated version. Tool options count even for an empty tools list."
+  ([params] (sampling-capability params latest-modern-version))
+  ([params version]
+   (let [single-block? (= version "2025-06-18")
+         messages (get-key params :messages)
+         items (if (sequential? messages) messages [messages])]
+     (if (or (some #(contains? params %) [:tools "tools" :toolChoice "toolChoice"])
+             (some #(extended-sampling-message? % single-block?) items))
+       (when-not single-block? [:sampling :tools])
+       [:sampling]))))
+
 (def meta-protocol-version "io.modelcontextprotocol/protocolVersion")
 (def meta-client-info "io.modelcontextprotocol/clientInfo")
 (def meta-client-capabilities "io.modelcontextprotocol/clientCapabilities")

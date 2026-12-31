@@ -128,14 +128,66 @@
      {:role "user"
       :content (normalize-content o stream-limit)})))
 
+(defn- tool-result-item [item]
+  (let [block (mc/coerce-message-content item)]
+    (when (#{"tool_use" "tool_result"} (:type block))
+      (throw (ex-info "Tool results cannot contain tool calls or other tool results" {})))
+    block))
+
+(defn- sampling-block [block encode]
+  (case (:type block)
+    "tool_use"
+    (do
+      (validate/identifier! "Tool use" block :id)
+      (validate/identifier! "Tool use" block :name)
+      (when-not (map? (:input block))
+        (throw (ex-info "Tool use :input must be a map" {})))
+      block)
+
+    "tool_result"
+    (do
+      (validate/identifier! "Tool result" block :toolUseId)
+      (when-not (sequential? (:content block))
+        (throw (ex-info "Tool result :content must be a sequence of content blocks" {})))
+      (when (and (contains? block :isError) (not (boolean? (:isError block))))
+        (throw (ex-info "Tool result :isError must be a boolean" {})))
+      (update block :content #(mapv (comp encode tool-result-item) %)))
+
+    (encode block)))
+
+(defn- sampling-content [content encode]
+  (let [normalize #(sampling-block (mc/coerce-message-content %) encode)]
+    (if (sequential? content)
+      (let [blocks (mapv normalize content)
+            result? #(= "tool_result" (:type %))]
+        (when (and (some result? blocks) (not-every? result? blocks))
+          (throw (ex-info "A sampling message with tool results must contain only tool results" {})))
+        blocks)
+      (normalize content))))
+
+(defn- normalize-sampling-message [item encode]
+  (if (mc/message-map? item)
+    (assoc item
+           :role (mc/normalize-role (:role item))
+           :content (sampling-content (:content item) encode))
+    {:role "user" :content (sampling-block (mc/coerce-content-item item) encode)}))
+
+(defn sampling-message
+  "Creates a sampling message from a role and a single block, string or
+   sequence of blocks. Arrays and tool blocks require MCP 2025-11-25 or later.
+   Binary streams are encoded when the sampling request is sent."
+  [role content]
+  (normalize-sampling-message {:role role :content content} identity))
+
 (defn sampling-params
-  "Normalizes a wire-shaped sampling/createMessage params map, converting
-   `:messages` items via `normalize-message` and preserving all other wire keys."
+  "Normalizes sampling/createMessage params, preserving message boundaries,
+   single blocks versus arrays, and extension fields."
   ([req] (sampling-params req nil))
   ([{:keys [messages modelPreferences] :as req} stream-limit]
    (try
-     (let [items (if (sequential? messages) messages [messages])]
-       (cond-> (assoc req :messages (mapv #(normalize-message % stream-limit) items))
+     (let [items (if (sequential? messages) messages [messages])
+           encode #(encode-block % stream-limit)]
+       (cond-> (assoc req :messages (mapv #(normalize-sampling-message % encode) items))
          (empty? modelPreferences) (dissoc :modelPreferences)
          (nil? (:systemPrompt req)) (dissoc :systemPrompt)
          (nil? (:maxTokens req)) (dissoc :maxTokens)))

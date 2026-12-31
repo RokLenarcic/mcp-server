@@ -82,15 +82,26 @@
       (when-not (map? v)
         (throw (ex-info (str label " " k " must be a map or nil") {k v}))))))
 
+(defn- tool-input-schema [input]
+  (when-not (map? input)
+    (throw (ex-info "Tool must have a JSON Schema map for :inputSchema"
+                    {:field :inputSchema :value input})))
+  (let [type-keys (filter #{:type "type"} (keys input))]
+    (cond
+      (empty? type-keys) (assoc input :type "object")
+      (next type-keys) (throw (ex-info "Tool :inputSchema has duplicate type keys"
+                                       {:field :inputSchema :value input}))
+      (= "object" (get input (first type-keys))) input
+      :else (throw (ex-info "Tool :inputSchema root type must be \"object\""
+                            {:field :inputSchema :value input})))))
+
 (defn tool! [spec]
   (spec-map! "Tool" spec)
   (identifier! "Tool" spec :name)
-  (when-not (map? (:inputSchema spec))
-    (throw (ex-info "Tool must have a JSON Schema map for :inputSchema"
-                    {:field :inputSchema :value (:inputSchema spec)})))
   (handler! "Tool" spec)
   (descriptor-fields! "Tool" spec [:title :description] [:annotations :outputSchema :_meta])
-  (cond-> (normalize-descriptor spec [:title :description :icons :annotations :outputSchema :_meta])
+  (cond-> (normalize-descriptor (update spec :inputSchema tool-input-schema)
+                                [:title :description :icons :annotations :outputSchema :_meta])
     (map? (:annotations spec))
     (update :annotations omit-nil-fields [:title :readOnlyHint :destructiveHint :idempotentHint :openWorldHint])))
 

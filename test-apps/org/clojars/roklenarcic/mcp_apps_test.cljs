@@ -423,7 +423,7 @@
                         (not (every? #(contains? args (keyword %)) required)) ["Missing word"])))
         input {:type "object" :properties {:word {:type "string"}} :required ["word"]}
         output {:type "object" :properties {:length {:type "integer"}}}
-        tool {:name "length" :inputSchema input :outputSchema output
+        tool {:name "length" :inputSchema (dissoc input :type) :outputSchema output
               :handler (fn [ctx {:keys [word] :as args}]
                          (swap! calls conj [ctx args])
                          (js/Promise.resolve (content/tool-result "ok" :structured {:length (count word)}
@@ -630,6 +630,7 @@
       nil [:name "greet"])
     (is (thrown-with-msg? js/Error #":name" (tools/tool " \t" {} identity)))
     (is (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema nil))))
+    (is (thrown-with-msg? js/Error #":inputSchema" (prepare (assoc spec :inputSchema {"type" "string"}))))
     (is (thrown-with-msg? js/Error #":inputSchema" (tools/tool "greet" nil identity)))))
 
 (deftest app-tool-without-request-signal-test

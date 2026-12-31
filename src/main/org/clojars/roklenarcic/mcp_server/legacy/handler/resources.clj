@@ -17,38 +17,50 @@
             [org.clojars.roklenarcic.mcp-server.util :refer [papply]])
   (:import (org.clojars.roklenarcic.mcp_server.core JSONRPCError)))
 
-(defn- subscription-result [result session uri change cancellation]
-  (cond
-    (instance? JSONRPCError result) result
-    (cancel/stop-processing? cancellation) nil
-    :else
-    (do
-      (swap! session update ::mcp/resource-subscriptions (fnil change #{}) uri)
-      {})))
+(defn- subscribe! [limit session uri]
+  ;; Concurrent hooks can finish together. Decide from this swap's result,
+  ;; where an existing URI is still a success even at capacity.
+  (let [add (fn [uris]
+              (if (and limit (>= (count uris) limit)) uris (conj uris uri)))
+        state (swap! session update ::mcp/resource-subscriptions (fnil add #{}))]
+    (if (contains? (::mcp/resource-subscriptions state) uri)
+      {}
+      (c/->JSONRPCError -32000 "Subscription URI capacity reached" {:limit limit}))))
 
-(defn- subscription-provider [server]
-  (let [provider (registry/provider @server)]
+(defn- unsubscribe! [session uri]
+  (swap! session update ::mcp/resource-subscriptions (fnil disj #{}) uri)
+  {})
+
+(defn- subscription-provider [definition]
+  (let [provider (registry/provider definition)]
     (when (legacy/legacy-subscriptions-supported? provider)
       provider)))
 
-(defn- handle-subscription [{:keys [session lifecycle] :as request} {:keys [uri] :as params} provider hook change]
+(defn- handle-subscription [{:keys [session lifecycle] :as request} {:keys [uri] :as params} provider hook commit!]
   (cond
     (not (string? uri)) (c/invalid-params "Param 'uri' needs to be a string.")
     (str/blank? uri) (c/invalid-params "Param 'uri' must not be blank.")
     :else
     (let [result (when provider (common/invoke request params hook provider uri))]
-      (papply result subscription-result session uri change lifecycle))))
+      (papply result (fn [value]
+                       (cond
+                         (instance? JSONRPCError value) value
+                         (cancel/stop-processing? lifecycle) nil
+                         :else (commit! session uri)))))))
 
 (defn subscribe-request
   "Handles resources/subscribe requests from the client.
 
    Returns an empty result map per the MCP spec. Method not found when resource
    subscriptions are not supported, invalid params when the URI is not a non-blank string,
-   and resource not found when the resource does not exist."
+   resource not found when the resource does not exist, and -32000 when the
+   session has no room for another distinct URI."
   [{:keys [server] :as request} params]
-  (if-let [provider (subscription-provider server)]
-    (handle-subscription request params provider legacy/subscribe conj)
-    (c/method-not-found "resources/subscribe")))
+  (let [definition @server]
+    (if-let [provider (subscription-provider definition)]
+      (handle-subscription request params provider legacy/subscribe
+                           (partial subscribe! (:max-subscription-uris definition)))
+      (c/method-not-found "resources/subscribe"))))
 
 (defn unsubscribe-request
   "Handles resources/unsubscribe requests from the client.
@@ -57,9 +69,9 @@
    subscription even after the resource or provider has been removed.
    Method not found when resource subscriptions are not supported."
   [{:keys [server session] :as request} params]
-  (let [provider (subscription-provider server)]
+  (let [provider (subscription-provider @server)]
     (if (or provider (seq (::mcp/resource-subscriptions @session)))
-      (handle-subscription request params provider legacy/unsubscribe disj)
+      (handle-subscription request params provider legacy/unsubscribe unsubscribe!)
       (c/method-not-found "resources/unsubscribe"))))
 
 (defn notify-changed

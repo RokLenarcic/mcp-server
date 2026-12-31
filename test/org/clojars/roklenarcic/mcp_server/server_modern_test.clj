@@ -484,6 +484,26 @@
         {:elicitation {:form {}}} (c/missing-client-capability {:elicitation {:url {}}})
         {:elicitation {:url {}}} {:resultType "input_required" :inputRequests {"x" req}}))))
 
+(deftest sampling-input-capabilities-test
+  (let [sample (fn [params] {:method "sampling/createMessage" :params params})
+        basic (sample {:messages [{:role "user" :content [(c/text-content "Hello")]}]})
+        tools (sample {:tools []})
+        missing (c/missing-client-capability {:sampling {:tools {}}})
+        check (fn [caps requests]
+                (input-required/input-required->result caps (c/input-required requests)))]
+    (are [requests] (= missing (check {:sampling {}} requests))
+      {"s" tools}
+      {"s" (sample {"toolChoice" {:mode "auto"}})}
+      {"s" (sample {"messages" [{"role" "assistant" "content" [{"type" "tool_use"}]}]})}
+      {"s" (sample {:messages [{:role "user" :content {:type "tool_result"}}]})})
+    (is (= missing (check {:sampling {:tools true}} {"s" tools})))
+    (testing "a basic request cannot overwrite the more specific missing capability"
+      (is (= missing (check {} (array-map "a" tools "b" basic)))))
+    (are [caps req] (= {:resultType "input_required" :inputRequests {"s" req}}
+                       (check caps {"s" req}))
+      {:sampling {}} basic
+      {"sampling" {"tools" {}}} tools)))
+
 (deftest input-required-wire-fields-test
   (let [req (assoc (c/elicitation-input "Pick one" {}) :method "vendor/pick" :params nil
                    "method" "other" "params" {:wrong true})

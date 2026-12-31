@@ -81,7 +81,7 @@ Apply these regardless of whether you run sync or async:
 
 1. **Disable legacy versions if you only serve modern clients.**
    - `server/create-server` enables both modern and legacy versions by default. Pass `{:supported-versions #{"2026-07-28"}}` to eliminate stateful legacy sessions entirely (`http/ring-handler` skips creating a legacy session store automatically).
-   - If you must serve legacy HTTP clients, configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout`, default 1800 seconds; `:init-timeout`, default 30 seconds for half-initialized handshakes) and authenticate requests before `initialize`. Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
+   - For legacy HTTP clients, authenticate every request and [bind sessions to verified users](http.md#legacy-session-ownership). Configure `legacy.server.http/memory-sessions-store` with explicit bounds (`:max-sessions`, default `50000`; `:idle-timeout`, default 1800 seconds; `:init-timeout`, default 30 seconds for half-initialized handshakes). Call `legacy.server.http/cleanup-sessions!` periodically if idle stores need reclaiming without new traffic.
 2. **Tighten payload and output size limits.**
    - `:max-request-body-bytes` (HTTP) and `:max-message-bytes` (WebSocket) default to **4 MiB**. Parsed JSON expands 3–10× in JVM heap; lower these further if your tools only take small arguments (for example, 64 KiB–1 MiB), and set your WebSocket container's max text frame size to match (containers buffer frames before `on-message` runs).
    - **For untrusted input, prefer [Cheshire or Jsonista](handlers.md#json-serializers)** with Jackson's default 1,000-digit integer limit. Charred 1.044 and `clojure.data.json` 2.5.2 can spend minutes parsing a single integer within the 4 MiB limit, before a handler runs. `json.babashka` inherits its selected provider's limits.
@@ -151,7 +151,7 @@ use these conventions:
 | `:max-subscriptions` | `ws/connect` / `ws-ring/ring-handler` | `16` | Rejects excess `subscriptions/listen` on that connection with JSON-RPC `-32000`. |
 | `:subscriptions?` | `server/create-server` | `true` | Boolean; `false` disables modern `subscriptions/listen` across all transports (`-32000`). |
 | `:max-subscription-listeners` | `server/create-server` | `1024` | Server-wide cap across HTTP, WebSocket, and stdio; excess gets JSON-RPC `-32000`. |
-| `:max-subscription-uris` | `server/create-server` | `1024` | Max URI entries per listen request (including duplicates); excess gets `-32602`. Also bounds coalesced pending updates per listener. |
+| `:max-subscription-uris` | `server/create-server` | `1024` | Modern: URI entries per listen request (including duplicates), bounding coalesced pending updates; excess gets `-32602`. Legacy: distinct subscribed URIs per session; excess gets `-32000`. |
 | `:max-content-stream-bytes` | `server/create-server` | `nil` (opt-in) | Limits raw bytes per binary `InputStream` before base64 encoding. Overflow closes the streams. Tool, prompt and resource results return `-32603`; `legacy/sampling` throws before sending. The deprecated `legacy/sampling-input` builder does not apply this limit. |
 | `:page-size` | `server/create-server` | `nil` (opt-in) | Enables cursor pagination on built-in `*/list` responses. |
 | `:max-sessions` | `legacy.server.http/memory-sessions-store` | `50000` | Hard cap on concurrent sessions. `initialize` returns HTTP `503` if the store remains full after any due cleanup. |

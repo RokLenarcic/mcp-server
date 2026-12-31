@@ -48,8 +48,14 @@ omits those keys and preserves nested schema and metadata maps.
 ## Tool schemas
 
 `server/tool` and `server/add-tool` require a JSON Schema map for `:inputSchema`,
-even when argument validation is disabled. For a tool with no arguments, use
-`(server/obj-schema nil {} [])`. A tool that takes coordinates could use:
+even when argument validation is disabled. MCP requires `"type": "object"` at
+the root. If omitted, the library adds `:type "object"` alongside any existing
+keywords, including `:$ref`. You can supply either `:type` or `"type"`, but
+not both. Any explicit value other than `"object"` is rejected. `tools/list`
+and the argument validator use the same normalized schema.
+
+For a tool with no arguments, use `(server/obj-schema nil {} [])`.
+A tool that takes coordinates could use:
 
 ```clojure
 {:type "object"
@@ -119,19 +125,28 @@ Schema preparation errors retain their full details.
 
 | Adapter | Dependency | Setup |
 |---|---|---|
-| NetworkNT (Java 17+) | `com.networknt/json-schema-validator {:mvn/version "3.0.9"}` | `schema.networknt/validator` (Draft 2020-12 by default; accepts `{:draft :draft-07}`) |
-| json-sKema | `com.github.erosb/json-sKema {:mvn/version "0.33.0"}` | `schema.json-skema/validator` (Draft 2020-12) |
+| NetworkNT (Java 17+) | `com.networknt/json-schema-validator {:mvn/version "3.0.9"}` | `schema.networknt/validator` |
+| json-sKema | `com.github.erosb/json-sKema {:mvn/version "0.33.0"}` | `schema.json-skema/validator` |
 | Harrel (no Jackson) | `dev.harrel/json-schema {:mvn/version "1.9.1"}` | `schema.harrel/validator` takes your JSON serializer as its argument. |
 
 The namespaces above are relative to `org.clojars.roklenarcic.mcp-server`.
-These adapters convert maps directly to native validator nodes, treat `format`
-as annotation-only per Draft 2020-12, and only resolve in-document references
-and bundled metaschemas (no network, file, or classpath fetches). The server
-prepares a schema on the first call and reuses it while the tool and validator
-remain registered. The adapters report invalid arguments with JSON Pointer
-details; schema or validator failures return `-32603`. Note that `json-sKema`
-compares `minimum`/`maximum` bounds via `double`, which loses precision for
-integers above 2^53. Harrel and json-sKema normalize equal numbers for
+
+All three adapters support **JSON Schema Draft 2020-12 only**. Omit `$schema`
+or set it to `https://json-schema.org/draft/2020-12/schema` (a trailing `#`
+is accepted). Other dialects fail during schema preparation. `format` is
+an annotation: for example, `{:format "email"}` does not reject an invalid
+address. Use a [custom validator](#custom-validators) for another dialect.
+
+Put reusable schemas in `$defs`. A `$ref` into a custom container is not
+portable: json-sKema can ignore a `$schema` declaration there. The adapters
+convert maps directly to native validator nodes and only resolve in-document
+references and bundled metaschemas (no network, file, or classpath fetches).
+The server prepares a schema on the first call and reuses it while the tool
+and validator remain registered. The adapters report invalid arguments with
+JSON Pointer details; schema or validator failures return `-32603`.
+
+json-sKema compares `minimum`/`maximum` bounds via `double`, which loses
+precision for integers above 2^53. Harrel and json-sKema normalize equal numbers for
 `uniqueItems`, `const` and `enum`. To bound memory use, they reject decimal
 exponents that would require appending more than 10,000 zeros to a nonzero
 integer.
@@ -141,6 +156,13 @@ for annotations on valid data. It allows up to 4,194,304 UTF-16 code units
 across the distinct JSON Pointers rendered in one call. Exceeding this budget
 returns a tool error without running the handler. The limit does not apply to
 schema references.
+
+**Regex portability.** With the versions above, `{:pattern "^[a-z]+$"}`
+accepts `"abc\n"` and `"abc\r\n"` in Harrel and json-sKema. Java's `$` can
+match just before a final line terminator. NetworkNT gives `$` ECMAScript
+end-of-input semantics and rejects both strings. To require the actual end
+of input across all three, use `{:pattern "^[a-z]+(?![\\s\\S])"}`. The
+negative lookahead checks that no character remains, including a newline.
 
 ### Custom validators
 

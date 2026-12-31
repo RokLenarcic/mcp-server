@@ -199,6 +199,60 @@
                (nil? (legacy/sampling exchange {:messages []})))
     nil false true "yes" []))
 
+(deftest sampling-negotiated-features-test
+  (let [basic (legacy/sampling-request "Hello" nil nil 10)
+        multi (legacy/sampling-request (legacy/sampling-message :user ["Hello" "again"]) nil nil 10)
+        tools (assoc basic :tools [])
+        choice (assoc basic :toolChoice {:mode "auto"})
+        sample (fn [version capability params]
+                 (let [sent (atom [])
+                       session (atom {:serde serde
+                                      ::mcp/protocol-version version
+                                      ::mcp/client-capabilities {:sampling capability}
+                                      ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
+                       exchange (legacy/create-req-session (request/create session) nil)]
+                   (try
+                     (let [fut (legacy/sampling exchange params {:timeout nil})]
+                       [(some? fut) (mapv :params @sent)])
+                     (finally (l.rpc/fail-session-requests! session)))))]
+    (are [version cap params] (= [false []] (sample version cap params))
+      "2025-06-18" {:tools {}} multi
+      "2025-06-18" {:tools {}} tools
+      "2025-06-18" {:tools {}} choice
+      "2025-11-25" {} tools
+      "2025-11-25" {:tools true} choice)
+    (let [normalized (assoc basic :messages [(c/message :user "Hello")])]
+      (are [version cap params expected] (= [true [expected]] (sample version cap params))
+        "2025-06-18" {} basic normalized
+        "2025-11-25" {} multi multi
+        "2025-11-25" {:tools {}} tools (assoc normalized :tools [])
+        "2025-11-25" {"tools" {}} choice (assoc normalized :toolChoice {:mode "auto"})))))
+
+(deftest sampling-tool-result-streams-test
+  (let [srv (test-in/test-server {:serde serde :max-content-stream-bytes 2})
+        sent (atom [])
+        session (runtime/new-session srv {::mcp/client-capabilities {:sampling {}}
+                                          ::mcp/protocol-version "2025-11-25"
+                                          ::mcp/send-to-client #(swap! sent conj (ser/deserialize serde %))})
+        exchange (legacy/create-req-session (request/create session) nil)
+        closed (atom [])
+        sample (fn [size]
+                 (let [in (proxy [ByteArrayInputStream] [(byte-array size)]
+                            (close [] (swap! closed conj (.available this))))
+                       result {:type "tool_result" :toolUseId "id" :content [(c/image-content in "image/png")]}
+                       message (legacy/sampling-message :user [result])]
+                   (legacy/sampling exchange (legacy/sampling-request message nil nil 10) {:timeout nil})))]
+    (testing "unsupported tool history closes streams without reading or sending"
+      (is (= [nil [3] []] [(sample 3) @closed @sent])))
+    (swap! session assoc-in [::mcp/client-capabilities :sampling :tools] {})
+    (testing "nested binary content uses the configured limit"
+      (is (thrown? clojure.lang.ExceptionInfo (sample 3)))
+      (is (empty? @sent))
+      (try
+        (sample 2)
+        (is (= "AAA=" (get-in @sent [0 :params :messages 0 :content 0 :content 0 :data])))
+        (finally (l.rpc/fail-session-requests! session))))))
+
 (deftest legacy-client-request-options-test
   (let [session (atom {:serde serde
                        ::mcp/client-capabilities {:roots {} :sampling {} :elicitation {:form {} :url {}}}

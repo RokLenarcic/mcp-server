@@ -6,13 +6,9 @@
 
   Usage:
     (require '[org.clojars.roklenarcic.mcp-server.schema.networknt :as nnt])
-    (server/create-server {... :params-validator (nnt/validator)})
-
-  With a non-default schema draft:
-    (server/create-server {... :params-validator (nnt/validator {:draft :draft-07})})"
+    (server/create-server {... :params-validator (nnt/validator)})"
   (:require [org.clojars.roklenarcic.mcp-server.schema.common :as common]
-            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag]
-            [org.clojars.roklenarcic.mcp-server.util :as util])
+            [org.clojars.roklenarcic.mcp-server.schema.diagnostics :as diag])
   (:import (clojure.lang BigInt)
            (com.networknt.schema AbsoluteIri Schema SchemaLocation SchemaRegistry SchemaRegistry$Builder
                                  SchemaRegistryConfig Specification SpecificationVersion)
@@ -27,13 +23,6 @@
            (tools.jackson.databind JsonNode)
            (tools.jackson.databind.node ArrayNode JsonNodeFactory ObjectNode)))
 
-(def ^:private draft-map
-  {:draft-04 SpecificationVersion/DRAFT_4
-   :draft-06 SpecificationVersion/DRAFT_6
-   :draft-07 SpecificationVersion/DRAFT_7
-   :draft-2019-09 SpecificationVersion/DRAFT_2019_09
-   :draft-2020-12 SpecificationVersion/DRAFT_2020_12})
-
 (def ^:private ^JsonNodeFactory node-factory JsonNodeFactory/instance)
 
 (def ^:private pointer-config
@@ -42,7 +31,7 @@
     (.build builder)))
 
 (def ^:private bundled-metaschema-re
-  #"^classpath:draft(?:-0[467]|/20(?:19-09|20-12))/(?:schema|meta/[a-z-]+)#?$")
+  #"^classpath:draft/2020-12/(?:schema|meta/[a-z-]+)#?$")
 
 (def ^:private ^Predicate allow-bundled-metaschema
   (reify Predicate
@@ -71,10 +60,12 @@
             (.add refs (RefValidator. loc (.stringNode node-factory base) parent context)))))
       (.newValidator KeywordType/DYNAMIC_REF loc node parent context))))
 
-(defn- with-dynamic-refs [^Dialect dialect pending]
-  (if (= SpecificationVersion/DRAFT_2020_12 (.getSpecificationVersion dialect))
-    (-> (Dialect/builder dialect) (.keyword (dynamic-ref-keyword pending)) .build)
-    dialect))
+(def ^:private ^Consumer configure-registry
+  (reify Consumer
+    (accept [_ builder]
+      (doto ^SchemaRegistry$Builder builder
+        (.schemaRegistryConfig pointer-config)
+        (.schemaLoader configure-offline-loader)))))
 
 (defn- error-message [^com.networknt.schema.Error error]
   (str "#" (.getInstanceLocation error) ": " (.getMessage error)))
@@ -120,51 +111,34 @@
       arr)
     :else (common/unsupported-value! x)))
 
-(defn validator
-  "Creates a SchemaValidator backed by com.networknt/json-schema-validator.
+(defn- prepare [schema]
+  ;; Keep NetworkNT's reference caches scoped to the prepared schema.
+  (let [refs (ArrayDeque.)
+        pending (volatile! refs)
+        dialect (-> (Dialect/builder (Specification/getDialect SpecificationVersion/DRAFT_2020_12))
+                    (.keyword (dynamic-ref-keyword pending))
+                    .build)
+        registry (SchemaRegistry/withDialect dialect configure-registry)
+        schema-node (clj->json-node schema)
+        meta-schema (.getSchema registry (SchemaLocation/of common/dialect-uri))]
+    (common/check-schema! (mapv error-message (.validate meta-schema schema-node)))
+    (let [compiled (.getSchema registry schema-node)]
+      (.initializeValidators compiled)
+      (while (not (.isEmpty refs))
+        (.preloadSchema ^RefValidator (.remove refs)))
+      (vreset! pending nil)
+      compiled)))
 
-  Options:
-   - :draft  JSON Schema draft to use when the schema omits $schema. Default: :draft-2020-12.
-            Supported: :draft-04 :draft-06 :draft-07 :draft-2019-09 :draft-2020-12
+(defn validator
+  "Creates a Draft 2020-12 SchemaValidator backed by com.networknt/json-schema-validator.
 
   Only in-document references and bundled metaschemas are allowed; external and
   classpath references are rejected. Converts Clojure schema and argument data
   directly to Jackson JsonNodes."
-  ([] (validator {}))
-  ([opts]
-   (util/check-unknown-keys! opts #{:draft} "networknt/validator")
-   (let [draft (get opts :draft :draft-2020-12)
-         ^SpecificationVersion version-flag (or (get draft-map draft)
-                                                (throw (ex-info "Unknown JSON Schema draft"
-                                                                {:draft draft
-                                                                 :supported (keys draft-map)})))
-         dialects (mapv (fn [^SpecificationVersion version] (Specification/getDialect version))
-                        (cons version-flag (remove #{version-flag} (vals draft-map))))
-         configure (reify Consumer
-                     (accept [_ builder]
-                       (doto ^SchemaRegistry$Builder builder
-                         (.schemaRegistryConfig pointer-config)
-                         (.schemaLoader configure-offline-loader))))]
-     (common/validator
-      (fn [schema]
-        ;; Keep NetworkNT's reference caches scoped to the prepared schema.
-        (let [refs (ArrayDeque.)
-              pending (volatile! refs)
-              registry (SchemaRegistry/withDialects (mapv #(with-dynamic-refs % pending) dialects) configure)
-              schema-node (clj->json-node schema)
-              dialect-node (.get schema-node "$schema")
-              dialect-id (if (and dialect-node (.isString dialect-node))
-                           (.asString dialect-node)
-                           (.getDialectId version-flag))
-              meta-schema (.getSchema registry (SchemaLocation/of (.getId (.getDialect registry dialect-id))))]
-          (common/check-schema! (mapv error-message (.validate meta-schema schema-node)))
-          (let [compiled (.getSchema registry schema-node)]
-            (.initializeValidators compiled)
-            (while (not (.isEmpty refs))
-              (.preloadSchema ^RefValidator (.remove refs)))
-            (vreset! pending nil)
-            compiled)))
-      (fn [^Schema compiled data]
-        (let [errors (.validate compiled (clj->json-node data))]
-          (when (seq errors)
-            (diag/bounded-errors argument-error errors))))))))
+  []
+  (common/validator
+   prepare
+   (fn [^Schema compiled data]
+     (let [errors (.validate compiled (clj->json-node data))]
+       (when (seq errors)
+         (diag/bounded-errors argument-error errors))))))

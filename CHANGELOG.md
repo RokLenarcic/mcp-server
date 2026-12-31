@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **[Legacy HTTP session ownership](doc/http.md#legacy-session-ownership):**
+  `http/ring-handler` now accepts `:legacy-session-owner` to bind sessions to
+  verified users. The in-memory store no longer logs session IDs.
+- **[Breaking: tool input schemas](doc/tools.md#tool-schemas):** JVM and
+  ClojureScript tools now default a missing root `type` to `"object"` and
+  reject other explicit types or duplicate `:type` and `"type"` keys.
+- **[Legacy subscriptions](doc/subscriptions.md#legacy-resource-subscriptions):**
+  `:max-subscription-uris` now limits distinct subscribed URIs per legacy
+  session (default `1024`, `nil` for unlimited). New URIs at capacity get
+  JSON-RPC `-32000`.
+- **[Breaking: JSON Schema](doc/tools.md#tool-parameter-validation):** The
+  built-in validators now support Draft 2020-12 only. Migrate older schemas
+  to 2020-12 and call `(networknt/validator)` without an options map.
+- **[Sampling](doc/legacy.md#sampling):** `legacy/sampling-message` supports
+  multiple content blocks on MCP `2025-11-25` and `2026-07-28`. Tool options
+  and tool-use history now require the client's `sampling.tools` capability.
+  MCP `2025-06-18` accepts only single-block messages without tools.
 - **[Tool validation](doc/tools.md#tool-parameter-validation):** Arguments that
   fail schema validation now return a tool result with `:isError true` and a
   text explanation. The server reports up to 10 errors in a message of at
