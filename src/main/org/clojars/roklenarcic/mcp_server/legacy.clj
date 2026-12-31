@@ -17,6 +17,7 @@
             [org.clojars.roklenarcic.mcp-server.legacy.handler.client :as l.client]
             [org.clojars.roklenarcic.mcp-server.legacy.handler.logging :as l.logging]
             [org.clojars.roklenarcic.mcp-server.resources :as res]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
             [org.clojars.roklenarcic.mcp-server.util :as util :refer [?assoc]])
@@ -125,7 +126,7 @@
 
 (defn ^:no-doc create-req-session
   "Build the legacy application view without retaining dispatch state."
-  [{:keys [server transport-meta signal] rpc-session :session sender ::mcp/send-to-client} params]
+  [{:keys [server transport-meta lifecycle signal] rpc-session :session sender ::mcp/send-to-client} params]
   (let [raw-meta (:_meta params)
         transport-meta (request/view-transport-meta transport-meta)
         metadata (request/view-meta raw-meta)
@@ -150,7 +151,8 @@
       (log-msg [_ level logger msg data]
         (l.logging/do-log rpc-session sender level logger msg data))
       (report-progress [_ msg]
-        (l.client/notify-progress rpc-session sender (era/meta-get raw-meta :progressToken) msg))
+        (and (not (cancel/stop-processing? lifecycle))
+             (l.client/notify-progress rpc-session sender (era/meta-get raw-meta :progressToken) msg)))
       (cancelled-future [_] (some-> cancelled deref))
 
       c/SessionScoped

@@ -117,6 +117,9 @@ instead of blocking a worker while waiting for it:
 - **Promesa**: A Clojure library for promises and futures
 - **core.async**: Clojure's asynchronous programming library with CompletableFuture integration
 
+Return the `CompletableFuture` directly from the handler. A Clojure `future`
+is not a `CompletableFuture`, and tool content cannot contain futures.
+
 The producer owns completion. You can complete futures you create in a handler.
 For futures returned by the library, observe or compose the result and use
 `.cancel` only where documented. Methods such as `.complete`, `.completeExceptionally`,

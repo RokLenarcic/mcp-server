@@ -4,6 +4,7 @@
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.logging :as h.logging]
             [org.clojars.roklenarcic.mcp-server.serialization :as ser]
+            [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
             [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
 
@@ -15,7 +16,7 @@
 
 (defn create-exchange
   "Creates an MCP 2026-07-28 `core/Request`."
-  [{:keys [server transport-meta signal] ::mcp/keys [stream-connection send-to-client]}
+  [{:keys [server transport-meta lifecycle signal] ::mcp/keys [stream-connection send-to-client]}
    {:keys [_meta inputResponses requestState]}]
   (let [transport-meta (request/view-transport-meta transport-meta)
         metadata (request/view-meta _meta)
@@ -50,7 +51,8 @@
       (report-progress [_ msg]
         (boolean
          (when-let [token (era/meta-get _meta :progressToken)]
-           (send-notification (sender) server
-                              "notifications/progress"
-                              (assoc msg :progressToken token)))))
+           (when-not (cancel/stop-processing? lifecycle)
+             (send-notification (sender) server
+                                "notifications/progress"
+                                (assoc msg :progressToken token))))))
       (cancelled-future [_] (some-> cancelled deref)))))

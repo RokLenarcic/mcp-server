@@ -188,6 +188,28 @@
         (is (= [[true true] [0 "token"]]
                [@calls (mapv #(get-in % [:params :progressToken]) @sent)]))))))
 
+(deftest progress-lifetime-test
+  (let [{:keys [session conn sent]} (make-stream-fixture)
+        report #(c/report-progress %1 {:progress %2})]
+    (doseq [request [{:server session ::mcp/stream-connection conn}
+                     {:server session :session conn}]]
+      (let [view #(common/exchange (assoc request :lifecycle %) {:_meta {:progressToken "reused"}})
+            a (cancel/lifecycle)
+            b (cancel/lifecycle)
+            cancelled (view a)
+            finished (cancel/run-cancellable b #(view b))
+            active (cancel/lifecycle)]
+        (cancel/cancel! a)
+        (reset! sent [])
+        (testing "late reports cannot use a later request's token on the same connection"
+          (is (= [false false true true
+                  [{:progressToken "reused" :progress 3} {:progressToken "reused" :progress 4}]]
+                 [(report cancelled 1)
+                  (report finished 2)
+                  (cancel/run-cancellable active #(report (view active) 3))
+                  (report (view nil) 4)
+                  (mapv :params @sent)])))))))
+
 (deftest modern-retry-params-validation-test
   (let [ctx (test-in/test-server)
         metadata (meta*)]

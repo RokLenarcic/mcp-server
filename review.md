@@ -1,15 +1,10 @@
-# MCP server review — outstanding work
+# MCP server review
 
 Reviewed 2026-12-30. Baseline: `aec6797` (1.0.99-beta1). Numbers 1–8 refer
 to the original review; `L` numbers identify the previously unnumbered
 follow-ups.
 
-| Priority | Open item | Next decision |
-|---|---|---|
-| Lower | [L7–L8](#l7-unsupported-asynchronous-return-values-become-text) | Handler return values and request lifecycle |
-
-**Where to resume:** [L7. Unsupported asynchronous return values become text](#l7-unsupported-asynchronous-return-values-become-text).
-Items 1–8, L1–L6 and L9–L14 are addressed. The measurements and decisions for
+**Review complete.** Items 1–8 and L1–L14 are addressed. The measurements and decisions for
 items 2, 4 and 8 are recorded below.
 
 Unless otherwise noted, JVM paths below are relative to
@@ -290,22 +285,21 @@ the normalized schema passed to WebMCP and the validator.
 
 ### L7. Unsupported asynchronous return values become text
 
-`src/shared/org/clojars/roklenarcic/mcp_content.cljc:245–255`. A JVM handler
-returning a Clojure `future` instead of `CompletableFuture` produced a
-successful text block containing its printed object name. Reproduced.
-Consider an actionable error for unsupported futures or thrown-value objects
-before the generic string fallback. Preserve valid scalar shorthand and
-supported async results; don't block a dispatch thread by dereferencing.
+**Implemented.** A Clojure `future` returned by a tool used to become a
+successful text block containing its object name. JVM content coercion in
+`src/shared/org/clojars/roklenarcic/mcp_content.cljc` now rejects `Future`
+objects without dereferencing them. The diagnostic tells the author to return
+a `CompletableFuture` directly from the handler. `handler_tools_test.clj`
+checks both the unsupported cases and a valid asynchronous scalar result.
 
 ### L8. Progress after cancellation or completion
 
-`handler/modern/request.clj:18–55`. A cancelled stdio request could still
-report progress while its connection remained open. WebSocket shares the
-sender path; normal completion and late log delivery were inferred from code.
-Check the request lifecycle before sending request-scoped progress and
-return `false` when suppressed. Decide separately how logs should behave.
-Test cancellation, completion, untracked requests and a still-live connection
-serving another request. Don't disable unrelated connection notifications.
+**Implemented.** `handler/modern/request.clj` and `legacy.clj` now check
+`cancel/stop-processing?` before sending progress. `core/report-progress`
+returns `false` after tracked cancellation or completion, even if the
+connection remains open and another request reuses the token. This check is
+specific to progress; logging and general notifications have their own
+lifetimes. `server_modern_test.clj` covers both eras and untracked requests.
 
 ### L9. Malformed legacy client replies leave a pending future
 

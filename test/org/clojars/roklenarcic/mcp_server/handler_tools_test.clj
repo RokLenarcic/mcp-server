@@ -17,7 +17,8 @@
             [org.clojars.roklenarcic.mcp-server.server :as server]
             [org.clojars.roklenarcic.mcp-server.server.request :as request]
             [org.clojars.roklenarcic.mcp-server.server.runtime :as runtime]
-            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in]))
+            [org.clojars.roklenarcic.mcp-server.test-inputs :as test-in])
+  (:import (java.util.concurrent CompletableFuture)))
 
 (def sample-tool
   (server/tool "calculator"
@@ -44,6 +45,17 @@
     [nil]
     {:content [nil]}
     {:type "resource" :resource {:uri "file:///a" :text nil}}))
+
+(deftest async-tool-result-test
+  (let [ctx (test-in/test-server)
+        call (fn [result]
+               (server/add-tool ctx (server/tool "async" {} (constantly result)))
+               (tools/tools-call (request/create ctx) {:name "async"}))]
+    (are [result] (thrown-with-msg? clojure.lang.ExceptionInfo #"Return a CompletableFuture directly" (call result))
+      (future "text")
+      {:content ["text" (CompletableFuture/completedFuture 42)]})
+    (is (= {:content [{:type "text" :text "42"}] :isError false}
+           @(call (CompletableFuture/completedFuture 42))))))
 
 (deftest tools-list-test
   (let [ctx (test-in/test-server)

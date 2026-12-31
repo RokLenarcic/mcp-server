@@ -105,7 +105,7 @@
 
    Accepts a plain MCP content block map, a ResourceContents map (wrapped as an
    embedded resource), a String, or another non-map scalar (coerced to text via
-   str). Unrecognized maps and raw binary values throw ex-info."
+   str). Unrecognized maps, raw binary values and futures throw ex-info."
   ([o] (normalize-content o nil))
   ([o stream-limit]
    (encode-block (mc/coerce-content-item o) stream-limit)))

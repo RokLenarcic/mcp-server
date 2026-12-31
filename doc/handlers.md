@@ -86,8 +86,9 @@ For long operations, report progress from inside the handler:
 (core/report-progress request {:progress 50 :total 100 :message "Halfway there"})
 ```
 
-This returns `true` when the request has a progress token and a sender is
-available, `false` otherwise. It does not confirm delivery. Serialization and
+This returns `false` if the request has no progress token or sender, or if
+the server has already recorded cancellation or completion. A `true` return
+value does not confirm delivery. Serialization and
 [inline writes](async.md#transport-level-async-options) can throw to the caller.
 [Try it over HTTP](../examples/README.md#modern-discover-and-call-without-a-session).
 

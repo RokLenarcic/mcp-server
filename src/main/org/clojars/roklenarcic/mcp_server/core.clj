@@ -93,8 +93,9 @@
      Deprecated by SEP-2577; use stderr (stdio) or OpenTelemetry.")
   (report-progress [this msg]
     "Reports progress to the client, msg is a map with :progress :total :message keys.
-     Returns true if the request carried a progressToken and a sender was
-     available. Sending can throw as described in `notification-sender`.")
+     Returns false if the request has no progressToken or sender, or tracking
+     shows it has stopped. Otherwise returns true. Sending can throw as
+     described in `notification-sender`.")
   (^CompletableFuture cancelled-future [this]
     "Returns a CompletableFuture that completes with a cancellation reason if
      the request is cancelled, or nil when cancellation tracking is unavailable

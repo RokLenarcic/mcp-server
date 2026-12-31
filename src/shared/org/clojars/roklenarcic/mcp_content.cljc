@@ -252,6 +252,9 @@
                                   {:value x}))
     (binary-body? x) (throw (ex-info "Binary content must be wrapped in image-content, audio-content, or resource with a :uri"
                                      {:type (type x)}))
+    #?@(:clj [(future? x)
+              (throw (ex-info "A Future is not content. Return a CompletableFuture directly from the handler."
+                              {:type (type x)}))])
     :else {:type "text" :text (str x)}))
 
 (defn ^:no-doc coerce-content-vec
