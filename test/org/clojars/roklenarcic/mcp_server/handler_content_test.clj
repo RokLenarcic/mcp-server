@@ -202,11 +202,17 @@
     (testing "one block and an array of one stay distinct"
       (are [value expected] (= {:role "user" :content expected} (legacy/sampling-message :user value))
         "Hi" (c/text-content "Hi")
-        ["Hi"] [(c/text-content "Hi")]))
+        ["Hi"] [(c/text-content "Hi")]
+        42 (c/text-content "42")
+        ["Sunny" 42 false] [(c/text-content "Sunny") (c/text-content "42") (c/text-content "false")]))
+    (testing "a single tool result item is wrapped in a content array"
+      (are [item] (= (legacy/sampling-message :user result)
+                     (legacy/sampling-message :user (assoc result :content item)))
+        "one" (c/text-content "one")))
     (testing "invalid blocks fail even inside an array"
       (are [bad] (thrown? clojure.lang.ExceptionInfo (legacy/sampling-message :user [bad]))
-        nil 1 {} {:type "text"} (dissoc call :id) (assoc call :input [])
-        (dissoc result :toolUseId) (assoc result :isError 1) (assoc result :content "one")
+        nil {} {:type "text"} (dissoc call :id) (assoc call :input [])
+        (dissoc result :toolUseId) (assoc result :isError 1) (dissoc result :content)
         (assoc result :content [nil]) (assoc result :content [call]))
       (is (thrown? clojure.lang.ExceptionInfo (legacy/sampling-message :user [result "extra"]))))
     (testing "prompt messages still require a single block"
@@ -241,6 +247,20 @@
         [(user a) (user ra)]
         [calls (assistant [ra rb])]
         [(legacy/sampling-message "unknown" "hello")]))))
+
+(deftest sampling-resource-blocks-test
+  (let [resource (c/resource "report" "text/plain" "file:///report")
+        embedded (c/embedded-content resource)
+        link (c/resource-link "file:///report" "report")
+        call {:type "tool_use" :id "a" :name "lookup" :input {}}
+        result {:type "tool_result" :toolUseId "a" :content [resource link]}]
+    (are [content] (thrown-with-msg? clojure.lang.ExceptionInfo #"only inside tool results"
+                                     (legacy/sampling-message :user content))
+      resource embedded link ["see" embedded] ["see" link])
+    (is (= {:messages [{:role "assistant" :content call}
+                       {:role "user" :content (assoc result :content [embedded link])}]}
+           (content/sampling-params {:messages [(legacy/sampling-message :assistant call)
+                                                (legacy/sampling-message :user result)]})))))
 
 (deftest sampling-params-wire-map-test
   (testing "extension blocks that look like messages require an explicit wrapper"

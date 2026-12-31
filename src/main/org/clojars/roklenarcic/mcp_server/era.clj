@@ -9,11 +9,12 @@
 
    This namespace can be required from anywhere; its dependencies do not load
    the server or transports."
-  (:require [org.clojars.roklenarcic.mcp-server :as mcp]
+  (:require [clojure.string :as str]
+            [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.resources :as resources]
             [org.clojars.roklenarcic.mcp-server.server.tool-registry :as tool-registry]
-            [org.clojars.roklenarcic.mcp-server.util :refer [get-key ordered-array?]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key lookup-map ordered-array?]]))
 
 (def modern-versions
   "Supported modern (stateless, per-request _meta) protocol versions."
@@ -53,34 +54,51 @@
    modes must be declared explicitly; an empty elicitation object also
    implies form support for backward compatibility."
   [capabilities path]
-  (or (map? (reduce get-key capabilities path))
-      (and (= path [:elicitation :form]) (= {} (get-key capabilities :elicitation)))))
+  (let [field #(get-key (lookup-map %1) %2)]
+    (or (some? (lookup-map (reduce field capabilities path)))
+        (and (= path [:elicitation :form])
+             (= {} (lookup-map (field capabilities :elicitation)))))))
 
 (def latest-legacy-version "2025-11-25")
 
 (def latest-modern-version "2026-07-28")
 
-(defn- sampling-tool-block? [block]
-  (#{"tool_use" "tool_result"} (get-key block :type)))
+(defn sampling-block-type
+  "Read the wire type consistently for capability checks and raw MRTR histories."
+  [block]
+  (let [t (get-key (lookup-map block) :type)
+        s (cond
+            (simple-ident? t) (name t)
+            (string? t) t)]
+    (when (and s (not (str/blank? s))) s)))
 
-(defn- extended-sampling-message? [message single-block?]
-  (or (sampling-tool-block? message)
-      ;; An extension block can have its own :content field.
-      (when (and (map? message) (or (contains? message :role) (contains? message "role")))
-        (let [content (get-key message :content)]
-          (if (ordered-array? content)
-            (or single-block? (some sampling-tool-block? content))
-            (sampling-tool-block? content))))))
+(defn- sampling-tool-block? [block]
+  (#{"tool_use" "tool_result"} (sampling-block-type block)))
+
+(defn extended-sampling-message? [message single-block?]
+  (when-let [message (lookup-map message)]
+    (or (sampling-tool-block? message)
+        ;; An extension block can have its own :content field.
+        (when (or (contains? message :role) (contains? message "role"))
+          (let [content (get-key message :content)]
+            (if (ordered-array? content)
+              (or single-block? (some sampling-tool-block? content))
+              (sampling-tool-block? content)))))))
+
+(defn sampling-tool-options? [params]
+  ;; Even an empty tools list requires sampling.tools.
+  (some #(contains? params %) [:tools "tools" :toolChoice "toolChoice"]))
 
 (defn sampling-capability
   "The required client capability, or nil for a sampling feature unavailable
-   in the negotiated version. Tool options count even for an empty tools list."
+   in the negotiated version."
   ([params] (sampling-capability params latest-modern-version))
   ([params version]
    (let [single-block? (= version "2025-06-18")
+         params (lookup-map params)
          messages (get-key params :messages)
          items (if (ordered-array? messages) messages [messages])]
-     (if (or (some #(contains? params %) [:tools "tools" :toolChoice "toolChoice"])
+     (if (or (sampling-tool-options? params)
              (some #(extended-sampling-message? % single-block?) items))
        (when-not single-block? [:sampling :tools])
        [:sampling]))))

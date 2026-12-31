@@ -186,11 +186,16 @@ error strings. This example only checks for missing required keys:
 
 ## Tool return values
 
-For a text response, return a string. A bare number is converted to text, but
-`core/text-content` and explicit text blocks require a string `:text`. To
-return several items, use a vector of strings or content blocks. The `core`
-constructors return plain maps that you can inspect, compare with `=`, or
-update with `assoc` at the REPL.
+Return the value your handler already has. `"Sunny"`, `42`, and `false` each
+produce a single text block. A collection can mix scalars, content blocks,
+and resources with a `:uri`. Return `nil` for empty content. The same rules
+apply to `:content` in a result map and to the value of a `CompletableFuture`
+returned directly by the handler.
+
+Use explicit blocks for annotations or metadata. `core/text-content` and
+explicit text blocks require a string `:text`. The `core` constructors
+return plain maps that you can inspect, compare with `=`, or update with
+`assoc` at the REPL.
 
 ```clojure
 (core/text-content "Sunny")

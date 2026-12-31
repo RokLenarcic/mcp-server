@@ -2,14 +2,14 @@
   "Normalization of plain MCP wire maps and ergonomic shorthands to outbound
    MCP wire format, including base64 encoding of binary payloads and cleanup of
    unconsumed InputStreams on failure."
-  (:require [clojure.string :as str]
-            [clojure.tools.logging :as log]
+  (:require [clojure.tools.logging :as log]
             [org.clojars.roklenarcic.mcp-content :as mc]
             [org.clojars.roklenarcic.mcp-server :as mcp]
             [org.clojars.roklenarcic.mcp-server.bounded-io :as bounded]
             [org.clojars.roklenarcic.mcp-server.core :as c]
+            [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.server.cancel :as cancel]
-            [org.clojars.roklenarcic.mcp-server.util :refer [get-key ordered-array? papply]]
+            [org.clojars.roklenarcic.mcp-server.util :refer [get-key lookup-map ordered-array? papply]]
             [org.clojars.roklenarcic.mcp-spec-validation :as validate])
   (:import (clojure.lang IPending Repeat)
            (java.io InputStream)
@@ -39,7 +39,8 @@
     (cond
       (nil? x) nil
       (instance? InputStream x) (.close ^InputStream x)
-      (map? x) (run! #(when (contains? x %) (close-streams! (get x %))) stream-holding-keys)
+      (mc/map-like? x) (let [m (lookup-map x)]
+                         (run! #(when-let [v (get-key m %)] (close-streams! v)) stream-holding-keys))
       (seq? x)
       (loop [xs x]
         ;; Check before seq, and use rest rather than next to avoid forcing the tail.
@@ -129,110 +130,163 @@
      {:role "user"
       :content (normalize-content o stream-limit)})))
 
-(defn- tool-result-item [item]
-  (let [block (mc/coerce-message-content item)]
-    (when (#{"tool_use" "tool_result"} (:type block))
-      (throw (ex-info "Tool results cannot contain tool calls or other tool results" {})))
-    block))
+(defn- as-items [x]
+  (if (ordered-array? x) x [x]))
 
-(defn- sampling-block [block encode]
-  (case (:type block)
-    "tool_use"
-    (do
-      (validate/identifier! "Tool use" block :id)
-      (validate/identifier! "Tool use" block :name)
-      (when-not (map? (:input block))
-        (throw (ex-info "Tool use :input must be a map" {})))
-      block)
+(defn- field-key [m k]
+  (if (contains? m k) k (name k)))
 
-    "tool_result"
-    (do
-      (validate/identifier! "Tool result" block :toolUseId)
-      (when-not (ordered-array? (:content block))
-        (throw (ex-info "Tool result :content must be a sequence of content blocks" {})))
-      (when (and (contains? block :isError) (not (boolean? (:isError block))))
-        (throw (ex-info "Tool result :isError must be a boolean" {})))
-      (update block :content #(mapv (comp encode tool-result-item) %)))
+(defn- expand-items [f items]
+  ;; Preserve existing wire arrays, including Java arrays, when nothing changes.
+  (reduce-kv (fn [out i item]
+               (let [expanded (f item)]
+                 (if (identical? item expanded) out (assoc (vec out) i expanded))))
+             items (vec items)))
 
+(defn- sampling-item [item]
+  (when (or (set? item) (ordered-array? item))
+    (validate/invalid! "Expected a single sampling content item"))
+  (mc/coerce-content-item item))
+
+(defn- wire-item [item]
+  ;; Hand-written MRTR blocks are already encoded and may use string keys.
+  (let [block (lookup-map item)]
+    (if (era/sampling-block-type block) block (sampling-item (or block item)))))
+
+(def ^:private sampling-defaults {:coerce sampling-item :encode identity :map-items mapv})
+(def ^:private wire-opts {:coerce wire-item :encode identity :map-items expand-items})
+
+(defn- tool-result-item [item {:keys [coerce encode]}]
+  (let [block (coerce item)]
+    (when (#{"tool_use" "tool_result"} (era/sampling-block-type block))
+      (validate/invalid! "Tool results cannot contain tool calls or other tool results"))
     (encode block)))
 
-(defn- sampling-content [content encode]
-  (let [normalize #(sampling-block (mc/coerce-message-content %) encode)]
-    (if (ordered-array? content)
-      (let [blocks (mapv normalize content)
-            result? #(= "tool_result" (:type %))]
-        (when (and (some result? blocks) (not-every? result? blocks))
-          (throw (ex-info "A sampling message with tool results must contain only tool results" {})))
-        blocks)
-      (normalize content))))
+(defn- sampling-block [item {:keys [coerce encode map-items] :as opts}]
+  (let [block (coerce item)]
+    (case (era/sampling-block-type block)
+      ("resource" "resource_link")
+      (validate/invalid! "Sampling messages may contain resources and resource links only inside tool results")
 
-(defn- normalize-sampling-message [item encode]
-  (if (mc/message-map? item)
-    (assoc item
-           :role (mc/normalize-role (:role item))
-           :content (sampling-content (:content item) encode))
-    {:role "user" :content (sampling-block (mc/coerce-content-item item) encode)}))
+      "tool_use"
+      (do
+        (validate/identifier! "Tool use" block (field-key block :id))
+        (validate/identifier! "Tool use" block (field-key block :name))
+        (when-not (mc/map-like? (get-key block :input))
+          (validate/invalid! "Tool use :input must be a map"))
+        block)
+
+      "tool_result"
+      (do
+        (validate/identifier! "Tool result" block (field-key block :toolUseId))
+        (when-not (boolean? (get block (field-key block :isError) false))
+          (validate/invalid! "Tool result :isError must be a boolean"))
+        (update block (field-key block :content)
+                #(map-items (fn [x] (tool-result-item x opts)) (as-items %))))
+
+      (encode block))))
+
+(defn- result-block? [block]
+  (= "tool_result" (era/sampling-block-type block)))
+
+(defn- normalize-sampling-message [item {:keys [map-items] :as opts}]
+  (let [message (lookup-map item)
+        role-key (field-key message :role)
+        content-key (field-key message :content)]
+    (if (and (contains? message role-key) (contains? message content-key))
+      (let [role (get message role-key)
+            content (get message content-key)
+            blocks (if (ordered-array? content)
+                     (map-items #(sampling-block % opts) content)
+                     (sampling-block content opts))]
+        (cond-> message
+          (not (string? role)) (assoc role-key (mc/normalize-role role))
+          (not (identical? content blocks)) (assoc content-key blocks)))
+      {:role "user" :content (sampling-block item opts)})))
 
 (defn sampling-message
-  "Creates a sampling message from a role and a single block, string or
-   sequence of blocks. Arrays and tool blocks require MCP 2025-11-25 or later.
+  "Creates a sampling message from a role and a block, scalar or ordered
+   sequence of items. Arrays and tool blocks require MCP 2025-11-25 or later.
+   Resources and resource links are allowed only inside tool results.
    Binary streams are encoded when the sampling request is sent."
   [role content]
-  (normalize-sampling-message {:role role :content content} identity))
-
-(defn- message-blocks [message]
-  (let [content (get-key message :content)]
-    (if (ordered-array? content) content [content])))
+  (let [{blocks :content :as message} (normalize-sampling-message {:role role :content content} sampling-defaults)]
+    ;; A standalone message has no preceding turn to check against.
+    (when (and (vector? blocks) (some result-block? blocks) (not-every? result-block? blocks))
+      (validate/invalid! "A sampling message with tool results must contain only tool results"))
+    message))
 
 (defn- matching-results? [ids message]
   ;; Results may arrive in any order, but each ID must occur exactly once.
-  (let [blocks (message-blocks message)]
-    (and (#{"user" :user} (get-key message :role))
+  (let [blocks (as-items (get-key message :content))]
+    (and (= "user" (get-key message :role))
          (= (count ids) (count blocks))
-         (every? #(= "tool_result" (get-key % :type)) blocks)
+         (every? result-block? blocks)
          (= ids (into #{} (map #(get-key % :toolUseId)) blocks)))))
 
-(defn sampling-history-error
-  "Checks complete sampling histories, including hand-written MRTR wire maps."
-  [messages]
-  (loop [items (seq (if (or (nil? messages) (ordered-array? messages)) messages [messages]))]
+(defn- collect-call-ids [ids block]
+  (case (era/sampling-block-type block)
+    "tool_result" (validate/invalid! "Sampling tool results require a preceding assistant tool call")
+    "tool_use" (let [id (get-key block :id)]
+                 (when (contains? ids id)
+                   (validate/invalid! "Sampling tool call IDs must be unique within a message"))
+                 (conj ids id))
+    ids))
+
+(defn- check-history! [messages]
+  (loop [items (seq messages)]
     (when items
       (let [message (first items)
             role (get-key message :role)
-            blocks (message-blocks message)
-            calls (filter #(= "tool_use" (get-key % :type)) blocks)]
-        (cond
-          (not (#{"user" :user "assistant" :assistant} role))
-          "Sampling message role must be user or assistant"
+            ids (reduce collect-call-ids #{} (as-items (get-key message :content)))]
+        (when-not (#{"user" "assistant"} role)
+          (validate/invalid! "Sampling message role must be user or assistant"))
+        (if (empty? ids)
+          (recur (next items))
+          (do
+            (when-not (and (= "assistant" role) (matching-results? ids (second items)))
+              (validate/invalid! "Assistant tool calls must be followed by one matching user result per call"))
+            (recur (nnext items)))))))
+  messages)
 
-          (some #(= "tool_result" (get-key % :type)) blocks)
-          "Sampling tool results require a preceding assistant tool call"
+(defn expand-sampling-params
+  "Normalize and check hand-written MRTR messages without re-encoding binary data."
+  [params]
+  (let [params (lookup-map params)
+        k (field-key params :messages)]
+    (if (contains? params k)
+      (let [messages (expand-items #(normalize-sampling-message % wire-opts) (as-items (get params k)))]
+        (assoc params k (check-history! messages)))
+      params)))
 
-          (empty? calls) (recur (next items))
-          (#{"user" :user} role) "Sampling tool calls require an assistant message"
+(defn- sampling-messages [items stream-limit unsupported?]
+  (let [opts (assoc sampling-defaults :encode #(encode-block % stream-limit))
+        normalize #(normalize-sampling-message % opts)]
+    (cond
+      ;; Scanning a lazy history up front can open every stream at once.
+      ;; Stop at the first unsupported message and close only the realized tail.
+      (and unsupported? (seq? items) (not (counted? items)))
+      (loop [acc (transient []) remaining items]
+        (if-let [s (seq remaining)]
+          (if (unsupported? (first s))
+            (close-streams! s)
+            (recur (conj! acc (normalize (first s))) (rest s)))
+          (persistent! acc)))
 
-          :else
-          (let [ids (into #{} (map #(get-key % :id)) calls)]
-            (cond
-              (not-every? #(and (string? %) (not (str/blank? %))) ids)
-              "Sampling tool calls require non-blank string IDs"
-              (not= (count calls) (count ids)) "Sampling tool call IDs must be unique within a message"
-              (not (matching-results? ids (second items)))
-              "Sampling tool calls must be followed immediately by a user message with one matching result per call"
-              :else (recur (nnext items)))))))))
+      ;; For eager histories we can reject the whole request before reading.
+      (and unsupported? (some unsupported? items)) (close-streams! items)
+      :else (mapv normalize items))))
 
 (defn sampling-params
   "Normalizes sampling/createMessage params, preserving message boundaries,
-   single blocks versus arrays, and extension fields."
+   single blocks versus arrays, and extension fields. Returns nil if a legacy
+   client's unsupported? predicate rejects a message."
   ([req] (sampling-params req nil))
-  ([{:keys [messages modelPreferences] :as req} stream-limit]
+  ([req stream-limit] (sampling-params req stream-limit nil))
+  ([{:keys [messages modelPreferences] :as req} stream-limit unsupported?]
    (try
-     (let [items (if (ordered-array? messages) messages [messages])
-           encode #(encode-block % stream-limit)
-           normalized (mapv #(normalize-sampling-message % encode) items)]
-       (when-let [error (sampling-history-error normalized)]
-         (throw (ex-info error {})))
-       (cond-> (assoc req :messages normalized)
+     (when-let [normalized (sampling-messages (as-items messages) stream-limit unsupported?)]
+       (cond-> (assoc req :messages (check-history! normalized))
          (empty? modelPreferences) (dissoc :modelPreferences)
          (nil? (:systemPrompt req)) (dissoc :systemPrompt)
          (nil? (:maxTokens req)) (dissoc :maxTokens)))

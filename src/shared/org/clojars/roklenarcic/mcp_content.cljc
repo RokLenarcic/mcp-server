@@ -244,17 +244,17 @@
 
 (defn ^:no-doc coerce-content-item [x]
   (cond
-    (nil? x) (throw (ex-info "Content items must not be nil" {}))
+    (nil? x) (validate/invalid! "Content items must not be nil")
     (content-block? x) (normalize-block x)
     (resource-contents-map? x) {:type "resource" :resource (embedded-resource x)}
     (string? x) {:type "text" :text x}
-    (map-like? x) (throw (ex-info "Content map must be an MCP content block or resource contents map"
-                                  {:value x}))
-    (binary-body? x) (throw (ex-info "Binary content must be wrapped in image-content, audio-content, or resource with a :uri"
-                                     {:type (type x)}))
+    (map-like? x) (validate/invalid! "Content map must be an MCP content block or resource contents map"
+                                     {:value x})
+    (binary-body? x) (validate/invalid! "Binary content must be wrapped in image-content, audio-content, or resource with a :uri"
+                                        {:type (type x)})
     #?@(:clj [(future? x)
-              (throw (ex-info "A Future is not content. Return a CompletableFuture directly from the handler."
-                              {:type (type x)}))])
+              (validate/invalid! "A Future is not content. Return a CompletableFuture directly from the handler."
+                                 {:type (type x)})])
     :else {:type "text" :text (str x)}))
 
 (defn ^:no-doc coerce-content-vec

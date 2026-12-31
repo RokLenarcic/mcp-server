@@ -120,27 +120,31 @@
 (defn- supports? [rpc-session cap-path]
   (era/has-capability? (::mcp/client-capabilities @rpc-session) cap-path))
 
-(defn- sampling-supported? [{::mcp/keys [client-capabilities protocol-version]} params]
-  ;; Don't realize lazy messages if the client doesn't support sampling at all.
-  (when (era/has-capability? client-capabilities [:sampling])
-    (when-let [path (era/sampling-capability params protocol-version)]
-      (era/has-capability? client-capabilities path))))
+(defn- sampling-options [{::mcp/keys [client-capabilities protocol-version]} params opts]
+  (let [opts (request-options opts 300)
+        single-block? (= "2025-06-18" protocol-version)]
+    (when (era/has-capability? client-capabilities [:sampling])
+      (cond
+        (and (not single-block?) (era/has-capability? client-capabilities [:sampling :tools]))
+        [opts nil]
+
+        (not (era/sampling-tool-options? (util/lookup-map params)))
+        [opts #(era/extended-sampling-message? % single-block?)]))))
 
 (defn do-sampling
   "Requests the client to perform LLM sampling/completion.
 
    Returns a CompletableFuture containing the sampling result, or nil if unsupported."
   [rpc-session sender sampling-request opts]
-  (let [opts (try (let [opts (request-options opts 300)]
-                    (when (sampling-supported? @rpc-session sampling-request) opts))
-                  (catch Throwable t
-                    (content/close-streams! (:messages sampling-request))
-                    (throw t)))]
+  (let [[opts unsupported?] (try (sampling-options @rpc-session sampling-request opts)
+                                 (catch Throwable t
+                                   (content/close-streams! (:messages sampling-request))
+                                   (throw t)))]
     (if opts
       (let [stream-limit (mcp/max-content-stream-bytes (runtime/definition rpc-session))]
-        (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
-        (send-request rpc-session sender "sampling/createMessage"
-                      (content/sampling-params sampling-request stream-limit) opts))
+        (when-let [params (content/sampling-params sampling-request stream-limit unsupported?)]
+          (log/trace "Requesting sampling from client - maxTokens:" (:maxTokens sampling-request))
+          (send-request rpc-session sender "sampling/createMessage" params opts)))
       (content/close-streams! (:messages sampling-request)))))
 
 (defn do-elicitation

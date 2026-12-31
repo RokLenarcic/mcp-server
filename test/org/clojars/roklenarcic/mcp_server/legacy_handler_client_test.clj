@@ -230,9 +230,45 @@
     (let [normalized (assoc basic :messages [(c/message :user "Hello")])]
       (are [version cap params expected] (= [true [expected]] (sample version cap params))
         "2025-06-18" {} basic normalized
+        "2025-11-25" (java.util.HashMap.) basic normalized
+        "2025-11-25" (sorted-map :context {}) basic normalized
+        "2025-11-25" {} (into (sorted-map) basic) normalized
+        "2025-11-25" {} (legacy/sampling-request (sorted-map :role "user" :content "Hello") nil nil 10) normalized
         "2025-11-25" {} multi multi
         "2025-11-25" {:tools {}} tools (assoc normalized :tools [])
         "2025-11-25" {"tools" {}} choice (assoc normalized :toolChoice {:mode "auto"})))))
+
+(deftest sampling-lazy-stream-order-test
+  (doseq [[version cap] [["2025-06-18" {}] ["2025-11-25" {}] ["2025-11-25" {:tools {}}]]]
+    (let [events (atom [])
+          session (atom {:serde serde
+                         ::mcp/protocol-version version
+                         ::mcp/client-capabilities {:sampling cap}
+                         ::mcp/send-to-client (fn [_] (swap! events conj :sent))})
+          exchange (legacy/create-req-session (request/create session) nil)
+          image (fn [i]
+                  (swap! events conj [:open i])
+                  (c/image-content (proxy [ByteArrayInputStream] [(byte-array 1)]
+                                     (close [] (swap! events conj [:close i (.available this)])))
+                                   "image/png"))
+          sample #(legacy/sampling exchange {:messages % :maxTokens 10} {:timeout nil})]
+      (try
+        ;; A list keeps map unchunked, so acquiring the next stream is observable.
+        (sample (map image '(1 2)))
+        (is (= [[:open 1] [:close 1 0] [:open 2] [:close 2 0] :sent] @events))
+        (when (empty? cap)
+          (let [unsupported #(if (= "2025-06-18" version)
+                               {:role :user :content [(image 2)]}
+                               {:role :user :content {:type "tool_result" :toolUseId "x" :content [(image 2)]}})]
+            (testing "a later unsupported message stops a lazy history without forcing the tail"
+              (reset! events [])
+              (is (= [nil [[:open 1] [:close 1 0] [:open 2] [:close 2 1]]]
+                     [(sample (map #(if (= 2 %) (unsupported) (image %)) '(1 2 3))) @events])))
+            (testing "eager histories can be rejected without reading even the first stream"
+              (reset! events [])
+              (is (= [nil [[:open 1] [:open 2] [:close 1 1] [:close 2 1]]]
+                     [(sample [(image 1) (unsupported)]) @events])))))
+        (finally (l.rpc/fail-session-requests! session))))))
 
 (deftest sampling-tool-result-streams-test
   (let [srv (test-in/test-server {:serde serde :max-content-stream-bytes 2})
@@ -248,7 +284,7 @@
                        call {:type "tool_use" :id "id" :name "lookup" :input {}}
                        result {:type "tool_result" :toolUseId "id" :content (object-array [(c/image-content in "image/png")])}
                        messages [(legacy/sampling-message :assistant call)
-                                 {:role :user :content (java.util.ArrayList. [result])}]]
+                                 (sorted-map "role" :user "content" (java.util.ArrayList. [result]))]]
                    (legacy/sampling exchange (legacy/sampling-request messages nil nil 10) {:timeout nil})))]
     (testing "unsupported tool history closes streams without reading or sending"
       (is (= [nil [3] []] [(sample 3) @closed @sent])))

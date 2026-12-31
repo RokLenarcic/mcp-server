@@ -9,7 +9,8 @@
             [org.clojars.roklenarcic.mcp-server.core :as c]
             [org.clojars.roklenarcic.mcp-server.era :as era]
             [org.clojars.roklenarcic.mcp-server.handler.content :as content]
-            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc]]))
+            [org.clojars.roklenarcic.mcp-server.util :refer [?assoc lookup-map]]
+            [org.clojars.roklenarcic.mcp-spec-validation :as validate]))
 
 (defn retry-params-error
   "Validates retry fields for modern requests and directly invoked MRTR handlers."
@@ -25,7 +26,9 @@
   "Returns the capability path for a standard method, or nil for an extension."
   [{:keys [method params]}]
   (case method
-    "elicitation/create" (if (= "url" (c/meta-get params :mode)) [:elicitation :url] [:elicitation :form])
+    "elicitation/create" (if (#{"url" :url 'url} (c/meta-get (lookup-map params) :mode))
+                           [:elicitation :url]
+                           [:elicitation :form])
     "sampling/createMessage" (era/sampling-capability params)
     "roots/list" [:roots]
     nil))
@@ -69,13 +72,21 @@
          (and (string? method) (not (str/blank? method))
               (or (nil? params) (map? params))))))
 
-(defn- sampling-error [{:keys [method params]}]
-  (when (= "sampling/createMessage" method)
-    (when-let [error (content/sampling-history-error (c/meta-get params :messages))]
-      (c/internal-error error))))
+(defn- prepare-sampling [result k {:keys [method params]}]
+  (if (= "sampling/createMessage" method)
+    (try
+      (let [expanded (content/expand-sampling-params params)]
+        (if (identical? params expanded) result (assoc-in result [:input-requests k :params] expanded)))
+      (catch clojure.lang.ExceptionInfo e
+        ;; Realizing lazy messages can run application code. Leave its errors to RPC middleware.
+        (if-let [message (validate/validation-message e)]
+          (reduced (c/internal-error message))
+          (throw e))))
+    result))
 
-(defn validation-error
-  "Checks input requests and result metadata before emitting continuation state or building a wire result."
+(defn prepare
+  "Returns the normalized InputRequired or a JSONRPCError before emitting
+   continuation state or building a wire result."
   [capabilities {:keys [input-requests] :as input-required}]
   (let [result-meta (c/meta-get input-required :_meta)]
     (cond
@@ -88,11 +99,11 @@
 
       :else
       (or (some-> (missing-capabilities capabilities input-required) c/missing-client-capability)
-          (some sampling-error (vals input-requests))))))
+          (reduce-kv prepare-sampling input-required input-requests)))))
 
 (defn input-required->result
   "Converts an InputRequired value to a result or a -32021 error if the client
    lacks a capability needed by one of the input requests."
   [capabilities input-required]
-  (or (validation-error capabilities input-required)
-      (->wire input-required)))
+  (let [result (prepare capabilities input-required)]
+    (if (c/input-required? result) (->wire result) result)))

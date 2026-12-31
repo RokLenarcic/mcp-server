@@ -98,6 +98,9 @@
   (case k
     "$schema" :dialect
     ("$defs" "definitions" "properties" "patternProperties" "dependentSchemas") :map
+    ;; Deprecated in 2020-12. Inspect dialects without activating validation
+    ;; keywords in otherwise unreachable schemas in the Harrel adapter.
+    "dependencies" :dependencies
     ("prefixItems" "allOf" "anyOf" "oneOf") :array
     ("items" "contains" "additionalProperties" "propertyNames" "unevaluatedItems"
              "unevaluatedProperties" "not" "if" "then" "else" "contentSchema") :single
@@ -109,7 +112,7 @@
       (case (schema-field (key->string k))
         :dialect (check-dialect! v)
         :single (check-dialects! v)
-        :map (when (map? v) (run! check-dialects! (vals v)))
+        (:map :dependencies) (when (map? v) (run! check-dialects! (vals v)))
         :array (when (array-like? v) (run! check-dialects! v))
         nil))))
 

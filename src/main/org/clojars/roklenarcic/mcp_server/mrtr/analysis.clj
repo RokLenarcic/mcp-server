@@ -112,12 +112,14 @@
 
       (and (c/input-required? result) (instance? Continuation (:request-state result)))
       ;; A rejected suspension must not occupy a KV slot until expiry.
-      (or (when (legacy/legacy-exchange? request)
-            (c/internal-error "input-required is only supported under MCP 2026-07-28"))
-          (input-required/validation-error (:capabilities (c/client-spec request)) result)
-          (let [{:keys [id captures input-keys]} (:request-state result)]
-            (assoc result :request-state
-                   (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys}))))
+      (if (legacy/legacy-exchange? request)
+        (c/internal-error "input-required is only supported under MCP 2026-07-28")
+        (let [result (input-required/prepare (:capabilities (c/client-spec request)) result)]
+          (if (c/input-required? result)
+            (let [{:keys [id captures input-keys]} (:request-state result)]
+              (assoc result :request-state
+                     (state/emit-state provider state-binding {:continuation id :captures captures :input-keys input-keys})))
+            result)))
 
       :else result)))
 

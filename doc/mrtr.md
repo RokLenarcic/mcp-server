@@ -84,9 +84,12 @@ Use `core/elicitation-input` for forms or `core/elicitation-url-input` to
 open a URL. `legacy/sampling-input` and `legacy/roots-input` are deprecated
 under SEP-2577. If the client did not declare the required capability (e.g.
 `elicitation`), the request fails with `-32021` (`MissingRequiredClientCapability`).
+Both `:mode :url` and `:mode "url"` require explicit `elicitation.url` support.
 For [sampling](legacy.md#sampling), `:tools`, `:toolChoice`, and tool-use
 or tool-result blocks require `sampling.tools`. A multi-block message
-without tools only requires `sampling`.
+without tools only requires `sampling`. Hand-written sampling requests accept
+the same scalar shorthands as `legacy/sampling-message`. For example,
+`{:role :user :content ["Sunny" 42]}` becomes one message with two text blocks.
 Returning `input-required` to a legacy client produces an internal error.
 
 ## Control Flow & Boundaries
@@ -245,7 +248,8 @@ or one of these state serializers:
 > [!NOTE]
 > The EDN adapters round-trip EDN data (not arbitrary JVM objects) and do not
 > preserve metadata. Both reject keywords and symbols that don't print as a
-> single readable identifier before issuing a token. Keep arbitrary user text
+> single readable identifier before issuing a token. Tagged literals must also
+> have readable tags: for example, `#_` discards a form. Keep arbitrary user text
 > as strings rather than converting it to keywords or symbols.
 > `serialization.nippy/serde` applies `:serializable-allowlist`
 > from `thaw-opts` (or `taoensso.nippy/*thaw-serializable-allowlist*` by default)

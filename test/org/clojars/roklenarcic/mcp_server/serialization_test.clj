@@ -349,6 +349,13 @@
         (tagged-literal (symbol "bad tag") 1)
         (tagged-literal 'example/tag (keyword "bad]"))))))
 
+(deftest edn-discard-tag-test
+  (doseq [make-serde [edn/serde fast-edn/serde]
+          tag ['_ '_foo nil]]
+    (let [codec (make-serde (if tag {:readers {tag #(tagged-literal tag %)}} {}))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"EDN identifier"
+                            (ser/serialize codec [123 (tagged-literal tag 1) 3]))))))
+
 (deftest edn-metadata-and-namespace-printing-test
   (doseq [serde [(edn/serde) (fast-edn/serde)]]
     (let [value (with-meta {:example/key "text"} {:unreadable (Object.)})

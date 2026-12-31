@@ -19,8 +19,14 @@
   multiple content blocks on MCP `2025-11-25` and `2026-07-28`. Tool options
   and tool-use history now require the client's `sampling.tools` capability.
   Tool calls must be followed by exactly one matching result per call in
-  the next user message.
+  the next user message. Resources and resource links are accepted only
+  inside tool results. Sampling messages and tool results accept scalars
+  and ordered collections of mixed content, including in hand-written MRTR
+  requests. Lazy message sequences in raw legacy requests are processed
+  incrementally even for clients without `sampling.tools`.
   MCP `2025-06-18` accepts only single-block messages without tools.
+- **[URL elicitation](doc/mrtr.md#client-capabilities):** `:mode :url` now
+  requires the same `elicitation.url` capability as `:mode "url"`.
 - **[Tool validation](doc/tools.md#tool-parameter-validation):** Arguments that
   fail schema validation now return a tool result with `:isError true` and a
   text explanation. The server reports up to 10 errors in a message of at
@@ -31,7 +37,8 @@
   names. If rendered paths exceed 4,194,304 UTF-16 code units in one validation,
   the call returns a tool error without running the handler.
 - **[MRTR state](doc/mrtr.md):** EDN and fast-EDN serializers now reject
-  keywords and symbols that would read back differently, before issuing state.
+  keywords, symbols and literal tags that would read back differently, before
+  issuing state.
 - **[MRTR logging](doc/mrtr.md):** `clojure.tools.logging` macros now work
   after `mrtr/=>` and inside loops that suspend.
 - **[HTTP routing](doc/http.md):** A stale `Mcp-Session-Id` header no longer

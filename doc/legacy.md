@@ -151,8 +151,9 @@ cancellation and progress callback.
 doesn't advertise `sampling` or the negotiated version lacks a requested
 feature. MCP `2025-06-18` supports one content block per message. With
 `2025-11-25`, `legacy/sampling-message` also accepts an ordered sequence of
-blocks. A sequence passed to `legacy/sampling-request` still represents
-separate messages.
+blocks. Use text, images or audio for ordinary messages. Embedded resources
+and resource links belong inside a `tool_result` block. A sequence passed
+to `legacy/sampling-request` still represents separate messages.
 
 The client must advertise `sampling.tools` for `:tools`, `:toolChoice`,
 or a history containing `tool_use` or `tool_result` blocks. Plain text
@@ -167,17 +168,29 @@ result with the matching `:toolUseId` for each call, in any order:
    (legacy/sampling-message :assistant
      [{:type "tool_use" :id "call-1" :name "weather" :input {:city "Lund"}}])
    (legacy/sampling-message :user
-     [{:type "tool_result" :toolUseId "call-1" :content ["Sunny, 15 °C"]}])]
+     [{:type "tool_result" :toolUseId "call-1" :content "Sunny, 15 °C"}])]
   nil nil 256)
 ```
 
+As with [tool return values](tools.md#tool-return-values), scalars become
+text blocks. For example, `(legacy/sampling-message :user ["Sunny" 42])`
+creates one message with two text blocks. A single `tool_result` content
+item is wrapped in an array. Custom blocks keep their own fields, including
+any `:content` they define.
+
 `legacy/sampling` takes ownership of message `InputStream`s. It closes them
-without reading them if sampling is unsupported or the request options are invalid.
-The server's `:max-content-stream-bytes` limit applies to each stream before
-base64 encoding. If a stream exceeds the limit, `legacy/sampling` closes the
-message streams and throws `ExceptionInfo` before sending the request.
-For raw maps with a lazy `:messages` sequence, cleanup only visits the
-realized prefix. Use a vector for streams you've already opened.
+without reading them if the client lacks sampling support or the request
+options are invalid. The server's `:max-content-stream-bytes` limit applies to
+each stream before base64 encoding. Overflow closes the streams and throws
+`ExceptionInfo` before sending the request.
+
+`legacy/sampling-request` collects messages into a vector. Use it for streams
+you've already opened: the server checks the whole history for unsupported
+features before reading any streams. If you open streams lazily, pass a raw
+map with a lazy `:messages` sequence. The server checks and encodes each
+message in turn. If a later message is unsupported, earlier streams may
+already have been read. The server closes streams in the realized prefix
+and returns `nil` without sending a request.
 
 Request text generation from a legacy client using `legacy/sampling-request`
 and `legacy/model-preferences` (both emit wire camelCase maps; raw wire maps

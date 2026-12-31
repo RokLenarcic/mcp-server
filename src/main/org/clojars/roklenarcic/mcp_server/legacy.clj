@@ -244,7 +244,7 @@
 
    Parameters:
    - messages: one or more message maps (see `sampling-message`), content
-     block maps, or strings
+     block maps, or scalars (converted to text)
    - model-preferences: wire ModelPreferences map (e.g., from `model-preferences`)
    - system-prompt: string containing the system prompt
    - max-tokens: maximum number of tokens to generate"

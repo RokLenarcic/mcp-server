@@ -499,12 +499,18 @@
     :_meta "bad"
     :_meta false
     "_meta" [])
-  (testing "a string-keyed URL mode requires URL support, not form support"
-    (let [req {:method "elicitation/create" :params {"mode" "url" "url" "https://example.com"}}
-          result (c/input-required {"x" req})]
-      (are [caps expected] (= expected (input-required/input-required->result caps result))
-        {:elicitation {:form {}}} (c/missing-client-capability {:elicitation {:url {}}})
-        {:elicitation {:url {}}} {:resultType "input_required" :inputRequests {"x" req}}))))
+  (testing "URL mode requires explicit URL support, including when written as a keyword"
+    (doseq [params [{"mode" "url" "url" "https://example.com"}
+                    {:mode :url :url "https://example.com"}
+                    (sorted-map "mode" :url "url" "https://example.com")
+                    {:mode 'url :url "https://example.com"}]]
+      (let [req {:method "elicitation/create" :params params}
+            result (c/input-required {"x" req})
+            missing (c/missing-client-capability {:elicitation {:url {}}})]
+        (are [caps expected] (= expected (input-required/input-required->result caps result))
+          {:elicitation {}} missing
+          {:elicitation {:form {}}} missing
+          {:elicitation {:url {}}} {:resultType "input_required" :inputRequests {"x" req}})))))
 
 (deftest sampling-input-capabilities-test
   (let [sample (fn [params] {:method "sampling/createMessage" :params params})
@@ -538,6 +544,90 @@
                        (check caps {"s" req}))
       {:sampling {}} basic
       {"sampling" {"tools" {}}} tools)))
+
+(deftest raw-sampling-wire-forms-test
+  (let [request (fn [messages]
+                  {"s" {:method "sampling/createMessage"
+                        :params (sorted-map "messages" messages "maxTokens" 10)}})
+        check (fn [sampling messages]
+                (input-required/input-required->result {:sampling sampling}
+                                                       (c/input-required (request messages))))
+        tools {:tools {}}
+        call {:type "tool_use" :name "lookup" :input {} :id "a"}
+        result {:type "tool_result" :toolUseId "a" :content []}
+        java-map #(java.util.HashMap. (update-keys % name))]
+    (doseq [[message block] [[identity #(update % :type keyword)]
+                             [identity java-map]
+                             [java-map java-map]
+                             [#(into (sorted-map) %) #(into (sorted-map) %)]]]
+      (let [assistant (message {:role "assistant" :content (block call)})
+            user (message {:role "user" :content [(block result)]})
+            balanced [assistant user]]
+        (is (= [(c/missing-client-capability {:sampling tools}) -32603 -32603
+                {:resultType "input_required" :inputRequests (request balanced)}]
+               [(check {} balanced)
+                (:code (check tools [assistant]))
+                (:code (check tools [user]))
+                (check tools balanced)]))))
+    (are [content] (= -32603 (:code (check tools [{:role "user" :content content}])))
+      {:type :resource}
+      [{"type" "resource_link"}]
+      {:type ""}
+      {:type "   "}
+      (sorted-map "type" " ")
+      {:type (keyword "")}
+      #{call})
+    (testing "a matching result does not make a missing tool name valid"
+      (is (= -32603 (:code (check tools [{:role :assistant :content (dissoc call :name)}
+                                         {:role :user :content result}])))))))
+
+(deftest sampling-history-exception-test
+  (let [{:keys [session] :as s} (make-stream-fixture)
+        caps (meta* {:sampling {:tools {}}})
+        sample (fn [expose?]
+                 (server/configure! session {:expose-error-messages? expose?})
+                 (:error (call-tool s "history" {} caps)))]
+    (server/add-tool session
+                     (server/tool "history" {}
+                                  (fn [_ _]
+                                    ;; :tools determines the capability before normalization realizes the history.
+                                    (c/input-required
+                                     {"q" {:method "sampling/createMessage"
+                                           :params {:tools [] :maxTokens 10
+                                                    :messages (lazy-seq (throw (ex-info "History unavailable" {})))}}}))))
+    (are [expose? message] (= {:code -32603 :message message} (sample expose?))
+      false "Internal server error"
+      true "History unavailable")))
+
+(deftest raw-sampling-shorthands-test
+  (let [sample (fn [params] {"s" {:method "sampling/createMessage" :params params}})
+        check (fn [sampling params]
+                (input-required/input-required->result {:sampling sampling} (c/input-required (sample params))))
+        text (c/text-content "hi")
+        card {:type "vendor/card" :content [42 false] :other {:type "tool_use"}}
+        call {:type "tool_use" :name "lookup" :input {} :id "a"}
+        result {:type "tool_result" :toolUseId "a" :content "hi"}
+        history {:messages [{:role :assistant :content call} {:role :user :content result}]}]
+    (are [cap params expected] (= {:resultType "input_required" :inputRequests (sample expected)}
+                                  (check cap params))
+      {} {:messages ["hi" {:role :user :content "hi"}] :maxTokens 5}
+      {:messages [(c/message :user text) (c/message :user text)] :maxTokens 5}
+
+      {} {"messages" [42 {"role" "assistant" "content" ["hi" false card] :extra true}]}
+      {"messages" [(c/message :user "42") {"role" "assistant" "content" [text (c/text-content "false") card] :extra true}]}
+
+      {:tools {}} history
+      {:messages [{:role "assistant" :content call}
+                  {:role "user" :content (assoc result :content [text])}]})
+    (testing "the same tool history works through both sampling entry points"
+      (let [params (assoc-in history [:messages 1 :content :content] [42 false card])
+            expected {:messages [{:role "assistant" :content call}
+                                 {:role "user" :content (assoc result :content [(c/text-content "42")
+                                                                                (c/text-content "false") card])}]}]
+        (is (= expected
+               (:params (legacy/sampling-input params))
+               (get-in (check {:tools {}} params) [:inputRequests "s" :params])))))
+    (is (= (c/missing-client-capability {:sampling {:tools {}}}) (check {} history)))))
 
 (deftest input-required-wire-fields-test
   (let [req (assoc (c/elicitation-input "Pick one" {}) :method "vendor/pick" :params nil

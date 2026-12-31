@@ -89,9 +89,11 @@
             {:$schema nil}
             {:$defs {:sub (assoc older :$id "https://example.org/sub")}}
             {:$ref "#/definitions/sub" :definitions {:sub (assoc older :dependencies {:a ["b"]})}}
+            {:$ref "#/dependencies/sub" :dependencies {:sub (assoc older :dependencies {:a ["b"]})}}
             {:allOf [{:items older}]}))
         (testing "literal data and property names do not declare a dialect"
-          (is (nil? (validate v {:properties {"$schema" string-schema} :const older :examples [older]} older))))))))
+          (is (nil? (validate v {:properties {"$schema" string-schema} :const older :examples [older]
+                                 :dependencies {"other" ["$schema"]}} older))))))))
 
 (deftest harrel-serde-validation-test
   (let [kebab #(str/lower-case (str/replace % #"([a-z])([A-Z])" "$1-$2"))]

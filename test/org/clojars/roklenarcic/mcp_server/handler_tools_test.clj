@@ -46,16 +46,26 @@
     {:content [nil]}
     {:type "resource" :resource {:uri "file:///a" :text nil}}))
 
-(deftest async-tool-result-test
+(deftest tool-handler-shorthands-test
   (let [ctx (test-in/test-server)
+        resource {:uri "file:///forecast" :text "Sunny"}
+        chart {:type "vendor/chart" :content [1 2]}
         call (fn [result]
-               (server/add-tool ctx (server/tool "async" {} (constantly result)))
-               (tools/tools-call (request/create ctx) {:name "async"}))]
+               (server/add-tool ctx (server/tool "forecast" {} (constantly result)))
+               (tools/tools-call (request/create ctx) {:name "forecast"}))]
+    (testing "a handler can return the same shorthand directly or in a CompletableFuture"
+      (are [value expected] (= [expected expected]
+                               [(call value) @(call (CompletableFuture/completedFuture value))])
+        "Sunny" {:content [(c/text-content "Sunny")] :isError false}
+        42 {:content [(c/text-content "42")] :isError false}
+        ["Sunny" false resource chart]
+        {:content [(c/text-content "Sunny") (c/text-content "false") (c/embedded-content resource) chart]
+         :isError false}
+        {:content 42 :structuredContent {:value 42}}
+        {:content [(c/text-content "42")] :structuredContent {:value 42} :isError false}))
     (are [result] (thrown-with-msg? clojure.lang.ExceptionInfo #"Return a CompletableFuture directly" (call result))
       (future "text")
-      {:content ["text" (CompletableFuture/completedFuture 42)]})
-    (is (= {:content [{:type "text" :text "42"}] :isError false}
-           @(call (CompletableFuture/completedFuture 42))))))
+      {:content ["text" (CompletableFuture/completedFuture 42)]})))
 
 (deftest tools-list-test
   (let [ctx (test-in/test-server)

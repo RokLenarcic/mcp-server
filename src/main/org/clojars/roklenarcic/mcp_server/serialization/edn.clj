@@ -12,6 +12,15 @@
         (and (not (re-find #"[\s,;()\[\]{}\"\\]|^#" s))
              (try (= x (read-fn {} s)) (catch Exception _ false))))))
 
+(defn- readable-tag? [read-fn tag]
+  ;; A valid symbol can become a dispatch macro after '#', e.g. #_ discards
+  ;; the next form. Probe the actual tag syntax with our own reader.
+  (and (symbol? tag)
+       (readable-identifier? read-fn tag)
+       (try
+         (= [tag] (read-fn {:readers {tag (constantly tag)}} (str "[#" tag " nil]")))
+         (catch Exception _ false))))
+
 (defn- check-identifiers! [read-fn x]
   ;; pr-str writes names verbatim. An ambiguous name can change the enclosing EDN.
   (cond
@@ -28,8 +37,10 @@
     (run! #(check-identifiers! read-fn %) x)
 
     (tagged-literal? x)
-    (do (check-identifiers! read-fn (:tag x))
-        (check-identifiers! read-fn (:form x)))))
+    (do
+      (when-not (readable-tag? read-fn (:tag x))
+        (throw (ex-info "Cannot serialize an ambiguous EDN identifier as a tag" {:type (type x)})))
+      (check-identifiers! read-fn (:form x)))))
 
 (defn ^:no-doc write-edn
   ([value] (write-edn edn/read-string value))

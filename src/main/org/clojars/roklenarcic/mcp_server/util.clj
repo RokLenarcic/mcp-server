@@ -62,6 +62,14 @@
   [x]
   (or (sequential? x) (instance? java.util.List x) (instance? Object/1 x)))
 
+(defn lookup-map
+  "View a wire object as a Clojure map safe to probe with both keyword and
+   string keys. Sorted maps may not allow comparisons between the two."
+  [x]
+  (cond
+    (and (map? x) (not (sorted? x))) x
+    (mc/map-like? x) (into {} x)))
+
 (defn get-key
   "Reads key k from map m, trying the exact key first, then its string or
    keyword equivalent (or the precomputed `alt-k` in the 3-arity form).

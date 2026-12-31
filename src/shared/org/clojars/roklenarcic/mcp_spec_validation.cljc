@@ -22,11 +22,20 @@
   (when-not (map? spec)
     (throw (ex-info (str label " must be a map") {:spec spec}))))
 
+(defn invalid!
+  "Throw a validation diagnostic suitable for a protocol response.
+   Keep it in metadata so callers still get the same ex-data fields."
+  ([message] (invalid! message {}))
+  ([message data]
+   (throw (ex-info message (with-meta data {::validation-message message})))))
+
+(defn validation-message [e]
+  (::validation-message (meta (ex-data e))))
+
 (defn identifier! [label spec k]
   (let [value (get spec k)]
     (when-not (and (string? value) (not (str/blank? value)))
-      (throw (ex-info (str label " must have a non-blank string " k)
-                      {:field k :value value})))
+      (invalid! (str label " must have a non-blank string " k) {:field k :value value}))
     value))
 
 (defn params-validator! [v]
